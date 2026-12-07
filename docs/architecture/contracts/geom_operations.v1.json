@@ -3033,7 +3033,7 @@
       2,
       3
     ],
-    "doc": "Sets the element size near the selected boundaries or regions.",
+    "doc": "Sets the element size or 3D boundary-layer prism stack near the selected boundaries or regions.",
     "fields": [
       {
         "default": null,
@@ -3062,6 +3062,27 @@
         "name": "min_layers",
         "required": false,
         "type": "Expr"
+      },
+      {
+        "default": null,
+        "doc": "number of 3D boundary-layer prism layers (>= 1)",
+        "name": "boundary_layers",
+        "required": false,
+        "type": "Expr"
+      },
+      {
+        "default": null,
+        "doc": "first 3D boundary-layer thickness in metres (> 0)",
+        "name": "first_layer",
+        "required": false,
+        "type": "Expr"
+      },
+      {
+        "default": null,
+        "doc": "3D boundary-layer thickness growth ratio (>= 1.0)",
+        "name": "growth_ratio",
+        "required": false,
+        "type": "Expr"
       }
     ],
     "group": "naming",
@@ -3069,6 +3090,45 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "boundary_layers": {
+          "default": null,
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "number of 3D boundary-layer prism layers (>= 1)"
+        },
+        "first_layer": {
+          "default": null,
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "first 3D boundary-layer thickness in metres (> 0)"
+        },
+        "growth_ratio": {
+          "default": null,
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "3D boundary-layer thickness growth ratio (>= 1.0)"
+        },
         "h": {
           "default": null,
           "description": "a number in metres (or the unit of the field) or an expression over the model parameters",

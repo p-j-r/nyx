@@ -34,8 +34,8 @@ use femcore::linalg::sens::{
 use femcore::material::{Stiffness, Tensor, M6};
 use femcore::topology::{displace_simplex_mesh, ramp_interpolate, simp_interpolate};
 use nyx_physics::{
-    check_mesh, discretise, validate_spec, Ctx, DesignParam, Discretisation, Error, EvaluatedTopologyParam, Mesh,
-    Physics, ProblemSpec, SensitivityObjective, SensitivityReport, SensitivityRequest, TrackedModeBasis,
+    check_mesh, validate_spec, Ctx, DesignParam, Discretisation, Error, EvaluatedTopologyParam, Mesh, Physics,
+    ProblemSpec, SensitivityObjective, SensitivityReport, SensitivityRequest, TrackedModeBasis,
 };
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -271,7 +271,7 @@ fn static_sensitivity(
     let SensitivityObjective::Compliance { target } = &req.objective else {
         return Err(Error::Unsupported(format!("sms static supports Compliance objective, got '{:?}'", req.objective)));
     };
-    let simplex = discretise(mesh)?;
+    let simplex = nyx_physics::discretise_simplex_only(mesh, "SMS adjoint sensitivity")?;
     let order = base_problem.order;
     let topo_states = build_topology_states(&simplex, ctx, req)?;
 
@@ -579,7 +579,7 @@ fn eigen_solid_sensitivity(
         ));
     }
 
-    let simplex = discretise(mesh)?;
+    let simplex = nyx_physics::discretise_simplex_only(mesh, "SMS adjoint sensitivity")?;
     let order = base_problem.order;
     let d = simplex.dim;
     let thk = if d == 2 { base_problem.thickness } else { 1.0 };
@@ -952,7 +952,7 @@ fn cross_section_sensitivity(
                 .into(),
         ));
     }
-    let simplex = discretise(mesh)?;
+    let simplex = nyx_physics::discretise_simplex_only(mesh, "SMS adjoint sensitivity")?;
     let asm = assemble_cross_section(&simplex, base_problem, kind).map_err(Error::from_kernel)?;
     if asm.cf.is_some() || asm.cf_complex.is_some() {
         return Err(Error::Unsupported(
@@ -1354,7 +1354,7 @@ fn piezo_static_sensitivity(
             req.objective
         )));
     };
-    let simplex = discretise(mesh)?;
+    let simplex = nyx_physics::discretise_simplex_only(mesh, "SMS adjoint sensitivity")?;
     let asm = assemble_piezo_static_simplex(&simplex, base_problem).map_err(Error::from_kernel)?;
     let f_full_c: Vec<C> = asm.f_full.iter().map(|&v| c(v, 0.0)).collect();
     let adj_rhs_red: Vec<f64> = asm.constraints.red_all.restrict_rhs(&f_full_c).into_iter().map(|z| z.re).collect();
@@ -1470,7 +1470,7 @@ fn piezo_eigen_sensitivity(
                 .into(),
         ));
     }
-    let simplex = discretise(mesh)?;
+    let simplex = nyx_physics::discretise_simplex_only(mesh, "SMS adjoint sensitivity")?;
     let asm = assemble_piezo_eigen_simplex(&simplex, base_problem).map_err(Error::from_kernel)?;
     let solved: PiezoModeSolved = solve_piezo_eigen_modes(&asm).map_err(Error::from_kernel)?;
     if solved.freqs.is_empty() {
@@ -1752,7 +1752,7 @@ fn piezo_driven_sensitivity(
             "topology_density on piezoelectric driven sweeps is not yet enabled; use MaterialScalar or ParamVar".into(),
         ));
     }
-    let simplex = discretise(mesh)?;
+    let simplex = nyx_physics::discretise_simplex_only(mesh, "SMS adjoint sensitivity")?;
     let asm = assemble_piezo_driven(&simplex, base_problem).map_err(Error::from_kernel)?;
     let core_out = run_piezo_driven_core(&asm).map_err(Error::from_kernel)?;
     let all_freqs = &core_out.driven_data.freqs_hz;

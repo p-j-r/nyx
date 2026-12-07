@@ -12,6 +12,7 @@
 //! Hessian, say) and it adapts the same way. Nothing else of the interface changes.
 
 pub mod adapt3d;
+pub mod bl3d;
 pub mod bvh3;
 pub mod cdt3d;
 pub mod curve2;
@@ -21,6 +22,7 @@ pub mod geomdrive3;
 pub mod import_plc;
 pub mod mesher;
 pub mod mesher3d;
+pub mod mis;
 pub mod physics_size;
 pub mod pml_box;
 pub mod pml_common;
@@ -43,6 +45,7 @@ use crate::adapt::geom::Geometry2;
 use crate::adapt::metric::{intersect, isotropic, Sym};
 use crate::adapt::topo::{Sig, Work2};
 use crate::adapt::work::{simplex_from_adapt, simplex_to_adapt};
+use crate::mesh::cells::{CellMesh, CellType};
 use crate::mesh::{Mesh, SimplexMesh};
 pub use crate::meshing::curve2::{
     apply_quarter_point_2d, apply_quarter_point_2d_periodic, apply_quarter_point_d2,
@@ -174,6 +177,34 @@ type NativeSizingRawTuple = (
     PhysicsSizing,
 );
 
+type MeshedBlTuple = (
+    MeshedGeom,
+    Option<AdaptReport>,
+    Option<PmlReport>,
+    Option<bl3d::BlReport>,
+);
+
+type NativeBlRawTuple = (
+    Mesh,
+    LabelMap,
+    std::sync::Arc<Evaluated>,
+    Option<AdaptReport>,
+    Option<PmlReport>,
+    Option<bl3d::BlReport>,
+    Vec<String>,
+);
+
+type NativeSizingBlRawTuple = (
+    Mesh,
+    LabelMap,
+    std::sync::Arc<Evaluated>,
+    Option<AdaptReport>,
+    Option<PmlReport>,
+    Option<bl3d::BlReport>,
+    Vec<String>,
+    PhysicsSizing,
+);
+
 fn check_outward_inline_guard(ev: &Evaluated, pml: PmlMode) -> Result<(), String> {
     if pml == PmlMode::Inline
         && ev
@@ -298,9 +329,17 @@ pub(crate) fn mesh_evaluated_with_pml_report(
     ev: Evaluated,
     plan: &MeshPlan,
 ) -> Result<(MeshedGeom, Option<AdaptReport>, Option<PmlReport>), String> {
+    let (g, adapt, pml, _) = mesh_evaluated_with_reports(ev, plan)?;
+    Ok((g, adapt, pml))
+}
+
+pub(crate) fn mesh_evaluated_with_reports(
+    ev: Evaluated,
+    plan: &MeshPlan,
+) -> Result<MeshedBlTuple, String> {
     check_outward_inline_guard(&ev, plan.pml)?;
     if ev.list.dim == 3 {
-        return mesh_3d_plan(ev, plan, None);
+        return mesh_3d_plan_with_bl(ev, plan, None);
     }
     let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
     let skip = pml_skip_mask(&ev, use_structured);
@@ -322,9 +361,9 @@ pub(crate) fn mesh_evaluated_with_pml_report(
     }
     if use_structured {
         let (g, pml_rep) = structured_pml_with_curved(g, plan.opts.curved)?;
-        Ok((g, report, Some(pml_rep)))
+        Ok((g, report, Some(pml_rep), None))
     } else {
-        Ok((g, report, None))
+        Ok((g, report, None, None))
     }
 }
 
@@ -343,15 +382,16 @@ pub fn mesh_evaluated_native_report_with_active(
     plan: &MeshPlan,
     active_domains: Option<&[String]>,
 ) -> Result<NativeMeshTuple, String> {
-    let (mesh, labels, eval, adapt, pml_rep, warnings) =
-        mesh_evaluated_native_inner_with_active(ev, plan, active_domains)?;
-    let report = crate::meshing::request::summarise_native_mesh_with_active(
+    let (mesh, labels, eval, adapt, pml_rep, bl_rep, warnings) =
+        mesh_evaluated_native_inner_with_active_bl(ev, plan, active_domains)?;
+    let report = crate::meshing::request::summarise_native_mesh_with_bl(
         &mesh,
         &labels,
         &eval,
         plan,
         adapt.as_ref(),
         pml_rep.as_ref(),
+        bl_rep.as_ref(),
         &[],
         &warnings,
         active_domains,
@@ -360,14 +400,14 @@ pub fn mesh_evaluated_native_report_with_active(
     Ok((mesh, labels, eval, adapt, report, warnings))
 }
 
-pub(crate) fn mesh_evaluated_native_inner_with_active(
+pub(crate) fn mesh_evaluated_native_inner_with_active_bl(
     ev: Evaluated,
     plan: &MeshPlan,
     active_domains: Option<&[String]>,
-) -> Result<NativeRawTuple, String> {
+) -> Result<NativeBlRawTuple, String> {
     check_outward_inline_guard(&ev, plan.pml)?;
     if ev.list.dim == 3 {
-        return mesh_3d_plan_native(ev, plan, None, active_domains);
+        return mesh_3d_plan_native_with_bl(ev, plan, None, active_domains);
     }
     let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
     let skip = pml_skip_mask(&ev, use_structured);
@@ -398,16 +438,23 @@ pub(crate) fn mesh_evaluated_native_inner_with_active(
                     g_unch.eval,
                     adapt,
                     Some(rep),
+                    None,
                     g_unch.warnings,
                 ))
             }
-            pml_geom::Native::Cells(cells, rep) => {
-                Ok((Mesh::D2(cells), labels, eval, adapt, Some(rep), warnings))
-            }
+            pml_geom::Native::Cells(cells, rep) => Ok((
+                Mesh::D2(cells),
+                labels,
+                eval,
+                adapt,
+                Some(rep),
+                None,
+                warnings,
+            )),
         }
     } else {
         let m = g.into_exchange_mesh()?;
-        Ok((m, g.labels, g.eval, adapt, None, g.warnings))
+        Ok((m, g.labels, g.eval, adapt, None, None, g.warnings))
     }
 }
 
@@ -441,6 +488,18 @@ pub(crate) fn mesh_for_sizing_with_pml_report_and_assets(
     sz: &PhysicsSizing,
     plc_assets: &BTreeMap<String, TaggedPlc>,
 ) -> Result<(MeshedGeom, Option<AdaptReport>, Option<PmlReport>), String> {
+    let (g, adapt, pml, _) =
+        mesh_for_sizing_with_reports_and_assets(list, plan, sizing, sz, plc_assets)?;
+    Ok((g, adapt, pml))
+}
+
+pub(crate) fn mesh_for_sizing_with_reports_and_assets(
+    list: &FeatureList,
+    plan: &MeshPlan,
+    sizing: &Sizing,
+    sz: &PhysicsSizing,
+    plc_assets: &BTreeMap<String, TaggedPlc>,
+) -> Result<MeshedBlTuple, String> {
     let ev = evaluate_with_assets(list, plc_assets)?;
     check_outward_inline_guard(&ev, plan.pml)?;
     let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
@@ -455,9 +514,10 @@ pub(crate) fn mesh_for_sizing_with_pml_report_and_assets(
     };
     let sizing = &expanded;
     if ev.list.dim == 3 {
-        return mesh_3d_plan(ev, plan, Some((sizing, &eff_sz)));
+        return mesh_3d_plan_with_bl(ev, plan, Some((sizing, &eff_sz)));
     }
-    mesh_waves_2d(ev, &labels, plan, sizing, &eff_sz)
+    let (g, adapt, pml) = mesh_waves_2d(ev, &labels, plan, sizing, &eff_sz)?;
+    Ok((g, adapt, pml, None))
 }
 
 /// Meshes a model for study `Sizing` directly into an uncut [`Mesh`] (`Quad`/`Prism`/`Hex` preserved
@@ -492,8 +552,8 @@ pub fn mesh_for_sizing_native_with_assets_and_active(
     active_domains: Option<&[String]>,
     plc_assets: &BTreeMap<String, TaggedPlc>,
 ) -> Result<NativeMeshTuple, String> {
-    let (mesh, labels, eval, adapt, pml_rep, warnings, eff_sz) =
-        mesh_for_sizing_native_inner_with_assets_and_active(
+    let (mesh, labels, eval, adapt, pml_rep, bl_rep, warnings, eff_sz) =
+        mesh_for_sizing_native_inner_with_assets_and_active_bl(
             list,
             plan,
             sizing,
@@ -505,13 +565,14 @@ pub fn mesh_for_sizing_native_with_assets_and_active(
         .into_iter()
         .map(|h| h.is_finite().then_some(h))
         .collect();
-    let report = crate::meshing::request::summarise_native_mesh_with_active(
+    let report = crate::meshing::request::summarise_native_mesh_with_bl(
         &mesh,
         &labels,
         &eval,
         plan,
         adapt.as_ref(),
         pml_rep.as_ref(),
+        bl_rep.as_ref(),
         &wave_sizes,
         &warnings,
         active_domains,
@@ -547,6 +608,26 @@ pub(crate) fn mesh_for_sizing_native_inner_with_assets_and_active(
     active_domains: Option<&[String]>,
     plc_assets: &BTreeMap<String, TaggedPlc>,
 ) -> Result<NativeSizingRawTuple, String> {
+    let (m, labels, eval, adapt, pml_rep, _bl_rep, warnings, eff_sz) =
+        mesh_for_sizing_native_inner_with_assets_and_active_bl(
+            list,
+            plan,
+            sizing,
+            sz,
+            active_domains,
+            plc_assets,
+        )?;
+    Ok((m, labels, eval, adapt, pml_rep, warnings, eff_sz))
+}
+
+pub(crate) fn mesh_for_sizing_native_inner_with_assets_and_active_bl(
+    list: &FeatureList,
+    plan: &MeshPlan,
+    sizing: &Sizing,
+    sz: &PhysicsSizing,
+    active_domains: Option<&[String]>,
+    plc_assets: &BTreeMap<String, TaggedPlc>,
+) -> Result<NativeSizingBlRawTuple, String> {
     let ev = evaluate_with_assets(list, plc_assets)?;
     check_outward_inline_guard(&ev, plan.pml)?;
     let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
@@ -560,13 +641,15 @@ pub(crate) fn mesh_for_sizing_native_inner_with_assets_and_active(
         sizing.expand_wildcards(&names)
     };
     if ev.list.dim == 3 {
-        let (m, labels, eval, adapt, pml_rep, warnings) =
-            mesh_3d_plan_native(ev, plan, Some((&expanded, &eff_sz)), active_domains)?;
-        return Ok((m, labels, eval, adapt, pml_rep, warnings, eff_sz));
+        let (m, labels, eval, adapt, pml_rep, bl_rep, warnings) =
+            mesh_3d_plan_native_with_bl(ev, plan, Some((&expanded, &eff_sz)), active_domains)?;
+        return Ok((m, labels, eval, adapt, pml_rep, bl_rep, warnings, eff_sz));
     }
     let (m, labels_out, eval_out, adapt, pml_rep, warnings) =
         mesh_waves_2d_native(ev, &labels, plan, &expanded, &eff_sz)?;
-    Ok((m, labels_out, eval_out, adapt, pml_rep, warnings, eff_sz))
+    Ok((
+        m, labels_out, eval_out, adapt, pml_rep, None, warnings, eff_sz,
+    ))
 }
 
 fn mesh_waves_2d_phys(
@@ -799,6 +882,8 @@ fn mesh_3d_physical_interior(
     let mut use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
     let mut skip = pml_skip_mask(&ev, use_structured);
     apply_active_domains_skip(&ev, &labels, active_domains, &mut use_structured, &mut skip);
+    let has_bl = !bl3d::collect_boundary_layer_specs(&ev, &labels, &plan.opts, &skip).is_empty();
+    let defer_curving = has_bl && !use_structured;
     let mut eff_sz_opt: Option<PhysicsSizing> = None;
     let want = match waves {
         Some((sizing, sz)) => {
@@ -868,7 +953,7 @@ fn mesh_3d_physical_interior(
                         (g_ad, Some(rep))
                     }
                 };
-                if plan.opts.curved {
+                if plan.opts.curved && !defer_curving {
                     let dom = geomdrive3::GeomDomain3::new_with(
                         &g.eval,
                         &g.labels,
@@ -910,11 +995,11 @@ fn mesh_3d_physical_interior(
             skip: skip.clone(),
         },
     };
-    // When adaptive meshing runs, curve the adapted physical interior BEFORE building structured PML shells
-    // so physical tets are curved on the physical geometry and PML shells propagate `edge_nodes` in lockstep!
+    // When adaptive meshing or boundary-layer inflation runs, defer curving until after adaptation
+    // / BL prism inflation so all Tet and Prism elements are curved and untangled together.
     let curve_after_adapt = plan.opts.curved && matches!(plan.mesher, Mesher::Adaptive(_));
     let mut start_opts = plan.opts.clone();
-    if curve_after_adapt {
+    if curve_after_adapt || defer_curving {
         start_opts.curved = false;
     }
     if matches!(plan.mesher, Mesher::Simple) && start_opts.max_cells.is_none() {
@@ -960,7 +1045,7 @@ fn mesh_3d_physical_interior(
     if let Some(w) = cdt_fallback_warning {
         g.warnings.push(w);
     }
-    if curve_after_adapt {
+    if curve_after_adapt && !defer_curving {
         let dom = geomdrive3::GeomDomain3::new_with(
             &g.eval,
             &g.labels,
@@ -1194,40 +1279,119 @@ pub(crate) fn uses_prismatic_stack_mesher_with_active(
     has_thin_slab || has_region_rule
 }
 
-/// Meshes a 3D model (ADR 40, 50, 51, 52).
-fn mesh_3d_plan(
+fn apply_3d_bl_and_curve(
+    cm: &mut CellMesh<3>,
+    eval: &Evaluated,
+    labels: &LabelMap,
+    plan: &MeshPlan,
+    active_domains: Option<&[String]>,
+    use_structured: bool,
+) -> Result<Option<bl3d::BlReport>, String> {
+    let mut eff_structured = use_structured;
+    let mut skip = pml_skip_mask(eval, eff_structured);
+    apply_active_domains_skip(eval, labels, active_domains, &mut eff_structured, &mut skip);
+    let specs = bl3d::collect_boundary_layer_specs(eval, labels, &plan.opts, &skip);
+    if specs.is_empty() {
+        return Ok(None);
+    }
+    let bl_rep = bl3d::inflate_boundary_layers(cm, &specs)?;
+    if plan.opts.curved {
+        let dom = geomdrive3::GeomDomain3::new_with(
+            eval,
+            labels,
+            plan.opts.h,
+            &Sizes3 {
+                region_h: vec![],
+                skip,
+            },
+        )?;
+        curve3::curve_cell_mesh_3d(cm, &dom, eval.complex3(), Some(labels));
+    }
+    Ok(Some(bl_rep))
+}
+
+fn apply_3d_bl_to_meshed(
+    g: &mut MeshedGeom,
+    plan: &MeshPlan,
+    active_domains: Option<&[String]>,
+    use_structured: bool,
+) -> Result<Option<bl3d::BlReport>, String> {
+    let mut eff_structured = use_structured;
+    let mut skip = pml_skip_mask(&g.eval, eff_structured);
+    apply_active_domains_skip(
+        &g.eval,
+        &g.labels,
+        active_domains,
+        &mut eff_structured,
+        &mut skip,
+    );
+    if bl3d::collect_boundary_layer_specs(&g.eval, &g.labels, &plan.opts, &skip).is_empty() {
+        return Ok(None);
+    }
+    let mut cm = match g.cells.take() {
+        Some(Mesh::D3(c)) => c,
+        Some(Mesh::D2(_)) => return Err("expected 3D cell mesh".into()),
+        None => match Mesh::from_solver_mesh(&g.mesh)? {
+            Mesh::D3(c) => c,
+            Mesh::D2(_) => return Err("expected 3D cell mesh".into()),
+        },
+    };
+    let bl_rep = apply_3d_bl_and_curve(
+        &mut cm,
+        &g.eval,
+        &g.labels,
+        plan,
+        active_domains,
+        use_structured,
+    )?;
+    if cm.n_points() == g.mesh.n_points() && cm.types.iter().all(|&t| t == CellType::Tet) {
+        g.mesh.set_edge_nodes(&cm.edge_nodes);
+    }
+    g.cells = Some(Mesh::D3(cm));
+    Ok(bl_rep)
+}
+
+/// Meshes a 3D model (ADR 40, 50, 51, 52), returning `(MeshedGeom, adapt, pml, bl)`.
+fn mesh_3d_plan_with_bl(
     ev: Evaluated,
     plan: &MeshPlan,
     waves: Option<(&Sizing, &PhysicsSizing)>,
-) -> Result<(MeshedGeom, Option<AdaptReport>, Option<PmlReport>), String> {
+) -> Result<MeshedBlTuple, String> {
     let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
     if uses_prismatic_stack_mesher(&ev, plan, use_structured) {
-        return sheet3d::mesh_sheet_stack_3d_with_pml(ev, plan, waves);
+        let (g, report, pml_rep) = sheet3d::mesh_sheet_stack_3d_with_pml(ev, plan, waves)?;
+        return Ok((g, report, pml_rep, None));
     }
-    let (g, report, use_structured) = mesh_3d_physical_interior(ev, plan, waves, None)?;
+    let (mut g, report, use_structured) = mesh_3d_physical_interior(ev, plan, waves, None)?;
     if use_structured {
-        let (g, pml_rep) = pml_geom3::structured_pml_3d_with_curved(g, plan.opts.curved)?;
-        Ok((g, report, Some(pml_rep)))
+        let (mut g, pml_rep) = pml_geom3::structured_pml_3d_with_curved(g, plan.opts.curved)?;
+        let bl_rep = apply_3d_bl_to_meshed(&mut g, plan, None, true)?;
+        Ok((g, report, Some(pml_rep), bl_rep))
     } else {
-        Ok((g, report, None))
+        let bl_rep = apply_3d_bl_to_meshed(&mut g, plan, None, false)?;
+        Ok((g, report, None, bl_rep))
     }
 }
 
-fn mesh_3d_plan_native(
+fn mesh_3d_plan_native_with_bl(
     ev: Evaluated,
     plan: &MeshPlan,
     waves: Option<(&Sizing, &PhysicsSizing)>,
     active_domains: Option<&[String]>,
-) -> Result<NativeRawTuple, String> {
+) -> Result<NativeBlRawTuple, String> {
     let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
     if uses_prismatic_stack_mesher_with_active(&ev, plan, use_structured, active_domains) {
-        return sheet3d::mesh_sheet_stack_3d_native(ev, plan, waves);
+        let (m, labels, eval, report, pml_rep, warnings) =
+            sheet3d::mesh_sheet_stack_3d_native(ev, plan, waves)?;
+        return Ok((m, labels, eval, report, pml_rep, None, warnings));
     }
-    let (g, report, use_structured) = mesh_3d_physical_interior(ev, plan, waves, active_domains)?;
+    let (mut g, report, use_structured) =
+        mesh_3d_physical_interior(ev, plan, waves, active_domains)?;
     if use_structured {
         let (labels, eval, warnings) = (g.labels.clone(), g.eval.clone(), g.warnings.clone());
         match pml_geom3::structured_pml_3d_native_with_curved(g, plan.opts.curved)? {
-            pml_geom3::Native3::Unchanged(g_unch, rep) => {
+            pml_geom3::Native3::Unchanged(mut g_unch, rep) => {
+                let bl_rep = apply_3d_bl_to_meshed(&mut g_unch, plan, active_domains, true)?;
                 let m = g_unch.into_exchange_mesh()?;
                 Ok((
                     m,
@@ -1235,16 +1399,28 @@ fn mesh_3d_plan_native(
                     g_unch.eval,
                     report,
                     Some(rep),
+                    bl_rep,
                     g_unch.warnings,
                 ))
             }
-            pml_geom3::Native3::Cells(cells, rep) => {
-                Ok((Mesh::D3(cells), labels, eval, report, Some(rep), warnings))
+            pml_geom3::Native3::Cells(mut cells, rep) => {
+                let bl_rep =
+                    apply_3d_bl_and_curve(&mut cells, &eval, &labels, plan, active_domains, true)?;
+                Ok((
+                    Mesh::D3(cells),
+                    labels,
+                    eval,
+                    report,
+                    Some(rep),
+                    bl_rep,
+                    warnings,
+                ))
             }
         }
     } else {
+        let bl_rep = apply_3d_bl_to_meshed(&mut g, plan, active_domains, false)?;
         let m = g.into_exchange_mesh()?;
-        Ok((m, g.labels, g.eval, report, None, g.warnings))
+        Ok((m, g.labels, g.eval, report, None, bl_rep, g.warnings))
     }
 }
 

@@ -1459,8 +1459,67 @@ fn driven_pml_split_and_ams_fgmres_zero_ruiz_match_direct() {
     pml_spec.layers = [[0, 0], [0, 0], [0, 2]];
     pml_spec.outer_label = Some(20);
     let pml_built = build_pml(&phys_work, &pml_spec).unwrap();
+    let split_simplex = {
+        use femcore::mesh::cells::CellType;
+        let cm = &pml_built.mesh;
+        let pts: Vec<f64> = cm.points.iter().flat_map(|p| p.iter().copied()).collect();
+        let mut cells = Vec::new();
+        let mut cell_labels = Vec::new();
+        for c in 0..cm.n_cells() {
+            let v = cm.cell(c);
+            let lab = cm.label[c];
+            match cm.types[c] {
+                CellType::Tet => {
+                    cells.extend_from_slice(v);
+                    cell_labels.push(lab);
+                }
+                CellType::Prism => {
+                    let min_pos = (0..6).min_by_key(|&i| v[i]).unwrap();
+                    let mut p = if min_pos < 3 {
+                        [v[0], v[1], v[2], v[3], v[4], v[5]]
+                    } else {
+                        [v[3], v[5], v[4], v[0], v[2], v[1]]
+                    };
+                    while p[0] != v[min_pos] {
+                        p = [p[1], p[2], p[0], p[4], p[5], p[3]];
+                    }
+                    let tets = if p[1].min(p[5]) < p[2].min(p[4]) {
+                        [[p[0], p[1], p[2], p[5]], [p[0], p[1], p[5], p[4]], [p[0], p[4], p[5], p[3]]]
+                    } else {
+                        [[p[0], p[1], p[2], p[4]], [p[0], p[2], p[5], p[4]], [p[0], p[4], p[5], p[3]]]
+                    };
+                    for t in tets {
+                        cells.extend_from_slice(&t);
+                        cell_labels.push(lab);
+                    }
+                }
+                other => panic!("unexpected cell type {other:?}"),
+            }
+        }
+        let mut facets = Vec::new();
+        let mut facet_labels = Vec::new();
+        for f in 0..cm.n_facets() {
+            let fv = cm.facet(f);
+            let fl = cm.facet_label[f];
+            if fv.len() == 3 {
+                facets.extend_from_slice(fv);
+                facet_labels.push(fl);
+            } else if fv.len() == 4 {
+                if fv[0].min(fv[2]) < fv[1].min(fv[3]) {
+                    facets.extend_from_slice(&[fv[0], fv[1], fv[2], fv[0], fv[2], fv[3]]);
+                } else {
+                    facets.extend_from_slice(&[fv[1], fv[2], fv[3], fv[1], fv[3], fv[0]]);
+                }
+                facet_labels.extend_from_slice(&[fl, fl]);
+            }
+        }
+        let sm = femcore::mesh::SimplexMesh::new(3, pts, cells, cell_labels, facets, facet_labels);
+        sm.check().unwrap();
+        sm
+    };
     let exchange = Mesh::D3(pml_built.mesh);
-    let sm = discretise(&exchange).unwrap();
+    assert!(discretise(&exchange).is_err(), "strict pure-simplex discretise must reject Prism cells");
+    let sm = split_simplex;
     let md = discretise_mixed(&exchange).unwrap();
 
     let make_prob = |solver: &str, domains: &[i32]| -> Problem {

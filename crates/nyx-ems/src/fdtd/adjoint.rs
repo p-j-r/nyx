@@ -607,6 +607,11 @@ pub fn compute_fdtd_sensitivity(
     if base_cfg.nonlinear {
         return Err(Error::Unsupported("fdtd adjoint sensitivity currently supports linear FDTD studies only".into()));
     }
+    if !mesh.is_pure_simplex() {
+        return Err(Error::unsupported(
+            "FDTD adjoint sensitivity requires a pure-simplex mesh without Quad, Prism, or Hex cells",
+        ));
+    }
 
     // Clone base problem and force fixed step count (`shutoff = 0.0`) on CPU for exact reciprocal discrete match
     let mut fwd_problem = base_problem.clone();

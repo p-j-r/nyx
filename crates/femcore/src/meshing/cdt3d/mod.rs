@@ -37,7 +37,7 @@ use crate::mesh::cells::{CellMesh, CellType};
 use crate::mesh::SimplexMesh;
 use delaunay::Delaunay3;
 use predicates::{
-    cross3, dist3, dot3, morton3, sorted_edge, sorted_face, sub3, tet_det6_f64, NONE, OUTWARD_FACE,
+    cross3, dist3, dot3, sorted_edge, sorted_face, sub3, tet_det6_f64, NONE, OUTWARD_FACE,
     UNSET_TAG, VOID_TAG,
 };
 use recovery::{
@@ -663,16 +663,8 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
     for &p in &input_pts {
         dt.push_point(p);
     }
-    let mut order: Vec<(u32, usize)> = (0..n_in)
-        .map(|i| (morton3(input_pts[i], lo, inv_span), i))
-        .collect();
-    order.sort_unstable();
-    for (step, &(_, i)) in order.iter().enumerate() {
-        if step.is_multiple_of(1024) {
-            crate::progress::check()?;
-        }
-        dt.insert_vertex((4 + i) as u32, None, None);
-    }
+    let vids: Vec<u32> = (0..n_in).map(|i| (4 + i) as u32).collect();
+    dt.insert_vertices_morton_parallel(&vids, lo, inv_span)?;
     dt.compact();
 
     let active_tris_in: Vec<PlcTri3> = work_tris
@@ -1526,7 +1518,7 @@ mod tests {
             dt.push_point(p);
         }
         let mut order: Vec<(u32, usize)> = (0..n_in)
-            .map(|i| (morton3(input_pts[i], lo, inv_span), i))
+            .map(|i| (predicates::morton3(input_pts[i], lo, inv_span), i))
             .collect();
         order.sort_unstable();
         for &(_, i) in &order {

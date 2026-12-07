@@ -66,8 +66,19 @@ pub use frame::{FieldFrame, FRAME_KEY};
 /// is still the solver mesh of femcore, which the window uses until phase 7. Kernels name only `Mesh` and `Discretisation`.
 pub type Discretisation = femcore::mesh::SimplexMesh;
 
-/// The `Discretisation` a physics assembles on, made from the `Mesh` it was given (non-simplex cells are cut into simplices).
+/// The pure-simplex [`Discretisation`] (`Tri` in 2D, `Tet` in 3D) built from `mesh`; fails on meshes with `Quad`, `Prism`, or `Hex` cells.
 pub fn discretise(mesh: &Mesh) -> Result<Discretisation, Error> {
+    mesh.discretise().map_err(Error::invalid)
+}
+
+/// Pure-simplex [`Discretisation`] helper for strictly simplex-only algorithms, returning
+/// [`Error::Unsupported`] naming `feature` when `mesh` contains `Quad`, `Prism`, or `Hex` cells.
+pub fn discretise_simplex_only(mesh: &Mesh, feature: &str) -> Result<Discretisation, Error> {
+    if !mesh.is_pure_simplex() {
+        return Err(Error::unsupported(format!(
+            "{feature} requires a pure-simplex mesh without Quad, Prism, or Hex cells"
+        )));
+    }
     mesh.discretise().map_err(Error::invalid)
 }
 

@@ -709,6 +709,12 @@ pub enum Op {
         h: Option<Expr>,
         max_deviation: Option<Expr>,
         min_layers: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boundary_layers: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_layer: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        growth_ratio: Option<Expr>,
     },
     Tag {
         sel: Selector,
@@ -890,8 +896,11 @@ impl Op {
             Op::Shell { thickness, .. } => vec![thickness],
             Op::ImportPlc { unit_scale, .. } => vec![unit_scale],
             Op::Periodic { translation, .. } => translation.iter().collect(),
-            Op::Size { h, max_deviation, min_layers, .. } => {
-                [h, max_deviation, min_layers].into_iter().flatten().collect()
+            Op::Size { h, max_deviation, min_layers, boundary_layers, first_layer, growth_ratio, .. } => {
+                [h, max_deviation, min_layers, boundary_layers, first_layer, growth_ratio]
+                    .into_iter()
+                    .flatten()
+                    .collect()
             }
             Op::Union { .. }
             | Op::Difference { .. }
@@ -1723,7 +1732,53 @@ impl Model {
         max_deviation: Option<Expr>,
         min_layers: Option<Expr>,
     ) -> FeatureId {
-        self.push(name, Op::Size { sel, h, max_deviation, min_layers })
+        self.push(
+            name,
+            Op::Size {
+                sel,
+                h,
+                max_deviation,
+                min_layers,
+                boundary_layers: None,
+                first_layer: None,
+                growth_ratio: None,
+            },
+        )
+    }
+    pub fn size_boundary_layers(
+        &mut self,
+        name: &str,
+        sel: Selector,
+        boundary_layers: Option<Expr>,
+        first_layer: Option<Expr>,
+        growth_ratio: Option<Expr>,
+    ) -> FeatureId {
+        self.push(
+            name,
+            Op::Size {
+                sel,
+                h: None,
+                max_deviation: None,
+                min_layers: None,
+                boundary_layers,
+                first_layer,
+                growth_ratio,
+            },
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn size_with_boundary_layers(
+        &mut self,
+        name: &str,
+        sel: Selector,
+        h: Option<Expr>,
+        max_deviation: Option<Expr>,
+        min_layers: Option<Expr>,
+        boundary_layers: Option<Expr>,
+        first_layer: Option<Expr>,
+        growth_ratio: Option<Expr>,
+    ) -> FeatureId {
+        self.push(name, Op::Size { sel, h, max_deviation, min_layers, boundary_layers, first_layer, growth_ratio })
     }
     pub fn tag(&mut self, name: &str, sel: Selector, tag: &str) -> FeatureId {
         self.push(name, Op::Tag { sel, name: tag.to_string() })

@@ -1,6 +1,6 @@
 {
   "command_count": 150,
-  "catalog_hash": "b3:250d44181e2de98472206bb0899a4b47",
+  "catalog_hash": "b3:4e828104e29a9c6633e21418a04b6247",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -1835,9 +1835,30 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Mesh size",
-      "description": "Sets the element size near the selected boundaries or regions. [naming; dimensions [2, 3]]",
-      "signature": "add_size(sel: text, [h: number or text], [max_deviation: number or text], [min_layers: number or text], [name: text])",
+      "description": "Sets the element size or 3D boundary-layer prism stack near the selected boundaries or regions. [naming; dimensions [2, 3]]",
+      "signature": "add_size(sel: text, [boundary_layers: number or text], [first_layer: number or text], [growth_ratio: number or text], [h: number or text], [max_deviation: number or text], [min_layers: number or text], [name: text])",
       "arguments": [
+        {
+          "name": "boundary_layers",
+          "type": "number or text",
+          "required": false,
+          "default": "null",
+          "description": "number of 3D boundary-layer prism layers (>= 1). a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
+        {
+          "name": "first_layer",
+          "type": "number or text",
+          "required": false,
+          "default": "null",
+          "description": "first 3D boundary-layer thickness in metres (> 0). a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
+        {
+          "name": "growth_ratio",
+          "type": "number or text",
+          "required": false,
+          "default": "null",
+          "description": "3D boundary-layer thickness growth ratio (>= 1.0). a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
         {
           "name": "h",
           "type": "number or text",
@@ -6961,8 +6982,8 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Set the mesh settings",
-      "description": "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default \"Y\") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `curved: true`, quadratic isoparametric geometry is applied to 2D curved arcs (`Circle`, `Ellipse`, `RoundedRect`, `Polygon`), 2D-to-3D swept cross-sections, 3D curved surfaces (`ems::cavity`, `dfs`, `sheet3d`), and fitted sheet arc rims. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.",
-      "signature": "set_mesh([active_domains: list of text or null], [adapt_goal: text or null: `auto`, `q_factor`, `eigenfrequency`, `s21`, `compliance`, `energy`, `null`], [adapt_grade: number or null], [adapt_growth: number or null], [adapt_max_cells: integer or null], [adapt_passes: integer or null], [adapt_rel_tol: number or null], [adapt_scale: number or null], [corner_grading: true or false], [curved: true or false], [dz_min: number or null], [gap_cells: number or null], [h: number], [max_cells: integer or null], [max_dev: number or null], [max_steiner_multiplier: integer or null], [max_z_slabs: integer or null], [own: true or false], [physics: text], [physics_sizing: true or false], [pml_mode: text or null: `auto`, `structured`, `inline`, `null`], [points_per_wavelength: number or null], [quarter_point_xi: number or null], [retain_amr_data: true or false], [singular_edges: text or null: `none`, `quarter_point`, `null`], [strict_mesh: true or false], [structured_pml: true or false or null], [sweep: list of object or null], [sweep_axis: text or null: `X`, `Y`, `Z`, `x`, `y`, `z`, `null`], [target_tol: number or null], [z_coarsen: true or false], [z_growth_ratio: number or null])",
+      "description": "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `boundary_layers`, `first_layer`, `growth_ratio`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default \"Y\") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `curved: true`, quadratic isoparametric geometry is applied to 2D curved arcs (`Circle`, `Ellipse`, `RoundedRect`, `Polygon`), 2D-to-3D swept cross-sections, 3D curved surfaces (`ems::cavity`, `dfs`, `sheet3d`), and fitted sheet arc rims. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.",
+      "signature": "set_mesh([active_domains: list of text or null], [adapt_goal: text or null: `auto`, `q_factor`, `eigenfrequency`, `s21`, `compliance`, `energy`, `null`], [adapt_grade: number or null], [adapt_growth: number or null], [adapt_max_cells: integer or null], [adapt_passes: integer or null], [adapt_rel_tol: number or null], [adapt_scale: number or null], [boundary_layers: integer or null], [corner_grading: true or false], [curved: true or false], [dz_min: number or null], [first_layer: number or null], [gap_cells: number or null], [growth_ratio: number or null], [h: number], [max_cells: integer or null], [max_dev: number or null], [max_steiner_multiplier: integer or null], [max_z_slabs: integer or null], [own: true or false], [physics: text], [physics_sizing: true or false], [pml_mode: text or null: `auto`, `structured`, `inline`, `null`], [points_per_wavelength: number or null], [quarter_point_xi: number or null], [retain_amr_data: true or false], [singular_edges: text or null: `none`, `quarter_point`, `null`], [strict_mesh: true or false], [structured_pml: true or false or null], [sweep: list of object or null], [sweep_axis: text or null: `X`, `Y`, `Z`, `x`, `y`, `z`, `null`], [target_tol: number or null], [z_coarsen: true or false], [z_growth_ratio: number or null])",
       "arguments": [
         {
           "name": "active_domains",
@@ -7021,6 +7042,13 @@
           "description": "adaptive meshing: the factor on the sizes the model asks for (smaller is finer); null is the simple mesher"
         },
         {
+          "name": "boundary_layers",
+          "type": "integer or null",
+          "required": false,
+          "default": null,
+          "description": "3D boundary-layer inflation: global number of prism layers (>= 1) applied to exterior boundaries; null disables global BL unless per-boundary Size rules set it"
+        },
+        {
           "name": "corner_grading",
           "type": "true or false",
           "required": false,
@@ -7042,11 +7070,25 @@
           "description": "3D sheet stack: floor on initial vertical z-slab thickness near sheet planes in metres; null disables the floor"
         },
         {
+          "name": "first_layer",
+          "type": "number or null",
+          "required": false,
+          "default": null,
+          "description": "3D boundary-layer inflation: global first prism layer thickness in metres (> 0); null defaults to h / 20 when boundary_layers is set"
+        },
+        {
           "name": "gap_cells",
           "type": "number or null",
           "required": false,
           "default": null,
           "description": "3D sheet stack: target minimum number of 2D triangles across narrow coplanar gaps between conductor sheets (positive number, e.g. 2.5); null disables automatic gap clamping"
+        },
+        {
+          "name": "growth_ratio",
+          "type": "number or null",
+          "required": false,
+          "default": null,
+          "description": "3D boundary-layer inflation: global layer thickness growth ratio (>= 1.0); null defaults to 1.2"
         },
         {
           "name": "h",

@@ -343,6 +343,9 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
     }
     let mut cfg: FdtdStudyConfig = (**base_cfg).clone();
 
+    if !mesh.is_pure_simplex() {
+        return Err("unsupported: FDTD requires a pure-simplex mesh without Quad, Prism, or Hex cells".into());
+    }
     let d_simplex = discretise(mesh).map_err(|e| e.to_string())?;
 
     // Inherit boundary conditions from `problem` (`periodic`, `pmc`, `pec`, `pml`, `symmetry`, `waveports`) when not explicitly overridden in `cfg`!
@@ -1166,6 +1169,9 @@ pub(crate) fn rebuild_fdtd_materials_and_coeffs_on_grid(
     disp_override: &BTreeMap<i32, DispersiveDomainSpec>,
     base_cfg: &FdtdStudyConfig,
 ) -> Result<(YeeMaterialCoeffs, AdeAndAmpereCoeffs), String> {
+    if !mesh.is_pure_simplex() {
+        return Err("unsupported: FDTD requires a pure-simplex mesh without Quad, Prism, or Hex cells".into());
+    }
     let d_simplex = discretise(mesh).map_err(|e| e.to_string())?;
     let mut cfg = base_cfg.clone();
     inherit_problem_bcs_and_ports(&d_simplex, problem, &mut cfg)?;

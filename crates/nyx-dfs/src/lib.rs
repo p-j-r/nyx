@@ -1114,7 +1114,7 @@ pub fn run_prepared(
                     "planar_bem is a 2D boundary-element formulation and does not support 3D volumetric Prager-Synge 'flux_bounds'".into(),
                 ));
             }
-            let d = discretise(mesh)?;
+            let d = discretise_simplex_only(mesh, "planar_bem")?;
             if planar_bem::has_thick_sheet_or_trench_geometry(&d, problem) {
                 return Err(Error::Unsupported(
                     "planar_bem requires zero-thickness planar conductor sheets on a flat interface and does not support finite sheet thickness > 0 or substrate etch_depth > 0".into(),

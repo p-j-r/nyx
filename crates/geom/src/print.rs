@@ -324,12 +324,41 @@ pub fn to_rust(l: &FeatureList) -> String {
                 sel_b.to_string(),
                 t3(translation)
             ),
-            Op::Size { sel, h, max_deviation, min_layers } => format!(
-                "m.size({n}, Selector::parse({:?})?, {}, {}, {})",
+            Op::Size { sel, h, max_deviation, min_layers, boundary_layers, first_layer, growth_ratio }
+                if boundary_layers.is_none() && first_layer.is_none() && growth_ratio.is_none() =>
+            {
+                format!(
+                    "m.size({n}, Selector::parse({:?})?, {}, {}, {})",
+                    sel.to_string(),
+                    opt(h),
+                    opt(max_deviation),
+                    opt(min_layers)
+                )
+            }
+            Op::Size {
+                sel,
+                h: None,
+                max_deviation: None,
+                min_layers: None,
+                boundary_layers,
+                first_layer,
+                growth_ratio,
+            } => format!(
+                "m.size_boundary_layers({n}, Selector::parse({:?})?, {}, {}, {})",
+                sel.to_string(),
+                opt(boundary_layers),
+                opt(first_layer),
+                opt(growth_ratio)
+            ),
+            Op::Size { sel, h, max_deviation, min_layers, boundary_layers, first_layer, growth_ratio } => format!(
+                "m.size_with_boundary_layers({n}, Selector::parse({:?})?, {}, {}, {}, {}, {}, {})",
                 sel.to_string(),
                 opt(h),
                 opt(max_deviation),
-                opt(min_layers)
+                opt(min_layers),
+                opt(boundary_layers),
+                opt(first_layer),
+                opt(growth_ratio)
             ),
             Op::Tag { sel, name } => format!("m.tag({n}, Selector::parse({:?})?, {name:?})", sel.to_string()),
             Op::ImportPlc { asset_hash, name_prefix, unit_scale } => {

@@ -273,12 +273,10 @@ fn corner_triples(t: CellType) -> &'static [[u8; 3]] {
     }
 }
 
-/// Smallest corner scaled Jacobian of a mixed cell (1 for a perfect square, cube or right prism
-/// corner; at most 1; negative when inverted). Triangles and tetrahedra return the mean ratio.
-pub fn cell_scaled_jacobian_min<const D: usize>(m: &CellMesh<D>, c: usize) -> f64 {
-    let vs = m.cell(c);
-    let pt = |i: usize| m.points[vs[i] as usize];
-    match m.types[c] {
+/// Smallest corner scaled Jacobian of a single cell given its local point slice (`3` for `Tri`, `4` for `Quad`/`Tet`, `6` for `Prism`, `8` for `Hex`).
+fn cell_scaled_jacobian_min_pts<const D: usize>(ct: CellType, pts: &[[f64; D]]) -> f64 {
+    let pt = |i: usize| pts[i];
+    match ct {
         CellType::Tri => simplex_quality::<D>(&[pt(0), pt(1), pt(2)], None),
         CellType::Tet => simplex_quality::<D>(&[pt(0), pt(1), pt(2), pt(3)], None),
         CellType::Quad => {
@@ -295,7 +293,7 @@ pub fn cell_scaled_jacobian_min<const D: usize>(m: &CellMesh<D>, c: usize) -> f6
         }
         CellType::Prism | CellType::Hex => {
             let mut q = f64::INFINITY;
-            for (i, n) in corner_triples(m.types[c]).iter().enumerate() {
+            for (i, n) in corner_triples(ct).iter().enumerate() {
                 let e = |k: u8| {
                     let p = pt(k as usize);
                     let o = pt(i);
@@ -312,23 +310,30 @@ pub fn cell_scaled_jacobian_min<const D: usize>(m: &CellMesh<D>, c: usize) -> f6
     }
 }
 
+/// Smallest corner scaled Jacobian of a mixed cell (1 for a perfect square, cube or right prism
+/// corner; at most 1; negative when inverted). Triangles and tetrahedra return the mean ratio.
+pub fn cell_scaled_jacobian_min<const D: usize>(m: &CellMesh<D>, c: usize) -> f64 {
+    let vs = m.cell(c);
+    let mut pts = [[0.0; D]; 8];
+    for (i, &v) in vs.iter().enumerate() {
+        pts[i] = m.points[v as usize];
+    }
+    cell_scaled_jacobian_min_pts(m.types[c], &pts[..vs.len()])
+}
+
 /// Quality statistics over all cells of a mixed mesh (scaled Jacobian / mean ratio).
 pub fn cellmesh_quality<const D: usize>(m: &CellMesh<D>) -> QualityStats {
     QualityStats::from_samples((0..m.n_cells()).map(|c| cell_scaled_jacobian_min(m, c)))
 }
 
-/// Minimum and maximum interior dihedral angles (in degrees) of 3D cell `c` (`Tet`, `Prism`, or `Hex`).
-/// Returns `(0.0, 180.0)` when the cell is inverted or degenerate.
-pub fn cell_dihedral_range_deg(m: &CellMesh<3>, c: usize) -> (f64, f64) {
-    let vs = m.cell(c);
-    let ct = m.types[c];
-    let pt = |local: u8| m.points[vs[local as usize] as usize];
+fn cell_dihedral_range_deg_pts(ct: CellType, pts: &[[f64; 3]]) -> (f64, f64) {
+    let pt = |local: u8| pts[local as usize];
     if ct == CellType::Tet {
         let p = [pt(0), pt(1), pt(2), pt(3)];
         if !(simplex_signed_measure::<3>(&p) > 0.0) {
             return (0.0, 180.0);
         }
-    } else if !(cell_scaled_jacobian_min(m, c) > 0.0) {
+    } else if !(cell_scaled_jacobian_min_pts(ct, pts) > 0.0) {
         return (0.0, 180.0);
     }
     let faces = ct.faces();
@@ -392,8 +397,190 @@ pub fn cell_dihedral_range_deg(m: &CellMesh<3>, c: usize) -> (f64, f64) {
     }
 }
 
+/// Minimum and maximum interior dihedral angles (in degrees) of 3D cell `c` (`Tet`, `Prism`, or `Hex`).
+/// Returns `(0.0, 180.0)` when the cell is inverted or degenerate.
+pub fn cell_dihedral_range_deg(m: &CellMesh<3>, c: usize) -> (f64, f64) {
+    let vs = m.cell(c);
+    let mut pts = [[0.0; 3]; 8];
+    for (i, &v) in vs.iter().enumerate() {
+        pts[i] = m.points[v as usize];
+    }
+    cell_dihedral_range_deg_pts(m.types[c], &pts[..vs.len()])
+}
+
+/// Minimum and maximum interior dihedral angles (in degrees) of 3D cell `c` measured in the
+/// anisotropic Riemannian metric `metric` (`M = T^T T`, mapping points via `p' = M^{1/2} p`).
+pub fn cell_dihedral_range_deg_in_metric(m: &CellMesh<3>, c: usize, metric: &Sym<3>) -> (f64, f64) {
+    let (vals, vecs) = crate::adapt::metric::sym_eig(metric);
+    if vals.iter().any(|&v| !(v.is_finite() && v > 0.0)) {
+        return (0.0, 180.0);
+    }
+    let sqrt_m = crate::adapt::metric::from_eig(&vals.map(f64::sqrt), &vecs);
+    let vs = m.cell(c);
+    let p0 = m.points[vs[0] as usize];
+    let mut pts = [[0.0; 3]; 8];
+    for (i, &v) in vs.iter().enumerate() {
+        // Translate relative to cell vertex 0 before applying M^{1/2} to avoid catastrophic cancellation at large coordinates.
+        let rel = [
+            m.points[v as usize][0] - p0[0],
+            m.points[v as usize][1] - p0[1],
+            m.points[v as usize][2] - p0[2],
+        ];
+        pts[i] = [
+            sqrt_m[0][0] * rel[0] + sqrt_m[0][1] * rel[1] + sqrt_m[0][2] * rel[2],
+            sqrt_m[1][0] * rel[0] + sqrt_m[1][1] * rel[1] + sqrt_m[1][2] * rel[2],
+            sqrt_m[2][0] * rel[0] + sqrt_m[2][1] * rel[1] + sqrt_m[2][2] * rel[2],
+        ];
+    }
+    cell_dihedral_range_deg_pts(m.types[c], &pts[..vs.len()])
+}
+
+/// Builds a local wall-normal anisotropic metric tensor `Sym<3>` aligned with a `Prism` cell's
+/// extrusion direction (`h_normal` along wall normal `n`, `h_lateral` in the tangent triangle plane).
+pub fn prism_wall_normal_metric(m: &CellMesh<3>, c: usize) -> Sym<3> {
+    if m.types[c] != CellType::Prism {
+        return identity::<3>();
+    }
+    let vs = m.cell(c);
+    let p = |i: usize| m.points[vs[i] as usize];
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let nrm = |a: [f64; 3]| dot(a, a).sqrt();
+
+    let v_extr = [
+        ((p(3)[0] - p(0)[0]) + (p(4)[0] - p(1)[0]) + (p(5)[0] - p(2)[0])) / 3.0,
+        ((p(3)[1] - p(0)[1]) + (p(4)[1] - p(1)[1]) + (p(5)[1] - p(2)[1])) / 3.0,
+        ((p(3)[2] - p(0)[2]) + (p(4)[2] - p(1)[2]) + (p(5)[2] - p(2)[2])) / 3.0,
+    ];
+    let mut n_base = cross(sub(p(1), p(0)), sub(p(2), p(0)));
+    if dot(n_base, v_extr) < 0.0 {
+        n_base = [-n_base[0], -n_base[1], -n_base[2]];
+    }
+    let mut n_top = cross(sub(p(4), p(3)), sub(p(5), p(3)));
+    if dot(n_top, v_extr) < 0.0 {
+        n_top = [-n_top[0], -n_top[1], -n_top[2]];
+    }
+    let lb = nrm(n_base);
+    let lt = nrm(n_top);
+    let n_sum = [
+        (if lb > 0.0 { n_base[0] / lb } else { 0.0 })
+            + (if lt > 0.0 { n_top[0] / lt } else { 0.0 }),
+        (if lb > 0.0 { n_base[1] / lb } else { 0.0 })
+            + (if lt > 0.0 { n_top[1] / lt } else { 0.0 }),
+        (if lb > 0.0 { n_base[2] / lb } else { 0.0 })
+            + (if lt > 0.0 { n_top[2] / lt } else { 0.0 }),
+    ];
+    let ln = nrm(n_sum);
+    let n = if ln > 1e-12 {
+        [n_sum[0] / ln, n_sum[1] / ln, n_sum[2] / ln]
+    } else {
+        let le = nrm(v_extr);
+        if !(le > 0.0 && le.is_finite()) {
+            return identity::<3>();
+        }
+        [v_extr[0] / le, v_extr[1] / le, v_extr[2] / le]
+    };
+
+    let h_normal = dot(v_extr, n).abs();
+    let lat_edges = [
+        nrm(sub(p(1), p(0))),
+        nrm(sub(p(2), p(0))),
+        nrm(sub(p(2), p(1))),
+        nrm(sub(p(4), p(3))),
+        nrm(sub(p(5), p(3))),
+        nrm(sub(p(5), p(4))),
+    ];
+    let h_lateral = lat_edges.iter().sum::<f64>() / 6.0;
+    if !(h_normal > 0.0 && h_normal.is_finite() && h_lateral > 0.0 && h_lateral.is_finite()) {
+        return identity::<3>();
+    }
+    if h_lateral <= 1.5 * h_normal {
+        return identity::<3>();
+    }
+    let dirs_n = orthonormal_frame_from_normal(n);
+    let met_n = crate::adapt::metric::from_sizes(&[h_normal, h_lateral, h_lateral], &dirs_n);
+    let (euc_min, euc_max) = cell_dihedral_range_deg(m, c);
+    let (mn, mx) = cell_dihedral_range_deg_in_metric(m, c, &met_n);
+    if mn.min(180.0 - mx) >= euc_min.min(180.0 - euc_max) {
+        met_n
+    } else if let Some(le) = Some(nrm(v_extr)).filter(|&v| v > 0.0 && v.is_finite()) {
+        let v_hat = [v_extr[0] / le, v_extr[1] / le, v_extr[2] / le];
+        let dirs_v = orthonormal_frame_from_normal(v_hat);
+        let met_v = crate::adapt::metric::from_sizes(&[le, h_lateral, h_lateral], &dirs_v);
+        let (mvn, mvx) = cell_dihedral_range_deg_in_metric(m, c, &met_v);
+        if mvn.min(180.0 - mvx) >= euc_min.min(180.0 - euc_max) {
+            met_v
+        } else {
+            identity::<3>()
+        }
+    } else {
+        met_n
+    }
+}
+
+/// Constructs a right-handed orthonormal frame `dirs` whose column 0 is unit normal `n`.
+pub fn orthonormal_frame_from_normal(n: [f64; 3]) -> Sym<3> {
+    let min_ax = if n[0].abs() <= n[1].abs() && n[0].abs() <= n[2].abs() {
+        0
+    } else if n[1].abs() <= n[2].abs() {
+        1
+    } else {
+        2
+    };
+    let mut axis = [0.0; 3];
+    axis[min_ax] = 1.0;
+    let raw_t1 = [
+        n[1] * axis[2] - n[2] * axis[1],
+        n[2] * axis[0] - n[0] * axis[2],
+        n[0] * axis[1] - n[1] * axis[0],
+    ];
+    let l1 = (raw_t1[0] * raw_t1[0] + raw_t1[1] * raw_t1[1] + raw_t1[2] * raw_t1[2])
+        .sqrt()
+        .max(1e-300);
+    let t1 = [raw_t1[0] / l1, raw_t1[1] / l1, raw_t1[2] / l1];
+    let t2 = [
+        n[1] * t1[2] - n[2] * t1[1],
+        n[2] * t1[0] - n[0] * t1[2],
+        n[0] * t1[1] - n[1] * t1[0],
+    ];
+    [
+        [n[0], t1[0], t2[0]],
+        [n[1], t1[1], t2[1]],
+        [n[2], t1[2], t2[2]],
+    ]
+}
+
 /// Computes 3D dihedral angle quality statistics across all cells of `m` (`None` when empty).
 pub fn mesh_dihedral_stats(m: &CellMesh<3>) -> Option<DihedralStats> {
+    mesh_dihedral_stats_inner(m, None, false)
+}
+
+/// Computes 3D metric-space dihedral angle quality statistics (`None` when empty or no metrics/prisms apply).
+/// When `cell_metrics` is `Some`, uses `cell_metrics[c]` per cell; otherwise evaluates each `Prism`
+/// in its local wall-normal metric [`prism_wall_normal_metric`] and each `Tet`/`Hex` in Euclidean space.
+pub fn mesh_metric_dihedral_stats(
+    m: &CellMesh<3>,
+    cell_metrics: Option<&[Sym<3>]>,
+) -> Option<DihedralStats> {
+    let has_prisms = m.types.contains(&CellType::Prism);
+    if !has_prisms && cell_metrics.is_none() {
+        return None;
+    }
+    mesh_dihedral_stats_inner(m, cell_metrics, true)
+}
+
+fn mesh_dihedral_stats_inner(
+    m: &CellMesh<3>,
+    cell_metrics: Option<&[Sym<3>]>,
+    auto_prism_metric: bool,
+) -> Option<DihedralStats> {
     if m.n_cells() == 0 {
         return None;
     }
@@ -404,7 +591,18 @@ pub fn mesh_dihedral_stats(m: &CellMesh<3>) -> Option<DihedralStats> {
     let mut worst_cell = 0usize;
 
     for c in 0..m.n_cells() {
-        let (cmin, cmax) = cell_dihedral_range_deg(m, c);
+        let (cmin, cmax) = if let Some(ms) = cell_metrics {
+            if let Some(metric) = ms.get(c) {
+                cell_dihedral_range_deg_in_metric(m, c, metric)
+            } else {
+                cell_dihedral_range_deg(m, c)
+            }
+        } else if auto_prism_metric && m.types[c] == CellType::Prism {
+            let metric = prism_wall_normal_metric(m, c);
+            cell_dihedral_range_deg_in_metric(m, c, &metric)
+        } else {
+            cell_dihedral_range_deg(m, c)
+        };
         min_deg = min_deg.min(cmin);
         max_deg = max_deg.max(cmax);
         if cmin < DIHEDRAL_SLIVER_MIN_DEG || cmax > DIHEDRAL_SLIVER_MAX_DEG {

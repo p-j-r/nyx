@@ -632,7 +632,7 @@ impl Engine {
                     ("vac_top_region", text("region name of the top vacuum in Overlay, default \"VacTop\"")),
                     ("overlay", boolean("create or update the project's Overlay feature with the stack regions, default true")),
                 ], &[])),
-            cmd("set_mesh", "Set the mesh settings", "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default \"Y\") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `curved: true`, quadratic isoparametric geometry is applied to 2D curved arcs (`Circle`, `Ellipse`, `RoundedRect`, `Polygon`), 2D-to-3D swept cross-sections, 3D curved surfaces (`ems::cavity`, `dfs`, `sheet3d`), and fitted sheet arc rims. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.", Edit,
+            cmd("set_mesh", "Set the mesh settings", "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `boundary_layers`, `first_layer`, `growth_ratio`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default \"Y\") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `curved: true`, quadratic isoparametric geometry is applied to 2D curved arcs (`Circle`, `Ellipse`, `RoundedRect`, `Polygon`), 2D-to-3D swept cross-sections, 3D curved surfaces (`ems::cavity`, `dfs`, `sheet3d`), and fitted sheet arc rims. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.", Edit,
                 schema(vec![("h", number("global element size in metres")), ("adapt_scale", json!({ "type": ["number", "null"], "description": "adaptive meshing: the factor on the sizes the model asks for (smaller is finer); null is the simple mesher" })), ("adapt_grade", json!({ "type": ["number", "null"], "description": "adaptive / AMR metric gradation slope (> 0); null uses 0.4" })), ("adapt_max_cells", json!({ "type": ["integer", "null"], "minimum": 1, "description": "adaptive / AMR maximum cell count (>= 1); null uses 2000000" })), ("physics_sizing", boolean("size the elements from the waves of the physics (points per wavelength)")), ("points_per_wavelength", json!({ "type": ["number", "null"], "description": "points per shortest wavelength when physics_sizing is on; null: 12 for order 1, 6 for order 2" })), ("pml_mode", json!({ "type": ["string", "null"], "enum": ["auto", "structured", "inline", null], "description": "how absorbing layers are meshed: \"auto\" (default, structured native Quad/Prism/Hex layers when PML regions exist), \"structured\", or \"inline\" (legacy unstructured simplices)" })), ("structured_pml", json!({ "type": ["boolean", "null"], "description": "legacy boolean alias for pml_mode (true -> \"structured\", false -> \"inline\")" })), ("max_dev", json!({ "type": ["number", "null"], "description": "largest chord deviation from a curved edge or face, metres; null: h / 50 for the adaptive mesher and no limit for the simple 3D mesher" })), ("curved", boolean("curved (quadratic) isoparametric geometry for 2D curved arcs, 2D-to-3D swept cross-sections, 3D curved surfaces (ems::cavity, dfs, sheet3d), and fitted sheet arc rims, default false")),
                     ("gap_cells", json!({ "type": ["number", "null"], "description": "3D sheet stack: target minimum number of 2D triangles across narrow coplanar gaps between conductor sheets (positive number, e.g. 2.5); null disables automatic gap clamping" })),
                     ("z_coarsen", boolean("3D sheet stack: progressively coarsen the 2D sheet triangulation away from the conductor plane along z via conforming pure-tetrahedral transition slabs, default false")),
@@ -651,6 +651,9 @@ impl Engine {
                     ("adapt_growth", json!({ "type": ["number", "null"], "exclusiveMinimum": 1.0, "description": "target mesh cell growth multiplier per ems::cavity / sms AMR pass (> 1.0); null uses 1.5" })),
                     ("retain_amr_data", boolean("retain transient cellwise ElectroAmrData / CellErrorIndicator data on SolveResult instead of stripping them after solve, default false")),
                     ("adapt_goal", json!({ "type": ["string", "null"], "enum": ["auto", "q_factor", "eigenfrequency", "s21", "compliance", "energy", null], "description": "goal functional for Dual-Weighted Residual (DWR) AMR including PML domains: null keeps standard residual/Hessian AMR (except axisymmetric_eigenfrequency PML); \"auto\", \"q_factor\", \"eigenfrequency\", \"s21\", \"compliance\", or \"energy\" activates goal-oriented DWR AMR" })),
+                    ("boundary_layers", json!({ "type": ["integer", "null"], "minimum": 1, "description": "3D boundary-layer inflation: global number of prism layers (>= 1) applied to exterior boundaries; null disables global BL unless per-boundary Size rules set it" })),
+                    ("first_layer", json!({ "type": ["number", "null"], "exclusiveMinimum": 0, "description": "3D boundary-layer inflation: global first prism layer thickness in metres (> 0); null defaults to h / 20 when boundary_layers is set" })),
+                    ("growth_ratio", json!({ "type": ["number", "null"], "minimum": 1.0, "description": "3D boundary-layer inflation: global layer thickness growth ratio (>= 1.0); null defaults to 1.2" })),
                     ("active_domains", json!({ "type": ["array", "null"], "items": { "type": "string" }, "description": "mesh only these regions (names or name* patterns); the other cells are dropped and the region names are kept, so fields still pair by region name across meshes; null meshes every region" })),
                     ("physics", text("edit the settings this physics is meshed with on its own (per-physics meshing; it starts from the project mesh settings); fields of physics on different meshes are transferred by region name")),
                     ("own", boolean("with physics: false drops the physics' own mesh settings so it uses the project mesh again")),
@@ -2954,6 +2957,40 @@ impl Engine {
                         Some(g.to_string())
                     }
                 }
+                "boundary_layers" => {
+                    s.boundary_layers = if v.is_null() {
+                        None
+                    } else {
+                        let bl = v
+                            .as_u64()
+                            .and_then(|x| usize::try_from(x).ok())
+                            .filter(|&x| x >= 1)
+                            .ok_or_else(|| Error::invalid("`boundary_layers` must be an integer >= 1 or null"))?;
+                        Some(bl)
+                    }
+                }
+                "first_layer" => {
+                    s.first_layer = if v.is_null() {
+                        None
+                    } else {
+                        let fl = v
+                            .as_f64()
+                            .filter(|&x| x > 0.0 && x.is_finite())
+                            .ok_or_else(|| Error::invalid("`first_layer` must be a positive finite number or null"))?;
+                        Some(fl)
+                    }
+                }
+                "growth_ratio" => {
+                    s.growth_ratio = if v.is_null() {
+                        None
+                    } else {
+                        let gr = v
+                            .as_f64()
+                            .filter(|&x| x >= 1.0 && x.is_finite())
+                            .ok_or_else(|| Error::invalid("`growth_ratio` must be a finite number >= 1.0 or null"))?;
+                        Some(gr)
+                    }
+                }
                 "sweep" => {
                     s.sweep = if v.is_null() {
                         None
@@ -2972,7 +3009,7 @@ impl Engine {
                 }
                 other => {
                     return Err(Error::invalid(format!(
-                        "set_mesh has no field '{other}' (h, adapt_scale, adapt_grade, adapt_max_cells, physics_sizing, points_per_wavelength, pml_mode, structured_pml, max_dev, curved, gap_cells, z_coarsen, max_cells, dz_min, max_z_slabs, z_growth_ratio, max_steiner_multiplier, strict_mesh, singular_edges, quarter_point_xi, corner_grading, target_tol, adapt_passes, adapt_rel_tol, adapt_growth, retain_amr_data, adapt_goal, sweep, sweep_axis, active_domains, physics, own)"
+                        "set_mesh has no field '{other}' (h, adapt_scale, adapt_grade, adapt_max_cells, physics_sizing, points_per_wavelength, pml_mode, structured_pml, max_dev, curved, gap_cells, z_coarsen, max_cells, dz_min, max_z_slabs, z_growth_ratio, max_steiner_multiplier, strict_mesh, singular_edges, quarter_point_xi, corner_grading, target_tol, adapt_passes, adapt_rel_tol, adapt_growth, retain_amr_data, adapt_goal, boundary_layers, first_layer, growth_ratio, sweep, sweep_axis, active_domains, physics, own)"
                     )))
                 }
             }

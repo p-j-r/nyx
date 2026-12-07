@@ -28,27 +28,53 @@ pub struct AdaptedTagged3 {
 
 fn stats(w: &Work3, iter: usize, ops: [usize; 4]) -> IterStats {
     let edges = all_edges_of(w);
-    let band = edges
-        .iter()
-        .filter(|e| {
-            (std::f64::consts::FRAC_1_SQRT_2..=std::f64::consts::SQRT_2)
-                .contains(&elen(w, e[0], e[1]))
-        })
-        .count();
+    let band: usize = crate::meshing::mis::par_map_chunks(&edges, 512, 512, |_, chunk| {
+        chunk
+            .iter()
+            .filter(|e| {
+                (std::f64::consts::FRAC_1_SQRT_2..=std::f64::consts::SQRT_2)
+                    .contains(&elen(w, e[0], e[1]))
+            })
+            .count()
+    })
+    .into_iter()
+    .sum();
+    let chunk_stats = crate::meshing::mis::par_map_chunks(&w.tets, 512, 512, |base, chunk| {
+        let mut qmin = f64::INFINITY;
+        let mut qsum = 0.0f64;
+        let mut nt = 0usize;
+        for (i, tt) in chunk.iter().enumerate() {
+            if w.talive[base + i] {
+                let q = tet_q(w, tt);
+                qmin = qmin.min(q);
+                qsum += q;
+                nt += 1;
+            }
+        }
+        (qmin, qsum, nt)
+    });
     let (mut qmin, mut qsum, mut nt) = (f64::INFINITY, 0.0, 0);
-    let mut verts = std::collections::HashSet::new();
+    for (cqmin, cqsum, cnt) in chunk_stats {
+        qmin = qmin.min(cqmin);
+        qsum += cqsum;
+        nt += cnt;
+    }
+    let mut seen = vec![false; w.pts.len()];
+    let mut n_vertices = 0usize;
     for (t, tt) in w.tets.iter().enumerate() {
         if w.talive[t] {
-            let q = tet_q(w, tt);
-            qmin = qmin.min(q);
-            qsum += q;
-            nt += 1;
-            verts.extend(tt.iter().copied());
+            for &v in tt {
+                let idx = v as usize;
+                if !seen[idx] {
+                    seen[idx] = true;
+                    n_vertices += 1;
+                }
+            }
         }
     }
     IterStats {
         iter,
-        n_vertices: verts.len(),
+        n_vertices,
         n_triangles: nt,
         splits: ops[0],
         collapses: ops[1],

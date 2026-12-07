@@ -51,7 +51,7 @@ pub struct MeshedModel {
 
 impl MeshedModel {
     /// From an uncut mixed-cell exchange [`Mesh`] (`Quad`, `Prism`, `Hex` preserved) without eager simplex splitting.
-    /// The simplex view [`MeshedModel::solver_mesh`] is built lazily on first display/export access.
+    /// The native [`MeshedModel::mixed_mesh`] and optional simplex [`MeshedModel::try_solver_mesh`] views are built lazily on demand.
     pub fn from_exchange(
         mesh: Mesh,
         eval: Arc<Evaluated>,
@@ -180,12 +180,26 @@ impl MeshedModel {
         &self.prepared
     }
 
+    /// Pure-simplex solver view (`Tri` in 2D, `Tet` in 3D), returning [`Error::Unsupported`]
+    /// when the mesh contains non-simplex cells (`Quad`, `Prism`, or `Hex`).
+    pub fn try_solver_mesh(&self) -> Result<Arc<femcore::mesh::SimplexMesh>, Error> {
+        if let Some(sm) = self.solver.get() {
+            return Ok(sm.clone());
+        }
+        if !self.mesh.is_pure_simplex() {
+            return Err(Error::unsupported(
+                "a pure-simplex mesh is required; this mesh contains non-simplex cells (Quad, Prism, or Hex)",
+            ));
+        }
+        let sm = Arc::new(self.mesh.discretise().map_err(Error::Invalid)?);
+        let _ = self.solver.set(sm.clone());
+        Ok(sm)
+    }
+
     /// Pure-simplex solver view (`Tri` in 2D, `Tet` in 3D); panics on mixed meshes containing
-    /// `Quad`, `Prism`, or `Hex` cells (use [`MeshedModel::mixed_mesh`] instead).
+    /// `Quad`, `Prism`, or `Hex` cells (use [`MeshedModel::mixed_mesh`] or [`MeshedModel::try_solver_mesh`] instead).
     pub fn solver_mesh(&self) -> Arc<femcore::mesh::SimplexMesh> {
-        self.solver
-            .get_or_init(|| Arc::new(self.mesh.discretise().expect("solver_mesh requires a pure-simplex mesh")))
-            .clone()
+        self.try_solver_mesh().expect("solver_mesh requires a pure-simplex mesh")
     }
 
     /// Wraps an already-built [`femcore::mesh::MixedDiscretisation`] as a [`MeshedModel`], tagging swept end caps along `sweep_axis` when `Some`.
@@ -202,10 +216,18 @@ impl MeshedModel {
     }
 
     /// Cached native mixed-cell discretisation (`MixedDiscretisation`) preserving `Quad`, `Prism`, and `Hex` cells.
+    pub fn try_mixed_mesh(&self) -> Result<Arc<femcore::mesh::MixedDiscretisation>, Error> {
+        if let Some(m) = self.mixed.get() {
+            return Ok(m.clone());
+        }
+        let built = self.prepared.discretise_mixed()?;
+        let _ = self.mixed.set(built.clone());
+        Ok(built)
+    }
+
+    /// Cached native mixed-cell discretisation (`MixedDiscretisation`) preserving `Quad`, `Prism`, and `Hex` cells.
     pub fn mixed_mesh(&self) -> Arc<femcore::mesh::MixedDiscretisation> {
-        self.mixed
-            .get_or_init(|| self.prepared.discretise_mixed().expect("a mesh the mesher made can be discretised"))
-            .clone()
+        self.try_mixed_mesh().expect("a mesh the mesher made can be discretised")
     }
 
     /// Returns the mixed discretisation matching `result`.
@@ -643,6 +665,9 @@ pub(crate) fn build_mesh_request(
         singular_edges: s.singular_edges.clone(),
         quarter_point_xi: s.quarter_point_xi,
         corner_grading: s.corner_grading,
+        boundary_layers: s.boundary_layers,
+        first_layer: s.first_layer,
+        growth_ratio: s.growth_ratio,
     })
 }
 
@@ -840,12 +865,12 @@ impl FemcoreMesher {
 
 fn triangulate_2d_for_sweep(mesh: &Mesh) -> Result<femcore::mesh::SimplexMesh, Error> {
     use femcore::mesh::cells::CellType;
+    let Mesh::D2(cm) = mesh else {
+        return Err(Error::Invalid("2D sweep requires a 2D mesh".into()));
+    };
     if mesh.is_pure_simplex() {
         return mesh.discretise().map_err(Error::Invalid);
     }
-    let Mesh::D2(cm) = mesh else {
-        return mesh.discretise().map_err(Error::Invalid);
-    };
     let n_pts = cm.n_points();
     let area2 = |a: u32, b: u32, c: u32| -> f64 {
         let (pa, pb, pc) = (cm.points[a as usize], cm.points[b as usize], cm.points[c as usize]);
@@ -980,9 +1005,10 @@ fn update_report_for_2d_sweep(
         })
         .filter(|d| d.cells > 0 || d.wave_size.is_some())
         .collect();
-    let sm = mesh.discretise().ok();
-    report.curved = sm.as_ref().and_then(CurvedSummary::from_mesh);
+    report.curved = CurvedSummary::from_exchange_mesh(mesh, false);
     report.dihedrals = mesh_dihedral_stats(cm);
+    report.metric_dihedrals = femcore::mesh::quality::mesh_metric_dihedral_stats(cm, None);
+    report.bl_clamped_fraction = None;
     report.angles_2d = None;
     report.mesher_requested = Some("sweep2d".to_string());
     report.mesher_used = Some("sweep2d".to_string());
@@ -997,7 +1023,9 @@ fn update_report_for_restricted_mesh(
     labels: &LabelMap,
     eval: &Evaluated,
 ) -> femcore::meshing::request::MeshReport {
-    use femcore::meshing::request::{mesh_angle_stats_2d, mesh_dihedral_stats, mesh_max_surface_deviation};
+    use femcore::meshing::request::{
+        mesh_angle_stats_2d, mesh_dihedral_stats, mesh_max_surface_deviation, CurvedSummary,
+    };
     use std::collections::BTreeMap;
 
     let (vertices, cells, facets, cell_labels, element_counts, dihedrals, angles_2d) = match mesh {
@@ -1028,7 +1056,17 @@ fn update_report_for_restricted_mesh(
         d.cells = cell_labels.iter().filter(|&&l| l == d.id).count();
     }
     report.domains.retain(|d| d.cells > 0 || d.wave_size.is_some());
+    if report.curved.is_some() {
+        report.curved = CurvedSummary::from_exchange_mesh(mesh, false);
+    }
     report.dihedrals = dihedrals;
+    report.metric_dihedrals = match mesh {
+        Mesh::D3(cm) => femcore::mesh::quality::mesh_metric_dihedral_stats(cm, None),
+        Mesh::D2(_) => None,
+    };
+    if report.metric_dihedrals.is_none() {
+        report.bl_clamped_fraction = None;
+    }
     report.angles_2d = angles_2d;
     report.max_surface_deviation = mesh_max_surface_deviation(mesh, labels, eval);
     report
@@ -1205,7 +1243,11 @@ fn build_swept_3d_report(
         }
     }
 
-    let curved = if !cm.edge_nodes.is_empty() { CurvedSummary::from_mesh(&model.solver_mesh()) } else { None };
+    let curved = if !cm.edge_nodes.is_empty() || !cm.quad_face_nodes.is_empty() {
+        CurvedSummary::from_mixed_mesh(&model.mixed_mesh())
+    } else {
+        None
+    };
 
     MeshReport {
         dim: 3,
@@ -1220,6 +1262,8 @@ fn build_swept_3d_report(
         pml_warnings,
         curved,
         dihedrals: femcore::meshing::request::mesh_dihedral_stats(cm),
+        metric_dihedrals: femcore::mesh::quality::mesh_metric_dihedral_stats(cm, None),
+        bl_clamped_fraction: None,
         angles_2d: None,
         mesher_requested: Some("sweep3d".to_string()),
         mesher_used: Some("sweep3d".to_string()),

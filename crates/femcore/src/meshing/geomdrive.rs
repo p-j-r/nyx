@@ -56,6 +56,12 @@ pub struct GeomMeshOpts {
     pub quarter_point_xi: Option<f64>,
     /// 3D sheet mesher: Morrison-Lewis / Babuska radical corner grading at sharp sheet corners; off by default (`false`).
     pub corner_grading: bool,
+    /// 3D boundary-layer prism inflation: number of layers (>= 1) on exterior walls; off by default (`None`).
+    pub boundary_layers: Option<usize>,
+    /// 3D boundary-layer prism inflation: first layer thickness in metres (> 0); off by default (`None`).
+    pub first_layer: Option<f64>,
+    /// 3D boundary-layer prism inflation: geometric growth ratio (>= 1.0, default `1.2`); off by default (`None`).
+    pub growth_ratio: Option<f64>,
 }
 
 impl GeomMeshOpts {
@@ -76,6 +82,9 @@ impl GeomMeshOpts {
             singular_edges: None,
             quarter_point_xi: None,
             corner_grading: false,
+            boundary_layers: None,
+            first_layer: None,
+            growth_ratio: None,
         }
     }
 }

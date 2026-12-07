@@ -1930,6 +1930,11 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
     match spec.formulation.as_str() {
         "" | "volumetric_fem" | "auto" => {}
         "planar_bem" => {
+            if !mesh.is_pure_simplex() {
+                return Err(
+                    "unsupported: planar_bem requires a pure-simplex mesh without Quad, Prism, or Hex cells".into()
+                );
+            }
             let d = discretise(mesh).map_err(|e| e.to_string())?;
             return crate::planar_bem::solve_planar_bem(&d, spec);
         }

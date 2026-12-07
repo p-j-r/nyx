@@ -318,11 +318,14 @@ pub fn all() -> Vec<OpDesc> {
             req("sel_b", Selector, "second boundary set"),
             req("translation", Exprs(3), "the translation from A to B"),
         ]),
-        d("Size", "Mesh size", "Sets the element size near the selected boundaries or regions.", Labels, &[2, 3], vec![
+        d("Size", "Mesh size", "Sets the element size or 3D boundary-layer prism stack near the selected boundaries or regions.", Labels, &[2, 3], vec![
             req("sel", Selector, "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)`, combined with `|` union, `&` intersect, `-` diff, `!` not; see docs/ux/selectors.md)"),
             opt("h", Expr, "element size", Value::Null),
             opt("max_deviation", Expr, "largest distance of a chord from its curve", Value::Null),
             opt("min_layers", Expr, "fewest element layers across a thin region", Value::Null),
+            opt("boundary_layers", Expr, "number of 3D boundary-layer prism layers (>= 1)", Value::Null),
+            opt("first_layer", Expr, "first 3D boundary-layer thickness in metres (> 0)", Value::Null),
+            opt("growth_ratio", Expr, "3D boundary-layer thickness growth ratio (>= 1.0)", Value::Null),
         ]),
         d("Tag", "Tag", "Gives a selection a name (a boundary group) to refer to later.", Labels, &[2, 3], vec![
             req("sel", Selector, "what to tag"),

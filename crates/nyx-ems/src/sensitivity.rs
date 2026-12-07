@@ -50,8 +50,8 @@ use femcore::linalg::sens::{
 use femcore::optical::{cell_materials, EpsC};
 use femcore::topology::{displace_simplex_mesh, optical_eps_interpolate, OpticalInterpMode};
 use nyx_physics::{
-    check_mesh, discretise, validate_spec, Ctx, DesignParam, Discretisation, Error, EvaluatedTopologyParam, Mesh,
-    Physics, ProblemSpec, SensitivityObjective, SensitivityReport, SensitivityRequest, TrackedModeBasis,
+    check_mesh, validate_spec, Ctx, DesignParam, Discretisation, Error, EvaluatedTopologyParam, Mesh, Physics,
+    ProblemSpec, SensitivityObjective, SensitivityReport, SensitivityRequest, TrackedModeBasis,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
@@ -396,7 +396,7 @@ fn waveguide_sensitivity(
     let Study::Modes { freq, n_target, evanescent, n_modes } = base_problem.study else {
         return Err(Error::invalid("expected Modes study"));
     };
-    let simplex = discretise(mesh)?;
+    let simplex = nyx_physics::discretise_simplex_only(mesh, "EMS adjoint sensitivity")?;
     if simplex.dim != 2 {
         return Err(Error::invalid("2D waveguide sensitivity requires a 2D mesh"));
     }
@@ -978,7 +978,7 @@ fn cavity_sensitivity(
     base_problem: &Problem,
     req: &SensitivityRequest,
 ) -> Result<SensitivityReport, Error> {
-    let simplex = discretise(mesh)?;
+    let simplex = nyx_physics::discretise_simplex_only(mesh, "EMS adjoint sensitivity")?;
     let topo_states = build_topology_states(&simplex, ctx, req)?;
     let mut eps_overrides: Vec<(usize, C)> = Vec::new();
     for (idx, param) in req.params.iter().enumerate() {
@@ -1365,7 +1365,7 @@ fn bloch_sensitivity(
     base_problem: &Problem,
     req: &SensitivityRequest,
 ) -> Result<SensitivityReport, Error> {
-    let simplex = discretise(mesh)?;
+    let simplex = nyx_physics::discretise_simplex_only(mesh, "EMS adjoint sensitivity")?;
     let topo_states = build_topology_states(&simplex, ctx, req)?;
     let mut eps_overrides: Vec<(usize, C)> = Vec::new();
     for (idx, param) in req.params.iter().enumerate() {
@@ -1661,7 +1661,7 @@ fn driven_sensitivity(
     base_problem: &Problem,
     req: &SensitivityRequest,
 ) -> Result<SensitivityReport, Error> {
-    let simplex = discretise(mesh)?;
+    let simplex = nyx_physics::discretise_simplex_only(mesh, "EMS adjoint sensitivity")?;
     let topo_states = build_topology_states(&simplex, ctx, req)?;
     let mut eps_overrides: Vec<(usize, C)> = Vec::new();
     for (idx, param) in req.params.iter().enumerate() {
@@ -2500,7 +2500,7 @@ fn nonlinear_driven_sensitivity(
             "topology_density on nonlinear_driven is not yet enabled; use MaterialScalar or ParamVar".into(),
         ));
     }
-    let disc = discretise(mesh)?;
+    let disc = nyx_physics::discretise_simplex_only(mesh, "EMS adjoint sensitivity")?;
     let asm = assemble_nonlinear_driven(&disc, base_problem).map_err(Error::from_kernel)?;
     let solved = solve_nonlinear_driven_system(&disc, &asm).map_err(Error::from_kernel)?;
     let step = solved
@@ -2785,7 +2785,7 @@ fn nonlinear_modes_sensitivity(
             req.objective
         )));
     };
-    let disc = discretise(mesh)?;
+    let disc = nyx_physics::discretise_simplex_only(mesh, "EMS adjoint sensitivity")?;
     let asm = assemble_nonlinear_modes(&disc, base_problem).map_err(Error::from_kernel)?;
     let solved = solve_nonlinear_modes_continuation(&disc, &asm).map_err(Error::from_kernel)?;
     let step = solved

@@ -109,7 +109,7 @@ fn refined(p: &Project, factor: f64, scale_sizes: bool, sizing_order: Option<u8>
             if feat.suppressed {
                 continue;
             }
-            if let Op::Size { h, max_deviation, min_layers, .. } = &mut feat.op {
+            if let Op::Size { h, max_deviation, min_layers, first_layer, .. } = &mut feat.op {
                 if let Some(h) = h.as_mut() {
                     *h = match h {
                         Expr::Num(v) => Expr::Num(*v * factor),
@@ -127,6 +127,12 @@ fn refined(p: &Project, factor: f64, scale_sizes: bool, sizing_order: Option<u8>
                         Expr::Num(v) => Expr::Num((*v / factor).ceil().max(1.0)),
                         Expr::Text(s) if factor < 1.0 => Expr::Text(format!("({s}) / {factor:?}")),
                         Expr::Text(s) => Expr::Text(format!("max(1, ({s}) / {factor:?})")),
+                    };
+                }
+                if let Some(fl) = first_layer.as_mut() {
+                    *fl = match fl {
+                        Expr::Num(v) => Expr::Num(*v * factor),
+                        Expr::Text(s) => Expr::Text(format!("({s}) * {factor:?}")),
                     };
                 }
             } else if let Op::Pml { layers, .. } = &mut feat.op {

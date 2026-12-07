@@ -2372,6 +2372,9 @@ fn op_form(
             h,
             max_deviation,
             min_layers,
+            boundary_layers,
+            first_layer,
+            growth_ratio,
         } => {
             c |= row(ui, "applies to", |ui| {
                 selector_edit(ui, "size_sel", sel, ev)
@@ -2379,6 +2382,9 @@ fn op_form(
             c |= optional(ui, "element size", "[m]", h, chk);
             c |= optional(ui, "largest chord deviation", "[m]", max_deviation, chk);
             c |= optional(ui, "layers across thin parts", "", min_layers, chk);
+            c |= optional(ui, "3D boundary layers", "", boundary_layers, chk);
+            c |= optional(ui, "first BL thickness", "[m]", first_layer, chk);
+            c |= optional(ui, "BL growth ratio", "", growth_ratio, chk);
         }
         Op::Tag { sel, name } => {
             c |= row(ui, "applies to", |ui| selector_edit(ui, "tag_sel", sel, ev));
@@ -2930,6 +2936,9 @@ pub(crate) fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>)
             h: Some(Expr::Num(round_clean(0.1 * scale))),
             max_deviation: None,
             min_layers: None,
+            boundary_layers: None,
+            first_layer: None,
+            growth_ratio: None,
         },
         "Tag" => Op::Tag {
             sel: Selector::parse("outer").ok()?,
@@ -3398,6 +3407,9 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
             h,
             max_deviation,
             min_layers,
+            boundary_layers,
+            first_layer,
+            growth_ratio,
         } => {
             let mut parts = Vec::new();
             if let Some(h) = h {
@@ -3408,6 +3420,15 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
             }
             if let Some(m) = min_layers {
                 parts.push(format!("layers={}", v(m)));
+            }
+            if let Some(bl) = boundary_layers {
+                parts.push(format!("bl={}", v(bl)));
+            }
+            if let Some(fl) = first_layer {
+                parts.push(format!("t0={}", v(fl)));
+            }
+            if let Some(gr) = growth_ratio {
+                parts.push(format!("r={}", v(gr)));
             }
             if parts.is_empty() {
                 sel.to_string()

@@ -18,6 +18,9 @@ use super::predicates::{
 use super::recovery::split_tri_along_edge;
 use super::{Cdt3dOptions, PlcCrease3, PlcTri3};
 use crate::meshing::bvh3::{Aabb3, Bvh3};
+use crate::meshing::mis::{
+    morton3_63, par_map, par_sort_by_unique_key, world_bounds, MortonMisWorkspace,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy)]
@@ -110,18 +113,11 @@ fn tet_min_sin2(pts: &[[f64; 3]], tv: [u32; 4]) -> Option<f64> {
 }
 
 #[inline]
-fn tet_positive_fast(pts: &[[f64; 3]], tv: [u32; 4]) -> bool {
-    let p = [
-        pts[tv[0] as usize],
-        pts[tv[1] as usize],
-        pts[tv[2] as usize],
-        pts[tv[3] as usize],
-    ];
+fn tet_positive_fast_pts(p: [[f64; 3]; 4]) -> bool {
     let det6 = tet_det6_f64(p[0], p[1], p[2], p[3]);
     if !(det6 > 0.0 && det6.is_finite()) {
         return false;
     }
-    // Fall back to exact adaptive Shewchuk `tet_orient` whenever det6 can be near FP error scale.
     let mut max_e2 = 0.0f64;
     for i in 0..4 {
         for j in (i + 1)..4 {
@@ -135,6 +131,33 @@ fn tet_positive_fast(pts: &[[f64; 3]], tv: [u32; 4]) -> bool {
     } else {
         true
     }
+}
+
+#[inline]
+fn tet_positive_fast(pts: &[[f64; 3]], tv: [u32; 4]) -> bool {
+    tet_positive_fast_pts([
+        pts[tv[0] as usize],
+        pts[tv[1] as usize],
+        pts[tv[2] as usize],
+        pts[tv[3] as usize],
+    ])
+}
+
+#[inline]
+fn tet_mean_ratio_pts(p: [[f64; 3]; 4]) -> f64 {
+    let det6 = tet_det6_f64(p[0], p[1], p[2], p[3]);
+    if !(det6 > 0.0 && det6.is_finite()) {
+        return 0.0;
+    }
+    let mut sum_l2 = 0.0f64;
+    for &(i, j) in &TET_EDGES {
+        let d = sub3(p[i], p[j]);
+        sum_l2 += dot3(d, d);
+    }
+    if !(sum_l2 > 0.0 && sum_l2.is_finite()) {
+        return 0.0;
+    }
+    (12.0 * (0.5 * det6).cbrt().powi(2) / sum_l2).clamp(0.0, 1.0)
 }
 
 #[inline]
@@ -273,16 +296,19 @@ fn ordered_edge_ring(dt: &Delaunay3, a: u32, b: u32, star: &[u32]) -> Option<Vec
     Some(ring)
 }
 
-/// General Klincsek DP edge removal for closed interior stars of `3..=7` tets (`3-2`, `4-4`, `5-6`,
-/// `6-8`, `7-10`) maximizing `(min_sin_dihedral, min_dihedral_rad)` under strict `tet_orient > 0`.
-fn try_klincsek_edge_removal(
-    dt: &mut Delaunay3,
-    tet_tag: &mut Vec<u32>,
+type SliverSwap = (Vec<u32>, Vec<[u32; 4]>, Vec<u32>);
+
+/// Read-only Klincsek DP edge-removal planner for closed interior stars of `3..=7` tets (`3-2`,
+/// `4-4`, `5-6`, `6-8`, `7-10`) maximizing `(min_sin_dihedral, min_dihedral_rad)` under strict
+/// `tet_orient > 0`. Returns `(old_star_tets, new_tets, stencil_verts)` without mutating `dt`.
+fn plan_klincsek_edge_removal(
+    dt: &Delaunay3,
+    tet_tag: &[u32],
     ti: usize,
     reg: u32,
     blocked_edges: &BTreeSet<[u32; 2]>,
     blocked_faces: &BTreeSet<[u32; 3]>,
-) -> Option<Vec<u32>> {
+) -> Option<SliverSwap> {
     let t = dt.tets[ti];
     for &(ei, ej) in &TET_EDGES {
         let a = t.v[ei];
@@ -433,7 +459,7 @@ fn try_klincsek_edge_removal(
             stack.push((k, j));
         }
 
-        // Exact final orientation + exact `(min_sin, min_ang)` verification before committing.
+        // Exact final orientation + exact `(min_sin, min_ang)` verification before accepting.
         if new_tets.iter().any(|tv| {
             tet_orient(
                 dt.pts[tv[0] as usize],
@@ -491,13 +517,141 @@ fn try_klincsek_edge_removal(
             continue;
         }
 
-        if dt.replace_submesh(&star, &new_tets) {
-            tet_tag.resize(dt.tets.len(), reg);
-            let mut touched = ring;
-            touched.push(a);
-            touched.push(b);
-            return Some(touched);
+        let mut stencil_verts = ring;
+        stencil_verts.push(a);
+        stencil_verts.push(b);
+        stencil_verts.sort_unstable();
+        stencil_verts.dedup();
+        return Some((star, new_tets, stencil_verts));
+    }
+    None
+}
+
+/// Read-only `2-3` face-flip planner for unblocked interior sliver face of `ti`.
+fn plan_23_flip(
+    dt: &Delaunay3,
+    tet_tag: &[u32],
+    ti: usize,
+    reg: u32,
+    old_sc_ti: DihedralScore,
+    blocked_faces: &BTreeSet<[u32; 3]>,
+) -> Option<SliverSwap> {
+    let t = dt.tets[ti];
+    for k in 0..4 {
+        let nb = t.nb[k];
+        if nb == NONE || !dt.tets[nb as usize].alive || tet_tag[nb as usize] != reg {
+            continue;
         }
+        let t_nb = dt.tets[nb as usize];
+        if t_nb.v.iter().any(|&v| Delaunay3::is_super(v)) {
+            continue;
+        }
+        let f = OUTWARD_FACE[k];
+        let (u, v, w) = (t.v[f[0]], t.v[f[1]], t.v[f[2]]);
+        if blocked_faces.contains(&sorted_face(u, v, w)) {
+            continue;
+        }
+        let Some(kb) = t_nb.nb.iter().position(|&x| x == ti as u32) else {
+            continue;
+        };
+        let a = t.v[k];
+        let b = t_nb.v[kb];
+        if dt.has_edge(a, b) {
+            continue;
+        }
+        let o1 = tet_orient(
+            dt.pts[a as usize],
+            dt.pts[b as usize],
+            dt.pts[u as usize],
+            dt.pts[v as usize],
+        );
+        let o2 = tet_orient(
+            dt.pts[a as usize],
+            dt.pts[b as usize],
+            dt.pts[v as usize],
+            dt.pts[w as usize],
+        );
+        let o3 = tet_orient(
+            dt.pts[a as usize],
+            dt.pts[b as usize],
+            dt.pts[w as usize],
+            dt.pts[u as usize],
+        );
+        let pos = o1 > 0.0 && o2 > 0.0 && o3 > 0.0;
+        let neg = o1 < 0.0 && o2 < 0.0 && o3 < 0.0;
+        if !pos && !neg {
+            continue;
+        }
+        let raw3 = if pos {
+            [[a, b, u, v], [a, b, v, w], [a, b, w, u]]
+        } else {
+            [[a, b, v, u], [a, b, w, v], [a, b, u, w]]
+        };
+        if raw3.iter().any(|tv| {
+            tet_orient(
+                dt.pts[tv[0] as usize],
+                dt.pts[tv[1] as usize],
+                dt.pts[tv[2] as usize],
+                dt.pts[tv[3] as usize],
+            ) <= 0.0
+                || tet_det6_f64(
+                    dt.pts[tv[0] as usize],
+                    dt.pts[tv[1] as usize],
+                    dt.pts[tv[2] as usize],
+                    dt.pts[tv[3] as usize],
+                ) <= 0.0
+        }) {
+            continue;
+        }
+        let Some(sc_nb) = tet_score(&dt.pts, t_nb.v) else {
+            continue;
+        };
+        let old_pair = old_sc_ti.min(sc_nb);
+        let mut new_pair = DihedralScore {
+            min_sin: f64::INFINITY,
+            min_ang: f64::INFINITY,
+            min_q: f64::INFINITY,
+        };
+        let mut ok3 = true;
+        for &tv in &raw3 {
+            let Some(sc) = tet_score(&dt.pts, tv) else {
+                ok3 = false;
+                break;
+            };
+            new_pair = new_pair.min(sc);
+        }
+        if !ok3 || !accepts_flip_improvement(old_pair, new_pair) {
+            continue;
+        }
+        let old_det6 = tet_det6_f64(
+            dt.pts[t.v[0] as usize],
+            dt.pts[t.v[1] as usize],
+            dt.pts[t.v[2] as usize],
+            dt.pts[t.v[3] as usize],
+        ) + tet_det6_f64(
+            dt.pts[t_nb.v[0] as usize],
+            dt.pts[t_nb.v[1] as usize],
+            dt.pts[t_nb.v[2] as usize],
+            dt.pts[t_nb.v[3] as usize],
+        );
+        let new_det6: f64 = raw3
+            .iter()
+            .map(|tv| {
+                tet_det6_f64(
+                    dt.pts[tv[0] as usize],
+                    dt.pts[tv[1] as usize],
+                    dt.pts[tv[2] as usize],
+                    dt.pts[tv[3] as usize],
+                )
+            })
+            .sum();
+        if (new_det6 - old_det6).abs() > 1e-6 * old_det6.max(1e-300) {
+            continue;
+        }
+        let mut stencil_verts = vec![a, b, u, v, w];
+        stencil_verts.sort_unstable();
+        stencil_verts.dedup();
+        return Some((vec![ti as u32, nb], raw3.to_vec(), stencil_verts));
     }
     None
 }
@@ -948,26 +1102,34 @@ fn minimax_ascent_direction(grads: &[[f64; 3]]) -> Option<[f64; 3]> {
     Some([p[0] / norm, p[1] / norm, p[2] / norm])
 }
 
-/// Evaluates strict positivity and `(min_ang, min_sin, min_q)` over all tets in `inc`.
-fn star_quality(dt: &Delaunay3, inc: &[u32], exact_orient: bool) -> Option<(f64, f64, f64)> {
+/// Evaluates strict positivity and `(min_ang, min_sin, min_q)` over all tets in `inc`, using
+/// `p_move` in place of `dt.pts[v_move]` (zero mutation of `dt`).
+fn star_quality_override(
+    dt: &Delaunay3,
+    inc: &[u32],
+    v_move: u32,
+    p_move: [f64; 3],
+    exact_orient: bool,
+) -> Option<(f64, f64, f64)> {
     let mut min_ang = f64::INFINITY;
     let mut min_sin = f64::INFINITY;
     let mut min_q = f64::INFINITY;
     for &ti in inc {
         let tv = dt.tets[ti as usize].v;
-        let p = [
-            dt.pts[tv[0] as usize],
-            dt.pts[tv[1] as usize],
-            dt.pts[tv[2] as usize],
-            dt.pts[tv[3] as usize],
-        ];
+        let p = std::array::from_fn(|k| {
+            if tv[k] == v_move {
+                p_move
+            } else {
+                dt.pts[tv[k] as usize]
+            }
+        });
         if exact_orient {
             if tet_orient(p[0], p[1], p[2], p[3]) <= 0.0
                 || tet_det6_f64(p[0], p[1], p[2], p[3]) <= 0.0
             {
                 return None;
             }
-        } else if !tet_positive_fast(&dt.pts, tv) {
+        } else if !tet_positive_fast_pts(p) {
             return None;
         }
         // Compute face normals once, find worst angle & worst sine without 6 atan2 calls per tet.
@@ -1015,7 +1177,7 @@ fn star_quality(dt: &Delaunay3, inc: &[u32], exact_orient: bool) -> Option<(f64,
         let ang = s_a.atan2(cs_a);
         let c_s = cross3(un[worst_sin_pair.0], un[worst_sin_pair.1]);
         let s = dot3(c_s, c_s).sqrt();
-        let q = tet_mean_ratio(&dt.pts, tv);
+        let q = tet_mean_ratio_pts(p);
         if !(ang.is_finite() && s.is_finite() && q > 0.0 && q.is_finite()) {
             return None;
         }
@@ -1026,29 +1188,33 @@ fn star_quality(dt: &Delaunay3, inc: &[u32], exact_orient: bool) -> Option<(f64,
     Some((min_ang, min_sin, min_q))
 }
 
-/// Nonsmooth min-dihedral smoothing for a single unlocked interior vertex `v`.
-/// Strictly rejects any move reducing `min_ang` or producing non-positive volume.
-fn smooth_interior_vertex_min_dihedral(dt: &mut Delaunay3, tet_tag: &[u32], v: u32) -> bool {
-    let inc = dt.vert_tets[v as usize].clone();
+/// Pure read-only nonsmooth min-dihedral smoothing evaluation for unlocked interior vertex `v`.
+/// Returns `Some(new_pos)` if an improved positive-volume position is found, else `None`.
+fn compute_smooth_interior_vertex_min_dihedral(
+    dt: &Delaunay3,
+    tet_tag: &[u32],
+    v: u32,
+) -> Option<[f64; 3]> {
+    let inc = &dt.vert_tets[v as usize];
     if inc.is_empty() {
-        return false;
+        return None;
     }
     let mut reg_opt: Option<u32> = None;
     let mut l_min = f64::INFINITY;
     let mut nb_verts: Vec<u32> = Vec::new();
     let p_orig = dt.pts[v as usize];
-    for &ti in &inc {
+    for &ti in inc {
         let ts = dt.tets[ti as usize];
         if !ts.alive || ts.v.iter().any(|&x| Delaunay3::is_super(x)) {
-            return false;
+            return None;
         }
         let tag = tet_tag[ti as usize];
         if tag == VOID_TAG || tag == UNSET_TAG {
-            return false;
+            return None;
         }
         if let Some(r0) = reg_opt {
             if r0 != tag {
-                return false;
+                return None;
             }
         } else {
             reg_opt = Some(tag);
@@ -1063,13 +1229,11 @@ fn smooth_interior_vertex_min_dihedral(dt: &mut Delaunay3, tet_tag: &[u32], v: u
         }
     }
     if !(l_min > 0.0 && l_min.is_finite()) || nb_verts.is_empty() {
-        return false;
+        return None;
     }
-    let Some((old_min_ang, old_min_sin, old_min_q)) = star_quality(dt, &inc, false) else {
-        return false;
-    };
+    let (old_min_ang, old_min_sin, old_min_q) = star_quality_override(dt, inc, v, p_orig, false)?;
     if old_min_sin >= 0.28 && old_min_q >= 0.18 {
-        return false;
+        return None;
     }
     let min_gain = if old_min_ang < 0.05 {
         1e-6
@@ -1088,7 +1252,7 @@ fn smooth_interior_vertex_min_dihedral(dt: &mut Delaunay3, tet_tag: &[u32], v: u
     for _step in 0..2 {
         let mut active: Vec<(f64, [f64; 3])> = Vec::with_capacity(inc.len() * 6);
         let mut worst_folded = f64::INFINITY;
-        for &ti in &inc {
+        for &ti in inc {
             let tv = dt.tets[ti as usize].v;
             let Some(pos) = tv.iter().position(|&x| x == v) else {
                 continue;
@@ -1099,21 +1263,18 @@ fn smooth_interior_vertex_min_dihedral(dt: &mut Delaunay3, tet_tag: &[u32], v: u
                 2 => [tv[2], tv[0], tv[1], tv[3]],
                 _ => [tv[3], tv[0], tv[2], tv[1]],
             };
-            let p4 = [
-                dt.pts[ov[0] as usize],
-                dt.pts[ov[1] as usize],
-                dt.pts[ov[2] as usize],
-                dt.pts[ov[3] as usize],
-            ];
+            let pt_of = |vid: u32| {
+                if vid == v {
+                    best_pos
+                } else {
+                    dt.pts[vid as usize]
+                }
+            };
+            let mut p4 = [pt_of(ov[0]), pt_of(ov[1]), pt_of(ov[2]), pt_of(ov[3])];
             if tet_det6_f64(p4[0], p4[1], p4[2], p4[3]) <= 0.0 {
                 ov.swap(1, 2);
+                p4.swap(1, 2);
             }
-            let p4 = [
-                dt.pts[ov[0] as usize],
-                dt.pts[ov[1] as usize],
-                dt.pts[ov[2] as usize],
-                dt.pts[ov[3] as usize],
-            ];
             let Some(ang_grads) = tet_folded_dihedrals_with_grad_v0(p4) else {
                 continue;
             };
@@ -1139,7 +1300,7 @@ fn smooth_interior_vertex_min_dihedral(dt: &mut Delaunay3, tet_tag: &[u32], v: u
             break;
         };
 
-        let cur = dt.pts[v as usize];
+        let cur = best_pos;
         let mut step_accepted = false;
         let max_disp = 0.5 * l_min;
         for frac in [0.5_f64, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.005] {
@@ -1149,8 +1310,9 @@ fn smooth_interior_vertex_min_dihedral(dt: &mut Delaunay3, tet_tag: &[u32], v: u
                 cur[1] + h * dir[1],
                 cur[2] + h * dir[2],
             ];
-            dt.pts[v as usize] = p_try;
-            if let Some((cand_ang, cand_sin, cand_q)) = star_quality(dt, &inc, false) {
+            if let Some((cand_ang, cand_sin, cand_q)) =
+                star_quality_override(dt, inc, v, p_try, false)
+            {
                 let q_safe = if best_q < 0.02 {
                     cand_q >= best_q * 0.995
                 } else {
@@ -1166,7 +1328,6 @@ fn smooth_interior_vertex_min_dihedral(dt: &mut Delaunay3, tet_tag: &[u32], v: u
                     break;
                 }
             }
-            dt.pts[v as usize] = best_pos;
         }
         if !step_accepted {
             break;
@@ -1189,8 +1350,9 @@ fn smooth_interior_vertex_min_dihedral(dt: &mut Delaunay3, tet_tag: &[u32], v: u
                 (1.0 - alpha) * base_pos[1] + alpha * p_avg[1],
                 (1.0 - alpha) * base_pos[2] + alpha * p_avg[2],
             ];
-            dt.pts[v as usize] = p_try;
-            if let Some((cand_ang, cand_sin, cand_q)) = star_quality(dt, &inc, false) {
+            if let Some((cand_ang, cand_sin, cand_q)) =
+                star_quality_override(dt, inc, v, p_try, false)
+            {
                 let dih_gain = cand_ang > best_ang + min_gain
                     && cand_sin >= best_sin - 1e-12
                     && (best_q >= 0.02 || cand_q >= best_q * 0.995)
@@ -1205,13 +1367,11 @@ fn smooth_interior_vertex_min_dihedral(dt: &mut Delaunay3, tet_tag: &[u32], v: u
                     break;
                 }
             }
-            dt.pts[v as usize] = best_pos;
         }
     }
 
     if moved {
-        dt.pts[v as usize] = best_pos;
-        if let Some((chk_ang, chk_sin, chk_q)) = star_quality(dt, &inc, true) {
+        if let Some((chk_ang, chk_sin, chk_q)) = star_quality_override(dt, inc, v, best_pos, true) {
             let dih_ok = chk_ang > old_min_ang
                 && chk_sin >= old_min_sin - 1e-12
                 && (old_min_q >= 0.02 || chk_q >= old_min_q * 0.995)
@@ -1221,12 +1381,22 @@ fn smooth_interior_vertex_min_dihedral(dt: &mut Delaunay3, tet_tag: &[u32], v: u
                 && chk_ang >= old_min_ang * 0.98
                 && chk_sin >= old_min_sin * 0.98;
             if dih_ok || q_ok {
-                return true;
+                return Some(best_pos);
             }
         }
     }
-    dt.pts[v as usize] = p_orig;
-    false
+    None
+}
+
+/// Nonsmooth min-dihedral smoothing for a single unlocked interior vertex `v`.
+/// Strictly rejects any move reducing `min_ang` or producing non-positive volume.
+fn smooth_interior_vertex_min_dihedral(dt: &mut Delaunay3, tet_tag: &[u32], v: u32) -> bool {
+    if let Some(best_pos) = compute_smooth_interior_vertex_min_dihedral(dt, tet_tag, v) {
+        dt.pts[v as usize] = best_pos;
+        true
+    } else {
+        false
+    }
 }
 
 /// Safe midpoint split on a strictly interior edge `[a, b]` of a severe sliver followed by
@@ -1719,13 +1889,15 @@ pub(super) fn eliminate_slivers(
     let min_split_len = 1e-5 * diag;
     let mut dirty_tets = vec![true; dt.tets.len()];
     let mut dirty_verts = vec![true; dt.pts.len()];
+    let (lo, inv_span) = world_bounds(&dt.pts);
+    let mut mis_ws = MortonMisWorkspace::new();
 
     for _sliver_pass in 0..5 {
         crate::progress::check()?;
         dirty_tets.resize(dt.tets.len(), true);
         dirty_verts.resize(dt.pts.len(), true);
 
-        let mut slivers: Vec<(f64, f64, usize)> = Vec::new();
+        let mut scan_tets: Vec<usize> = Vec::new();
         for (ti, t) in dt.tets.iter().enumerate() {
             if !dirty_tets[ti] || !t.alive {
                 continue;
@@ -1735,16 +1907,20 @@ pub(super) fn eliminate_slivers(
             if tag == VOID_TAG || tag == UNSET_TAG || t.v.iter().any(|&v| Delaunay3::is_super(v)) {
                 continue;
             }
+            scan_tets.push(ti);
+        }
+        let scored: Vec<Option<(f64, f64, usize)>> = par_map(&scan_tets, 1024, |&ti| {
+            let t = dt.tets[ti];
             let ms2 = tet_min_sin2(&dt.pts, t.v).unwrap_or(0.0);
             if ms2 < 0.24 * 0.24 {
-                slivers.push((ms2, tet_mean_ratio(&dt.pts, t.v), ti));
+                Some((ms2, tet_mean_ratio(&dt.pts, t.v), ti))
             } else {
                 let q = tet_mean_ratio(&dt.pts, t.v);
-                if q < 0.12 {
-                    slivers.push((ms2, q, ti));
-                }
+                (q < 0.12).then_some((ms2, q, ti))
             }
-        }
+        });
+        let mut slivers: Vec<(f64, f64, usize)> = scored.into_iter().flatten().collect();
+
         let any_dirty_vert = ((4 + n_in)..dt.pts.len())
             .any(|v| dirty_verts[v] && !blocked_verts.contains(&(v as u32)));
         if slivers.is_empty() && !any_dirty_vert {
@@ -1757,6 +1933,192 @@ pub(super) fn eliminate_slivers(
         });
 
         let mut changed = false;
+
+        // (a0) Coplanar boundary/interface sliver quad diagonal flip (removes flat 1e-14 deg quad slivers).
+        if !has_periodic_creases {
+            for &(ms2_0, _, ti) in &slivers {
+                if ms2_0 >= 0.08 * 0.08 || !dt.tets[ti].alive {
+                    continue;
+                }
+                let reg = tet_tag[ti];
+                let t = dt.tets[ti];
+                if reg == VOID_TAG
+                    || reg == UNSET_TAG
+                    || t.v.iter().any(|&v| Delaunay3::is_super(v))
+                {
+                    continue;
+                }
+                if let Some(touched) = try_coplanar_boundary_sliver_flip(
+                    dt,
+                    tet_tag,
+                    ti,
+                    reg,
+                    plc_face_map,
+                    &mut edge_plc_faces,
+                    &mut blocked_faces,
+                    &mut blocked_edges,
+                    &crease_edges,
+                ) {
+                    mark_dirty_around_vertices(dt, &touched, &mut dirty_tets, &mut dirty_verts);
+                    changed = true;
+                }
+            }
+        }
+
+        // (a) + (b) Morton-keyed MIS parallel batching for 2-3 flips and Klincsek DP (3-2 .. 7-10),
+        // prioritized worst-dihedral-first so severe slivers take precedence on shared vertices.
+        struct SliverFlipPlan {
+            ti: usize,
+            ms2_bits: u64,
+            q_bits: u64,
+            morton: u64,
+            reg: u32,
+            old_tets: Vec<u32>,
+            new_tets: Vec<[u32; 4]>,
+            stencil_verts: Vec<u32>,
+        }
+        let mut wave_cands: Vec<usize> = slivers
+            .iter()
+            .filter_map(|&(_, _, ti)| dt.tets[ti].alive.then_some(ti))
+            .collect();
+        let mut wave_created: Vec<(f64, f64, usize)> = Vec::new();
+        for _wave in 0..6 {
+            if wave_cands.is_empty() {
+                break;
+            }
+            let evals: Vec<Option<SliverFlipPlan>> = par_map(&wave_cands, 128, |&ti| {
+                if !dt.tets[ti].alive {
+                    return None;
+                }
+                let reg = tet_tag[ti];
+                let t = dt.tets[ti];
+                if reg == VOID_TAG
+                    || reg == UNSET_TAG
+                    || t.v.iter().any(|&v| Delaunay3::is_super(v))
+                {
+                    return None;
+                }
+                let ms2_0 = tet_min_sin2(&dt.pts, t.v).unwrap_or(0.0);
+                let q0 = tet_mean_ratio(&dt.pts, t.v);
+                if ms2_0 >= 0.24 * 0.24 && q0 >= 0.12 {
+                    return None;
+                }
+                let ms0 = ms2_0.sqrt();
+                let old_sc_ti = tet_score(&dt.pts, t.v)?;
+
+                let swap = plan_23_flip(dt, tet_tag, ti, reg, old_sc_ti, &blocked_faces).or_else(
+                    || {
+                        if ms0 < 0.22 || q0 < 0.10 {
+                            plan_klincsek_edge_removal(
+                                dt,
+                                tet_tag,
+                                ti,
+                                reg,
+                                &blocked_edges,
+                                &blocked_faces,
+                            )
+                        } else {
+                            None
+                        }
+                    },
+                )?;
+                let cen = [
+                    0.25 * (dt.pts[t.v[0] as usize][0]
+                        + dt.pts[t.v[1] as usize][0]
+                        + dt.pts[t.v[2] as usize][0]
+                        + dt.pts[t.v[3] as usize][0]),
+                    0.25 * (dt.pts[t.v[0] as usize][1]
+                        + dt.pts[t.v[1] as usize][1]
+                        + dt.pts[t.v[2] as usize][1]
+                        + dt.pts[t.v[3] as usize][1]),
+                    0.25 * (dt.pts[t.v[0] as usize][2]
+                        + dt.pts[t.v[1] as usize][2]
+                        + dt.pts[t.v[2] as usize][2]
+                        + dt.pts[t.v[3] as usize][2]),
+                ];
+                Some(SliverFlipPlan {
+                    ti,
+                    ms2_bits: ms2_0.max(0.0).to_bits(),
+                    q_bits: q0.max(0.0).to_bits(),
+                    morton: morton3_63(cen, lo, inv_span),
+                    reg,
+                    old_tets: swap.0,
+                    new_tets: swap.1,
+                    stencil_verts: swap.2,
+                })
+            });
+
+            let mut plans: Vec<SliverFlipPlan> = evals.into_iter().flatten().collect();
+            if plans.is_empty() {
+                break;
+            }
+            par_sort_by_unique_key(&mut plans, 512, |p| (p.ms2_bits, p.q_bits, p.morton, p.ti));
+            let ordered: Vec<usize> = (0..plans.len()).collect();
+            let (sel_idx, def_idx) =
+                mis_ws.extract_independent_ordered(&ordered, dt.pts.len(), |i| {
+                    &plans[i].stencil_verts
+                });
+            if sel_idx.is_empty() {
+                break;
+            }
+
+            let items: Vec<(&[u32], &[[u32; 4]])> = sel_idx
+                .iter()
+                .map(|&i| (plans[i].old_tets.as_slice(), plans[i].new_tets.as_slice()))
+                .collect();
+            let ranges = dt.replace_submeshes_batch(&items);
+            tet_tag.resize(dt.tets.len(), UNSET_TAG);
+            let mut next_cands: Vec<usize> = Vec::with_capacity(def_idx.len() + sel_idx.len() * 4);
+            for (&i, range_opt) in sel_idx.iter().zip(ranges) {
+                if let Some((first_t, count)) = range_opt {
+                    let s = first_t as usize;
+                    tet_tag[s..s + count].fill(plans[i].reg);
+                    for off in 0..count {
+                        let new_ti = s + off;
+                        let ms2 = tet_min_sin2(&dt.pts, dt.tets[new_ti].v).unwrap_or(0.0);
+                        let q = tet_mean_ratio(&dt.pts, dt.tets[new_ti].v);
+                        if ms2 < 0.24 * 0.24 || q < 0.12 {
+                            next_cands.push(new_ti);
+                            wave_created.push((ms2, q, new_ti));
+                        }
+                    }
+                    mark_dirty_around_vertices(
+                        dt,
+                        &plans[i].stencil_verts,
+                        &mut dirty_tets,
+                        &mut dirty_verts,
+                    );
+                    changed = true;
+                }
+            }
+            for i in def_idx {
+                let ti = plans[i].ti;
+                if dt.tets[ti].alive {
+                    next_cands.push(ti);
+                }
+            }
+            next_cands.sort_unstable();
+            next_cands.dedup();
+            wave_cands = next_cands;
+        }
+
+        if !wave_created.is_empty() {
+            slivers.retain(|&(_, _, ti)| dt.tets[ti].alive);
+            slivers.extend(
+                wave_created
+                    .into_iter()
+                    .filter(|&(_, _, ti)| dt.tets[ti].alive),
+            );
+            slivers.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            slivers.dedup_by_key(|item| item.2);
+        }
+
+        // (c) Severe-sliver Steiner breakup & (d) safe coplanar boundary chord split on surviving severe slivers.
+        let mut c_or_d_mutated = false;
         for &(_, _, ti) in &slivers {
             if !dt.tets[ti].alive {
                 continue;
@@ -1775,165 +2137,50 @@ pub(super) fn eliminate_slivers(
             let Some(old_sc_ti) = tet_score(&dt.pts, t.v) else {
                 continue;
             };
-
-            // (a0) Coplanar boundary/interface sliver quad diagonal flip (removes flat 1e-14 deg quad slivers).
-            if !has_periodic_creases && ms0 < 0.08 {
-                if let Some(touched) = try_coplanar_boundary_sliver_flip(
-                    dt,
-                    tet_tag,
-                    ti,
-                    reg,
-                    plc_face_map,
-                    &mut edge_plc_faces,
-                    &mut blocked_faces,
-                    &mut blocked_edges,
-                    &crease_edges,
-                ) {
-                    mark_dirty_around_vertices(dt, &touched, &mut dirty_tets, &mut dirty_verts);
-                    changed = true;
-                    continue;
-                }
-            }
-
-            let mut flipped_or_broken = false;
-
-            // (a) Quality-improving 2-3 face flip across unblocked same-region faces.
-            for k in 0..4 {
-                let nb = t.nb[k];
-                if nb == NONE || !dt.tets[nb as usize].alive || tet_tag[nb as usize] != reg {
-                    continue;
-                }
-                let t_nb = dt.tets[nb as usize];
-                if t_nb.v.iter().any(|&v| Delaunay3::is_super(v)) {
-                    continue;
-                }
-                let f = OUTWARD_FACE[k];
-                let (u, v, w) = (t.v[f[0]], t.v[f[1]], t.v[f[2]]);
-                if blocked_faces.contains(&sorted_face(u, v, w)) {
-                    continue;
-                }
-                let Some(kb) = t_nb.nb.iter().position(|&x| x == ti as u32) else {
-                    continue;
-                };
-                let a = t.v[k];
-                let b = t_nb.v[kb];
-                if dt.has_edge(a, b) {
-                    continue;
-                }
-                let o1 = tet_orient(
-                    dt.pts[a as usize],
-                    dt.pts[b as usize],
-                    dt.pts[u as usize],
-                    dt.pts[v as usize],
-                );
-                let o2 = tet_orient(
-                    dt.pts[a as usize],
-                    dt.pts[b as usize],
-                    dt.pts[v as usize],
-                    dt.pts[w as usize],
-                );
-                let o3 = tet_orient(
-                    dt.pts[a as usize],
-                    dt.pts[b as usize],
-                    dt.pts[w as usize],
-                    dt.pts[u as usize],
-                );
-                let pos = o1 > 0.0 && o2 > 0.0 && o3 > 0.0;
-                let neg = o1 < 0.0 && o2 < 0.0 && o3 < 0.0;
-                if !pos && !neg {
-                    continue;
-                }
-                let raw3 = if pos {
-                    [[a, b, u, v], [a, b, v, w], [a, b, w, u]]
-                } else {
-                    [[a, b, v, u], [a, b, w, v], [a, b, u, w]]
-                };
-                if raw3.iter().any(|tv| {
-                    tet_orient(
-                        dt.pts[tv[0] as usize],
-                        dt.pts[tv[1] as usize],
-                        dt.pts[tv[2] as usize],
-                        dt.pts[tv[3] as usize],
-                    ) <= 0.0
-                        || tet_det6_f64(
-                            dt.pts[tv[0] as usize],
-                            dt.pts[tv[1] as usize],
-                            dt.pts[tv[2] as usize],
-                            dt.pts[tv[3] as usize],
-                        ) <= 0.0
-                }) {
-                    continue;
-                }
-                let Some(sc_nb) = tet_score(&dt.pts, t_nb.v) else {
-                    continue;
-                };
-                let old_pair = old_sc_ti.min(sc_nb);
-                let mut new_pair = DihedralScore {
-                    min_sin: f64::INFINITY,
-                    min_ang: f64::INFINITY,
-                    min_q: f64::INFINITY,
-                };
-                let mut ok3 = true;
-                for &tv in &raw3 {
-                    let Some(sc) = tet_score(&dt.pts, tv) else {
-                        ok3 = false;
-                        break;
-                    };
-                    new_pair = new_pair.min(sc);
-                }
-                if !ok3 || !accepts_flip_improvement(old_pair, new_pair) {
-                    continue;
-                }
-                let old_det6 = tet_det6_f64(
-                    dt.pts[t.v[0] as usize],
-                    dt.pts[t.v[1] as usize],
-                    dt.pts[t.v[2] as usize],
-                    dt.pts[t.v[3] as usize],
-                ) + tet_det6_f64(
-                    dt.pts[t_nb.v[0] as usize],
-                    dt.pts[t_nb.v[1] as usize],
-                    dt.pts[t_nb.v[2] as usize],
-                    dt.pts[t_nb.v[3] as usize],
-                );
-                let new_det6: f64 = raw3
-                    .iter()
-                    .map(|tv| {
-                        tet_det6_f64(
-                            dt.pts[tv[0] as usize],
-                            dt.pts[tv[1] as usize],
-                            dt.pts[tv[2] as usize],
-                            dt.pts[tv[3] as usize],
-                        )
-                    })
-                    .sum();
-                if (new_det6 - old_det6).abs() > 1e-6 * old_det6.max(1e-300) {
-                    continue;
-                }
-                if dt.replace_submesh(&[ti as u32, nb], &raw3) {
-                    tet_tag.resize(dt.tets.len(), reg);
-                    mark_dirty_around_vertices(
+            if c_or_d_mutated {
+                if !has_periodic_creases && ms0 < 0.08 {
+                    if let Some(touched) = try_coplanar_boundary_sliver_flip(
                         dt,
-                        &[a, b, u, v, w],
-                        &mut dirty_tets,
-                        &mut dirty_verts,
-                    );
-                    changed = true;
-                    flipped_or_broken = true;
-                    break;
+                        tet_tag,
+                        ti,
+                        reg,
+                        plc_face_map,
+                        &mut edge_plc_faces,
+                        &mut blocked_faces,
+                        &mut blocked_edges,
+                        &crease_edges,
+                    ) {
+                        mark_dirty_around_vertices(dt, &touched, &mut dirty_tets, &mut dirty_verts);
+                        changed = true;
+                        continue;
+                    }
                 }
-            }
-            if flipped_or_broken {
-                continue;
-            }
-
-            // (b) Multi-face Klincsek DP edge removal (3-2, 4-4, 5-6, 6-8, 7-10) around interior edges.
-            if ms0 < 0.22 || q0 < 0.10 {
-                if let Some(touched) =
-                    try_klincsek_edge_removal(dt, tet_tag, ti, reg, &blocked_edges, &blocked_faces)
+                if let Some((old_tets, new_tets, touched)) =
+                    plan_23_flip(dt, tet_tag, ti, reg, old_sc_ti, &blocked_faces).or_else(|| {
+                        if ms0 < 0.22 || q0 < 0.10 {
+                            plan_klincsek_edge_removal(
+                                dt,
+                                tet_tag,
+                                ti,
+                                reg,
+                                &blocked_edges,
+                                &blocked_faces,
+                            )
+                        } else {
+                            None
+                        }
+                    })
                 {
-                    mark_dirty_around_vertices(dt, &touched, &mut dirty_tets, &mut dirty_verts);
-                    changed = true;
-                    continue;
+                    let prev_len = dt.tets.len();
+                    if dt.replace_submesh(&old_tets, &new_tets) {
+                        tet_tag.resize(dt.tets.len(), reg);
+                        for slot in &mut tet_tag[prev_len..] {
+                            *slot = reg;
+                        }
+                        mark_dirty_around_vertices(dt, &touched, &mut dirty_tets, &mut dirty_verts);
+                        changed = true;
+                        continue;
+                    }
                 }
             }
 
@@ -2045,6 +2292,7 @@ pub(super) fn eliminate_slivers(
                                     &mut dirty_verts,
                                 );
                                 changed = true;
+                                c_or_d_mutated = true;
                                 broke = true;
                                 break 'nb_loop;
                             } else {
@@ -2112,6 +2360,7 @@ pub(super) fn eliminate_slivers(
                                                 &mut dirty_verts,
                                             );
                                             changed = true;
+                                            c_or_d_mutated = true;
                                             broke = true;
                                         } else {
                                             dt.pop_point();
@@ -2136,6 +2385,7 @@ pub(super) fn eliminate_slivers(
                         stage5b_int_steiner += 1;
                         mark_dirty_around_vertices(dt, &touched, &mut dirty_tets, &mut dirty_verts);
                         changed = true;
+                        c_or_d_mutated = true;
                         broke = true;
                     }
                 }
@@ -2167,21 +2417,50 @@ pub(super) fn eliminate_slivers(
                     stage5b_bnd_steiner += 1;
                     mark_dirty_around_vertices(dt, &touched, &mut dirty_tets, &mut dirty_verts);
                     changed = true;
+                    c_or_d_mutated = true;
                 }
             }
         }
 
-        // (e) Nonsmooth min-dihedral interior vertex smoothing (all boundary/interface/sheet/crease/corner/periodic vertices locked).
+        // (e) Morton-keyed MIS vertex-star parallel nonsmooth min-dihedral interior vertex smoothing
+        // (all boundary/interface/sheet/crease/corner/periodic vertices locked; no two simultaneously
+        // smoothed vertices share a tetrahedron).
         let n_pts = dt.pts.len();
         dirty_verts.resize(n_pts, true);
+        let mut smooth_cands: Vec<usize> = Vec::new();
         for v in (4 + n_in)..n_pts {
-            if !dirty_verts[v] || blocked_verts.contains(&(v as u32)) {
-                continue;
+            if dirty_verts[v] && !blocked_verts.contains(&(v as u32)) && !dt.vert_tets[v].is_empty()
+            {
+                dirty_verts[v] = false;
+                smooth_cands.push(v);
             }
-            dirty_verts[v] = false;
-            if smooth_interior_vertex_min_dihedral(dt, tet_tag, v as u32) {
-                mark_dirty_around_vertices(dt, &[v as u32], &mut dirty_tets, &mut dirty_verts);
-                changed = true;
+        }
+        if !smooth_cands.is_empty() {
+            let mut keyed: Vec<(u64, usize)> = par_map(&smooth_cands, 256, |&v| {
+                (morton3_63(dt.pts[v], lo, inv_span), v)
+            });
+            par_sort_by_unique_key(&mut keyed, 512, |&item| item);
+            let ordered_verts: Vec<usize> = keyed.into_iter().map(|(_, v)| v).collect();
+            let batches =
+                mis_ws.partition_independent_batches(&ordered_verts, dt.tets.len(), |v| {
+                    &dt.vert_tets[v]
+                });
+            for batch in batches {
+                let updates: Vec<Option<[f64; 3]>> = par_map(&batch, 64, |&v| {
+                    compute_smooth_interior_vertex_min_dihedral(dt, tet_tag, v as u32)
+                });
+                for (&v, upd) in batch.iter().zip(updates) {
+                    if let Some(new_pos) = upd {
+                        dt.pts[v] = new_pos;
+                        mark_dirty_around_vertices(
+                            dt,
+                            &[v as u32],
+                            &mut dirty_tets,
+                            &mut dirty_verts,
+                        );
+                        changed = true;
+                    }
+                }
             }
         }
 

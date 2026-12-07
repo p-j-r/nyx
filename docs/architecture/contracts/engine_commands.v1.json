@@ -1304,6 +1304,13 @@
             "null"
           ]
         },
+        "boundary_layers": {
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "corner_grading": {
           "type": "boolean"
         },
@@ -1317,7 +1324,21 @@
             "null"
           ]
         },
+        "first_layer": {
+          "exclusiveMinimum": 0,
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "gap_cells": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "growth_ratio": {
+          "minimum": 1.0,
           "type": [
             "number",
             "null"
@@ -7448,6 +7469,42 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "boundary_layers": {
+          "default": null,
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "number of 3D boundary-layer prism layers (>= 1)"
+        },
+        "first_layer": {
+          "default": null,
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "first 3D boundary-layer thickness in metres (> 0)"
+        },
+        "growth_ratio": {
+          "default": null,
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "3D boundary-layer thickness growth ratio (>= 1.0)"
+        },
         "h": {
           "default": null,
           "oneOf": [

@@ -551,10 +551,10 @@ class Session:
 
         z: wafer-normal z coordinate of the top substrate interface in metres, default 0"""
         ...
-    def set_mesh(self, *, active_domains: Any = ..., adapt_goal: Any = ..., adapt_grade: Any = ..., adapt_growth: Any = ..., adapt_max_cells: Any = ..., adapt_passes: Any = ..., adapt_rel_tol: Any = ..., adapt_scale: Any = ..., corner_grading: Any = ..., curved: Any = ..., dz_min: Any = ..., gap_cells: Any = ..., h: Any = ..., max_cells: Any = ..., max_dev: Any = ..., max_steiner_multiplier: Any = ..., max_z_slabs: Any = ..., own: Any = ..., physics: Any = ..., physics_sizing: Any = ..., pml_mode: Any = ..., points_per_wavelength: Any = ..., quarter_point_xi: Any = ..., retain_amr_data: Any = ..., singular_edges: Any = ..., strict_mesh: Any = ..., structured_pml: Any = ..., sweep: Any = ..., sweep_axis: Any = ..., target_tol: Any = ..., z_coarsen: Any = ..., z_growth_ratio: Any = ...) -> Any:
+    def set_mesh(self, *, active_domains: Any = ..., adapt_goal: Any = ..., adapt_grade: Any = ..., adapt_growth: Any = ..., adapt_max_cells: Any = ..., adapt_passes: Any = ..., adapt_rel_tol: Any = ..., adapt_scale: Any = ..., boundary_layers: Any = ..., corner_grading: Any = ..., curved: Any = ..., dz_min: Any = ..., first_layer: Any = ..., gap_cells: Any = ..., growth_ratio: Any = ..., h: Any = ..., max_cells: Any = ..., max_dev: Any = ..., max_steiner_multiplier: Any = ..., max_z_slabs: Any = ..., own: Any = ..., physics: Any = ..., physics_sizing: Any = ..., pml_mode: Any = ..., points_per_wavelength: Any = ..., quarter_point_xi: Any = ..., retain_amr_data: Any = ..., singular_edges: Any = ..., strict_mesh: Any = ..., structured_pml: Any = ..., sweep: Any = ..., sweep_axis: Any = ..., target_tol: Any = ..., z_coarsen: Any = ..., z_growth_ratio: Any = ...) -> Any:
         """Set the mesh settings
 
-        Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default "Y") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `curved: true`, quadratic isoparametric geometry is applied to 2D curved arcs (`Circle`, `Ellipse`, `RoundedRect`, `Polygon`), 2D-to-3D swept cross-sections, 3D curved surfaces (`ems::cavity`, `dfs`, `sheet3d`), and fitted sheet arc rims. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.
+        Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `boundary_layers`, `first_layer`, `growth_ratio`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default "Y") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `curved: true`, quadratic isoparametric geometry is applied to 2D curved arcs (`Circle`, `Ellipse`, `RoundedRect`, `Polygon`), 2D-to-3D swept cross-sections, 3D curved surfaces (`ems::cavity`, `dfs`, `sheet3d`), and fitted sheet arc rims. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.
 
         active_domains: mesh only these regions (names or name* patterns); the other cells are dropped and the region names are kept, so fields still pair by region name across meshes; null meshes every region
 
@@ -572,13 +572,19 @@ class Session:
 
         adapt_scale: adaptive meshing: the factor on the sizes the model asks for (smaller is finer); null is the simple mesher
 
+        boundary_layers: 3D boundary-layer inflation: global number of prism layers (>= 1) applied to exterior boundaries; null disables global BL unless per-boundary Size rules set it
+
         corner_grading: 3D sheet stack: radical Morrison-Lewis corner grading toward sharp 2D sheet corners, default false
 
         curved: curved (quadratic) isoparametric geometry for 2D curved arcs, 2D-to-3D swept cross-sections, 3D curved surfaces (ems::cavity, dfs, sheet3d), and fitted sheet arc rims, default false
 
         dz_min: 3D sheet stack: floor on initial vertical z-slab thickness near sheet planes in metres; null disables the floor
 
+        first_layer: 3D boundary-layer inflation: global first prism layer thickness in metres (> 0); null defaults to h / 20 when boundary_layers is set
+
         gap_cells: 3D sheet stack: target minimum number of 2D triangles across narrow coplanar gaps between conductor sheets (positive number, e.g. 2.5); null disables automatic gap clamping
+
+        growth_ratio: 3D boundary-layer inflation: global layer thickness growth ratio (>= 1.0); null defaults to 1.2
 
         h: global element size in metres
 
@@ -2248,10 +2254,16 @@ class Session:
 
         translation: """
         ...
-    def add_size(self, *, sel: Any, h: Any = ..., max_deviation: Any = ..., min_layers: Any = ..., name: Any = ...) -> Any:
+    def add_size(self, *, sel: Any, boundary_layers: Any = ..., first_layer: Any = ..., growth_ratio: Any = ..., h: Any = ..., max_deviation: Any = ..., min_layers: Any = ..., name: Any = ...) -> Any:
         """Mesh size
 
-        Sets the element size near the selected boundaries or regions. [naming; dimensions [2, 3]]
+        Sets the element size or 3D boundary-layer prism stack near the selected boundaries or regions. [naming; dimensions [2, 3]]
+
+        boundary_layers: a number in metres (or the unit of the field) or an expression over the model parameters
+
+        first_layer: a number in metres (or the unit of the field) or an expression over the model parameters
+
+        growth_ratio: a number in metres (or the unit of the field) or an expression over the model parameters
 
         h: a number in metres (or the unit of the field) or an expression over the model parameters
 

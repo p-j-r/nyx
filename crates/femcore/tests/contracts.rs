@@ -797,6 +797,9 @@ fn mesh_request_and_report_match_their_exemplars_and_schemas() {
         singular_edges: None,
         quarter_point_xi: None,
         corner_grading: false,
+        boundary_layers: None,
+        first_layer: None,
+        growth_ratio: None,
         waves: Some(WavesRequest {
             sizing: Sizing {
                 order: 2,

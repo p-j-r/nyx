@@ -2912,6 +2912,9 @@ pub fn solve_magnetostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
     match form {
         "cross_section" => solve_cross_section_mixed(mesh, spec),
         "planar_stream" => {
+            if !mesh.is_pure_simplex() {
+                return Err("unsupported: magnetostatic formulation 'planar_stream' requires a pure-simplex mesh without Quad, Prism, or Hex cells".into());
+            }
             let d = discretise(mesh).map_err(|e| e.to_string())?;
             solve_planar_stream(&d, spec)
         }

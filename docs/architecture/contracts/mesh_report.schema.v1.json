@@ -75,6 +75,15 @@
         "null"
       ]
     },
+    "bl_clamped_fraction": {
+      "description": "fraction of boundary-layer surface vertices whose stack height was clamped by medial clearance (<= 0.35 * d_medial); absent when BL inflation did not run",
+      "maximum": 1,
+      "minimum": 0,
+      "type": [
+        "number",
+        "null"
+      ]
+    },
     "cells": {
       "minimum": 0,
       "type": "integer"
@@ -209,6 +218,40 @@
     "mesher_used": {
       "type": [
         "string",
+        "null"
+      ]
+    },
+    "metric_dihedrals": {
+      "additionalProperties": false,
+      "description": "3D anisotropic metric-space dihedral quality summary across mixed/BL meshes (Tet/Prism/Hex); absent when no prisms or BL metrics exist",
+      "properties": {
+        "max_deg": {
+          "type": "number"
+        },
+        "min_deg": {
+          "type": "number"
+        },
+        "sliver_count": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "worst_cell_xyz": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        }
+      },
+      "required": [
+        "min_deg",
+        "max_deg",
+        "sliver_count",
+        "worst_cell_xyz"
+      ],
+      "type": [
+        "object",
         "null"
       ]
     },

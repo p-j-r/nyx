@@ -328,6 +328,9 @@ fn sheet3d_circular_disk_curved_mid_edge_nodes_converge_area_and_stay_positive_j
         singular_edges: None,
         quarter_point_xi: None,
         corner_grading: false,
+        boundary_layers: None,
+        first_layer: None,
+        growth_ratio: None,
     };
     let (g, rep) = mesh_request(&m.list, &req).unwrap();
     assert!(g.mesh.has_curved());
