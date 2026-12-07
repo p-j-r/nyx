@@ -47,6 +47,20 @@ pub struct BoundaryWallLoss {
     pub q_i: f64,
 }
 
+/// Per-seam resistive/conductance loss breakdown (`FR-S8-1`, Reagor 2013/2016 seam admittance).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SeamLossReport {
+    pub name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<i32>,
+    pub g_seam_s_per_m: f64,
+    pub length_m: f64,
+    pub ht2_line_integral_a2_per_m: f64,
+    pub p_seam_w: f64,
+    pub q_seam: f64,
+    pub y_seam_per_ohm_m: f64,
+}
+
 /// Conductor wall-loss accounting report (`Analysis` id: `"wall_loss"`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WallLossReport {
@@ -54,10 +68,25 @@ pub struct WallLossReport {
     pub freq_hz: f64,
     pub axisymmetric: bool,
     pub u_stored_j: f64,
+    pub u_e_j: f64,
+    pub u_m_j: f64,
+    pub equipartition_err: f64,
     pub p_total_w: f64,
     pub q_c: f64,
     pub g_ohm: f64,
     pub boundaries: Vec<BoundaryWallLoss>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p_seam_w: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub q_wall: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub q_seam: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub q_total: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seams: Option<Vec<SeamLossReport>>,
 }
 
 /// RF cavity accelerator & haloscope metrics report (`Analysis` id: `"cavity_metrics"`).
@@ -67,6 +96,9 @@ pub struct CavityMetricsReport {
     pub freq_hz: f64,
     pub axisymmetric: bool,
     pub u_j: f64,
+    pub u_e_j: f64,
+    pub u_m_j: f64,
+    pub equipartition_err: f64,
     pub g_ohm: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub q0: Option<f64>,
@@ -85,6 +117,20 @@ pub struct CavityMetricsReport {
     pub e_pk_over_e_acc: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub b_pk_over_e_acc_t_m_v: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p_seam_w: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub q_wall: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub q_seam: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub q_total: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seams: Option<Vec<SeamLossReport>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub k_cc: Option<f64>,
 }
 
 fn find_optional_h_fields<'a>(sol: &'a Solution, prefix: &str) -> Option<[&'a CellField; 3]> {
@@ -238,6 +284,7 @@ struct BoundarySettings {
     r_s_by_label: BTreeMap<i32, f64>,
     r_s_by_name: BTreeMap<String, f64>,
     names_by_label: BTreeMap<i32, String>,
+    labels_by_name: BTreeMap<String, Vec<i32>>,
     explicit_labels: BTreeSet<i32>,
     excluded_labels: BTreeSet<i32>,
     excluded_names: BTreeSet<String>,
@@ -279,8 +326,23 @@ fn parse_boundary_settings(params: &Value) -> Result<BoundarySettings, Error> {
     }
     if let Some(map) = params.get("boundary_names").and_then(Value::as_object) {
         for (k, v) in map {
-            if let (Ok(lab), Some(name)) = (k.parse::<i32>(), v.as_str()) {
-                cfg.names_by_label.insert(lab, name.to_string());
+            if let Ok(lab) = k.parse::<i32>() {
+                if let Some(name) = v.as_str() {
+                    cfg.names_by_label.insert(lab, name.to_string());
+                    cfg.labels_by_name.entry(name.to_string()).or_default().push(lab);
+                }
+            } else if let Some(id) = v.as_i64() {
+                let lab = id as i32;
+                cfg.labels_by_name.entry(k.clone()).or_default().push(lab);
+                cfg.names_by_label.entry(lab).or_insert_with(|| k.clone());
+            } else if let Some(arr) = v.as_array() {
+                let ids: Vec<i32> = arr.iter().filter_map(|x| x.as_i64().map(|n| n as i32)).collect();
+                if !ids.is_empty() {
+                    for &lab in &ids {
+                        cfg.names_by_label.entry(lab).or_insert_with(|| k.clone());
+                    }
+                    cfg.labels_by_name.entry(k.clone()).or_default().extend(ids);
+                }
             }
         }
     }
@@ -356,6 +418,191 @@ fn parse_boundary_settings(params: &Value) -> Result<BoundarySettings, Error> {
     Ok(cfg)
 }
 
+#[derive(Clone, Debug)]
+struct SeamSpec {
+    name: String,
+    labels: Vec<i32>,
+    point: Option<[f64; 3]>,
+    g_seam_s_per_m: Option<f64>,
+    r_s_ohm: Option<f64>,
+    width_m: Option<f64>,
+    length_m: Option<f64>,
+}
+
+fn resolve_seam_labels(val: &Value, cfg: &BoundarySettings) -> Result<Vec<i32>, Error> {
+    let mut out = Vec::new();
+    let push_one = |item: &Value, dst: &mut Vec<i32>| -> Result<(), Error> {
+        if let Some(i) = item.as_i64() {
+            dst.push(i as i32);
+            return Ok(());
+        }
+        if let Some(s) = item.as_str() {
+            if let Ok(i) = s.parse::<i32>() {
+                dst.push(i);
+                return Ok(());
+            }
+            if let Some(ids) = cfg.labels_by_name.get(s) {
+                dst.extend_from_slice(ids);
+                return Ok(());
+            }
+            let matching: Vec<i32> =
+                cfg.names_by_label.iter().filter_map(|(&id, nm)| (nm == s).then_some(id)).collect();
+            if !matching.is_empty() {
+                dst.extend(matching);
+                return Ok(());
+            }
+            return Err(Error::invalid(format!("unknown seam boundary '{s}'")));
+        }
+        Err(Error::invalid("seam boundary must be an integer label, name string, or array"))
+    };
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            push_one(item, &mut out)?;
+        }
+    } else {
+        push_one(val, &mut out)?;
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+fn parse_seam_specs(params: &Value, cfg: &BoundarySettings) -> Result<Vec<SeamSpec>, Error> {
+    let Some(raw) = params.get("seams").filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let arr = raw.as_array().ok_or_else(|| Error::invalid("`seams` must be an array of seam objects"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = item.as_object().ok_or_else(|| Error::invalid(format!("seams[{idx}] must be a JSON object")))?;
+        let labels = if let Some(b) = obj.get("boundary").or_else(|| obj.get("boundaries")).filter(|v| !v.is_null()) {
+            resolve_seam_labels(b, cfg)?
+        } else {
+            Vec::new()
+        };
+        let point = if let Some(p) = obj.get("point").filter(|v| !v.is_null()) {
+            let parr = p
+                .as_array()
+                .ok_or_else(|| Error::invalid(format!("seams[{idx}].point must be [r, z] or [x, y, z]")))?;
+            if parr.len() != 2 && parr.len() != 3 {
+                return Err(Error::invalid(format!("seams[{idx}].point must have 2 or 3 numeric coordinates")));
+            }
+            let x =
+                parr[0].as_f64().ok_or_else(|| Error::invalid(format!("seams[{idx}].point[0] must be a number")))?;
+            let y =
+                parr[1].as_f64().ok_or_else(|| Error::invalid(format!("seams[{idx}].point[1] must be a number")))?;
+            let z = parr.get(2).and_then(Value::as_f64).unwrap_or(0.0);
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return Err(Error::invalid(format!("seams[{idx}].point must be finite")));
+            }
+            Some([x, y, z])
+        } else {
+            None
+        };
+        if labels.is_empty() && point.is_none() {
+            return Err(Error::invalid(format!("seams[{idx}] requires `boundary`/`boundaries` or `point`")));
+        }
+        let g_seam_s_per_m =
+            if let Some(v) = obj.get("g_seam_s_per_m").or_else(|| obj.get("g_seam")).filter(|v| !v.is_null()) {
+                let g = v
+                    .as_f64()
+                    .ok_or_else(|| Error::invalid(format!("seams[{idx}].g_seam_s_per_m must be finite and > 0")))?;
+                if !g.is_finite() || g <= 0.0 {
+                    return Err(Error::invalid(format!("seams[{idx}].g_seam_s_per_m must be > 0, got {g}")));
+                }
+                Some(g)
+            } else if let Some(v) = obj.get("r_seam_ohm_m").filter(|v| !v.is_null()) {
+                let r = v
+                    .as_f64()
+                    .ok_or_else(|| Error::invalid(format!("seams[{idx}].r_seam_ohm_m must be finite and > 0")))?;
+                if !r.is_finite() || r <= 0.0 {
+                    return Err(Error::invalid(format!("seams[{idx}].r_seam_ohm_m must be > 0, got {r}")));
+                }
+                Some(1.0 / r)
+            } else {
+                None
+            };
+        let r_s_ohm = if let Some(v) = obj.get("r_s_ohm").filter(|v| !v.is_null()) {
+            let rs =
+                v.as_f64().ok_or_else(|| Error::invalid(format!("seams[{idx}].r_s_ohm must be finite and >= 0")))?;
+            if !rs.is_finite() || rs < 0.0 {
+                return Err(Error::invalid(format!("seams[{idx}].r_s_ohm must be >= 0, got {rs}")));
+            }
+            Some(rs)
+        } else {
+            None
+        };
+        if g_seam_s_per_m.is_none() && r_s_ohm.is_none() {
+            return Err(Error::invalid(format!(
+                "seams[{idx}] requires `g_seam_s_per_m`, `r_seam_ohm_m`, or `r_s_ohm`"
+            )));
+        }
+        let width_m = obj
+            .get("width_m")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                let w =
+                    v.as_f64().ok_or_else(|| Error::invalid(format!("seams[{idx}].width_m must be finite and > 0")))?;
+                if !w.is_finite() || w <= 0.0 {
+                    return Err(Error::invalid(format!("seams[{idx}].width_m must be > 0, got {w}")));
+                }
+                Ok(w)
+            })
+            .transpose()?;
+        let length_m = obj
+            .get("length_m")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                let l = v
+                    .as_f64()
+                    .ok_or_else(|| Error::invalid(format!("seams[{idx}].length_m must be finite and > 0")))?;
+                if !l.is_finite() || l <= 0.0 {
+                    return Err(Error::invalid(format!("seams[{idx}].length_m must be > 0, got {l}")));
+                }
+                Ok(l)
+            })
+            .transpose()?;
+        let name = obj.get("name").and_then(Value::as_str).map(ToString::to_string).unwrap_or_else(|| {
+            if labels.len() == 1 {
+                cfg.resolve_name(labels[0])
+            } else {
+                format!("seam_{idx}")
+            }
+        });
+        out.push(SeamSpec { name, labels, point, g_seam_s_per_m, r_s_ohm, width_m, length_m });
+    }
+    Ok(out)
+}
+
+fn parse_k_cc(params: &Value, f_mode_hz: f64) -> Result<Option<f64>, Error> {
+    if let Some(arr) = params.get("passband_modes").and_then(Value::as_array) {
+        let mut fs = Vec::with_capacity(arr.len());
+        for (i, v) in arr.iter().enumerate() {
+            let f =
+                v.as_f64().ok_or_else(|| Error::invalid(format!("passband_modes[{i}] must be a finite number > 0")))?;
+            if !f.is_finite() || f <= 0.0 {
+                return Err(Error::invalid(format!("passband_modes[{i}] must be finite and > 0, got {f}")));
+            }
+            fs.push(f);
+        }
+        if fs.len() >= 2 {
+            let f_lo = fs.iter().copied().fold(f64::INFINITY, f64::min);
+            let f_hi = fs.iter().copied().fold(0.0_f64, f64::max);
+            return Ok(Some(2.0 * (f_hi - f_lo) / (f_hi + f_lo)));
+        }
+    }
+    if let Some(v) = params.get("f_companion_hz").filter(|v| !v.is_null()) {
+        let f2 = v.as_f64().ok_or_else(|| Error::invalid("f_companion_hz must be a finite number > 0"))?;
+        if !f2.is_finite() || f2 <= 0.0 {
+            return Err(Error::invalid(format!("f_companion_hz must be finite and > 0, got {f2}")));
+        }
+        let f_lo = f_mode_hz.min(f2);
+        let f_hi = f_mode_hz.max(f2);
+        return Ok(Some(2.0 * (f_hi - f_lo) / (f_hi + f_lo)));
+    }
+    Ok(None)
+}
+
 fn edge_key2(a: u32, b: u32) -> [u32; 4] {
     if a <= b {
         [a, b, u32::MAX, u32::MAX]
@@ -374,14 +621,16 @@ fn face_key34(vs: &[u32]) -> [u32; 4] {
     k
 }
 
+type FaceCellMap = HashMap<[u32; 4], Vec<(usize, Vec<u32>)>>;
+
 fn collect_wall_facets(
     disc: &MixedDiscretisation,
     is_skipped_cell: &[bool],
     is_axisym: bool,
     r_floor: f64,
     cfg: &BoundarySettings,
-) -> Vec<WallFacet> {
-    let mut face_to_active_cells: HashMap<[u32; 4], Vec<(usize, Vec<u32>)>> = HashMap::new();
+) -> (Vec<WallFacet>, FaceCellMap) {
+    let mut face_to_active_cells: FaceCellMap = HashMap::new();
     for (ci, &skipped) in is_skipped_cell.iter().enumerate() {
         if skipped {
             continue;
@@ -452,7 +701,7 @@ fn collect_wall_facets(
             out.push(WallFacet { verts: verts.clone(), cell: ci, label: 0 });
         }
     }
-    out
+    (out, face_to_active_cells)
 }
 
 struct IntegratedCavity {
@@ -461,6 +710,10 @@ struct IntegratedCavity {
     omega: f64,
     is_axisym: bool,
     u_j: f64,
+    u_e_j: f64,
+    u_m_j: f64,
+    equipartition_err: f64,
+    warning: Option<String>,
     g_ohm: f64,
     cavity_volume_m3: f64,
     wall_area_m2: f64,
@@ -474,6 +727,7 @@ struct IntegratedCavity {
     cfg: BoundarySettings,
     per_boundary_area_m2: BTreeMap<i32, f64>,
     per_boundary_ht2_a2: BTreeMap<i32, f64>,
+    seams: Vec<SeamLossReport>,
 }
 
 fn integrate_cavity(
@@ -552,6 +806,7 @@ fn integrate_cavity(
     }
 
     let cfg = parse_boundary_settings(params)?;
+    let seam_specs = parse_seam_specs(params, &cfg)?;
     let b0_axis_label = params.get("b0_axis").and_then(Value::as_str).unwrap_or("z").to_ascii_lowercase();
     let b0_axis_idx = parse_axis_idx(&b0_axis_label, "b0_axis")?;
     let ctx = FieldEvalCtx { space, nloc, e, h, is_axisym, m_az, omega, r_floor, mu_r_of };
@@ -642,9 +897,16 @@ fn integrate_cavity(
     if !(u_j > 0.0 && u_j.is_finite()) {
         return Err(Error::invalid("cavity mode has zero electromagnetic stored energy"));
     }
+    let equipartition_err = (u_e_j - u_m_j).abs() / u_j;
+    let warning = (equipartition_err > 0.02).then(|| {
+        format!(
+            "h_boundary_underresolved: electric and magnetic stored energies differ by {:.2}% (U_e={u_e_j:.3e} J, U_m={u_m_j:.3e} J); refine boundary mesh or increase polynomial order",
+            100.0 * equipartition_err
+        )
+    });
 
     // 2. Boundary wall integration (P_i, G) and wall-restricted peak fields (E_pk, B_pk)
-    let wall_facets = collect_wall_facets(&disc, &is_skipped, is_axisym, r_floor, &cfg);
+    let (wall_facets, face_to_active_cells) = collect_wall_facets(&disc, &is_skipped, is_axisym, r_floor, &cfg);
     if wall_facets.is_empty() {
         return Err(Error::invalid("cavity mesh has no active metallic/wall boundary facets"));
     }
@@ -674,44 +936,167 @@ fn integrate_cavity(
     let mut e_pk_v_m = 0.0_f64;
     let mut b_pk_t = 0.0_f64;
 
-    for wf in &wall_facets {
-        let (ft, f_rule, peak_uvs) = match wf.verts.len() {
-            2 => (FacetType::Edge2, &edge_rule, &edge_samples),
-            3 => (FacetType::Tri3, &tri_rule, &tri_samples),
-            4 => (FacetType::Quad4, &quad_rule, &quad_samples),
-            _ => continue,
-        };
-        let mut area_f = 0.0_f64;
-        let mut ht2_f = 0.0_f64;
-        let mr = ctx.mu_r_of[wf.cell];
-        for (uv, &wq) in f_rule.pts.iter().zip(&f_rule.w) {
-            let (x, ds, n_hat_raw) = eval_facet_jacobian_verts(&disc, ft, &wf.verts, uv);
-            let Some(xi) = facet_vertices_to_cell_ref(&disc, wf.cell, &wf.verts, *uv) else {
-                continue;
+    let integrate_facet =
+        |verts: &[u32], cell: usize, sc: &mut EvalScratch, e_pk: &mut f64, b_pk: &mut f64| -> (f64, f64, f64) {
+            let (ft, f_rule, peak_uvs) = match verts.len() {
+                2 => (FacetType::Edge2, &edge_rule, &edge_samples),
+                3 => (FacetType::Tri3, &tri_rule, &tri_samples),
+                4 => (FacetType::Quad4, &quad_rule, &quad_samples),
+                _ => return (0.0, 0.0, 0.0),
             };
-            let (ev, hv, _, _) = ctx.eval_at(&disc, wf.cell, &xi, &mut sc);
-            let n_vec = if is_axisym { [n_hat_raw[0], 0.0, n_hat_raw[1]] } else { n_hat_raw };
-            let h_n = hv[0].scale(n_vec[0]) + hv[1].scale(n_vec[1]) + hv[2].scale(n_vec[2]);
-            let ht2 = (norm2_c3(&hv) - h_n.norm_sqr()).max(0.0);
-            let rev = if is_axisym { 2.0 * PI * x[0].max(0.0) } else { 1.0 };
-            let d_surf = wq * ds * rev;
-            area_f += d_surf;
-            ht2_f += d_surf * ht2;
-            e_pk_v_m = e_pk_v_m.max(norm2_c3(&ev).sqrt());
-            b_pk_t = b_pk_t.max(MU0 * mr * norm2_c3(&hv).sqrt());
-        }
-        for uv in peak_uvs {
-            if let Some(xi) = facet_vertices_to_cell_ref(&disc, wf.cell, &wf.verts, *uv) {
-                let (ev, hv, _, _) = ctx.eval_at(&disc, wf.cell, &xi, &mut sc);
-                e_pk_v_m = e_pk_v_m.max(norm2_c3(&ev).sqrt());
-                b_pk_t = b_pk_t.max(MU0 * mr * norm2_c3(&hv).sqrt());
+            let mut area_f = 0.0_f64;
+            let mut arc2d_f = 0.0_f64;
+            let mut ht2_f = 0.0_f64;
+            let mr = ctx.mu_r_of[cell];
+            for (uv, &wq) in f_rule.pts.iter().zip(&f_rule.w) {
+                let (x, ds, n_hat_raw) = eval_facet_jacobian_verts(&disc, ft, verts, uv);
+                let Some(xi) = facet_vertices_to_cell_ref(&disc, cell, verts, *uv) else {
+                    continue;
+                };
+                let (ev, hv, _, _) = ctx.eval_at(&disc, cell, &xi, sc);
+                let n_vec = if is_axisym { [n_hat_raw[0], 0.0, n_hat_raw[1]] } else { n_hat_raw };
+                let h_n = hv[0].scale(n_vec[0]) + hv[1].scale(n_vec[1]) + hv[2].scale(n_vec[2]);
+                let ht2 = (norm2_c3(&hv) - h_n.norm_sqr()).max(0.0);
+                let rev = if is_axisym { 2.0 * PI * x[0].max(0.0) } else { 1.0 };
+                let d_surf = wq * ds * rev;
+                arc2d_f += wq * ds;
+                area_f += d_surf;
+                ht2_f += d_surf * ht2;
+                *e_pk = (*e_pk).max(norm2_c3(&ev).sqrt());
+                *b_pk = (*b_pk).max(MU0 * mr * norm2_c3(&hv).sqrt());
             }
-        }
+            for uv in peak_uvs {
+                if let Some(xi) = facet_vertices_to_cell_ref(&disc, cell, verts, *uv) {
+                    let (ev, hv, _, _) = ctx.eval_at(&disc, cell, &xi, sc);
+                    *e_pk = (*e_pk).max(norm2_c3(&ev).sqrt());
+                    *b_pk = (*b_pk).max(MU0 * mr * norm2_c3(&hv).sqrt());
+                }
+            }
+            (area_f, arc2d_f, ht2_f)
+        };
+
+    for wf in &wall_facets {
+        let (area_f, _, ht2_f) = integrate_facet(&wf.verts, wf.cell, &mut sc, &mut e_pk_v_m, &mut b_pk_t);
         *per_boundary_area_m2.entry(wf.label).or_insert(0.0) += area_f;
         *per_boundary_ht2_a2.entry(wf.label).or_insert(0.0) += ht2_f;
         wall_area_m2 += area_f;
         total_ht2_ds += ht2_f;
     }
+
+    let seams = if seam_specs.is_empty() {
+        Vec::new()
+    } else {
+        let need_locator = seam_specs.iter().any(|s| s.point.is_some());
+        let seam_loc = need_locator.then(|| Locator::new(&disc));
+        let mut seam_reports = Vec::with_capacity(seam_specs.len());
+        let y_denom = (omega * MU0 * int_h2_dv).max(1e-300);
+        for seam in &seam_specs {
+            let (ht2_line, len_m, p_seam_w, g_eff) = if !seam.labels.is_empty() {
+                let label_set: HashSet<i32> = seam.labels.iter().copied().collect();
+                let mut seen_seam: HashSet<[u32; 4]> = HashSet::new();
+                let mut area_s = 0.0_f64;
+                let mut arc2d_s = 0.0_f64;
+                let mut ht2_s = 0.0_f64;
+                let mut dummy_epk = 0.0_f64;
+                let mut dummy_bpk = 0.0_f64;
+                for f in 0..disc.n_facets() {
+                    let lab = disc.facet_labels[f];
+                    if !label_set.contains(&lab) {
+                        continue;
+                    }
+                    let fv = disc.facet(f);
+                    let key = if disc.dim == 2 { edge_key2(fv[0], fv[1]) } else { face_key34(fv) };
+                    let Some(cells) = face_to_active_cells.get(&key) else {
+                        continue;
+                    };
+                    if !seen_seam.insert(key) {
+                        continue;
+                    }
+                    let (af, a2d, hf) = integrate_facet(fv, cells[0].0, &mut sc, &mut dummy_epk, &mut dummy_bpk);
+                    area_s += af;
+                    arc2d_s += a2d;
+                    ht2_s += hf;
+                }
+                if let Some(rs) = seam.r_s_ohm.filter(|_| seam.g_seam_s_per_m.is_none()) {
+                    let w_eff = seam.width_m.unwrap_or_else(|| {
+                        if let Some(l) = seam.length_m {
+                            if area_s > 0.0 {
+                                area_s / l
+                            } else {
+                                1.0
+                            }
+                        } else if is_axisym && arc2d_s > 0.0 {
+                            arc2d_s
+                        } else {
+                            1.0
+                        }
+                    });
+                    let ht2_line = ht2_s / w_eff.max(1e-30);
+                    let len_m = seam.length_m.unwrap_or_else(|| area_s / w_eff.max(1e-30));
+                    let p_w = 0.5 * rs * ht2_s;
+                    let g_eff = 1.0 / (rs * w_eff).max(1e-300);
+                    (ht2_line, len_m, p_w, g_eff)
+                } else {
+                    let g = seam.g_seam_s_per_m.unwrap();
+                    let w_eff = seam.width_m.unwrap_or_else(|| {
+                        if is_axisym && arc2d_s > 0.0 {
+                            arc2d_s
+                        } else if let Some(l) = seam.length_m {
+                            if area_s > 0.0 {
+                                area_s / l
+                            } else {
+                                1.0
+                            }
+                        } else {
+                            1.0
+                        }
+                    });
+                    let ht2_line = ht2_s / w_eff.max(1e-30);
+                    let len_m = seam.length_m.unwrap_or_else(|| area_s / w_eff.max(1e-30));
+                    let p_w = 0.5 * ht2_line / g;
+                    (ht2_line, len_m, p_w, g)
+                }
+            } else {
+                let pt = seam.point.unwrap();
+                let probe = if is_axisym { [pt[0].abs(), pt[1], 0.0] } else { pt };
+                let Some((ci, xi)) = seam_loc.as_ref().and_then(|l| l.locate(probe)) else {
+                    return Err(Error::invalid(format!(
+                        "seam '{}' point {pt:?} lies outside the cavity mesh",
+                        seam.name
+                    )));
+                };
+                if is_skipped[ci] {
+                    return Err(Error::invalid(format!(
+                        "seam '{}' point {pt:?} lies inside an excluded/PML domain",
+                        seam.name
+                    )));
+                }
+                let (_, hv, _, _) = ctx.eval_at(&disc, ci, &xi, &mut sc);
+                let h2 = norm2_c3(&hv);
+                let len_m = seam.length_m.unwrap_or_else(|| if is_axisym { 2.0 * PI * pt[0].abs() } else { 1.0 });
+                let ht2_line = h2 * len_m;
+                let g = seam.g_seam_s_per_m.unwrap_or_else(|| {
+                    let rs = seam.r_s_ohm.unwrap_or(1.0);
+                    1.0 / (rs * seam.width_m.unwrap_or(1.0)).max(1e-300)
+                });
+                let p_w = 0.5 * ht2_line / g;
+                (ht2_line, len_m, p_w, g)
+            };
+            let q_seam = if p_seam_w > 0.0 { omega * u_j / p_seam_w } else { f64::INFINITY };
+            let y_seam_per_ohm_m = ht2_line / y_denom;
+            seam_reports.push(SeamLossReport {
+                name: seam.name.clone(),
+                labels: seam.labels.clone(),
+                g_seam_s_per_m: g_eff,
+                length_m: len_m,
+                ht2_line_integral_a2_per_m: ht2_line,
+                p_seam_w,
+                q_seam,
+                y_seam_per_ohm_m,
+            });
+        }
+        seam_reports
+    };
 
     let g_ohm = if total_ht2_ds > 0.0 { omega * MU0 * int_h2_dv / total_ht2_ds } else { f64::INFINITY };
 
@@ -817,6 +1202,10 @@ fn integrate_cavity(
         omega,
         is_axisym,
         u_j,
+        u_e_j,
+        u_m_j,
+        equipartition_err,
+        warning,
         g_ohm,
         cavity_volume_m3,
         wall_area_m2,
@@ -830,7 +1219,33 @@ fn integrate_cavity(
         cfg,
         per_boundary_area_m2,
         per_boundary_ht2_a2,
+        seams,
     })
+}
+
+#[allow(clippy::type_complexity)]
+fn summarize_seams(
+    omega: f64,
+    u_j: f64,
+    q_wall_opt: Option<f64>,
+    seams: Vec<SeamLossReport>,
+) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<Vec<SeamLossReport>>) {
+    if seams.is_empty() {
+        return (None, None, None, None, None);
+    }
+    let p_seam_w: f64 = seams.iter().map(|s| s.p_seam_w).sum();
+    let q_seam = if p_seam_w > 0.0 { omega * u_j / p_seam_w } else { f64::INFINITY };
+    let q_wall = q_wall_opt;
+    let q_total = q_wall.map(|qw| {
+        let p_wall = if qw.is_finite() && qw > 0.0 { omega * u_j / qw } else { 0.0 };
+        let p_tot = p_wall + p_seam_w;
+        if p_tot > 0.0 {
+            omega * u_j / p_tot
+        } else {
+            f64::INFINITY
+        }
+    });
+    (Some(p_seam_w), q_wall, Some(q_seam), q_total, Some(seams))
 }
 
 /// True when `result` is an `ems` `cavity` or `axisymmetric_modes` solve with `Ex/Ey/Ez` cell fields.
@@ -875,15 +1290,25 @@ pub fn wall_loss_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) 
         }
     }
     let q_c = if p_total_w > 0.0 { data.omega * data.u_j / p_total_w } else { f64::INFINITY };
+    let (p_seam_w, q_wall, q_seam, q_total, seams) = summarize_seams(data.omega, data.u_j, Some(q_c), data.seams);
     Ok(WallLossReport {
         mode_index: data.mode_index,
         freq_hz: data.freq_hz,
         axisymmetric: data.is_axisym,
         u_stored_j: data.u_j,
+        u_e_j: data.u_e_j,
+        u_m_j: data.u_m_j,
+        equipartition_err: data.equipartition_err,
         p_total_w,
         q_c,
         g_ohm: data.g_ohm,
         boundaries,
+        warning: data.warning,
+        p_seam_w,
+        q_wall,
+        q_seam,
+        q_total,
+        seams,
     })
 }
 
@@ -892,13 +1317,14 @@ pub fn cavity_metrics(mesh: &Mesh, result: &SolveResult) -> Result<CavityMetrics
     cavity_metrics_with_params(mesh, result, &Value::Null)
 }
 
-/// Computes SRF / haloscope cavity metrics (`geometry factor G` without `R_s`, wall-restricted `e_pk_v_m`/`b_pk_t`, `v_acc_v`, `r_over_q_linac_ohm`, `r_over_q_circuit_ohm`, optional `q0`, and `form_factor`).
+/// Computes SRF / haloscope cavity metrics (`geometry factor G` without `R_s`, wall-restricted `e_pk_v_m`/`b_pk_t`, `v_acc_v`, `r_over_q_linac_ohm`, `r_over_q_circuit_ohm`, optional `q0`, `seams`, `equipartition_err`, `k_cc`, and `form_factor`).
 pub fn cavity_metrics_with_params(
     mesh: &Mesh,
     result: &SolveResult,
     params: &Value,
 ) -> Result<CavityMetricsReport, Error> {
     let data = integrate_cavity(mesh, result, params, true)?;
+    let k_cc = parse_k_cc(params, data.freq_hz)?;
     let beta = params.get("beta").and_then(Value::as_f64).unwrap_or(1.0);
     let q0 = if data.cfg.has_explicit_resistance() {
         let mut p_tot = 0.0_f64;
@@ -921,12 +1347,16 @@ pub fn cavity_metrics_with_params(
     let e_acc = if data.acc_length_m > 0.0 { data.v_acc_v / data.acc_length_m } else { 0.0 };
     let e_pk_over_e_acc = (e_acc > 1.0e-30).then_some(data.e_pk_v_m / e_acc);
     let b_pk_over_e_acc_t_m_v = (e_acc > 1.0e-30).then_some(data.b_pk_t / e_acc);
+    let (p_seam_w, q_wall, q_seam, q_total, seams) = summarize_seams(data.omega, data.u_j, q0, data.seams);
 
     Ok(CavityMetricsReport {
         mode_index: data.mode_index,
         freq_hz: data.freq_hz,
         axisymmetric: data.is_axisym,
         u_j: data.u_j,
+        u_e_j: data.u_e_j,
+        u_m_j: data.u_m_j,
+        equipartition_err: data.equipartition_err,
         g_ohm: data.g_ohm,
         q0,
         e_pk_v_m: data.e_pk_v_m,
@@ -942,6 +1372,13 @@ pub fn cavity_metrics_with_params(
         wall_area_m2: data.wall_area_m2,
         e_pk_over_e_acc,
         b_pk_over_e_acc_t_m_v,
+        warning: data.warning,
+        p_seam_w,
+        q_wall,
+        q_seam,
+        q_total,
+        seams,
+        k_cc,
     })
 }
 
@@ -1318,5 +1755,202 @@ mod tests {
             "wall B_pk must exclude interior peak 50 A/m, got {}",
             rep.b_pk_t
         );
+    }
+
+    #[test]
+    fn cavity_seam_loss_equipartition_warning_and_k_cc_match_closed_form() {
+        let r_rad = 0.05_f64;
+        let d_len = 0.04_f64;
+        let x01 = 2.404_825_557_695_773_f64;
+        let f_hz = x01 * C0 / (2.0 * PI * r_rad);
+        let omega = 2.0 * PI * f_hz;
+        let e0 = 1.0_f64;
+        let eta0 = (MU0 / EPS0).sqrt();
+
+        let (mesh, pts, tris) = rect_pillbox_meridian_mesh(r_rad, d_len, 48, 8);
+        let n_cells = tris.len() / 3;
+        let mut ez_re = vec![0.0_f64; n_cells * 3];
+        let zeros = vec![0.0_f64; n_cells * 3];
+        for ci in 0..n_cells {
+            for a in 0..3 {
+                let vi = tris[ci * 3 + a] as usize;
+                let r = pts[vi * 2];
+                let (j0, _) = j0_j1(x01 * r / r_rad);
+                ez_re[ci * 3 + a] = e0 * j0;
+            }
+        }
+        let sol = Solution {
+            label: "TM010".into(),
+            fields: Vec::new(),
+            cell_fields: vec![
+                CellField {
+                    name: "Ex".into(),
+                    unit: "V/m".into(),
+                    nloc: 3,
+                    re: zeros.clone(),
+                    im: zeros.clone(),
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "Ey".into(),
+                    unit: "V/m".into(),
+                    nloc: 3,
+                    re: zeros.clone(),
+                    im: zeros.clone(),
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc: 3,
+                    re: ez_re.clone(),
+                    im: zeros.clone(),
+                    sample_order: Some(1),
+                },
+            ],
+            value: Some(f_hz),
+            eigenvalue: Some([f_hz, 0.0]),
+        };
+        let res = SolveResult {
+            physics: "ems".into(),
+            study: "axisymmetric_modes".into(),
+            order: 1,
+            dim: 2,
+            solutions: vec![sol],
+            scalars: vec![("azimuthal_order".into(), nyx_physics::Scalar::Num(0.0))],
+            ..Default::default()
+        };
+
+        // 1. Equipartition is accurate on converged TM010 pillbox, and k_cc matches 2*(f_hi-f_lo)/(f_hi+f_lo).
+        let g_seam = 1.0e5_f64; // S/m (Reagor 2013/2016)
+        let r_s = 1.0e-3_f64;
+        let f_comp = 1.04 * f_hz;
+        let rep = cavity_metrics_with_params(
+            &mesh,
+            &res,
+            &json!({
+                "r_s_ohm": r_s,
+                "boundary_names": { "top_cap": 2 },
+                "seams": [{ "name": "endcap_seam", "boundary": "top_cap", "g_seam_s_per_m": g_seam }],
+                "f_companion_hz": f_comp,
+            }),
+        )
+        .unwrap();
+        assert!(rep.equipartition_err < 0.01, "expected small equipartition err, got {}", rep.equipartition_err);
+        assert!(rep.warning.is_none(), "unexpected warning: {:?}", rep.warning);
+        let k_cc_expected = 2.0 * (f_comp - f_hz) / (f_comp + f_hz);
+        assert!((rep.k_cc.unwrap() - k_cc_expected).abs() < 1e-12);
+
+        // Analytical seam loss at r = R? Note top_cap is r in [0, R], arc2d = R, int |H|^2 dS / R = 2*pi* (1/R) * int r (E0/eta0)^2 J1^2 dr:
+        // Wait: test point-seam at (R, d/2) where |H_t| = (E0/eta0)*J1(x01) and circumference L = 2*pi*R!
+        let rep_pt = cavity_metrics_with_params(
+            &mesh,
+            &res,
+            &json!({
+                "r_s_ohm": r_s,
+                "seams": [{ "name": "barrel_ring", "point": [0.99 * r_rad, 0.5 * d_len], "g_seam_s_per_m": g_seam, "length_m": 2.0 * PI * r_rad }],
+                "passband_modes": [0.98 * f_hz, f_hz, 1.04 * f_hz],
+            }),
+        )
+        .unwrap();
+        let (_, j1_x01) = j0_j1(x01);
+        let ht2_approx = (e0 * j1_x01 / eta0).powi(2);
+        let ht2_line_exact = ht2_approx * 2.0 * PI * r_rad;
+        let p_seam_exact = 0.5 * ht2_line_exact / g_seam;
+        assert!((rep_pt.p_seam_w.unwrap() - p_seam_exact).abs() / p_seam_exact < 0.05);
+        let qw = rep_pt.q_wall.unwrap();
+        let qs = rep_pt.q_seam.unwrap();
+        let qt = rep_pt.q_total.unwrap();
+        assert!(((1.0 / qw + 1.0 / qs) - 1.0 / qt).abs() * qt < 1e-12);
+        let k_cc_pb = 2.0 * (1.04 - 0.98) / (1.04 + 0.98);
+        assert!((rep_pt.k_cc.unwrap() - k_cc_pb).abs() < 1e-12);
+        assert!(rep.seams.as_ref().unwrap()[0].y_seam_per_ohm_m > 0.0);
+
+        // 2. Artificially halve H -> U_m drops 4x -> equipartition_err > 2% triggers "h_boundary_underresolved".
+        let (_, j1_pts) = {
+            let mut hx = vec![0.0; n_cells * 3];
+            let mut hy = vec![0.0; n_cells * 3];
+            for ci in 0..n_cells {
+                for a in 0..3 {
+                    let vi = tris[ci * 3 + a] as usize;
+                    let r = pts[vi * 2];
+                    let (_, j1) = j0_j1(x01 * r / r_rad);
+                    hy[ci * 3 + a] = 0.5 * (e0 / eta0) * j1;
+                    hx[ci * 3 + a] = 0.0;
+                }
+            }
+            (hx, hy)
+        };
+        let sol_bad_h = Solution {
+            label: "TM010_bad_h".into(),
+            fields: Vec::new(),
+            cell_fields: vec![
+                CellField {
+                    name: "Ex".into(),
+                    unit: "V/m".into(),
+                    nloc: 3,
+                    re: zeros.clone(),
+                    im: zeros.clone(),
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "Ey".into(),
+                    unit: "V/m".into(),
+                    nloc: 3,
+                    re: zeros.clone(),
+                    im: zeros.clone(),
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "Ez".into(),
+                    unit: "V/m".into(),
+                    nloc: 3,
+                    re: ez_re,
+                    im: zeros.clone(),
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "Hx".into(),
+                    unit: "A/m".into(),
+                    nloc: 3,
+                    re: zeros.clone(),
+                    im: zeros.clone(),
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "Hy".into(),
+                    unit: "A/m".into(),
+                    nloc: 3,
+                    re: zeros.clone(),
+                    im: j1_pts,
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "Hz".into(),
+                    unit: "A/m".into(),
+                    nloc: 3,
+                    re: zeros.clone(),
+                    im: zeros,
+                    sample_order: Some(1),
+                },
+            ],
+            value: Some(f_hz),
+            eigenvalue: Some([f_hz, 0.0]),
+        };
+        let mut res_bad = res;
+        res_bad.solutions = vec![sol_bad_h];
+        let rep_bad = cavity_metrics(&mesh, &res_bad).unwrap();
+        assert!(rep_bad.equipartition_err > 0.5);
+        assert!(
+            rep_bad.warning.as_deref().unwrap_or("").contains("h_boundary_underresolved"),
+            "expected h_boundary_underresolved warning, got {:?}",
+            rep_bad.warning
+        );
+        // Verify u_e_j + u_m_j == u_j invariant:
+        assert!((rep_bad.u_e_j + rep_bad.u_m_j - rep_bad.u_j).abs() < 1e-18);
+        let wl_bad = wall_loss(&mesh, &res_bad).unwrap();
+        assert!(wl_bad.warning.as_deref().unwrap_or("").contains("h_boundary_underresolved"));
+        // Avoid unused omega warning:
+        assert!((omega - 2.0 * PI * f_hz).abs() < 1e-6);
     }
 }

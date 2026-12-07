@@ -752,12 +752,14 @@ impl Engine {
             (mv, mf)
         };
 
+        let enriched_tls =
+            self.populate_post_params("tls_participation", &electro_phys, &electro_model, &electro_result, params);
         let modes = tls_participation_quasi_electrostatic(
             electro_model.mesh(),
             &electro_result,
             &modal_voltages,
             &modal_freqs_hz,
-            params,
+            &enriched_tls,
         )?;
         let sel = match params.get("solution").filter(|v| !v.is_null()) {
             None => 0usize,
@@ -911,12 +913,60 @@ impl Engine {
         let mut v = if analysis == "transmission_line" {
             self.run_transmission_line_analysis(physics, &model, &result, params)?
         } else {
-            let enriched_params;
+            let mut enriched_params;
             let effective_params = if matches!(
                 analysis,
-                "thermo_optic" | "mode_volume" | "wall_loss" | "cavity_metrics" | "dissipation" | "farfield"
+                "thermo_optic"
+                    | "mode_volume"
+                    | "wall_loss"
+                    | "cavity_metrics"
+                    | "dissipation"
+                    | "tls_participation"
+                    | "farfield"
             ) {
                 enriched_params = self.populate_post_params(analysis, physics, &model, &result, params);
+                if analysis == "cavity_metrics" {
+                    if let Some(slot_name) =
+                        enriched_params.get("companion_slot").and_then(Value::as_str).map(str::to_string)
+                    {
+                        if !enriched_params.get("f_companion_hz").is_some_and(|v| !v.is_null()) {
+                            let comp = self
+                                .saved_results
+                                .get(&slot_name)
+                                .map(|(r, _)| r)
+                                .or_else(|| self.results.get(&slot_name))
+                                .ok_or_else(|| {
+                                    Error::invalid(format!(
+                                        "cavity_metrics companion_slot '{slot_name}' has no solved result"
+                                    ))
+                                })?;
+                            let comp_idx = enriched_params
+                                .get("companion_solution")
+                                .and_then(Value::as_u64)
+                                .or_else(|| {
+                                    enriched_params
+                                        .get("companion_mode")
+                                        .and_then(Value::as_u64)
+                                        .and_then(|m| m.checked_sub(1))
+                                })
+                                .unwrap_or(0) as usize;
+                            let f_comp = comp
+                                .result
+                                .solutions
+                                .get(comp_idx)
+                                .and_then(|s| s.eigenvalue.map(|e| e[0]).or(s.value))
+                                .filter(|f| f.is_finite() && *f > 0.0)
+                                .ok_or_else(|| {
+                                    Error::invalid(format!(
+                                        "cavity_metrics companion_slot '{slot_name}' solution {comp_idx} has no positive finite frequency"
+                                    ))
+                                })?;
+                            if let Some(o) = enriched_params.as_object_mut() {
+                                o.insert("f_companion_hz".into(), json!(f_comp));
+                            }
+                        }
+                    }
+                }
                 &enriched_params
             } else {
                 params
@@ -1822,13 +1872,16 @@ impl Engine {
                 dn_map.entry(id.to_string()).or_insert_with(|| json!(name));
             }
         }
-        if matches!(analysis, "wall_loss" | "cavity_metrics") {
+        if matches!(analysis, "wall_loss" | "cavity_metrics" | "tls_participation") {
             let bn_entry = obj.entry("boundary_names").or_insert_with(|| json!({}));
             if let Some(bn_map) = bn_entry.as_object_mut() {
                 for (id, name) in model.boundary_name_map() {
                     bn_map.entry(id.to_string()).or_insert_with(|| json!(name));
                 }
             }
+        }
+        if analysis == "tls_participation" {
+            return Value::Object(obj);
         }
 
         let spec_opt = self.project.spec(physics);

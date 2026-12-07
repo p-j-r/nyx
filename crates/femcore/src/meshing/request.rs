@@ -446,7 +446,22 @@ pub(crate) fn summarise_native_mesh(
     let pml_warnings = collect_pml_warnings(eval);
 
     let mut warnings = base_warnings.to_vec();
-    if dim == 3 {
+    if dim == 2 {
+        for rule in eval.size_rules() {
+            if rule.min_layers.is_some() && rule.entities.kind != geom::select::EntityKind::Regions
+            {
+                let name = eval
+                    .list
+                    .features
+                    .iter()
+                    .find(|f| f.id == rule.feature)
+                    .map_or(String::new(), |f| f.name.clone());
+                warnings.push(format!(
+                    "size rule '{name}': min_layers in 2D applies only to `region(...)` selections and is ignored on edges/vertices"
+                ));
+            }
+        }
+    } else if dim == 3 {
         let use_structured = plan.pml.is_structured(!eval.pml_regions().is_empty());
         let honors_min_layers =
             crate::meshing::uses_prismatic_stack_mesher(eval, plan, use_structured);

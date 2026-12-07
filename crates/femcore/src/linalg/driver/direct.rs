@@ -1,7 +1,7 @@
 use crate::linalg::csr::Csr;
 use crate::linalg::direct::{
     Definiteness, FactorBackend, FactorDiagnostics, FactorStats, ShiftedFactorization,
-    ShiftedSolver, Used,
+    ShiftedSolver, SingularRecovery, SolverError, Used,
 };
 use crate::linalg::faer_glue::FaerScalar;
 use crate::linalg::mixed::{LowPrecision, MixedPrecisionLu};
@@ -250,6 +250,46 @@ impl<T: FaerScalar> DirectSolver<T> {
         })
     }
 
+    /// Driven-solver constructor returning typed [`SolverError`] (preserving [`SolverError::OutOfMemory`]).
+    /// When `allow_krylov_oom` is `false` (e.g. `solver == "auto"`), `OutOfMemory` aborts rather than
+    /// falling back to unpreconditioned Krylov inside `ShiftedFactorization` so callers can switch to BLR.
+    pub(crate) fn try_new_for_driven(
+        a: &Csr<T>,
+        force_general_lu: bool,
+        allow_krylov_oom: bool,
+        max_factor_bytes: Option<usize>,
+    ) -> Result<Self, SolverError> {
+        let n = a.nrows();
+        if n == 0 || a.ncols() != n {
+            return Err(SolverError::InvalidArgument(
+                "the matrix to factorise must be square and not empty",
+            ));
+        }
+        progress::check().map_err(|_| SolverError::Cancelled)?;
+        let kind = if T::IS_COMPLEX { "complex " } else { "" };
+        let _stage = progress::stage(format!(
+            "factorising a sparse {kind}{} matrix ({n} unknowns, {} non-zeros); this cannot be interrupted",
+            if force_general_lu {
+                "non-symmetric"
+            } else {
+                "general"
+            },
+            a.nnz()
+        ));
+        let mut fac = ShiftedFactorization::new(a, None, Definiteness::General)?;
+        fac.ordering = fill_ordering(n);
+        fac.force_general_lu = force_general_lu;
+        fac.max_factor_bytes = max_factor_bytes;
+        if !allow_krylov_oom {
+            fac.recovery = SingularRecovery::PerturbShift;
+        }
+        crate::par::on_factor_pool(|| fac.set_shift(T::ZERO))?;
+        Ok(DirectSolver {
+            backend: DirectBackend::Exact(Box::new(fac)),
+            n,
+        })
+    }
+
     pub fn n(&self) -> usize {
         self.n
     }
@@ -266,19 +306,31 @@ impl<T: FaerScalar> DirectSolver<T> {
     /// Replaces the numeric values of `a` while reusing the cached symbolic analysis
     /// (requiring an identical sparsity pattern), and re-runs numeric factorisation on the factorisation pool.
     pub fn update_matrix(&mut self, a: &Csr<T>) -> Result<(), String> {
-        if a.nrows() != self.n || a.ncols() != self.n {
-            return Err("updated matrix dimension does not match the solver dimension".into());
+        self.try_update_matrix_typed(a)
+            .map_err(|e| format!("sparse matrix update failed: {e}"))
+    }
+
+    pub(crate) fn set_max_factor_bytes(&mut self, limit: Option<usize>) {
+        if let DirectBackend::Exact(fac) = &mut self.backend {
+            fac.max_factor_bytes = limit;
         }
-        progress::check()?;
+    }
+
+    pub(crate) fn try_update_matrix_typed(&mut self, a: &Csr<T>) -> Result<(), SolverError> {
+        if a.nrows() != self.n || a.ncols() != self.n {
+            return Err(SolverError::InvalidArgument(
+                "updated matrix dimension does not match the solver dimension",
+            ));
+        }
+        progress::check().map_err(|_| SolverError::Cancelled)?;
         match &mut self.backend {
             DirectBackend::Exact(fac) => {
-                fac.replace_matrices(a, None)
-                    .map_err(|e| format!("sparse matrix update failed: {e}"))?;
+                fac.replace_matrices(a, None)?;
                 crate::par::on_factor_pool(|| fac.set_shift(T::ZERO))
-                    .map_err(|e| format!("sparse factorisation failed (singular matrix?): {e}"))?;
-                Ok(())
             }
-            DirectBackend::Mixed { solver, .. } => solver.replace_a(a),
+            DirectBackend::Mixed { solver, .. } => solver
+                .replace_a(a)
+                .map_err(|_| SolverError::InvalidArgument("mixed matrix update failed")),
         }
     }
 

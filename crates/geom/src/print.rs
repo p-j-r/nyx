@@ -248,13 +248,24 @@ pub fn to_rust(l: &FeatureList) -> String {
                 sel_b.to_string(),
                 t3(translation)
             ),
-            Op::Size { sel, h, max_deviation, min_layers } => format!(
-                "m.size({n}, Selector::parse({:?})?, {}, {}, {})",
-                sel.to_string(),
-                opt(h),
-                opt(max_deviation),
-                opt(min_layers)
-            ),
+            Op::Size { sel, h, max_deviation, min_layers, region_box } => match region_box {
+                None => format!(
+                    "m.size({n}, Selector::parse({:?})?, {}, {}, {})",
+                    sel.to_string(),
+                    opt(h),
+                    opt(max_deviation),
+                    opt(min_layers)
+                ),
+                Some([b0, b1]) => format!(
+                    "m.size_in_box({n}, Selector::parse({:?})?, {}, {}, {}, {}, {})",
+                    sel.to_string(),
+                    opt(h),
+                    opt(max_deviation),
+                    opt(min_layers),
+                    t3(b0),
+                    t3(b1),
+                ),
+            },
             Op::Tag { sel, name } => format!("m.tag({n}, Selector::parse({:?})?, {name:?})", sel.to_string()),
             op => format!("m.push({n}, {})", dbg(op)),
         };

@@ -165,6 +165,116 @@ pub fn determinism_mode() -> &'static str {
     }
 }
 
+/// Static total installed physical RAM in bytes (never querying volatile free RAM),
+/// falling back deterministically to 8 GiB if unavailable.
+fn static_total_ram_bytes() -> u64 {
+    static TOTAL_RAM: OnceLock<u64> = OnceLock::new();
+    *TOTAL_RAM.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            #[repr(C)]
+            struct MemoryStatusEx {
+                length: u32,
+                memory_load: u32,
+                total_phys: u64,
+                avail_phys: u64,
+                total_page_file: u64,
+                avail_page_file: u64,
+                total_virtual: u64,
+                avail_virtual: u64,
+                avail_extended_virtual: u64,
+            }
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+            }
+            let mut s = MemoryStatusEx {
+                length: std::mem::size_of::<MemoryStatusEx>() as u32,
+                memory_load: 0,
+                total_phys: 0,
+                avail_phys: 0,
+                total_page_file: 0,
+                avail_page_file: 0,
+                total_virtual: 0,
+                avail_virtual: 0,
+                avail_extended_virtual: 0,
+            };
+            // SAFETY: correctly sized struct with `length` set; outlives the call.
+            if unsafe { GlobalMemoryStatusEx(&mut s) } != 0 && s.total_phys > 0 {
+                return s.total_phys;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::{c_void, CString};
+            extern "C" {
+                fn sysctlbyname(
+                    name: *const i8,
+                    oldp: *mut c_void,
+                    oldlenp: *mut usize,
+                    newp: *const c_void,
+                    newlen: usize,
+                ) -> i32;
+            }
+            if let Ok(cname) = CString::new("hw.memsize") {
+                let mut total: u64 = 0;
+                let mut len = std::mem::size_of::<u64>();
+                // SAFETY: valid CString pointer and properly sized 64-bit output buffer.
+                let rc = unsafe {
+                    sysctlbyname(
+                        cname.as_ptr(),
+                        (&raw mut total).cast(),
+                        &mut len,
+                        std::ptr::null(),
+                        0,
+                    )
+                };
+                if rc == 0 && total > 0 {
+                    return total;
+                }
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+                if let Some(kb) = text
+                    .lines()
+                    .find(|l| l.starts_with("MemTotal:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    let bytes = kb.saturating_mul(1024);
+                    if bytes > 0 {
+                        return bytes;
+                    }
+                }
+            }
+        }
+        8u64 * 1024 * 1024 * 1024
+    })
+}
+
+/// Deterministic upper memory budget for sparse direct factor storage:
+/// `NYX_MAX_FACTOR_BYTES` when set, otherwise `0.75 * static_total_ram_bytes()`.
+pub(crate) fn factor_memory_budget_bytes() -> usize {
+    if let Ok(val) = std::env::var("NYX_MAX_FACTOR_BYTES") {
+        if let Ok(bytes) = val.trim().parse::<u64>() {
+            return usize::try_from(bytes).unwrap_or(usize::MAX);
+        }
+    }
+    let total = static_total_ram_bytes();
+    let budget = (total / 4).saturating_mul(3);
+    usize::try_from(budget).unwrap_or(usize::MAX)
+}
+
+fn try_vec_fill<T: Copy>(len: usize, val: T) -> Result<Vec<T>, SolverError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|_| SolverError::OutOfMemory)?;
+    v.resize(len, val);
+    Ok(v)
+}
+
 impl Threads {
     pub(crate) fn par(self) -> Par {
         match self {
@@ -2320,6 +2430,9 @@ pub struct ShiftedFactorization<T: FaerScalar> {
     refine_latched: AtomicBool,
     krylov_its: AtomicUsize,
     skip_rcond: bool,
+    /// Optional memory budget override for sparse direct factor storage (bytes).
+    /// Defaults to [`factor_memory_budget_bytes`] (`NYX_MAX_FACTOR_BYTES` or `0.75 * total RAM`).
+    pub max_factor_bytes: Option<usize>,
     #[cfg(test)]
     force_direct_oom: bool,
 }
@@ -2398,9 +2511,23 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             refine_latched: AtomicBool::new(false),
             krylov_its: AtomicUsize::new(0),
             skip_rcond: b.is_some(),
+            max_factor_bytes: None,
             #[cfg(test)]
             force_direct_oom: false,
         })
+    }
+
+    fn effective_factor_budget_bytes(&self) -> usize {
+        self.max_factor_bytes
+            .unwrap_or_else(factor_memory_budget_bytes)
+    }
+
+    fn check_factor_budget(&self, est_bytes: usize) -> Result<(), SolverError> {
+        if est_bytes > self.effective_factor_budget_bytes() {
+            Err(SolverError::OutOfMemory)
+        } else {
+            Ok(())
+        }
     }
 
     /// Marks whether this factorization is for a shift-and-invert spectral pencil `(A - sigma B)`,
@@ -2531,7 +2658,11 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             if let Some((cached_sym, chosen_ord)) =
                 guard.lookup(n, ordering_tag, hash, &lower.col_ptr, &lower.row_idx)
             {
-                self.llt_vals = vec![T::ZERO; cached_sym.len_val()];
+                let factor_bytes = cached_sym
+                    .len_val()
+                    .saturating_mul(std::mem::size_of::<T>());
+                self.check_factor_budget(factor_bytes)?;
+                self.llt_vals = try_vec_fill(cached_sym.len_val(), T::ZERO)?;
                 self.sym_llt_ord = chosen_ord;
                 self.sym_llt = Some(cached_sym);
                 self.stats.analyse_secs += t0.elapsed().as_secs_f64();
@@ -2596,7 +2727,8 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                 (Arc::clone(&sym), chosen_ord),
             );
         }
-        self.llt_vals = vec![T::ZERO; sym.len_val()];
+        self.check_factor_budget(sym.len_val().saturating_mul(std::mem::size_of::<T>()))?;
+        self.llt_vals = try_vec_fill(sym.len_val(), T::ZERO)?;
         self.sym_llt_ord = chosen_ord;
         self.sym_llt = Some(sym);
         self.stats.analyse_secs += t0.elapsed().as_secs_f64();
@@ -2733,11 +2865,16 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         let (scale, min_d, max_d, max_e) = lower_scale_and_diag(n, lower, &vals);
         self.diagnostics.matrix_scale = scale;
         let mat = SparseColMatRef::new(Self::pattern(lower, n), T::faer_slice(&vals));
+        let cholesky_scratch =
+            sym.factorize_numeric_llt_scratch::<T::Elem>(par, Default::default());
+        self.check_factor_budget(
+            factor_nnz
+                .saturating_mul(std::mem::size_of::<T>())
+                .saturating_add(cholesky_scratch.size_bytes()),
+        )?;
         let (res, numeric_secs) = maybe_on_factor_pool(self.threads.factor, par, || {
             let t0 = Instant::now();
-            let mut mem = MemBuffer::new(
-                sym.factorize_numeric_llt_scratch::<T::Elem>(par, Default::default()),
-            );
+            let mut mem = MemBuffer::new(cholesky_scratch);
             let res = sym.factorize_numeric_llt::<T::Elem>(
                 T::faer_slice_mut(&mut self.llt_vals),
                 mat,
@@ -2807,14 +2944,18 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                 "symbolic Cholesky factor missing for LBL^H",
             ))?;
             let factor_nnz = sym.len_val();
+            let lblt_scratch =
+                sym.factorize_numeric_intranode_lblt_scratch::<T::Elem>(par, Default::default());
+            let factor_budget_bytes = factor_nnz
+                .saturating_mul(std::mem::size_of::<T>())
+                .saturating_add(lblt_scratch.size_bytes());
+            if factor_budget_bytes > self.effective_factor_budget_bytes() {
+                return Err(SolverError::OutOfMemory);
+            }
             let mat = SparseColMatRef::new(Self::pattern(lower, n), T::faer_slice(&lvals));
             let fac_secs = maybe_on_factor_pool(self.threads.factor, par, || {
                 let t0 = Instant::now();
-                let mut mem =
-                    MemBuffer::new(sym.factorize_numeric_intranode_lblt_scratch::<T::Elem>(
-                        par,
-                        Default::default(),
-                    ));
+                let mut mem = MemBuffer::new(lblt_scratch);
                 let _ = sym.factorize_numeric_intranode_lblt::<T::Elem>(
                     T::faer_slice_mut(&mut self.llt_vals),
                     T::faer_slice_mut(&mut self.lblt_subdiag),
@@ -2934,6 +3075,11 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                 "symbolic Cholesky factor missing for LBL^T",
             ))?;
             let factor_nnz = sym.len_val();
+            if factor_nnz.saturating_mul(std::mem::size_of::<T>())
+                > self.effective_factor_budget_bytes()
+            {
+                return Err(SolverError::OutOfMemory);
+            }
             let plan = self
                 .sym_lblt_plan
                 .as_ref()
@@ -3125,11 +3271,20 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             return Err(SolverError::Singular);
         }
         let mat = SparseColMatRef::new(Self::pattern(full, n), T::faer_slice(full_vals));
+        let budget_nnz = if self.sym_lu_est_nnz > 0 {
+            self.sym_lu_est_nnz
+        } else {
+            full.row_idx.len()
+        };
+        let lu_scratch = sym.factorize_numeric_lu_scratch::<T::Elem>(par, Default::default());
+        self.check_factor_budget(
+            budget_nnz
+                .saturating_mul(std::mem::size_of::<T>())
+                .saturating_add(lu_scratch.size_bytes()),
+        )?;
         let (res, numeric_secs) = maybe_on_factor_pool(self.threads.factor, par, || {
             let t0 = Instant::now();
-            let mut mem = MemBuffer::new(
-                sym.factorize_numeric_lu_scratch::<T::Elem>(par, Default::default()),
-            );
+            let mut mem = MemBuffer::new(lu_scratch);
             let res = sym.factorize_numeric_lu::<T::Elem>(
                 &mut self.lu_num,
                 mat,
@@ -4783,6 +4938,31 @@ mod tests {
         p.cancel();
         let _guard = crate::progress::install(&p);
         assert_eq!(fac.set_shift(0.0), Err(SolverError::Cancelled));
+    }
+
+    #[test]
+    fn factor_memory_budget_deterministically_triggers_out_of_memory() {
+        let budget = factor_memory_budget_bytes();
+        assert!(budget > 0, "default RAM budget should be positive");
+
+        let a = Csr::from_triplets(
+            3,
+            3,
+            &[
+                (0, 0, 4.0f64),
+                (0, 1, -1.0),
+                (1, 0, -1.0),
+                (1, 1, 4.0),
+                (1, 2, -1.0),
+                (2, 1, -1.0),
+                (2, 2, 4.0),
+            ],
+        )
+        .unwrap();
+        let mut fac = ShiftedFactorization::new(&a, None, Definiteness::General).unwrap();
+        fac.recovery = SingularRecovery::Disabled;
+        fac.max_factor_bytes = Some(1);
+        assert_eq!(fac.set_shift(0.0), Err(SolverError::OutOfMemory));
     }
 
     #[test]

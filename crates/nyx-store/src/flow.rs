@@ -954,7 +954,7 @@ impl WorkflowDir {
         unreachable!()
     }
 
-    pub fn save(&mut self) -> Result<(), String> {
+    fn save_unlocked(&mut self) -> Result<(), String> {
         self.verify_manifest_hash()?;
         let p = self.manifest_path();
         let text = serde_json::to_string_pretty(&self.wf).map_err(|e| e.to_string())?;
@@ -963,10 +963,25 @@ impl WorkflowDir {
         Ok(())
     }
 
+    pub fn save(&mut self) -> Result<(), String> {
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.save_unlocked()
+    }
+
     /// Edited, ran or noted: the dashboard's three-day clock restarts. Looking at a workflow never calls this.
-    pub fn touch(&mut self) -> Result<(), String> {
+    fn touch_unlocked(&mut self) -> Result<(), String> {
+        self.verify_manifest_hash()?;
         self.wf.touched = iso(now_secs());
-        self.save()
+        self.save_unlocked()
+    }
+
+    pub fn touch(&mut self) -> Result<(), String> {
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.touch_unlocked()
     }
 
     fn write_gitignore(&self) -> Result<(), String> {
@@ -1005,6 +1020,10 @@ impl WorkflowDir {
         spec_json: &str,
         parent: Option<&str>,
     ) -> Result<String, String> {
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.verify_manifest_hash()?;
         let value = parse_spec(spec_json)?;
         let id = format!("e{}", self.wf.experiments.len() + 1);
         let hash = self.freeze(spec_json)?;
@@ -1025,7 +1044,7 @@ impl WorkflowDir {
             None => "Created".into(),
         };
         self.push_version(&id, hash, None, summary, vec![], false)?;
-        self.touch()?;
+        self.touch_unlocked()?;
         Ok(id)
     }
 
@@ -1036,6 +1055,10 @@ impl WorkflowDir {
     }
 
     pub fn link(&mut self, from: &str, to: &str, label: &str) -> Result<(), String> {
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.verify_manifest_hash()?;
         if self.wf.experiment(to).is_none() || from == to {
             return Err("link two different experiments of this workflow".into());
         }
@@ -1045,7 +1068,7 @@ impl WorkflowDir {
             to: to.into(),
             label: label.into(),
         });
-        self.touch()
+        self.touch_unlocked()
     }
 
     // ------------------------------------------------------------------------------------------------------ versions
@@ -1148,6 +1171,11 @@ impl WorkflowDir {
         if new_hash == old_hash {
             return Ok(None);
         }
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.verify_manifest_hash()?;
+
         let new_value = parse_spec(spec_json)?;
         let old_value = self
             .read_frozen(&old_hash)
@@ -1166,18 +1194,22 @@ impl WorkflowDir {
         e.card = (self.card_of)(&new_value);
         let n = self.push_version(eid, new_hash, Some(old_hash), summary, changes, true)?;
         self.wf.version = self.history().last().map(|v| v.n).unwrap_or(n);
-        self.touch()?;
+        self.touch_unlocked()?;
         Ok(Some(n))
     }
 
     /// Gives version `n` a name; named versions are kept as they are.
     pub fn name_version(&mut self, n: u32, name: &str) -> Result<(), String> {
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.verify_manifest_hash()?;
         let mut h = self.history();
         let v = h.iter_mut().find(|v| v.n == n).ok_or("no such version")?;
         v.kind = VersionKind::Named;
         v.name = Some(name.trim().to_string()).filter(|s| !s.is_empty());
         self.write_history(&h)?;
-        self.touch()
+        self.touch_unlocked()
     }
 
     /// The spec text of version `n`.
@@ -1189,6 +1221,10 @@ impl WorkflowDir {
 
     /// Makes version `n`'s spec the current one of its experiment, as a new version ("Restore this version (adds v13)").
     pub fn restore(&mut self, n: u32) -> Result<(String, String), String> {
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.verify_manifest_hash()?;
         let h = self.history();
         let v = h
             .iter()
@@ -1219,7 +1255,7 @@ impl WorkflowDir {
                 changes,
                 false,
             )?;
-            self.touch()?;
+            self.touch_unlocked()?;
         }
         Ok((eid, text))
     }
@@ -1258,24 +1294,36 @@ impl WorkflowDir {
         runs::append(&self.runs_path(eid), &r)?;
         // one manifest write for the digest and the touch (each write is a temporary file and a rename: 2 to 5 ms on a machine with a scanner)
         self.wf.touched = iso(now_secs());
-        self.rebuild_digest(eid)?;
+        self.rebuild_digest_unlocked(eid)?;
         Ok(r)
     }
 
     pub fn patch_run(&mut self, eid: &str, rid: &str, p: RunPatch) -> Result<(), String> {
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.verify_manifest_hash()?;
         runs::append_patch(&self.runs_path(eid), rid, p)?;
-        self.rebuild_digest(eid)?;
-        self.touch()
+        self.wf.touched = iso(now_secs());
+        self.rebuild_digest_unlocked(eid)
     }
 
-    pub fn rebuild_digest(&mut self, eid: &str) -> Result<(), String> {
+    fn rebuild_digest_unlocked(&mut self, eid: &str) -> Result<(), String> {
+        self.verify_manifest_hash()?;
         let (rs, _) = self.runs(eid);
         let d = runs::digest(&rs);
         self.wf
             .experiment_mut(eid)
             .ok_or("no such experiment")?
             .runs = d;
-        self.save()
+        self.save_unlocked()
+    }
+
+    pub fn rebuild_digest(&mut self, eid: &str) -> Result<(), String> {
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.rebuild_digest_unlocked(eid)
     }
 
     /// True when the digest of any experiment no longer matches `runs.jsonl` (a crash between the append and the manifest write).
@@ -1316,36 +1364,60 @@ impl WorkflowDir {
     // ------------------------------------------------------------------------------------------------------ workflow properties
 
     pub fn set_title(&mut self, t: &str) -> Result<(), String> {
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.verify_manifest_hash()?;
         self.wf.title = t.trim().to_string();
-        self.touch()
+        self.touch_unlocked()
     }
     pub fn set_tags(&mut self, tags: Vec<String>) -> Result<(), String> {
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.verify_manifest_hash()?;
         self.wf.tags = tags;
-        self.touch()
+        self.touch_unlocked()
     }
     pub fn set_experiment_title(&mut self, eid: &str, t: &str) -> Result<(), String> {
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.verify_manifest_hash()?;
         self.wf
             .experiment_mut(eid)
             .ok_or("no such experiment")?
             .title = t.trim().to_string();
-        self.touch()
+        self.touch_unlocked()
     }
     /// Pinning and marking done are bookkeeping: they do not restart the three-day clock.
     pub fn set_pinned(&mut self, p: bool) -> Result<(), String> {
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.verify_manifest_hash()?;
         self.wf.pinned = p;
-        self.save()
+        self.save_unlocked()
     }
     pub fn set_status(&mut self, s: Status) -> Result<(), String> {
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.verify_manifest_hash()?;
         self.wf.status = s;
-        self.save()
+        self.save_unlocked()
     }
     pub fn notes(&self) -> String {
         std::fs::read_to_string(self.notes_path()).unwrap_or_default()
     }
     pub fn set_notes(&mut self, text: &str) -> Result<(), String> {
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.verify_manifest_hash()?;
         write_atomic(&self.notes_path(), text.as_bytes())
             .map_err(|e| io_err(&self.notes_path(), e))?;
-        self.touch()
+        self.touch_unlocked()
     }
 }
 

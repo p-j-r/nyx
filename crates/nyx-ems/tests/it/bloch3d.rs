@@ -74,6 +74,23 @@ fn uniform_3d_silicon_wire_bloch_matches_2d_modes_and_brillouin_zone_shift() {
     let nb_tm0 = res3.solutions[1].eigenvalue.unwrap()[0];
     let ng_3d_te0 = scalar_num(&res3, "n_g 1").expect("3D bloch n_g 1");
 
+    // O3-1: Verify Bloch modes expose both |H| / Re Hx..Hz nodal fields and Hx..Hz cell fields in A/m.
+    for fname in ["|H|", "Re Hx", "Re Hy", "Re Hz"] {
+        let f = res3.solutions[0]
+            .fields
+            .iter()
+            .find(|f| f.name == fname)
+            .unwrap_or_else(|| panic!("missing Bloch nodal field {fname}"));
+        assert_eq!(f.unit, "A/m");
+        assert!(f.values.iter().any(|v| v.abs() > 0.0 && v.is_finite()), "empty {fname}");
+    }
+    for cname in ["Hx", "Hy", "Hz"] {
+        assert!(
+            res3.solutions[0].cell_fields.iter().any(|c| c.name == cname && c.unit == "A/m"),
+            "missing Bloch cell field {cname}"
+        );
+    }
+
     let rel_te0 = ((nb_te0 - neff_te0) / neff_te0).abs();
     let rel_tm0 = ((nb_tm0 - neff_tm0) / neff_tm0).abs();
     let rel_ng = ((ng_3d_te0 - ng_2d_te0) / ng_2d_te0).abs();

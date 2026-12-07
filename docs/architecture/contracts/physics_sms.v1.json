@@ -102,6 +102,20 @@
       ]
     },
     {
+      "applies": "boundary",
+      "doc": "Constrains normal displacement (u . n = 0) while leaving tangential motion free (supports axis-aligned and oblique boundaries).",
+      "kind": "roller",
+      "name": "Roller support",
+      "params": []
+    },
+    {
+      "applies": "boundary",
+      "doc": "Constrains tangential displacement (u_t = 0) on the boundary and normal displacement (u . n = 0) at the boundary centroid node, allowing rotation about the support.",
+      "kind": "pinned",
+      "name": "Pinned (simply-supported) support",
+      "params": []
+    },
+    {
       "applies": "domain",
       "doc": "Absorbing layer by curvilinear complex coordinate stretching in the region (supports eigenfrequency, axisymmetric_eigenfrequency, waveguide modes, and driven studies).",
       "kind": "pml",
@@ -1481,6 +1495,54 @@
                       "type": "string"
                     }
                   },
+                  "required": [],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "on",
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Constrains normal displacement (u . n = 0) while leaving tangential motion free (supports axis-aligned and oblique boundaries).",
+              "properties": {
+                "kind": {
+                  "const": "roller"
+                },
+                "on": {
+                  "description": "a region name or a boundary selector",
+                  "type": "string"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {},
+                  "required": [],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "on",
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Constrains tangential displacement (u_t = 0) on the boundary and normal displacement (u . n = 0) at the boundary centroid node, allowing rotation about the support.",
+              "properties": {
+                "kind": {
+                  "const": "pinned"
+                },
+                "on": {
+                  "description": "a region name or a boundary selector",
+                  "type": "string"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {},
                   "required": [],
                   "type": "object"
                 }

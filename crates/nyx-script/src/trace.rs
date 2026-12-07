@@ -60,6 +60,18 @@ fn all_names() -> Vec<(String, usize)> {
         ("region".into(), 1),
         ("trace".into(), 1),
         ("lnot".into(), 1),
+        ("cplx".into(), 2),
+        ("cplx_re".into(), 1),
+        ("cplx_im".into(), 1),
+        ("cplx_add".into(), 2),
+        ("cplx_sub".into(), 2),
+        ("cplx_mul".into(), 2),
+        ("cplx_div".into(), 2),
+        ("cplx_abs".into(), 1),
+        ("cplx_arg".into(), 1),
+        ("cplx_conj".into(), 1),
+        ("cplx_exp".into(), 1),
+        ("cplx_sqrt".into(), 1),
     ];
     v.extend(FUNCS_1.iter().map(|n| (n.to_string(), 1)));
     v.extend(FUNCS_2.iter().map(|(n, _)| (n.to_string(), 2)));

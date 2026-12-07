@@ -526,6 +526,43 @@
   },
   {
     "dims": [
+      2
+    ],
+    "doc": "A closed 2D profile built from connected line, circular-arc, elliptical-arc, and Bézier segments.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "ordered boundary segments (`Line`, `Arc`, `EllArc`, `QuadBezier`, `CubicBezier`) forming a closed loop",
+        "name": "segs",
+        "required": true,
+        "type": "ContourSegs"
+      }
+    ],
+    "group": "shape",
+    "kind": "Contour",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "segs": {
+          "items": {
+            "description": "{\"Line\": {p0, p1, role?}} | {\"Arc\": {center, r, a0_deg, sweep_deg, role?}} | {\"EllArc\": {center, radii, angle_deg?, a0_deg, sweep_deg, role?}} | {\"QuadBezier\": {p0, p1, p2, role?}} | {\"CubicBezier\": {p0, p1, p2, p3, role?}}",
+            "type": "object"
+          },
+          "minItems": 1,
+          "title": "ordered boundary segments (`Line`, `Arc`, `EllArc`, `QuadBezier`, `CubicBezier`) forming a closed loop",
+          "type": "array"
+        }
+      },
+      "required": [
+        "segs"
+      ],
+      "type": "object"
+    },
+    "title": "Curved contour",
+    "tool": "add_contour"
+  },
+  {
+    "dims": [
       3
     ],
     "doc": "An axis-aligned box (3D). Face roles: xmin xmax ymin ymax zmin zmax.",
@@ -2344,6 +2381,13 @@
         "name": "min_layers",
         "required": false,
         "type": "Expr"
+      },
+      {
+        "default": null,
+        "doc": "optional axis-aligned box `[min, max]` scoping this size rule spatially (with graded transition outside)",
+        "name": "box",
+        "required": false,
+        "type": "Box3"
       }
     ],
     "group": "naming",
@@ -2351,6 +2395,30 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "box": {
+          "default": null,
+          "description": "two corners [min, max] in metres: [x, z] (2D) or [x, y, z] (3D)",
+          "items": {
+            "items": {
+              "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+              "oneOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "maxItems": 3,
+            "minItems": 2,
+            "type": "array"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "title": "optional axis-aligned box `[min, max]` scoping this size rule spatially (with graded transition outside)",
+          "type": "array"
+        },
         "h": {
           "default": null,
           "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
@@ -2379,7 +2447,7 @@
         },
         "min_layers": {
           "default": null,
-          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "description": "a dimensionless layer count (>= 1) or an expression over the model parameters",
           "oneOf": [
             {
               "type": "number"

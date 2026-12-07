@@ -1,0 +1,58 @@
+# elliptical_srf_cavity.nys -- Axisymmetric elliptical SRF half-cell via `add_contour`, `add_size(box=...)`, and `k_cc`.
+#
+# Solves 0-mode (PEC on iris_plane), stashes it to `cav_zero`, switches `cav.iris_plane` to `pmc` for pi-mode,
+# and evaluates cell-to-cell coupling `k_cc`, geometry factor `G`, and `equipartition_err` via `cavity_metrics`.
+# Check syntax: nyx check docs/scripting-samples/elliptical_srf_cavity.nys --workspace .
+
+r_eq = 0.103
+a_iris = 0.035
+l_half = 0.0575
+
+nyx.project_new(title="Axisymmetric elliptical SRF half-cell", dim=2, ephemeral=True)
+
+nyx.add_contour(
+    name="cav",
+    segs=[
+        {"Line": {"p0": [0.0, 0.0], "p1": [r_eq, 0.0], "role": "eq_wall"}},
+        {"EllArc": {"center": [0.05, 0.0], "radii": [r_eq - 0.05, l_half * 0.7], "angle_deg": 0.0, "a0_deg": 0.0, "sweep_deg": 90.0, "role": "dome"}},
+        {"Line": {"p0": [0.05, l_half * 0.7], "p1": [a_iris, l_half], "role": "iris_wall"}},
+        {"Line": {"p0": [a_iris, l_half], "p1": [0.0, l_half], "role": "iris_plane"}},
+        {"Line": {"p0": [0.0, l_half], "p1": [0.0, 0.0], "role": "axis"}},
+    ],
+)
+nyx.add_overlay(regions=[{"name": "vac", "input": "cav"}])
+nyx.set_mesh(h=0.012)
+nyx.add_size(
+    name="iris_refine",
+    sel="region(vac)",
+    h=0.006,
+    box=[[a_iris - 0.01, 0.0, l_half * 0.6], [r_eq, 0.0, l_half]],
+)
+
+nyx.add_physics(
+    physics="ems",
+    study="axisymmetric_modes",
+    order=2,
+    study_params={"n_modes": 1, "f_search": 1.1e9, "azimuthal_order": 0},
+)
+nyx.set_material(physics="ems", region="vac", material={"eps_r": 1.0})
+
+# 0-mode (PEC on iris_plane, default outer wall)
+nyx.solve_run(physics="ems")
+nyx.stash_result(physics="ems", name="cav_zero")
+
+# pi-mode (PMC on iris_plane)
+nyx.add_condition(physics="ems", on="cav.iris_plane", kind="pmc", params={})
+nyx.solve_run(physics="ems")
+
+cm = nyx.analyse(
+    analysis="cavity_metrics",
+    physics="ems",
+    params={
+        "r_s_ohm": 2.0e-8,
+        "companion_slot": "cav_zero",
+        "exclude_boundaries": ["cav.iris_plane", "cav.axis"],
+    },
+)
+print("f_pi = %.4f GHz  k_cc = %.5f  G = %.2f Ohm" % (cm["freq_hz"] * 1e-9, cm["k_cc"], cm["g_ohm"]))
+cm

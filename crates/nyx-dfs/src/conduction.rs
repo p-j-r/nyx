@@ -404,7 +404,7 @@ fn conduction_fields_inner(
 
 /// Runs all three stages of steady electrical conduction (`Study::Conduction` or `Study::AxisymmetricConduction`) on a `SimplexMesh`.
 pub fn solve_conduction(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, String> {
-    if spec.study.is_axisymmetric() || (mesh.dim == 2 && mesh.has_curved()) {
+    if spec.study.is_axisymmetric() || mesh.has_curved() {
         let m = Mesh::from_solver_mesh(mesh).map_err(|e| e.to_string())?;
         return solve_conduction_mixed(&m, spec);
     }
@@ -440,25 +440,21 @@ pub fn solve_conduction(mesh: &Discretisation, spec: &Problem) -> Result<SolveRe
 }
 
 /// Solves `Study::Conduction` or `Study::AxisymmetricConduction` natively on mixed (`Tri`/`Quad`/`Prism`/`Hex`),
-/// 2D curved simplex (`Tri6`), and axisymmetric meshes, delegating straight Cartesian simplices to [`solve_conduction`].
+/// 2D/3D curved simplex (`Tri6`/`Tet10`), and axisymmetric meshes, delegating straight Cartesian simplices to [`solve_conduction`].
 pub fn solve_conduction_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, String> {
     if !spec.study.is_conduction() {
         return Err("solve_conduction_mixed requires Study::Conduction or Study::AxisymmetricConduction".into());
     }
     let axisymmetric = spec.study.is_axisymmetric();
-    if mesh.is_pure_simplex() {
-        if mesh.dim() != 2 && mesh_has_curved_edges(mesh) {
-            return Err("unsupported: steady conduction does not support 3D curved simplex edge nodes (R32)".into());
-        }
-        if !axisymmetric && !(mesh.dim() == 2 && mesh_has_curved_edges(mesh)) {
-            let d = discretise(mesh).map_err(|e| e.to_string())?;
-            return solve_conduction(&d, spec);
-        }
+    if mesh.is_pure_simplex() && !axisymmetric && !mesh_has_curved_edges(mesh) {
+        let d = discretise(mesh).map_err(|e| e.to_string())?;
+        return solve_conduction(&d, spec);
     }
 
     let t0 = Instant::now();
     let order = spec.order;
     let mixed = discretise_mixed(mesh).map_err(|e| e.to_string())?;
+    crate::common::validate_curved_tets_mixed(&mixed)?;
     if axisymmetric {
         validate_axisymmetric_mixed(&mixed)?;
     }

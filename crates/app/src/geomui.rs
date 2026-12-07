@@ -1436,6 +1436,13 @@ fn op_form(
                 }
             });
         }
+        Op::Contour { segs } => {
+            ui.label(
+                RichText::new(format!("{} contour segment(s)", segs.len()))
+                    .weak()
+                    .small(),
+            );
+        }
         Op::Box { min, max } => {
             c |= exprs(ui, "min (x, y, z)", "[m]", min, chk);
             c |= exprs(ui, "max (x, y, z)", "[m]", max, chk);
@@ -2004,6 +2011,7 @@ fn op_form(
             h,
             max_deviation,
             min_layers,
+            region_box,
         } => {
             c |= row(ui, "applies to", |ui| {
                 selector_edit(ui, "size_sel", sel, ev)
@@ -2011,6 +2019,9 @@ fn op_form(
             c |= optional(ui, "element size", "[m]", h, chk);
             c |= optional(ui, "largest chord deviation", "[m]", max_deviation, chk);
             c |= optional(ui, "layers across thin parts", "", min_layers, chk);
+            if region_box.is_some() {
+                ui.label(RichText::new("scoped to axis-aligned box").weak().small());
+            }
         }
         Op::Tag { sel, name } => {
             c |= row(ui, "applies to", |ui| selector_edit(ui, "tag_sel", sel, ev));
@@ -2039,6 +2050,7 @@ pub(crate) const GROUPS: [(&str, &[&str]); 5] = [
             "Ellipse",
             "Polygon",
             "Polygons",
+            "Contour",
         ],
     ),
     (
@@ -2243,6 +2255,14 @@ pub(crate) fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>)
                 }
             }
         }
+        "Contour" => Op::Contour {
+            segs: vec![
+                ContourSeg::line((0.0, 0.0), (1.0, 0.0)),
+                ContourSeg::line((1.0, 0.0), (1.0, 1.0)),
+                ContourSeg::line((1.0, 1.0), (0.0, 1.0)),
+                ContourSeg::line((0.0, 1.0), (0.0, 0.0)),
+            ],
+        },
         "Box" => {
             if has_bounds {
                 Op::Box {
@@ -2440,6 +2460,7 @@ pub(crate) fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>)
             h: Some(Expr::Num(round_clean(0.1 * scale))),
             max_deviation: None,
             min_layers: None,
+            region_box: None,
         },
         "Tag" => Op::Tag {
             sel: Selector::parse("outer").ok()?,
@@ -2528,6 +2549,7 @@ pub(crate) fn op_glyph(op: &Op) -> &'static str {
         Op::Ellipse { .. } => "⬭",
         Op::Polygon { .. } => "⬠",
         Op::Polygons { .. } => "⬡",
+        Op::Contour { .. } => "◠",
         Op::Box { .. } => "▣",
         Op::Cylinder { .. } => "⛁",
         Op::Cone { .. } => "▲",
@@ -2604,6 +2626,7 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
             }
         }
         Op::Polygon { pts, .. } => crate::fmt::plural(pts.len(), "point"),
+        Op::Contour { segs } => crate::fmt::plural(segs.len(), "segment"),
         Op::Polygons {
             polygons, holes, ..
         } => {
@@ -2804,6 +2827,7 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
             h,
             max_deviation,
             min_layers,
+            region_box,
         } => {
             let mut parts = Vec::new();
             if let Some(h) = h {
@@ -2814,6 +2838,9 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
             }
             if let Some(m) = min_layers {
                 parts.push(format!("layers={}", v(m)));
+            }
+            if region_box.is_some() {
+                parts.push("box".into());
             }
             if parts.is_empty() {
                 sel.to_string()

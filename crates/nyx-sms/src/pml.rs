@@ -549,6 +549,8 @@ fn explicit_protected_facet_labels(spec: &Problem) -> BTreeSet<i32> {
         match bc.kind {
             BcKind::Fixed { .. }
             | BcKind::Symmetry { .. }
+            | BcKind::Roller
+            | BcKind::Pinned
             | BcKind::LowReflecting
             | BcKind::Ground
             | BcKind::Potential(_)
@@ -1068,6 +1070,11 @@ pub fn solve_solid_pml_mixed(
                 }
             }
         }
+    }
+    if spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Pinned)) {
+        let mut pin_map = BTreeMap::new();
+        crate::solid::collect_axis_aligned_pinned_mixed(mixed, &dof_map, &spec.bcs, &mut pin_map)?;
+        fixed_set.extend(pin_map.keys().copied());
     }
     let pml_clamped = outer_clamped_dofs_mixed(mixed, &dof_map, spec, &resolved, false, 0.0);
     for &dof in &pml_clamped {
