@@ -104,15 +104,18 @@ pub use network::{
 };
 pub use optomechanics::{
     average_electro_optic_about_z, average_photoelastic_about_z, compute_brillouin_phonon_heating,
-    optomechanics_applies, optomechanics_scan_modes, optomechanics_with_meshes, optomechanics_with_stokes_meshes,
-    propagate_sbs_envelope, track_mode_index, BrillouinHeatingField, BrillouinHeatingParams, OptomechanicsAnalysis,
-    OptomechanicsDomainMat, OptomechanicsOptions, OptomechanicsReport, SbsPropagationParams, SbsPropagationResult,
-    ScatteringDirection, HBAR, KB, RIGID_BODY_FREQ_THRESHOLD_HZ,
+    optomechanics_applies, optomechanics_scan_modes, optomechanics_scan_pairs, optomechanics_scan_triple_resonances,
+    optomechanics_with_meshes, optomechanics_with_stokes_meshes, propagate_sbs_envelope, track_mode_index,
+    BrillouinHeatingField, BrillouinHeatingParams, OptomechanicsAnalysis, OptomechanicsDomainMat, OptomechanicsOptions,
+    OptomechanicsReport, OptomechanicsTripleCandidate, SbsPropagationParams, SbsPropagationResult, ScatteringDirection,
+    TripleResonanceOptions, TripleResonanceScanReport, HBAR, KB, RIGID_BODY_FREQ_THRESHOLD_HZ,
 };
 pub use pce::{eval_pce, fit_pce, PceDistribution, PceOptions, PceParamSpec, PceReport};
 pub use piezo_resonator::{
-    mbvd_admittance, piezo_resonator_applies, piezo_resonator_with_params, PiezoModeMetrics, PiezoResonatorAnalysis,
-    PiezoResonatorReport,
+    analyze_saw_bloch_sweep, analyze_saw_modes, analyze_saw_pair, mbvd_admittance, piezo_resonator_applies,
+    piezo_resonator_with_params, saw_applies, saw_with_params, PiezoModeMetrics, PiezoResonatorAnalysis,
+    PiezoResonatorReport, SawAnalysis, SawBlochPoint, SawBlochPointInput, SawBlochSweepReport, SawModeCandidate,
+    SawOptions, SawPairReport, SawPolarization, SawResultReport, SawSurface,
 };
 pub use samples::{classify_axisymmetric_modes, polarization_input, AxisymmetricModeClass, PolarizationInput};
 pub use thermo_optic::{thermo_optic_applies, thermo_optic_with_params, ThermoOpticAnalysis};

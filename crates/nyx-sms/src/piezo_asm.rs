@@ -1744,7 +1744,10 @@ pub fn assemble_piezo_static_simplex(mesh: &SimplexMesh, spec: &Problem) -> Resu
         return Err("assemble_piezo_static requires Study::Static".into());
     }
     if spec.plane == Plane::Generalized {
-        return Err("unsupported: plane = 'generalized' with piezoelectric coupling is not supported".into());
+        return Err(
+            "unsupported: plane = 'generalized' with static piezoelectric coupling is not supported (2D generalized plane strain (ux, uz, uy) is supported for 'eigenfrequency' via cross_section::solve_generalized_eigen and 'modes')"
+                .into(),
+        );
     }
     check_labels_simplex(mesh, spec)?;
     check_static_mech_support(spec, false)?;
@@ -1849,7 +1852,10 @@ pub fn assemble_piezo_static_mixed(
         return Err("assemble_piezo_static_mixed requires Study::Static".into());
     }
     if spec.plane == Plane::Generalized {
-        return Err("unsupported: plane = 'generalized' with piezoelectric coupling is not supported".into());
+        return Err(
+            "unsupported: plane = 'generalized' with static piezoelectric coupling is not supported (2D generalized plane strain (ux, uz, uy) is supported for 'eigenfrequency' via cross_section::solve_generalized_eigen_mixed and 'modes')"
+                .into(),
+        );
     }
     mixed_check_boundary_labels(mixed, &spec.bcs)?;
 
@@ -2753,6 +2759,12 @@ pub fn assemble_piezo_eigen_simplex(mesh: &SimplexMesh, spec: &Problem) -> Resul
     let Study::Eigenfrequency { n_modes, f_search } = spec.study else {
         return Err("assemble_piezo_eigen requires Study::Eigenfrequency".into());
     };
+    if mesh.dim == 2 && spec.plane == Plane::Generalized {
+        return Err(
+            "2D piezoelectric eigenfrequency with plane = 'generalized' requires 3-displacement solver (cross_section::solve_generalized_eigen)"
+                .into(),
+        );
+    }
     check_labels_simplex(mesh, spec)?;
     let mut spec_owned = None;
     let spec = crate::solid::maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;
@@ -2934,6 +2946,12 @@ pub fn assemble_piezo_eigen_mixed(
     let Study::Eigenfrequency { n_modes, f_search } = spec.study else {
         return Err("assemble_piezo_eigen_mixed requires Study::Eigenfrequency".into());
     };
+    if mixed.dim == 2 && spec.plane == Plane::Generalized {
+        return Err(
+            "2D piezoelectric eigenfrequency with plane = 'generalized' requires 3-displacement solver (cross_section::solve_generalized_eigen_mixed)"
+                .into(),
+        );
+    }
     mixed_check_boundary_labels(mixed, &spec.bcs)?;
     let mut spec_owned = None;
     let spec = crate::solid::maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;

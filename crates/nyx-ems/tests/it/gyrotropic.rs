@@ -18,6 +18,9 @@ use femcore::material::{
 };
 use femcore::mesh::SimplexMesh;
 use femcore::optical::{cell_materials, is_non_symmetric_cells};
+use nyx_ems::modes_complex::{
+    compute_nrps_report, filter_and_sort_guided_modes, GuidedModeFilter, NrpsOptions, WaveguideModeClass,
+};
 use nyx_ems::{
     assemble_modes_complex_with_bcs, biorthogonal_poynting_overlap, solve_mode_pairs_complex, solve_modes_complex, Ems,
     Problem, Study, C0,
@@ -660,4 +663,202 @@ fn driven_magneto_optic_isolator_and_circulator_non_reciprocity_and_unitarity() 
     let s_t1 = run_on_pool(1, || build_2port(0.0).s_matrix);
     let s_t8 = run_on_pool(8, || build_2port(0.0).s_matrix);
     assert_eq!(s_t1, s_t8, "3D driven gyrotropic S-matrix must be bit-identical across thread counts");
+}
+
+struct StripResolver;
+
+impl LabelResolver for StripResolver {
+    fn domains(&self, region: &str) -> Result<Vec<i32>, Error> {
+        match region {
+            "sub" | "slab" | "layer1" => Ok(vec![1]),
+            "core" | "guide" | "layer2" => Ok(vec![2]),
+            "clad" | "air" | "layer3" => Ok(vec![3]),
+            _ => Err(Error::invalid(format!("no region '{region}'"))),
+        }
+    }
+    fn boundaries(&self, selector: &str) -> Result<Vec<i32>, Error> {
+        match selector {
+            "bottom" | "zmin" => Ok(vec![1]),
+            "top" | "zmax" => Ok(vec![2]),
+            "left" | "xmin" => Ok(vec![3]),
+            "right" | "xmax" => Ok(vec![4]),
+            "pmc_x" => Ok(vec![3, 4]),
+            _ => Err(Error::invalid(format!("no boundary '{selector}'"))),
+        }
+    }
+}
+
+#[test]
+fn nrps_report_and_isolator_metrics_on_ce_yig_waveguide() {
+    let lam0 = 1.55e-6;
+    let freq = C0 / lam0;
+    let k0 = 2.0 * PI / lam0;
+    let eps_sub = 1.444_f64.powi(2);
+    let eps_core = 2.22_f64.powi(2);
+    let eps_clad = 1.0;
+    let (d_sub, h_core, d_clad) = (1.20e-6, 0.45e-6, 1.20e-6);
+    let gx = 0.025;
+
+    let beta_plus = analytical_3layer_tm_gyrotropic_beta(k0, eps_sub, d_sub, eps_core, h_core, gx, eps_clad, d_clad);
+    let beta_minus = analytical_3layer_tm_gyrotropic_beta(k0, eps_sub, d_sub, eps_core, h_core, -gx, eps_clad, d_clad);
+    let delta_beta_exact = beta_plus - beta_minus;
+    let n_tm_guess = 0.5 * (beta_plus + beta_minus) / k0;
+
+    let mesh =
+        Mesh::from_solver_mesh(&layered_strip_2d(0.15e-6, 1, &[-d_sub, 0.0, h_core, h_core + d_clad], &[16, 14, 16]))
+            .unwrap();
+    let build_spec = |n_target: f64, g_val: f64| -> ProblemSpec {
+        let mut sp = ProblemSpec::new("ems", 2, "modes");
+        sp.study.params = json!({
+            "freq": freq,
+            "n_target": n_target,
+            "n_modes": 1,
+        });
+        sp.materials.insert("sub".into(), MaterialAssign::Props([("eps_r".into(), eps_sub)].into()));
+        let mut core_props = BTreeMap::new();
+        core_props.insert("eps_r".into(), PropValue::Scalar(eps_core));
+        core_props.insert("gyrotropy".into(), PropValue::Diag([g_val, 0.0, 0.0]));
+        sp.materials.insert("core".into(), MaterialAssign::PropsTensor(core_props));
+        sp.materials.insert("clad".into(), MaterialAssign::Props([("eps_r".into(), eps_clad)].into()));
+        sp.bcs = vec![BcSpec { on: "pmc_x".into(), kind: "pmc".into(), params: json!({}) }];
+        sp
+    };
+
+    let res_fwd = Ems.solve(&mesh, &build_spec(n_tm_guess, gx), &mut Ctx::new(&StripResolver)).unwrap();
+    let res_bwd = Ems.solve(&mesh, &build_spec(-n_tm_guess, gx), &mut Ctx::new(&StripResolver)).unwrap();
+    assert!(
+        res_fwd.scalar("freq (Hz)").is_some_and(|f| (f - freq).abs() < 1.0),
+        "modes solve must export self-contained freq (Hz) scalar"
+    );
+
+    let report = compute_nrps_report(&res_fwd, &res_bwd, Some(&mesh), &NrpsOptions::default()).unwrap();
+    let rel_err = ((report.delta_beta_rad_per_m - delta_beta_exact) / delta_beta_exact).abs();
+    assert!(
+        rel_err < 5e-3,
+        "NRPS report delta_beta {:.3} vs exact {:.3} (rel_err {:.3}%)",
+        report.delta_beta_rad_per_m,
+        delta_beta_exact,
+        rel_err * 100.0
+    );
+    assert_eq!(report.fwd_class, WaveguideModeClass::QuasiTm);
+    assert!((report.l_pi_half_m - 0.5 * report.l_pi_m).abs() < 1e-12);
+    assert!(report.isolation_push_pull_db > 100.0, "default length L_(pi/2) must give deep push-pull isolation");
+    assert!(report.mode_overlap > 0.99, "same-polarization NRPS modes should have near-unit overlap");
+
+    let report_full_pi = compute_nrps_report(
+        &res_fwd,
+        &res_bwd,
+        Some(&mesh),
+        &NrpsOptions { length_m: Some(report.l_pi_m), ..Default::default() },
+    )
+    .unwrap();
+    assert!(report_full_pi.isolation_single_arm_db > 100.0, "at length L_pi single-arm MZI must isolate strongly");
+
+    let res_rev_g = Ems.solve(&mesh, &build_spec(n_tm_guess, -gx), &mut Ctx::new(&StripResolver)).unwrap();
+    let report_rev = compute_nrps_report(&res_fwd, &res_rev_g, Some(&mesh), &NrpsOptions::default()).unwrap();
+    assert!((report_rev.delta_beta_rad_per_m - report.delta_beta_rad_per_m).abs() < 1e-3);
+}
+
+#[test]
+fn wide_window_guided_mode_filtering_and_classification() {
+    let freq = C0 / 1.55e-6;
+    let mesh =
+        Mesh::from_solver_mesh(&layered_strip_2d(0.2e-6, 1, &[-2.4e-6, 0.0, 0.8e-6, 2.0e-6], &[24, 14, 12])).unwrap();
+    let mut sp = ProblemSpec::new("ems", 2, "modes");
+    sp.study.params = json!({
+        "freq": freq,
+        "n_target": 1.955,
+        "n_modes": 8,
+    });
+    sp.materials.insert("sub".into(), MaterialAssign::Props([("eps_r".into(), 1.94_f64.powi(2))].into()));
+    sp.materials.insert("core".into(), MaterialAssign::Props([("eps_r".into(), 2.02_f64.powi(2))].into()));
+    sp.materials.insert("clad".into(), MaterialAssign::Props([("eps_r".into(), 1.444_f64.powi(2))].into()));
+    sp.bcs = vec![BcSpec { on: "pmc_x".into(), kind: "pmc".into(), params: json!({}) }];
+
+    let raw = Ems.solve(&mesh, &sp, &mut Ctx::new(&StripResolver)).unwrap();
+    assert_eq!(raw.solutions.len(), 8);
+
+    let mut filtered = raw.clone();
+    filter_and_sort_guided_modes(
+        &mut filtered,
+        &GuidedModeFilter {
+            guided_domains: vec![2],
+            min_fraction: 0.35,
+            max_layer_fraction: None,
+            sort_by_neff: true,
+            max_modes: None,
+        },
+    )
+    .unwrap();
+    assert!(!filtered.solutions.is_empty() && filtered.solutions.len() < 8);
+    for idx in 0..filtered.solutions.len() {
+        let m_num = idx + 1;
+        let gf = filtered.scalar(&format!("guided fraction {m_num}")).unwrap();
+        assert!(gf >= 0.35, "kept mode {m_num} fell below min_fraction ({gf})");
+        assert!(filtered.scalars.iter().any(|(k, _)| k == &format!("mode class {m_num}")));
+        if idx > 0 {
+            let prev_n = filtered.solutions[idx - 1].eigenvalue.unwrap()[0];
+            let curr_n = filtered.solutions[idx].eigenvalue.unwrap()[0];
+            assert!(prev_n >= curr_n, "filtered modes must be sorted descending by Re(n_eff): {prev_n} < {curr_n}");
+        }
+    }
+
+    let mut too_strict = raw;
+    let err = filter_and_sort_guided_modes(
+        &mut too_strict,
+        &GuidedModeFilter { guided_domains: vec![2], min_fraction: 0.999, ..Default::default() },
+    )
+    .unwrap_err();
+    assert!(err.contains("best observed fraction"), "unexpected error message: {err}");
+
+    let mut sp_env = sp.clone();
+    sp_env.study.params = json!({
+        "freq": freq,
+        "n_target": 1.915,
+        "n_modes": 6,
+        "guided_in": "core",
+        "min_fraction": 0.35,
+        "sort_by_neff": true,
+    });
+    let env_filtered = Ems.solve(&mesh, &sp_env, &mut Ctx::new(&StripResolver)).unwrap();
+    assert_eq!(env_filtered.solutions.len(), filtered.solutions.len());
+    assert!(
+        (env_filtered.scalar("guided fraction 1").unwrap() - filtered.scalar("guided fraction 1").unwrap()).abs()
+            < 1e-12
+    );
+}
+
+#[test]
+fn gyrotropic_voigt_single_solve_converges_cleanly_with_low_restarts_and_determinism() {
+    let lam0 = 1.55e-6;
+    let freq = C0 / lam0;
+    let k0 = 2.0 * PI / lam0;
+    let eps_sub = 1.444_f64.powi(2);
+    let eps_core = 2.22_f64.powi(2);
+    let eps_clad = 1.0;
+    let (d_sub, h_core, d_clad) = (1.20e-6, 0.45e-6, 1.20e-6);
+    let gx = 0.025;
+    let beta_plus = analytical_3layer_tm_gyrotropic_beta(k0, eps_sub, d_sub, eps_core, h_core, gx, eps_clad, d_clad);
+    let n_tm = beta_plus / k0;
+
+    let mesh = layered_strip_2d(0.6e-6, 4, &[-d_sub, 0.0, h_core, h_core + d_clad], &[18, 16, 18]);
+    let mut prob = Problem::new(Study::Modes { freq, n_target: n_tm, evanescent: false, n_modes: 3 }, 2);
+    prob.materials.set(1, "eps_r", eps_sub);
+    prob.materials.set(2, "eps_r", eps_core);
+    prob.materials.set_gyrotropy(2, [gx, 0.0, 0.0]);
+    prob.materials.set(3, "eps_r", eps_clad);
+    prob.pmc = vec![3, 4];
+
+    let (eps, mu) = cell_materials(&mesh, &prob.materials).unwrap();
+    let asm = assemble_modes_complex_with_bcs(&mesh, freq, &eps, &mu, 2, &[], &[], &[3, 4]).unwrap();
+    assert!(asm.a.nrows() > 1000 && asm.a1.is_some() && asm.is_non_symmetric);
+
+    let modes = solve_mode_pairs_complex(&asm, c(n_tm, 0.0), 3).unwrap();
+    assert!(modes.converged);
+    assert!(modes.residuals.iter().all(|&r| r < 1e-8), "unexpected residuals: {:?}", modes.residuals);
+    assert!(modes.restarts <= 50, "excessive Krylov restarts in QEP gyrotropic solve: {}", modes.restarts);
+
+    let neff_t1 = run_on_pool(1, || solve_mode_pairs_complex(&asm, c(n_tm, 0.0), 3).unwrap().neff);
+    let neff_t8 = run_on_pool(8, || solve_mode_pairs_complex(&asm, c(n_tm, 0.0), 3).unwrap().neff);
+    assert_eq!(neff_t1, neff_t8, "larger gyrotropic QEP mode solve must remain thread-count bit-identical");
 }

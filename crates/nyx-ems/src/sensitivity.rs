@@ -275,7 +275,9 @@ fn assemble_2d_waveguide_for_sens(
                     || p.profile != femcore::props::PmlProfile::KappaPolynomial { kappa_max: 1.0 })
         });
 
-    if (needs_quad_pml || problem.has_cell_material_perturbation()) && eps_overrides.is_empty() {
+    if (needs_quad_pml || problem.has_cell_material_perturbation() || problem.bend_radius.is_some())
+        && eps_overrides.is_empty()
+    {
         return assemble_modes_complex_quad_pml(mesh, problem, freq, &pml_table);
     }
 

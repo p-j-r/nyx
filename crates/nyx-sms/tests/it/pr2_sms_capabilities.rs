@@ -1090,6 +1090,74 @@ fn repro_c2_1_arc_sweep_sms_static() {
 }
 
 #[test]
+fn f1_2_pure_solid_rotated_crystal_eigenfrequency_plane_generalized() {
+    use femcore::material::Stiffness;
+    use femcore::testkit::rect;
+
+    // 2D rotated anisotropic Si slab under Study::Eigenfrequency + Plane::Generalized (3-DOF u_x, u_z, u_y):
+    // Euler [30, 55, 20] activates off-diagonal C_{I4}, C_{I5}, coupling u_y to (u_x, u_z).
+    let mesh = Mesh::from_solver_mesh(&rect(4.0e-3, 1.0e-3, 8, 4)).unwrap();
+    let mut p = Problem::new(Study::Eigenfrequency { n_modes: 3, f_search: 0.0 }, 2);
+    p.plane = Plane::Generalized;
+    p.materials.default.insert("rho".into(), 2329.0);
+    p.materials.aniso.insert(
+        1,
+        Anisotropy {
+            stiffness: Some(Stiffness::Cubic { c11: 165.7e9, c12: 63.9e9, c44: 79.6e9 }),
+            euler_deg: [30.0, 55.0, 20.0],
+            ..Default::default()
+        },
+    );
+    p.bcs.push(Bc { labels: vec![1], kind: BcKind::Fixed { fixed: [true, true, true], values: [0.0; 3] } });
+
+    let mut p0 = p.clone();
+    p0.materials.aniso.insert(
+        1,
+        Anisotropy {
+            stiffness: Some(Stiffness::Cubic { c11: 165.7e9, c12: 63.9e9, c44: 79.6e9 }),
+            euler_deg: [0.0, 0.0, 0.0],
+            ..Default::default()
+        },
+    );
+    let res0 = run(&mesh, &p0, &femcore::progress::Progress::new()).unwrap();
+    let uy_share0 = res0
+        .scalars
+        .iter()
+        .find_map(|(k, v)| match (k == "longitudinal share 1", v) {
+            (true, Scalar::Num(x)) => Some(*x),
+            _ => None,
+        })
+        .unwrap();
+    assert!(uy_share0 < 1e-12 || uy_share0 > 1.0 - 1e-12, "unrotated Si must decouple u_y: {uy_share0}");
+
+    let res = run(&mesh, &p, &femcore::progress::Progress::new()).unwrap();
+    assert_eq!(res.study, "eigenfrequency");
+    assert_eq!(res.solutions.len(), 3);
+    assert!(res.solutions[0].fields.iter().any(|f| f.name == "Re uy"), "must include out-of-plane u_y");
+    let uy_shares: Vec<f64> = (1..=3)
+        .map(|j| {
+            let key = format!("longitudinal share {j}");
+            res.scalars
+                .iter()
+                .find_map(|(k, v)| match (k == &key, v) {
+                    (true, Scalar::Num(x)) => Some(*x),
+                    _ => None,
+                })
+                .expect("longitudinal (out-of-plane u_y) share")
+        })
+        .collect();
+    assert!(
+        uy_shares[0] > 1e-5 && uy_shares[0] < 0.9999,
+        "rotated cubic cut must couple u_y on mode 1 (vs unrotated {uy_share0:e}): share={}",
+        uy_shares[0]
+    );
+    assert!(
+        uy_shares.iter().any(|&s| s > 1e-3 && s < 0.999),
+        "rotated cubic cut must exhibit strong hybrid (ux, uz, uy) coupling across lowest 3 modes: {uy_shares:?}"
+    );
+}
+
+#[test]
 fn h3_1_pinned_roller_oblique_o4_3_bending_stretching_and_h3_7_prestress_solvers() {
     // 1. H3-1: Pinned (simply-supported) Euler-Bernoulli beam vs closed form f1 = (pi/(2 L^2)) * h * sqrt(E / (12 rho))
     let (l, h) = (100e-6_f64, 2.0e-6_f64);

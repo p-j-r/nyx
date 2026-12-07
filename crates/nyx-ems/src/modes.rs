@@ -569,6 +569,7 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
         || problem.materials.has_tensor(TensorKind::PermeabilityIm)
         || problem.surface_impedance.iter().any(SurfaceImpedanceBc::is_lossy)
         || !problem.sheet_2d.is_empty()
+        || problem.bend_radius.is_some()
     {
         return crate::modes_complex::solve_waveguide_complex(mesh, problem);
     }
@@ -663,6 +664,7 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
     if modes.neff.len() < n_modes {
         log.push(format!("only {} of {} real-valued modes were found near the target", modes.neff.len(), n_modes));
     }
+    scalars.push(("freq (Hz)".into(), Scalar::Num(freq)));
     scalars.push(crate::optical::mode_frame(problem).scalar());
     let mut diag = crate::diag::EmsDiag::new("shift_invert_real");
     diag.record_mode_residuals("shift_invert_real", modes.residuals.clone(), modes.converged, Some(modes.restarts));
@@ -706,6 +708,7 @@ pub fn solve_waveguide_mixed(
         || problem.materials.has_tensor(TensorKind::PermeabilityIm)
         || problem.surface_impedance.iter().any(SurfaceImpedanceBc::is_lossy)
         || !problem.sheet_2d.is_empty()
+        || problem.bend_radius.is_some()
     {
         return crate::modes_complex::solve_waveguide_complex_mixed(mesh, mixed, problem);
     }
@@ -796,6 +799,7 @@ pub fn solve_waveguide_mixed(
     if modes.neff.len() < n_modes {
         log.push(format!("only {} of {} real-valued modes were found near the target", modes.neff.len(), n_modes));
     }
+    scalars.push(("freq (Hz)".into(), Scalar::Num(freq)));
     scalars.push(crate::optical::mode_frame(problem).scalar());
     let mut diag = crate::diag::EmsDiag::new("shift_invert_real");
     diag.record_mode_residuals("shift_invert_real", modes.residuals.clone(), modes.converged, Some(modes.restarts));

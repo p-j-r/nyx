@@ -25,8 +25,8 @@ pub mod waveguide;
 
 pub use axisym::{solve_axisymmetric_static, solve_axisymmetric_static_mixed};
 pub use cross_section::{
-    solve_axisymmetric, solve_axisymmetric_mixed, solve_solid_axisym, solve_solid_waveguide, solve_waveguide_modes,
-    solve_waveguide_modes_mixed, CrossModes,
+    solve_axisymmetric, solve_axisymmetric_mixed, solve_generalized_eigen, solve_generalized_eigen_mixed,
+    solve_solid_axisym, solve_solid_waveguide, solve_waveguide_modes, solve_waveguide_modes_mixed, CrossModes,
 };
 pub use problem::{
     decode, Bc, BcKind, ConductorRole, DampingMode, IeProfile, InfiniteElement, PiezoMode, Plane, Problem, Study,
@@ -526,7 +526,7 @@ impl Physics for Sms {
                 "Plane assumption (2D)",
                 &["strain", "stress", "generalized"],
                 "strain",
-                "strain: plane strain (eps_zz = 0); stress: plane stress (sigma_zz = 0); generalized: uniform out-of-plane eps_z with int sigma_zz dA = 0 (static)",
+                "strain: plane strain (eps_zz = 0); stress: plane stress (sigma_zz = 0); generalized: uniform out-of-plane eps_z (static) or 3-displacement (ux, uz, uy) with d/dy = 0 (eigenfrequency)",
             ),
             ParamDesc::number("thickness", "Thickness (2D plane stress)", "m", 1.0, "")
                 .range(Some(f64::MIN_POSITIVE), None),
@@ -905,6 +905,18 @@ pub fn run_prepared(
             } else {
                 let d = discretise(mesh)?;
                 piezo_driven::solve_piezo_driven(&d, problem).map_err(kernel_err)?
+            }
+        } else if problem.plane == Plane::Generalized && matches!(problem.study, Study::Eigenfrequency { .. }) {
+            if mixed.dim != 2 {
+                return Err(Error::invalid(
+                    "plane = 'generalized' eigenfrequency requires a 2D (x, z) cross-section mesh",
+                ));
+            }
+            if use_mixed {
+                cross_section::solve_generalized_eigen_mixed(mesh, &mixed, problem).map_err(kernel_err)?
+            } else {
+                let d = discretise(mesh)?;
+                cross_section::solve_generalized_eigen(&d, problem).map_err(kernel_err)?
             }
         } else if problem.uses_piezoelectric() {
             if use_mixed {

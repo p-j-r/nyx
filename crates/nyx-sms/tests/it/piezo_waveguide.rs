@@ -281,6 +281,11 @@ fn linbo3_yz_saw_shorted_vs_open_electromechanical_coupling() {
         k2_saw > 0.035 && k2_saw < 0.065,
         "Y-Z LiNbO3 SAW K^2 expected ~0.048, got {k2_saw:.5} (vo={vo:.2}, vs={vs:.2})"
     );
+    // F1-3: verify Rayleigh SAW emits strong top-surface localization > 0.80 vs deep substrate
+    let sl = num(&r_open, "surface localization 1");
+    let sd = num(&r_open, "surface depth fraction 1");
+    assert!(sl > 0.80, "Rayleigh SAW must concentrate energy near top surface, got {sl}");
+    assert!(sd < 0.22, "Rayleigh SAW centroid depth fraction must be small, got {sd}");
 }
 
 #[test]
@@ -375,4 +380,84 @@ fn explicit_kpu_with_q_nonzero_pml_damping_and_validation_checks() {
     p_short.bcs.push(Bc { labels: vec![2], kind: BcKind::FloatingPotential { charge: 0.0 } });
     let err = nyx_sms::run(&mesh_sm, &p_short, &femcore::progress::Progress::new()).unwrap_err();
     assert!(err.to_string().contains("shorted"), "unexpected error: {err}");
+}
+
+#[test]
+fn f1_2_f2_1_rotated_linbo3_generalized_plane_strain_saw_bloch_cell() {
+    use nyx_physics::discretise_mixed;
+    use nyx_sms::cross_section::{solve_generalized_eigen, solve_generalized_eigen_mixed};
+
+    // Rotated crystal LiNbO3 Bloch unit cell (propagation along wafer x, normal z, SH uy out-of-plane)
+    // with Euler [25, 38, 90] breaking (x, z) sagittal mirror symmetry so (ux, uz, phi) couple to uy.
+    let lib = mat_lib();
+    let lno = lib.get("lithium_niobate").expect("materials/lithium_niobate.toml");
+    let rho = lno.density.expect("LiNbO3 density");
+
+    let pitch = 2.0e-6; // half wavelength at zone boundary theta = pi (lambda = 4 um)
+    let depth = 12.0e-6;
+    let mesh = rect(pitch, depth, 4, 16);
+
+    let mut p_gen = Problem::new(Study::Eigenfrequency { n_modes: 3, f_search: 9.0e8 }, 2);
+    p_gen.plane = Plane::Generalized;
+    p_gen.materials.default.insert("rho".into(), rho);
+    let mut an = lno.anisotropy([25.0, 38.0, 90.0]);
+    an.permittivity_im = None;
+    an.viscosity = None;
+    p_gen.materials.aniso.insert(1, an);
+    p_gen.periodic.push(Periodic { phase: PI, source: vec![1], dest: vec![4] });
+    p_gen.bcs.push(Bc { labels: vec![2], kind: BcKind::Fixed { fixed: [true, true, true], values: [0.0; 3] } });
+    p_gen.bcs.push(Bc { labels: vec![2], kind: BcKind::Ground });
+    p_gen.check_static_options().expect("plane='generalized' eigenfrequency must validate");
+
+    let r_gen = solve_generalized_eigen(&mesh, &p_gen).unwrap();
+    let r_run = nyx_sms::run(&Mesh::from_solver_mesh(&mesh).unwrap(), &p_gen, &femcore::progress::Progress::new())
+        .expect("nyx_sms::run must dispatch generalized piezo eigenfrequency");
+    assert_eq!(r_gen.study, "eigenfrequency");
+    assert_eq!(r_gen.solutions.len(), 3);
+    assert_eq!(r_run.solutions.len(), 3);
+    let sh_share = num(&r_gen, "longitudinal share 1"); // longitudinal block in cross_section is out-of-plane u_y
+    assert!(
+        sh_share > 1e-3 && sh_share < 0.999,
+        "rotated crystal cut must excite coupled out-of-plane u_y motion, got share={sh_share}"
+    );
+    assert!(
+        r_gen.solutions[0].fields.iter().any(|f| f.name == "Re uy"),
+        "generalized plane strain must emit Re uy displacement field"
+    );
+    let f_gen = num(&r_gen, "f re 1 (Hz)");
+    assert!(f_gen > 5e8 && f_gen < 1.5e9, "rotated SAW Bloch frequency out of physical range: {f_gen}");
+    let f_run = num(&r_run, "f re 1 (Hz)");
+    assert!((f_run - f_gen).abs() / f_gen < 1e-9);
+
+    // Verify native mixed Quad mesh gives consistent generalized plane strain result
+    let (nx, nz) = (4usize, 14usize);
+    let mut cm = CellMesh::<2>::new();
+    let vid = |i: usize, j: usize| (j * (nx + 1) + i) as u32;
+    for j in 0..=nz {
+        let z = depth * (j as f64) / (nz as f64);
+        for i in 0..=nx {
+            cm.points.push([pitch * (i as f64) / (nx as f64), z]);
+        }
+    }
+    for j in 0..nz {
+        for i in 0..nx {
+            cm.push_cell(CellType::Quad, &[vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1)], 1);
+        }
+    }
+    for j in 0..nz {
+        cm.push_facet(&[vid(0, j), vid(0, j + 1)], 1);
+        cm.push_facet(&[vid(nx, j), vid(nx, j + 1)], 4);
+    }
+    for i in 0..nx {
+        cm.push_facet(&[vid(i, 0), vid(i + 1, 0)], 2);
+        cm.push_facet(&[vid(i, nz), vid(i + 1, nz)], 3);
+    }
+    let q_mesh = Mesh::D2(cm);
+    let mixed = discretise_mixed(&q_mesh).unwrap();
+    let r_mix = solve_generalized_eigen_mixed(&q_mesh, &mixed, &p_gen).unwrap();
+    let r_mix_run = nyx_sms::run(&q_mesh, &p_gen, &femcore::progress::Progress::new()).unwrap();
+    let f_mix = num(&r_mix, "f re 1 (Hz)");
+    let f_mix_run = num(&r_mix_run, "f re 1 (Hz)");
+    assert!((f_mix - f_gen).abs() / f_gen < 2e-2, "mixed vs simplex generalized SAW {f_mix} vs {f_gen}");
+    assert!((f_mix_run - f_mix).abs() / f_mix < 1e-9);
 }

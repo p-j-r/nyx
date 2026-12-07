@@ -36,15 +36,19 @@ use crate::problem::{
 use femcore::edge::{cell_data, edge_basis, tri_g};
 use femcore::edge_mixed::{eval_cell_basis_2d, nedelec_nloc, NedEvalScratch, NedMixed};
 use femcore::fem::*;
-use femcore::fem_mixed::{lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap};
+use femcore::fem_mixed::{
+    lagrange_ref_nodes, lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
+};
 use femcore::fields::{local_bary, node_average, node_average_mixed, CellFields};
 use femcore::linalg::csr::{c, CCoo, CCsr, C};
-use femcore::linalg::driver::eigs_complex;
+use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
+use femcore::linalg::driver::{eigs_complex, eigs_quadratic_complex};
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::optical::{cell_materials, EpsC, MuC};
 use femcore::props::Pml;
 use femcore::section::local_component;
 use nyx_physics::{cell_fields_of, Discretisation, Field, Mesh, Scalar, Solution, SolveResult};
+use serde::Serialize;
 use std::time::Instant;
 
 /// Relative change of the propagation constant at which the coupled (tilted-crystal) fixed-point iteration stops.
@@ -497,104 +501,110 @@ pub(crate) fn assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp_
     Ok(ModeAssemblyC { a: af, b: bf, a1, free, n_tot, net, k0, is_non_symmetric })
 }
 
-/// Stage 2: the `k` eigenpairs nearest the complex effective index `n_target`, as effective indices, edge coefficients
-/// and `phi = Ez / (j beta)`, sorted by closeness to it. Pairs the Krylov process could not converge are dropped.
-pub fn solve_mode_pairs_complex(asm: &ModeAssemblyC, n_target: C, k: usize) -> Result<ModesC, String> {
-    let (af, bf, free, n_tot, net, k0) = (&asm.a, &asm.b, &asm.free, asm.n_tot, asm.net, asm.k0);
-    let sigma = -(n_target * n_target) * (k0 * k0);
-    let sign_re = if n_target.re < 0.0 { -1.0 } else { 1.0 };
-    let mut pairs = if asm.is_non_symmetric {
-        if let Some(a1f) = &asm.a1 {
-            let beta_init = n_target * k0;
-            let cmat0 = af.add_scaled(a1f, c(0.0, 1.0) * beta_init);
-            eigs_complex(&cmat0, bf, sigma, k, 1e-10, 400)?
-        } else {
-            eigs_complex(af, bf, sigma, k, 1e-10, 400)?
+fn scale_csr_balanced(m: &CCsr, d_diag: &[f64], alpha: C) -> CCsr {
+    let nrows = m.nrows();
+    let ncols = m.ncols();
+    let mut vals = Vec::with_capacity(m.values().len());
+    for r in 0..nrows {
+        let dr = d_diag[r];
+        let (cols, rvals) = m.row(r);
+        for (&col, &val) in cols.iter().zip(rvals) {
+            vals.push(val * alpha * (dr * d_diag[col as usize]));
         }
-    } else {
-        eigs_complex(af, bf, sigma, k, 1e-10, 400)?
-    };
-    let mut extra_restarts = 0usize;
-    let mut extra_matvecs = 0usize;
-    if let Some(a1f) = &asm.a1 {
-        let beta_tol = if asm.is_non_symmetric { 1e-11 } else { COUPLED_BETA_TOL };
-        // refine every mode by the fixed-point iteration on b in the linear term
-        for i in 0..pairs.values.len() {
-            let pick = |z: C| -> C {
-                // forward-propagating (matching sign of n_target.re) or, for an evanescent mode, decaying root
-                if z.re.abs() < 1e-9 * z.norm() {
-                    if z.im * sign_re > 0.0 {
-                        -z
-                    } else {
-                        z
-                    }
-                } else if z.re * sign_re < 0.0 {
-                    -z
-                } else {
-                    z
-                }
-            };
-            let mut beta = pick((-pairs.values[i]).sqrt());
-            if beta.re.abs() < 0.1 * beta.im.abs() {
-                // an evanescent mode of the uncoupled problem: left as it is (no field is carried along the guide)
-                continue;
-            }
-            let mut last = None;
-            // fixed-point iteration beta -> beta(A1 at beta) with Aitken acceleration every third step
-            let mut hist: Vec<C> = vec![];
-            for it in 0..10 {
-                femcore::progress::check()?;
-                let cmat = af.add_scaled(a1f, c(0.0, 1.0) * beta);
-                let one = eigs_complex(&cmat, bf, -(beta * beta), 1, 1e-11, 400)?;
-                extra_restarts += one.restarts;
-                extra_matvecs += one.matvecs;
-                let nb = pick((-one.values[0]).sqrt());
-                let change = (nb - beta).norm() / beta.norm();
-                femcore::progress::note(format!("tilted-crystal coupling, optical mode {}: refinement step {}, relative change of the propagation constant {change:.1e} (stop below {beta_tol:.0e})", i + 1, it + 1));
-                hist.push(beta);
-                beta = nb;
-                last = Some(one);
-                if change < beta_tol {
-                    break;
-                }
-                if hist.len() >= 2 && hist.len() % 3 == 2 {
-                    let (b0, b1, b2) = (hist[hist.len() - 2], hist[hist.len() - 1], beta);
-                    let den = b2 - b1 * 2.0 + b0;
-                    if den.norm() > 1e-300 {
-                        let acc = b2 - (b2 - b1) * (b2 - b1) / den;
-                        if (acc - b2).norm() / b2.norm() < 1e-2 {
-                            beta = acc;
-                        }
-                    }
-                }
-            }
-            let one = last.unwrap();
-            pairs.values[i] = -(beta * beta);
-            pairs.vectors[i] = one.vectors[0].clone();
-            if let Some(r) = pairs.residuals.get_mut(i) {
-                *r = one.residuals.first().copied().unwrap_or(0.0);
+    }
+    CCsr::try_new(nrows, ncols, m.indptr().to_vec(), m.indices().to_vec(), vals)
+        .expect("balanced CSR preserves valid sorted sparsity structure")
+}
+
+fn conj_transpose_csr(m: &CCsr) -> CCsr {
+    m.transpose().map(|z| z.conj())
+}
+
+fn left_inverse_iter_with_fac(
+    fac: &mut ShiftedFactorization<C>,
+    bh: Option<&CCsr>,
+    sigma_conj: C,
+    start: &[C],
+    iterations: usize,
+) -> Result<Vec<C>, String> {
+    fac.force_general_lu = true;
+    fac.set_shift(sigma_conj).map_err(|e| e.to_string())?;
+    let n = start.len();
+    let mut y = start.to_vec();
+    let mut rhs = vec![c(0.0, 0.0); n];
+    for _ in 0..iterations.max(1) {
+        if let Some(bm) = bh {
+            bm.spmv(&y, &mut rhs);
+        } else {
+            rhs.copy_from_slice(&y);
+        }
+        fac.solve_block_in_place(&mut rhs, 1).map_err(|e| e.to_string())?;
+        let nr = rhs.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+        if nr > 1e-300 && nr.is_finite() {
+            let inv = 1.0 / nr;
+            for (yi, &ri) in y.iter_mut().zip(&rhs) {
+                *yi = ri * inv;
             }
         }
     }
-    let mut neff = vec![];
-    let (mut et_all, mut phi_all): (Vec<Vec<C>>, Vec<Vec<C>>) = (vec![], vec![]);
-    let (mut et_left_all, mut phi_left_all): (Vec<Vec<C>>, Vec<Vec<C>>) = (vec![], vec![]);
-    let mut biorth_all: Vec<C> = Vec::new();
-    let mut res_all: Vec<f64> = Vec::new();
-    let n_wanted = pairs.values.len();
-    let frob = |m: &CCsr| m.values().iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
-    let norm_a0 = frob(af);
-    let norm_a1 = asm.a1.as_ref().map(frob).unwrap_or(0.0);
-    let norm_b = frob(bf);
-    for (i, &lam) in pairs.values.iter().enumerate() {
-        let beta2 = -lam;
-        let mut nf = beta2.sqrt() / k0;
-        if nf.re * sign_re < 0.0 {
-            nf = -nf; // choose the root matching sign_re (forward by default, backward if n_target.re < 0)
+    Ok(y)
+}
+
+/// Stage 2: the `k` eigenpairs nearest the complex effective index `n_target`, as effective indices, edge coefficients
+/// and `phi = Ez / (j beta)`, sorted by closeness to it. Pairs the Krylov process could not converge are dropped.
+pub fn solve_mode_pairs_complex(asm: &ModeAssemblyC, n_target: C, k: usize) -> Result<ModesC, String> {
+    solve_mode_pairs_complex_with_left(asm, n_target, k, true)
+}
+
+fn solve_mode_pairs_complex_with_left(
+    asm: &ModeAssemblyC,
+    n_target: C,
+    k: usize,
+    compute_left: bool,
+) -> Result<ModesC, String> {
+    let (af, bf, free, n_tot, net, k0) = (&asm.a, &asm.b, &asm.free, asm.n_tot, asm.net, asm.k0);
+    let n_dof = af.nrows();
+    if k == 0 || n_dof == 0 {
+        return Ok(ModesC {
+            neff: Vec::new(),
+            et: Vec::new(),
+            phi: Vec::new(),
+            et_left: Vec::new(),
+            phi_left: Vec::new(),
+            biorth_norms: Vec::new(),
+            is_non_symmetric: asm.is_non_symmetric,
+            residuals: Vec::new(),
+            restarts: 0,
+            matvecs: 0,
+            converged: k == 0,
+        });
+    }
+
+    // Symmetrically equilibrate phi DOFs (`u_orig = D u_hat`, `D = diag(I_e, k0 I_phi)`) and scale
+    // by `1 / k0^2` so all matrix blocks sit around O(1..100) instead of O(10^14) vs O(1),
+    // preventing spurious LU pivot-ratio triggers and matching O(1) effective-index shifts.
+    let k_scale = if k0 > 0.0 && k0.is_finite() { k0 } else { 1.0 };
+    let d_diag: Vec<f64> = if free.len() == n_dof && k0 > 0.0 && k0.is_finite() {
+        free.iter().map(|&gd| if gd >= net { k0 } else { 1.0 }).collect()
+    } else {
+        vec![1.0; n_dof]
+    };
+    let a0_hat = scale_csr_balanced(af, &d_diag, c(1.0 / (k_scale * k_scale), 0.0));
+    let b_hat = scale_csr_balanced(bf, &d_diag, c(1.0, 0.0));
+    let a1_hat_opt = asm.a1.as_ref().map(|a1f| scale_csr_balanced(a1f, &d_diag, c(0.0, 1.0 / k_scale)));
+
+    let recover_u = |u_hat: &[C]| -> Vec<C> {
+        let mut u: Vec<C> = u_hat.iter().zip(&d_diag).map(|(&z, &d)| z * d).collect();
+        let nr = u.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
+        let inv = 1.0 / nr;
+        for z in &mut u {
+            *z *= inv;
         }
-        // Check true generalized residual of original pencil (af + j beta a1f) u = lam B u
-        let u = &pairs.vectors[i];
+        u
+    };
+    let check_true_residual = |nf: C, u: &[C]| -> (Vec<C>, f64) {
         let beta = nf * k0;
+        let lam = -(beta * beta);
         let ax = if let Some(a1f) = &asm.a1 {
             let a0u = af.matvec(u);
             let a1u = a1f.matvec(u);
@@ -604,74 +614,220 @@ pub fn solve_mode_pairs_complex(asm: &ModeAssemblyC, n_target: C, k: usize) -> R
             af.matvec(u)
         };
         let bx = bf.matvec(u);
+        let frob = |m: &CCsr| m.values().iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+        let norm_a0 = frob(af);
+        let norm_a1 = asm.a1.as_ref().map(frob).unwrap_or(0.0);
+        let norm_b = frob(bf);
         let res_num: f64 = ax.iter().zip(&bx).map(|(&a, &b)| (a - lam * b).norm_sqr()).sum::<f64>().sqrt();
         let norm_u: f64 = u.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
-        // Normwise backward error (Rigal-Gaches) for `(A0 + j beta A1) u = lam B u`: immune to
-        // nanophotonic vs RF block-scaling skew while still rejecting unconverged spurious vectors.
         let res_true = res_num / ((norm_a0 + beta.norm() * norm_a1 + lam.norm() * norm_b) * norm_u + 1e-300);
-        if !res_true.is_finite() || res_true > 1e-6 {
-            continue;
-        }
-        let (u_left, biorth_ip) = if asm.is_non_symmetric {
-            let cmat_opt = asm.a1.as_ref().map(|a1f| af.add_scaled(a1f, c(0.0, 1.0) * beta));
-            let a_op = cmat_opt.as_ref().unwrap_or(af);
-            let mut y = femcore::linalg::sens::left_eigenvector(a_op, Some(bf), lam, u, 3)
-                .unwrap_or_else(|_| u.iter().map(|z| z.conj()).collect());
-            // Biorthogonal inner product <y, B u> = y^H B u; normalize y so y^H B u = 1 when non-zero.
-            let ip: C = y.iter().zip(&bx).map(|(&yi, &bxi)| yi.conj() * bxi).sum();
-            if ip.norm() > 1e-30 && ip.re.is_finite() && ip.im.is_finite() {
-                let scale_y = c(1.0, 0.0) / ip.conj();
-                for yi in &mut y {
-                    *yi *= scale_y;
+        (bx, res_true)
+    };
+
+    let mut total_restarts = 0usize;
+    let mut total_matvecs = 0usize;
+    let mut solver_converged;
+    // Candidate tuple: (neff, u_orig, u_hat_unnormalized_or_rescaled, bx, res_true)
+    let mut raw_modes: Vec<(C, Vec<C>, Vec<C>, f64)> = Vec::new();
+
+    if let Some(a1_hat) = &a1_hat_opt {
+        // Direct single-factorization quadratic solve: (a0_hat + nu a1_hat + nu^2 b_hat) u_hat = 0, nu = neff.
+        let k_qep = k.clamp(1, (2 * n_dof).saturating_sub(1).max(1));
+        let mut qep = eigs_quadratic_complex(&a0_hat, a1_hat, &b_hat, n_target, k_qep, 1e-10)?;
+        total_restarts += qep.restarts;
+        total_matvecs += qep.matvecs;
+        if !qep.converged && qep.values.len() < k {
+            if let Ok(qep_loose) = eigs_quadratic_complex(&a0_hat, a1_hat, &b_hat, n_target, k_qep, 1e-8) {
+                total_restarts += qep_loose.restarts;
+                total_matvecs += qep_loose.matvecs;
+                if qep_loose.values.len() > qep.values.len() || qep_loose.converged {
+                    qep = qep_loose;
                 }
-                (y, c(1.0, 0.0))
-            } else {
-                (y, ip)
             }
-        } else {
-            // Zero-overhead complex-symmetric shortcut y = conj(u), y^H B u = u^T B u
-            let y: Vec<C> = u.iter().map(|z| z.conj()).collect();
-            let ip: C = u.iter().zip(&bx).map(|(&ui, &bxi)| ui * bxi).sum();
-            (y, ip)
-        };
+        }
+        solver_converged = qep.converged;
+        for (i, &nu) in qep.values.iter().enumerate() {
+            let u = recover_u(&qep.vectors[i]);
+            let (bx, res_true) = check_true_residual(nu, &u);
+            if res_true.is_finite() && res_true <= 1e-6 {
+                raw_modes.push((nu, u, bx, res_true));
+            }
+        }
+        // Targeted fixed-point fallback only if QEP returned no usable modes on an unusual pencil
+        if raw_modes.is_empty() && n_dof > 1 {
+            let sigma_hat = -(n_target * n_target);
+            let sign_re = if n_target.re < 0.0 { -1.0 } else { 1.0 };
+            let cmat0 = a0_hat.add_scaled(a1_hat, n_target);
+            let mut pairs = eigs_complex(&cmat0, &b_hat, sigma_hat, k, 1e-10, 400)?;
+            total_restarts += pairs.restarts;
+            total_matvecs += pairs.matvecs;
+            for i in 0..pairs.values.len() {
+                let pick = |z: C| -> C {
+                    if z.re.abs() < 1e-9 * z.norm() {
+                        if z.im * sign_re > 0.0 {
+                            -z
+                        } else {
+                            z
+                        }
+                    } else if z.re * sign_re < 0.0 {
+                        -z
+                    } else {
+                        z
+                    }
+                };
+                let mut nu = pick((-pairs.values[i]).sqrt());
+                if nu.re.abs() >= 0.1 * nu.im.abs() {
+                    for _it in 0..4 {
+                        femcore::progress::check()?;
+                        let cmat = a0_hat.add_scaled(a1_hat, nu);
+                        // Offset shift slightly off -(nu^2) to prevent sigma_hit detune restarts
+                        let shift = -(nu * nu) + c(1e-7 * nu.norm_sqr().max(1.0), 0.0);
+                        let one = eigs_complex(&cmat, &b_hat, shift, 1, 1e-9, 400)?;
+                        total_restarts += one.restarts;
+                        total_matvecs += one.matvecs;
+                        let n_next = pick((-one.values[0]).sqrt());
+                        let change = (n_next - nu).norm() / nu.norm().max(1e-300);
+                        nu = n_next;
+                        pairs.vectors[i] = one.vectors[0].clone();
+                        if change < COUPLED_BETA_TOL {
+                            break;
+                        }
+                    }
+                }
+                let u = recover_u(&pairs.vectors[i]);
+                let (bx, res_true) = check_true_residual(nu, &u);
+                if res_true.is_finite() && res_true <= 1e-6 {
+                    raw_modes.push((nu, u, bx, res_true));
+                }
+            }
+            solver_converged = raw_modes.len() >= k && raw_modes.iter().take(k).all(|m| m.3 <= 1e-8);
+        }
+    } else {
+        let sigma_hat = -(n_target * n_target);
+        let sign_re = if n_target.re < 0.0 { -1.0 } else { 1.0 };
+        let pairs = eigs_complex(&a0_hat, &b_hat, sigma_hat, k, 1e-10, 400)?;
+        total_restarts += pairs.restarts;
+        total_matvecs += pairs.matvecs;
+        solver_converged = pairs.converged;
+        for (i, &lam_hat) in pairs.values.iter().enumerate() {
+            let mut nf = (-lam_hat).sqrt();
+            if nf.re * sign_re < 0.0 {
+                nf = -nf;
+            }
+            let u = recover_u(&pairs.vectors[i]);
+            let (bx, res_true) = check_true_residual(nf, &u);
+            if res_true.is_finite() && res_true <= 1e-6 {
+                raw_modes.push((nf, u, bx, res_true));
+            }
+        }
+    }
+
+    // Sort deterministically by closeness to target (tie-break by -Re(neff)) BEFORE computing
+    // left eigenvectors so only kept modes pay left-eigenvector cost if truncated upstream.
+    raw_modes.sort_by(|a, b| {
+        let da = (a.0 - n_target).norm();
+        let db = (b.0 - n_target).norm();
+        da.total_cmp(&db).then_with(|| b.0.re.total_cmp(&a.0.re))
+    });
+
+    let mut bh_hat_opt: Option<CCsr> = None;
+    let mut shared_fac_opt: Option<ShiftedFactorization<C>> = None;
+    if compute_left && asm.is_non_symmetric {
+        let bh_hat = conj_transpose_csr(&b_hat);
+        if a1_hat_opt.is_none() {
+            let ah_hat = conj_transpose_csr(&a0_hat);
+            if let Ok(mut fac) = ShiftedFactorization::new(&ah_hat, Some(&bh_hat), Definiteness::General) {
+                fac.force_general_lu = true;
+                shared_fac_opt = Some(fac);
+            }
+        }
+        bh_hat_opt = Some(bh_hat);
+    }
+
+    let mut neff = Vec::with_capacity(raw_modes.len());
+    let mut et_all = Vec::with_capacity(raw_modes.len());
+    let mut phi_all = Vec::with_capacity(raw_modes.len());
+    let mut et_left_all = if compute_left { Vec::with_capacity(raw_modes.len()) } else { Vec::new() };
+    let mut phi_left_all = if compute_left { Vec::with_capacity(raw_modes.len()) } else { Vec::new() };
+    let mut biorth_all = if compute_left { Vec::with_capacity(raw_modes.len()) } else { Vec::new() };
+    let mut res_all = Vec::with_capacity(raw_modes.len());
+
+    for (nf, u, bx, res_true) in raw_modes {
+        if compute_left {
+            let (u_left, biorth_ip) = if asm.is_non_symmetric {
+                let u_hat: Vec<C> = u.iter().zip(&d_diag).map(|(&z, &d)| z / d).collect();
+                let lam_hat = -(nf * nf);
+                let eps_s = 1e-6 * lam_hat.norm().max(1.0);
+                let shift_hat = lam_hat + c(eps_s, eps_s);
+                let y_hat_res = if let Some(ref mut shared_fac) = shared_fac_opt {
+                    left_inverse_iter_with_fac(shared_fac, bh_hat_opt.as_ref(), shift_hat.conj(), &u_hat, 3)
+                } else if let Some(ref a1_hat) = a1_hat_opt {
+                    let cmat_hat = a0_hat.add_scaled(a1_hat, nf);
+                    let ah_hat = conj_transpose_csr(&cmat_hat);
+                    match ShiftedFactorization::new(&ah_hat, bh_hat_opt.as_ref(), Definiteness::General) {
+                        Ok(mut fac) => {
+                            left_inverse_iter_with_fac(&mut fac, bh_hat_opt.as_ref(), shift_hat.conj(), &u_hat, 3)
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    Err("missing non-symmetric factorization".into())
+                };
+                let mut y: Vec<C> = match y_hat_res {
+                    Ok(yh) => yh.into_iter().zip(&d_diag).map(|(z, &d)| z * d).collect(),
+                    Err(_) => u.iter().map(|z| z.conj()).collect(),
+                };
+                let ip: C = y.iter().zip(&bx).map(|(&yi, &bxi)| yi.conj() * bxi).sum();
+                if ip.norm() > 1e-30 && ip.re.is_finite() && ip.im.is_finite() {
+                    let scale_y = c(1.0, 0.0) / ip.conj();
+                    for yi in &mut y {
+                        *yi *= scale_y;
+                    }
+                    (y, c(1.0, 0.0))
+                } else {
+                    (y, ip)
+                }
+            } else {
+                // Zero-overhead complex-symmetric shortcut y = conj(u), y^H B u = u^T B u
+                let y: Vec<C> = u.iter().map(|z| z.conj()).collect();
+                let ip: C = u.iter().zip(&bx).map(|(&ui, &bxi)| ui * bxi).sum();
+                (y, ip)
+            };
+            let mut x_left = vec![c(0.0, 0.0); n_tot];
+            for (a, &dof) in free.iter().enumerate() {
+                x_left[dof] = u_left[a];
+            }
+            et_left_all.push(x_left[..net].to_vec());
+            phi_left_all.push(x_left[net..].iter().map(|v| *v / k0).collect::<Vec<C>>());
+            biorth_all.push(biorth_ip);
+        }
+
         neff.push(nf);
         res_all.push(res_true);
-        biorth_all.push(biorth_ip);
         let mut x = vec![c(0.0, 0.0); n_tot];
-        let mut x_left = vec![c(0.0, 0.0); n_tot];
         for (a, &dof) in free.iter().enumerate() {
             x[dof] = u[a];
-            x_left[dof] = u_left[a];
         }
         et_all.push(x[..net].to_vec());
         phi_all.push(x[net..].iter().map(|v| *v / k0).collect::<Vec<C>>());
-        et_left_all.push(x_left[..net].to_vec());
-        phi_left_all.push(x_left[net..].iter().map(|v| *v / k0).collect::<Vec<C>>());
     }
-    let _ = n_wanted;
-    // sort deterministically by closeness to the target (tie-break by -Re(neff))
-    let mut idx: Vec<usize> = (0..neff.len()).collect();
-    idx.sort_by(|&a, &b| {
-        let da = (neff[a] - n_target).norm();
-        let db = (neff[b] - n_target).norm();
-        da.total_cmp(&db).then_with(|| neff[b].re.total_cmp(&neff[a].re))
-    });
+
     let converged = if asm.a1.is_some() {
-        neff.len() >= k && res_all.iter().take(k).all(|&r| r.is_finite() && r <= 1e-8)
+        solver_converged || (neff.len() >= k && res_all.iter().take(k).all(|&r| r.is_finite() && r <= 1e-8))
     } else {
-        pairs.converged
+        solver_converged
     };
     Ok(ModesC {
-        neff: idx.iter().map(|&i| neff[i]).collect(),
-        et: idx.iter().map(|&i| et_all[i].clone()).collect(),
-        phi: idx.iter().map(|&i| phi_all[i].clone()).collect(),
-        et_left: idx.iter().map(|&i| et_left_all[i].clone()).collect(),
-        phi_left: idx.iter().map(|&i| phi_left_all[i].clone()).collect(),
-        biorth_norms: idx.iter().map(|&i| biorth_all[i]).collect(),
+        neff,
+        et: et_all,
+        phi: phi_all,
+        et_left: et_left_all,
+        phi_left: phi_left_all,
+        biorth_norms: biorth_all,
         is_non_symmetric: asm.is_non_symmetric,
-        residuals: idx.iter().map(|&i| res_all[i]).collect(),
-        restarts: pairs.restarts + extra_restarts,
-        matvecs: pairs.matvecs + extra_matvecs,
+        residuals: res_all,
+        restarts: total_restarts,
+        matvecs: total_matvecs,
         converged,
     })
 }
@@ -829,7 +985,7 @@ where
     let min_ask = n_modes.min(max_dof);
     let cap = (n_modes * 4).max(n_modes + 16).min(max_dof).max(min_ask);
     let mut n_ask = if has_pml { (n_modes + 4).min(cap).max(min_ask) } else { min_ask };
-    let mut modes = solve_mode_pairs_complex(asm, target, n_ask)?;
+    let mut modes = solve_mode_pairs_complex_with_left(asm, target, n_ask, false)?;
     let mut mode_metrics = compute_metrics(&modes)?;
     if has_pml && !modes.neff.is_empty() {
         let mut keep: Vec<usize> =
@@ -840,7 +996,7 @@ where
                 break;
             }
             n_ask = next_ask;
-            modes = solve_mode_pairs_complex(asm, target, n_ask)?;
+            modes = solve_mode_pairs_complex_with_left(asm, target, n_ask, false)?;
             mode_metrics = compute_metrics(&modes)?;
             keep = (0..modes.neff.len()).filter(|&i| mode_metrics[i].layer_fraction < 0.25).take(n_modes).collect();
         }
@@ -914,7 +1070,7 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
         });
     let target = if evanescent { c(0.0, n_target) } else { c(n_target, 0.0) };
     let has_pml = pml_table.has_any();
-    let asm = if needs_quad_pml || problem.has_cell_material_perturbation() {
+    let asm = if needs_quad_pml || problem.has_cell_material_perturbation() || problem.bend_radius.is_some() {
         assemble_modes_complex_quad_pml(mesh, problem, freq, &pml_table)?
     } else if problem.pec.is_empty()
         && problem.surface_impedance.is_empty()
@@ -1001,9 +1157,14 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
         mode_metrics[j].push_scalars(j + 1, &mut scalars, &mut mode_scalars);
     }
     let mut log = vec!["complex mode analysis (PML or complex materials)".to_string()];
+    if let Some(r_bend) = problem.bend_radius {
+        log.push(format!("conformal cylindrical bend metric active (R_bend = {r_bend:.6e} m)"));
+        scalars.push(("bend_radius (m)".into(), Scalar::Num(r_bend)));
+    }
     if !modes.converged {
         log.push("warning: the eigensolver did not converge every mode to the requested tolerance".into());
     }
+    scalars.push(("freq (Hz)".into(), Scalar::Num(freq)));
     scalars.push(crate::optical::mode_frame(problem).scalar());
     let mut diag = crate::diag::EmsDiag::new("shift_invert_complex");
     diag.record_mode_residuals("shift_invert_complex", modes.residuals.clone(), modes.converged, Some(modes.restarts));
@@ -1024,6 +1185,43 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
         extensions: None,
     };
     Ok(result)
+}
+
+/// Polarization classification of a 2D waveguide eigenmode from its `Ex`, `Ey`, `Ez` energy shares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WaveguideModeClass {
+    QuasiTe,
+    QuasiTm,
+    Longitudinal,
+    Hybrid,
+}
+
+impl WaveguideModeClass {
+    /// Canonical human-readable label (`"quasi-TE"`, `"quasi-TM"`, `"longitudinal"`, or `"hybrid"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::QuasiTe => "quasi-TE",
+            Self::QuasiTm => "quasi-TM",
+            Self::Longitudinal => "longitudinal",
+            Self::Hybrid => "hybrid",
+        }
+    }
+}
+
+/// Classifies a 2D waveguide mode from its `[Ex, Ey, Ez]` non-PML electric-energy shares.
+pub fn classify_mode_class(comp_shares: [f64; 3]) -> WaveguideModeClass {
+    let [ex, ey, ez] = comp_shares;
+    let trans_tot = ex + ez;
+    if ey >= 0.5 && ey >= ex && ey >= ez {
+        WaveguideModeClass::Longitudinal
+    } else if trans_tot > 0.0 && ex / trans_tot >= 0.65 && ex >= ey {
+        WaveguideModeClass::QuasiTe
+    } else if trans_tot > 0.0 && ez / trans_tot >= 0.65 && ez >= ey {
+        WaveguideModeClass::QuasiTm
+    } else {
+        WaveguideModeClass::Hybrid
+    }
 }
 
 /// Poynting group velocity / group index and non-PML electric energy shares for a 2D waveguide mode.
@@ -1088,6 +1286,15 @@ impl WaveguideModeMetrics {
             "",
             format!("Ez share {mode_num}"),
             Scalar::Num(self.comp_shares[2]),
+        );
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            mode_index,
+            "mode class",
+            "",
+            format!("mode class {mode_num}"),
+            Scalar::Text(classify_mode_class(self.comp_shares).as_str().into()),
         );
         for &(label, share) in &self.domain_shares {
             nyx_physics::push_mode_scalar(
@@ -1420,6 +1627,9 @@ pub(crate) fn assemble_modes_complex_quad_pml(
         return Err("mode analysis needs a 2D cross-section mesh".into());
     }
     let order = problem.order;
+    if let Some(r_bend) = problem.bend_radius {
+        crate::eme::validate_bend_mesh_2d(mesh, r_bend)?;
+    }
     let (nc, nv, ne) = (mesh.n_cells(), mesh.n_points(), mesh.n_edges());
     let k0 = 2.0 * std::f64::consts::PI * freq / C0;
     let k2 = c(k0 * k0, 0.0);
@@ -1483,7 +1693,7 @@ pub(crate) fn assemble_modes_complex_quad_pml(
         let is_pml = pml.is_pml(ci);
         let vs = mesh.cell(ci);
         let pts = [mesh.point(vs[0] as usize), mesh.point(vs[1] as usize), mesh.point(vs[2] as usize)];
-        let (qrule, tab) = if is_pml { (&quad6, &tab6) } else { (&quad4, &tab4) };
+        let (qrule, tab) = if is_pml || problem.bend_radius.is_some() { (&quad6, &tab6) } else { (&quad4, &tab4) };
 
         let mut amat = vec![c(0.0, 0.0); nloc_e * nloc_e];
         let mut tm = vec![c(0.0, 0.0); nloc_e * nloc_e];
@@ -1507,7 +1717,16 @@ pub(crate) fn assemble_modes_complex_quad_pml(
                 l[0] * pts[0][0] + l[1] * pts[1][0] + l[2] * pts[2][0],
                 l[0] * pts[0][1] + l[1] * pts[1][1] + l[2] * pts[2][1],
             ];
-            let (ep, mui, _) = pml.eval_2d(ci, eps_loc[ci], mui_loc[ci], xq, false);
+            let (ep_raw, mui_raw) = if let Some(r_bend) = problem.bend_radius {
+                let hy = (1.0 + xq[0] / r_bend).max(1e-3);
+                (
+                    perm_loc(&crate::eme::apply_bend_metric_wafer(&eps_w[ci], hy)),
+                    perm_loc(&crate::eme::apply_bend_metric_inv_wafer(&mui_w[ci], hy)),
+                )
+            } else {
+                (eps_loc[ci], mui_loc[ci])
+            };
+            let (ep, mui, _) = pml.eval_2d(ci, ep_raw, mui_raw, xq, false);
             add_waveguide_complex_point(
                 nloc_e,
                 nl,
@@ -1725,9 +1944,14 @@ pub fn solve_waveguide_complex_mixed(
     }
 
     let mut log = vec!["complex mixed mode analysis (Tri+Quad, PML or complex materials)".to_string()];
+    if let Some(r_bend) = problem.bend_radius {
+        log.push(format!("conformal cylindrical bend metric active (R_bend = {r_bend:.6e} m)"));
+        scalars.push(("bend_radius (m)".into(), Scalar::Num(r_bend)));
+    }
     if !modes.converged {
         log.push("warning: the eigensolver did not converge every mode to the requested tolerance".into());
     }
+    scalars.push(("freq (Hz)".into(), Scalar::Num(freq)));
     scalars.push(crate::optical::mode_frame(problem).scalar());
     let mut diag = crate::diag::EmsDiag::new("shift_invert_complex");
     diag.record_mode_residuals("shift_invert_complex", modes.residuals.clone(), modes.converged, Some(modes.restarts));
@@ -1758,6 +1982,11 @@ pub fn assemble_modes_complex_mixed(
         return Err("mode analysis needs a 2D cross-section mesh".into());
     }
     let order = problem.order;
+    if let Some(r_bend) = problem.bend_radius {
+        for v in 0..mesh.n_points() {
+            let _ = crate::eme::conformal_bend_coord(mesh.point(v)[0], r_bend)?;
+        }
+    }
     let ned = NedMixed::new(mesh, order);
     let phi_space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Tensor };
     let phi_map = MixedLagrangeDofMap::new(mesh, phi_space);
@@ -1803,7 +2032,8 @@ pub fn assemble_modes_complex_mixed(
     for ci in 0..nc {
         let iso = IsoparametricCell::from_mesh(mesh, ci);
         let is_pml = pml_table.is_pml(ci);
-        let deg = crate::mixed_ops::mixed_cell_quad_degree(mesh, ci, iso.curved, is_pml);
+        let deg =
+            crate::mixed_ops::mixed_cell_quad_degree(mesh, ci, iso.curved, is_pml || problem.bend_radius.is_some());
         let rule = quad_rule_mixed(iso.cell_type, deg);
         let nloc_e = nedelec_nloc(iso.cell_type, order);
         let pd = phi_map.cell_dofs(ci);
@@ -1828,7 +2058,19 @@ pub fn assemble_modes_complex_mixed(
                 let g3 = jac.map_grad(dxi_s[a]);
                 gn[a] = [g3[0], g3[1]];
             }
-            let (ep, mui, _) = pml_table.eval_2d(ci, eps_loc[ci], mui_loc[ci], [jac.x[0], jac.x[1]], false);
+            let (ep_raw, mui_raw) = if let Some(r_bend) = problem.bend_radius {
+                let hy = (1.0 + jac.x[0] / r_bend).max(1e-3);
+                (
+                    perm_loc(&crate::eme::apply_bend_metric_wafer(mats.eps_0.get_cell(&mesh.cell_labels, ci), hy)),
+                    perm_loc(&crate::eme::apply_bend_metric_inv_wafer(
+                        mats.mu_inv_0.get_cell(&mesh.cell_labels, ci),
+                        hy,
+                    )),
+                )
+            } else {
+                (eps_loc[ci], mui_loc[ci])
+            };
+            let (ep, mui, _) = pml_table.eval_2d(ci, ep_raw, mui_raw, [jac.x[0], jac.x[1]], false);
             add_waveguide_complex_point(
                 nloc_e,
                 nl,
@@ -2327,6 +2569,627 @@ pub fn biorthogonal_poynting_overlap(
     total
 }
 
+// =============================================================================================
+// Guided-mode filtering/sorting (UX-E2-1), NRPS analysis (FR-E3-1), and shared field helpers
+// =============================================================================================
+
+/// Options for filtering and sorting 2D waveguide eigenmodes by spatial confinement (`UX-E2-1`).
+#[derive(Clone, Debug, Default)]
+pub struct GuidedModeFilter {
+    /// Domain labels summing the guided power/energy fraction (`empty` skips domain filtering).
+    pub guided_domains: Vec<i32>,
+    /// Minimum electric-energy fraction required in `guided_domains` (`0.0` keeps all non-PML modes).
+    pub min_fraction: f64,
+    /// Optional maximum PML layer energy fraction allowed (default `None` keeps existing filter).
+    pub max_layer_fraction: Option<f64>,
+    /// Sort kept modes by descending `Re(n_eff)` (then ascending `|Im(n_eff)|`).
+    pub sort_by_neff: bool,
+    /// Optional cap on the number of kept modes after filtering and sorting.
+    pub max_modes: Option<usize>,
+}
+
+/// Reads the operating optical frequency (Hz) from a 2D `ems::modes` `SolveResult` when present.
+pub fn read_mode_freq_hz(result: &SolveResult) -> Option<f64> {
+    ["freq (Hz)", "freq_hz", "freq"]
+        .iter()
+        .find_map(|&key| mode_scalar_num(result, key))
+        .filter(|&f| f.is_finite() && f > 0.0)
+}
+
+pub(crate) fn solution_neff_c(result: &SolveResult, idx: usize) -> Result<C, String> {
+    let sol = result
+        .solutions
+        .get(idx)
+        .ok_or_else(|| format!("mode solution index {idx} out of range ({} solutions)", result.solutions.len()))?;
+    if let Some([re, im]) = sol.eigenvalue {
+        return Ok(c(re, im));
+    }
+    let key = format!("neff {}", idx + 1);
+    if let Some((_, Scalar::Text(txt))) = result.scalars.iter().find(|(k, _)| k == &key) {
+        let parts: Vec<&str> = txt.split_whitespace().collect();
+        if let Some(re_s) = parts.first() {
+            if let Ok(re) = re_s.parse::<f64>() {
+                let im =
+                    parts.get(1).and_then(|s| s.strip_suffix('i')).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                return Ok(c(re, im));
+            }
+        }
+    }
+    Err(format!("solution {idx} has no effective-index eigenvalue"))
+}
+
+fn rename_mode_scalar(orig_name: &str, orig_num: usize, new_num: usize) -> String {
+    let old_suffix = format!(" {orig_num}");
+    if let Some(prefix) = orig_name.strip_suffix(&old_suffix) {
+        return format!("{prefix} {new_num}");
+    }
+    let old_mid = format!(" {orig_num} ");
+    if let Some(pos) = orig_name.find(&old_mid) {
+        let mut out = String::with_capacity(orig_name.len() + 4);
+        out.push_str(&orig_name[..pos]);
+        out.push_str(&format!(" {new_num} "));
+        out.push_str(&orig_name[pos + old_mid.len()..]);
+        return out;
+    }
+    format!("{orig_name} {new_num}")
+}
+
+fn mode_scalar_num(result: &SolveResult, name: &str) -> Option<f64> {
+    result.scalars.iter().find(|(k, _)| k == name).and_then(|(_, v)| match v {
+        Scalar::Num(x) if x.is_finite() => Some(*x),
+        _ => None,
+    })
+}
+
+/// Filters a 2D `ems::modes` [`SolveResult`] by minimum electric-energy fraction inside `guided_domains`,
+/// annotates `mode class N` and `guided fraction N`, and optionally sorts kept modes by descending `Re(n_eff)`.
+pub fn filter_and_sort_guided_modes(result: &mut SolveResult, filter: &GuidedModeFilter) -> Result<(), String> {
+    let n_sol = result.solutions.len();
+    if n_sol == 0 {
+        return Ok(());
+    }
+    let min_frac = filter.min_fraction.clamp(0.0, 1.0);
+    let mut rows: Vec<(usize, C, f64, WaveguideModeClass)> = Vec::with_capacity(n_sol);
+    let mut max_seen_frac = 0.0_f64;
+
+    for j in 0..n_sol {
+        let m_num = j + 1;
+        let neff = solution_neff_c(result, j)?;
+        let lf = mode_scalar_num(result, &format!("layer fraction {m_num}")).unwrap_or(0.0);
+        if filter.max_layer_fraction.is_some_and(|cap| lf > cap) {
+            continue;
+        }
+        let ex_s = mode_scalar_num(result, &format!("Ex share {m_num}")).unwrap_or(0.0);
+        let ey_s = mode_scalar_num(result, &format!("Ey share {m_num}")).unwrap_or(0.0);
+        let ez_s = mode_scalar_num(result, &format!("Ez share {m_num}")).unwrap_or(0.0);
+        let cls = classify_mode_class([ex_s, ey_s, ez_s]);
+
+        let guided_frac = if filter.guided_domains.is_empty() {
+            1.0
+        } else {
+            let mut sum = 0.0_f64;
+            for &dom in &filter.guided_domains {
+                if let Some(s) = mode_scalar_num(result, &format!("share in domain {dom} {m_num}")) {
+                    sum += s;
+                }
+            }
+            sum
+        };
+        max_seen_frac = max_seen_frac.max(guided_frac);
+        if !filter.guided_domains.is_empty() && guided_frac < min_frac {
+            continue;
+        }
+        rows.push((j, neff, guided_frac, cls));
+    }
+
+    if rows.is_empty() {
+        return Err(format!(
+            "no modes matched guided_domains {:?} with min_fraction >= {:.3} (best observed fraction across {n_sol} mode(s) was {:.4}; increase n_modes or adjust n_target)",
+            filter.guided_domains, min_frac, max_seen_frac
+        ));
+    }
+
+    if filter.sort_by_neff {
+        rows.sort_by(|a, b| {
+            b.1.re
+                .total_cmp(&a.1.re)
+                .then_with(|| a.1.im.abs().total_cmp(&b.1.im.abs()))
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+    }
+    if let Some(cap) = filter.max_modes {
+        rows.truncate(cap.max(1));
+    }
+
+    // Partition non-mode global scalars and per-mode scalars
+    let mut scalar_mode_map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut meta_by_orig: Vec<Vec<(String, nyx_physics::ModeScalarMeta, Scalar)>> = vec![Vec::new(); n_sol];
+    let scalar_lookup: std::collections::HashMap<String, Scalar> = result.scalars.iter().cloned().collect();
+    for ms in &result.mode_scalars {
+        if let Some(mi) = ms.mode_index {
+            if mi < n_sol {
+                scalar_mode_map.insert(ms.name.clone(), mi);
+                if let Some(val) = scalar_lookup.get(&ms.name) {
+                    meta_by_orig[mi].push((ms.name.clone(), ms.clone(), val.clone()));
+                }
+            }
+        }
+    }
+    let mut global_scalars: Vec<(String, Scalar)> = Vec::new();
+    for (k, v) in &result.scalars {
+        if !scalar_mode_map.contains_key(k) {
+            global_scalars.push((k.clone(), v.clone()));
+        }
+    }
+
+    let old_solutions = std::mem::take(&mut result.solutions);
+    let mut old_sols_opt: Vec<Option<Solution>> = old_solutions.into_iter().map(Some).collect();
+    let mut new_solutions = Vec::with_capacity(rows.len());
+    let mut new_scalars = Vec::new();
+    let mut new_mode_scalars = Vec::new();
+
+    for (new_idx, &(orig_idx, _neff, guided_frac, cls)) in rows.iter().enumerate() {
+        let orig_num = orig_idx + 1;
+        let new_num = new_idx + 1;
+        let mut sol = old_sols_opt[orig_idx].take().unwrap();
+        let old_prefix = format!("mode {orig_num}:");
+        if let Some(rest) = sol.label.strip_prefix(&old_prefix) {
+            sol.label = format!("mode {new_num}:{rest}");
+        }
+        new_solutions.push(sol);
+
+        let mut has_mode_class = false;
+        let mut has_guided_frac = false;
+        for (orig_name, meta, val) in &meta_by_orig[orig_idx] {
+            let new_name = rename_mode_scalar(orig_name, orig_num, new_num);
+            if meta.base == "mode class" {
+                has_mode_class = true;
+            }
+            if meta.base == "guided fraction" {
+                has_guided_frac = true;
+            }
+            nyx_physics::push_mode_scalar(
+                &mut new_scalars,
+                &mut new_mode_scalars,
+                new_idx,
+                &meta.base,
+                &meta.unit,
+                new_name,
+                val.clone(),
+            );
+        }
+        if !has_mode_class {
+            nyx_physics::push_mode_scalar(
+                &mut new_scalars,
+                &mut new_mode_scalars,
+                new_idx,
+                "mode class",
+                "",
+                format!("mode class {new_num}"),
+                Scalar::Text(cls.as_str().into()),
+            );
+        }
+        if !filter.guided_domains.is_empty() && !has_guided_frac {
+            nyx_physics::push_mode_scalar(
+                &mut new_scalars,
+                &mut new_mode_scalars,
+                new_idx,
+                "guided fraction",
+                "",
+                format!("guided fraction {new_num}"),
+                Scalar::Num(guided_frac),
+            );
+        }
+    }
+    new_scalars.extend(global_scalars);
+    result.solutions = new_solutions;
+    result.scalars = new_scalars;
+    result.mode_scalars = new_mode_scalars;
+    Ok(())
+}
+
+pub(crate) fn cell_field_lagrange_space(order: u8, nloc: usize) -> LagrangeSpace {
+    if nloc <= 4 && order <= 1 {
+        LagrangeSpace::Order1
+    } else if nloc == 9 {
+        LagrangeSpace::Order2Tensor
+    } else {
+        LagrangeSpace::Order2Serendipity
+    }
+}
+
+/// Complex cell-field triple extracted on a common Lagrange cell stride (`order_eff` and `nloc`).
+pub(crate) struct ComplexCellVec<'a> {
+    pub x: &'a nyx_physics::CellField,
+    pub y: &'a nyx_physics::CellField,
+    pub z: &'a nyx_physics::CellField,
+    /// When `true` (real propagating mode solver), longitudinal `y` in `CellField.re` holds `Im(E_y)` or `Im(H_y)` (i.e. `+j * re`).
+    pub y_is_quadrature: bool,
+}
+
+impl ComplexCellVec<'_> {
+    #[inline]
+    pub fn sample_at(&self, idx: usize) -> [C; 3] {
+        let vx = c(self.x.re[idx], self.x.im.get(idx).copied().unwrap_or(0.0));
+        let vz = c(self.z.re[idx], self.z.im.get(idx).copied().unwrap_or(0.0));
+        let vy = if self.y_is_quadrature && self.y.im.is_empty() {
+            c(0.0, self.y.re[idx])
+        } else {
+            c(self.y.re[idx], self.y.im.get(idx).copied().unwrap_or(0.0))
+        };
+        [vx, vy, vz]
+    }
+}
+
+pub(crate) fn find_complex_e_cell_fields(sol: &Solution) -> Result<ComplexCellVec<'_>, String> {
+    let x = sol.cell_fields.iter().find(|f| f.name == "Ex").ok_or("missing cell field 'Ex'")?;
+    let y = sol.cell_fields.iter().find(|f| f.name == "Ey").ok_or("missing cell field 'Ey'")?;
+    let z = sol.cell_fields.iter().find(|f| f.name == "Ez").ok_or("missing cell field 'Ez'")?;
+    let y_is_quadrature = x.im.is_empty() && y.im.is_empty() && z.im.is_empty();
+    Ok(ComplexCellVec { x, y, z, y_is_quadrature })
+}
+
+pub(crate) fn find_complex_h_cell_fields(sol: &Solution) -> Option<ComplexCellVec<'_>> {
+    let x = sol.cell_fields.iter().find(|f| f.name == "Hx")?;
+    let y = sol.cell_fields.iter().find(|f| f.name == "Hy")?;
+    let z = sol.cell_fields.iter().find(|f| f.name == "Hz")?;
+    let y_is_quadrature = x.im.is_empty() && y.im.is_empty() && z.im.is_empty();
+    Some(ComplexCellVec { x, y, z, y_is_quadrature })
+}
+
+#[inline]
+pub(crate) fn eval_cvec3_at_quad(cv: &ComplexCellVec<'_>, base: usize, nv: &[f64]) -> [C; 3] {
+    let mut out = [c(0.0, 0.0); 3];
+    for (a, &na) in nv.iter().enumerate() {
+        let s = cv.sample_at(base + a);
+        out[0] += s[0] * na;
+        out[1] += s[1] * na;
+        out[2] += s[2] * na;
+    }
+    out
+}
+
+fn eval_cell_field_inner_products(
+    mixed: &MixedDiscretisation,
+    sol_a: &Solution,
+    sol_b: &Solution,
+    order: u8,
+    flip_longitudinal: bool,
+) -> Result<(f64, f64), String> {
+    let ea = find_complex_e_cell_fields(sol_a)?;
+    let eb = find_complex_e_cell_fields(sol_b)?;
+    let sa = cell_field_lagrange_space(ea.x.sample_order.unwrap_or(order), ea.x.nloc);
+    let sb = cell_field_lagrange_space(eb.x.sample_order.unwrap_or(order), eb.x.nloc);
+    let nc = mixed.n_cells();
+    if ea.x.re.len() < nc * ea.x.nloc || eb.x.re.len() < nc * eb.x.nloc {
+        return Err("cell_fields length does not match 2D mesh cell count".into());
+    }
+    let sign_y = if flip_longitudinal { -1.0 } else { 1.0 };
+    let mut nv_a = Vec::new();
+    let mut nv_b = Vec::new();
+    let mut dxi = Vec::new();
+    let mut jac_n = Vec::new();
+    let mut jac_dn = Vec::new();
+    let (mut ip, mut na_sq, mut nb_sq) = (c(0.0, 0.0), 0.0_f64, 0.0_f64);
+    for ci in 0..nc {
+        let iso = IsoparametricCell::from_mesh(mixed, ci);
+        let rule = quad_rule_mixed(iso.cell_type, 6);
+        let la = lagrange_ref_nodes(iso.cell_type, sa).len();
+        let lb = lagrange_ref_nodes(iso.cell_type, sb).len();
+        let ba = ci * ea.x.nloc;
+        let bb = ci * eb.x.nloc;
+        for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
+            let jac = iso.eval_into(xi, &mut jac_n, &mut jac_dn);
+            let wq = w_ref * jac.det.abs();
+            lagrange_shape_into(iso.cell_type, sa, xi, &mut nv_a, &mut dxi);
+            lagrange_shape_into(iso.cell_type, sb, xi, &mut nv_b, &mut dxi);
+            let va = eval_cvec3_at_quad(&ea, ba, &nv_a[..la]);
+            let vb = eval_cvec3_at_quad(&eb, bb, &nv_b[..lb]);
+            ip += (va[0].conj() * vb[0] + va[1].conj() * (vb[1] * sign_y) + va[2].conj() * vb[2]) * wq;
+            na_sq += (va[0].norm_sqr() + va[1].norm_sqr() + va[2].norm_sqr()) * wq;
+            nb_sq += (vb[0].norm_sqr() + vb[1].norm_sqr() + vb[2].norm_sqr()) * wq;
+        }
+    }
+    let overlap = if na_sq > 0.0 && nb_sq > 0.0 { (ip.norm_sqr() / (na_sq * nb_sq)).clamp(0.0, 1.0) } else { 0.0 };
+    Ok((overlap, (1.0 - overlap).clamp(0.0, 1.0)))
+}
+
+/// Parameters for [`compute_nrps_report`] (`FR-E3-1`).
+#[derive(Clone, Debug, Default)]
+pub struct NrpsOptions {
+    /// 0-based solution index in the forward `SolveResult` (`None` uses `0`).
+    pub fwd_solution: Option<usize>,
+    /// 0-based solution index in the backward `SolveResult` (`None` pairs automatically by modal overlap / index).
+    pub bwd_solution: Option<usize>,
+    /// Optional operating frequency (Hz) when not stored as `"freq (Hz)"` on either `SolveResult`.
+    pub freq_hz: Option<f64>,
+    /// Optional phase-shifter / isolator active device length $L$ (m). Defaults to `l_pi_half_m`.
+    pub length_m: Option<f64>,
+    /// Optional passive reciprocal MZI excess insertion loss (dB, default `0.0`).
+    pub excess_loss_db: f64,
+}
+
+/// Detailed non-reciprocal metrics for one paired forward/backward waveguide mode (`FR-E3-1`).
+#[derive(Clone, Debug, Serialize)]
+pub struct NrpsModePair {
+    pub fwd_mode: usize,
+    pub bwd_mode: usize,
+    pub fwd_class: WaveguideModeClass,
+    pub bwd_class: WaveguideModeClass,
+    pub neff_fwd_re: f64,
+    pub neff_fwd_im: f64,
+    pub neff_bwd_signed_re: f64,
+    pub neff_bwd_abs_re: f64,
+    pub neff_bwd_im: f64,
+    pub beta_fwd_rad_per_m: f64,
+    pub beta_bwd_rad_per_m: f64,
+    pub delta_beta_rad_per_m: f64,
+    pub abs_delta_beta_rad_per_m: f64,
+    pub delta_neff: f64,
+    pub l_pi_m: f64,
+    pub l_pi_half_m: f64,
+    pub loss_fwd_db_per_cm: f64,
+    pub loss_bwd_db_per_cm: f64,
+    pub nonreciprocal_loss_diff_db_per_cm: f64,
+    pub mode_overlap: f64,
+    pub mode_converted_fraction: f64,
+    pub polarization_conversion_fwd: f64,
+    pub polarization_conversion_bwd: f64,
+}
+
+/// Complete non-reciprocal phase-shifter and isolator report (`analyse(analysis="nrps")`, `FR-E3-1`).
+#[derive(Clone, Debug, Serialize)]
+pub struct NrpsReport {
+    pub freq_hz: f64,
+    pub wavelength_m: f64,
+    pub fwd_mode: usize,
+    pub bwd_mode: usize,
+    pub fwd_class: WaveguideModeClass,
+    pub bwd_class: WaveguideModeClass,
+    pub neff_fwd_re: f64,
+    pub neff_fwd_im: f64,
+    pub neff_bwd_abs_re: f64,
+    pub neff_bwd_im: f64,
+    pub beta_fwd_rad_per_m: f64,
+    pub beta_bwd_rad_per_m: f64,
+    pub delta_beta_rad_per_m: f64,
+    pub abs_delta_beta_rad_per_m: f64,
+    pub delta_neff: f64,
+    pub l_pi_m: f64,
+    pub l_pi_half_m: f64,
+    pub length_m: f64,
+    pub phase_shift_single_arm_rad: f64,
+    pub phase_shift_push_pull_rad: f64,
+    pub loss_fwd_db_per_cm: f64,
+    pub loss_bwd_db_per_cm: f64,
+    pub insertion_loss_db: f64,
+    pub isolation_single_arm_db: f64,
+    pub isolation_push_pull_db: f64,
+    pub mode_overlap: f64,
+    pub mode_converted_fraction: f64,
+    pub polarization_conversion_fwd: f64,
+    pub polarization_conversion_bwd: f64,
+    pub pairs: Vec<NrpsModePair>,
+}
+
+/// Evaluates non-reciprocal phase shift ($\Delta\beta_{\text{NR}}$), $L_{\pi}$, $L_{\pi/2}$,
+/// mode-converted fraction, and MZI isolator isolation for a pair of forward/backward 2D mode solves (`FR-E3-1`).
+pub fn compute_nrps_report(
+    fwd: &SolveResult,
+    bwd: &SolveResult,
+    mesh: Option<&Mesh>,
+    opts: &NrpsOptions,
+) -> Result<NrpsReport, String> {
+    if fwd.solutions.is_empty() || bwd.solutions.is_empty() {
+        return Err("nrps analysis requires both forward and backward SolveResults to have at least one mode".into());
+    }
+    let freq_hz = opts
+        .freq_hz
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .or_else(|| read_mode_freq_hz(fwd))
+        .or_else(|| read_mode_freq_hz(bwd))
+        .ok_or_else(|| {
+            "nrps analysis could not determine operating frequency: pass params.freq_hz or solve with `freq (Hz)` exported".to_string()
+        })?;
+    let wavelength_m = C0 / freq_hz;
+    let k0 = 2.0 * std::f64::consts::PI * freq_hz / C0;
+
+    let fwd_idx = opts.fwd_solution.unwrap_or(0);
+    if fwd_idx >= fwd.solutions.len() {
+        return Err(format!(
+            "fwd_solution {} out of bounds (forward result has {} mode(s))",
+            fwd_idx,
+            fwd.solutions.len()
+        ));
+    }
+    if let Some(bi) = opts.bwd_solution {
+        if bi >= bwd.solutions.len() {
+            return Err(format!(
+                "bwd_solution {} out of bounds (backward result has {} mode(s))",
+                bi,
+                bwd.solutions.len()
+            ));
+        }
+    }
+
+    let mixed_opt = mesh.and_then(|m| nyx_physics::discretise_mixed(m).ok());
+    let mode_props = |res: &SolveResult, j: usize| -> Result<(C, [f64; 3], WaveguideModeClass, f64), String> {
+        let neff = solution_neff_c(res, j)?;
+        let m_num = j + 1;
+        let ex = mode_scalar_num(res, &format!("Ex share {m_num}")).unwrap_or(0.0);
+        let ey = mode_scalar_num(res, &format!("Ey share {m_num}")).unwrap_or(0.0);
+        let ez = mode_scalar_num(res, &format!("Ez share {m_num}")).unwrap_or(0.0);
+        let shares = [ex, ey, ez];
+        let cls = classify_mode_class(shares);
+        let t_tot = ex + ez;
+        let pol_conv = if t_tot > 1e-30 { ex.min(ez) / t_tot } else { 0.0 };
+        Ok((neff, shares, cls, pol_conv))
+    };
+
+    let build_pair = |fi: usize, bi: usize| -> Result<NrpsModePair, String> {
+        let (nf, _sf, cls_f, pol_conv_f) = mode_props(fwd, fi)?;
+        let (nb, _sb, cls_b, pol_conv_b) = mode_props(bwd, bi)?;
+        let n_fwd_abs = nf.re.abs();
+        let n_bwd_abs = nb.re.abs();
+        let beta_fwd = k0 * nf.re.abs();
+        let beta_bwd = k0 * n_bwd_abs;
+        let delta_beta = beta_fwd - beta_bwd;
+        let abs_db = delta_beta.abs();
+        let l_pi = if abs_db > 1e-30 { std::f64::consts::PI / abs_db } else { f64::INFINITY };
+        let l_pi_half = if abs_db > 1e-30 { 0.5 * std::f64::consts::PI / abs_db } else { f64::INFINITY };
+
+        // Power attenuation coefficient alpha_p = 2 * k0 * |Im(neff)| (m^-1), in dB/cm = 10/ln(10) * alpha_p / 100
+        let db_per_np_cm = 10.0 / (10.0_f64.ln() * 100.0);
+        let alpha_f = 2.0 * k0 * nf.im.abs();
+        let alpha_b = 2.0 * k0 * nb.im.abs();
+        let loss_f_db_cm = alpha_f * db_per_np_cm;
+        let loss_b_db_cm = alpha_b * db_per_np_cm;
+
+        let (mode_overlap, mode_conv) = match &mixed_opt {
+            Some(md) => {
+                let flip_y = nf.re * nb.re < 0.0;
+                if let Ok((ov, mc)) =
+                    eval_cell_field_inner_products(md, &fwd.solutions[fi], &bwd.solutions[bi], fwd.order, flip_y)
+                {
+                    (ov, mc)
+                } else {
+                    (1.0 - (pol_conv_f - pol_conv_b).abs(), pol_conv_f.max(pol_conv_b))
+                }
+            }
+            None => (1.0 - (pol_conv_f - pol_conv_b).abs(), pol_conv_f.max(pol_conv_b)),
+        };
+
+        Ok(NrpsModePair {
+            fwd_mode: fi + 1,
+            bwd_mode: bi + 1,
+            fwd_class: cls_f,
+            bwd_class: cls_b,
+            neff_fwd_re: n_fwd_abs,
+            neff_fwd_im: nf.im,
+            neff_bwd_signed_re: nb.re,
+            neff_bwd_abs_re: n_bwd_abs,
+            neff_bwd_im: nb.im,
+            beta_fwd_rad_per_m: beta_fwd,
+            beta_bwd_rad_per_m: beta_bwd,
+            delta_beta_rad_per_m: delta_beta,
+            abs_delta_beta_rad_per_m: abs_db,
+            delta_neff: n_fwd_abs - n_bwd_abs,
+            l_pi_m: l_pi,
+            l_pi_half_m: l_pi_half,
+            loss_fwd_db_per_cm: loss_f_db_cm,
+            loss_bwd_db_per_cm: loss_b_db_cm,
+            nonreciprocal_loss_diff_db_per_cm: loss_b_db_cm - loss_f_db_cm,
+            mode_overlap,
+            mode_converted_fraction: mode_conv,
+            polarization_conversion_fwd: pol_conv_f,
+            polarization_conversion_bwd: pol_conv_b,
+        })
+    };
+
+    let best_bwd_for = |fi: usize, used: &[bool]| -> Result<usize, String> {
+        let (nf, sf, _cf, _) = mode_props(fwd, fi)?;
+        let mut best_bi = None;
+        let mut best_score = f64::NEG_INFINITY;
+        for bi in 0..bwd.solutions.len() {
+            if used.get(bi).copied().unwrap_or(false) {
+                continue;
+            }
+            let (nb, sb, _cb, _) = mode_props(bwd, bi)?;
+            let idx_diff = (nf.re.abs() - nb.re.abs()).abs();
+            let pol_diff = (sf[0] - sb[0]).powi(2) + (sf[2] - sb[2]).powi(2);
+            let score = match &mixed_opt {
+                Some(md) => {
+                    let flip_y = nf.re * nb.re < 0.0;
+                    if let Ok((ov, _)) =
+                        eval_cell_field_inner_products(md, &fwd.solutions[fi], &bwd.solutions[bi], fwd.order, flip_y)
+                    {
+                        ov - 0.1 * idx_diff
+                    } else {
+                        -pol_diff - 0.1 * idx_diff
+                    }
+                }
+                None => -pol_diff - 0.1 * idx_diff,
+            };
+            if score > best_score {
+                best_score = score;
+                best_bi = Some(bi);
+            }
+        }
+        best_bi.ok_or_else(|| format!("no backward mode candidate found to pair with forward mode {}", fi + 1))
+    };
+
+    let bwd_idx = match opts.bwd_solution {
+        Some(bi) => bi,
+        None => best_bwd_for(fwd_idx, &[])?,
+    };
+    let primary = build_pair(fwd_idx, bwd_idx)?;
+
+    let mut pairs = vec![primary.clone()];
+    let mut used_bwd = vec![false; bwd.solutions.len()];
+    used_bwd[bwd_idx] = true;
+    for fi in 0..fwd.solutions.len() {
+        if fi == fwd_idx {
+            continue;
+        }
+        if let Ok(bi) = best_bwd_for(fi, &used_bwd) {
+            used_bwd[bi] = true;
+            if let Ok(p) = build_pair(fi, bi) {
+                pairs.push(p);
+            }
+        }
+    }
+
+    let length_m = opts.length_m.filter(|l| l.is_finite() && *l >= 0.0).unwrap_or_else(|| {
+        if primary.l_pi_half_m.is_finite() {
+            primary.l_pi_half_m
+        } else {
+            1.0e-3
+        }
+    });
+    let dphi_single = primary.abs_delta_beta_rad_per_m * length_m;
+    let dphi_push_pull = 2.0 * dphi_single;
+    let diff_alpha_lin = ((primary.loss_bwd_db_per_cm - primary.loss_fwd_db_per_cm) * (length_m * 100.0)).max(-60.0);
+    let mzi_iso_db = |dphi: f64| -> f64 {
+        let ratio = (0.5 * dphi).cos().powi(2).max(1e-16);
+        (-10.0 * ratio.log10() + diff_alpha_lin).max(0.0)
+    };
+    let insertion_loss_db = primary.loss_fwd_db_per_cm * (length_m * 100.0) + opts.excess_loss_db.max(0.0);
+
+    Ok(NrpsReport {
+        freq_hz,
+        wavelength_m,
+        fwd_mode: primary.fwd_mode,
+        bwd_mode: primary.bwd_mode,
+        fwd_class: primary.fwd_class,
+        bwd_class: primary.bwd_class,
+        neff_fwd_re: primary.neff_fwd_re,
+        neff_fwd_im: primary.neff_fwd_im,
+        neff_bwd_abs_re: primary.neff_bwd_abs_re,
+        neff_bwd_im: primary.neff_bwd_im,
+        beta_fwd_rad_per_m: primary.beta_fwd_rad_per_m,
+        beta_bwd_rad_per_m: primary.beta_bwd_rad_per_m,
+        delta_beta_rad_per_m: primary.delta_beta_rad_per_m,
+        abs_delta_beta_rad_per_m: primary.abs_delta_beta_rad_per_m,
+        delta_neff: primary.delta_neff,
+        l_pi_m: primary.l_pi_m,
+        l_pi_half_m: primary.l_pi_half_m,
+        length_m,
+        phase_shift_single_arm_rad: dphi_single,
+        phase_shift_push_pull_rad: dphi_push_pull,
+        loss_fwd_db_per_cm: primary.loss_fwd_db_per_cm,
+        loss_bwd_db_per_cm: primary.loss_bwd_db_per_cm,
+        insertion_loss_db,
+        isolation_single_arm_db: mzi_iso_db(dphi_single),
+        isolation_push_pull_db: mzi_iso_db(dphi_push_pull),
+        mode_overlap: primary.mode_overlap,
+        mode_converted_fraction: primary.mode_converted_fraction,
+        polarization_conversion_fwd: primary.polarization_conversion_fwd,
+        polarization_conversion_bwd: primary.polarization_conversion_bwd,
+        pairs,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2401,5 +3264,43 @@ mod tests {
             let lf = res_m.scalar(&format!("layer fraction {}", m + 1)).unwrap_or(1.0);
             assert!(lf < 0.25, "mixed mode {} has excessive PML fraction {lf}", m + 1);
         }
+    }
+
+    #[test]
+    fn c1_1_bent_waveguide_modes_shift_and_converge_to_straight() {
+        let mut rect_s = femcore::testkit::rect(12.0e-3, 6.0e-3, 6, 4);
+        for k in 0..rect_s.n_points() {
+            rect_s.points[k * 2] -= 6.0e-3;
+        }
+        let mesh_c = Mesh::from_solver_mesh(&rect_s).unwrap();
+        let mixed = discretise_mixed(&mesh_c).unwrap();
+
+        let make_prob = |bend_radius: Option<f64>| {
+            let mut p = Problem::new(Study::Modes { freq: 20.0e9, n_target: 1.8, evanescent: false, n_modes: 1 }, 2);
+            p.materials.default.insert("eps_r".into(), 4.0);
+            p.materials.default.insert("mu_r".into(), 1.0);
+            p.bend_radius = bend_radius;
+            p
+        };
+
+        let r_straight = crate::modes::solve_waveguide(&rect_s, &make_prob(None)).unwrap();
+        let neff_str = r_straight.solutions[0].eigenvalue.unwrap()[0];
+
+        let r_large = crate::modes::solve_waveguide(&rect_s, &make_prob(Some(10.0))).unwrap();
+        let neff_large = r_large.solutions[0].eigenvalue.unwrap()[0];
+        assert!((neff_large - neff_str).abs() < 1e-4, "large R must match straight: {neff_large} vs {neff_str}");
+
+        let p_tight = make_prob(Some(25.0e-3));
+        let r_tight = crate::modes::solve_waveguide(&rect_s, &p_tight).unwrap();
+        let neff_tight = r_tight.solutions[0].eigenvalue.unwrap()[0];
+        assert!(
+            (neff_tight - neff_str).abs() > 1e-3,
+            "conformal bend R=25mm must noticeably perturb TE10 neff: tight={neff_tight} vs str={neff_str}"
+        );
+        let r_tight_mixed = crate::modes::solve_waveguide_mixed(&mesh_c, &mixed, &p_tight).unwrap();
+        let neff_tight_m = r_tight_mixed.solutions[0].eigenvalue.unwrap()[0];
+        assert!((neff_tight_m - neff_tight).abs() < 1e-5);
+
+        assert!(crate::modes::solve_waveguide(&rect_s, &make_prob(Some(2.0e-3))).is_err());
     }
 }

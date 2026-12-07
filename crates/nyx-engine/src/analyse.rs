@@ -8,13 +8,15 @@ use crate::meshing::MeshedModel;
 use femcore::material::{isotropic_stiffness, rotate_m6_textbook, stiffness_global, Anisotropy, Library, M6};
 use femcore::optical::C0;
 use nyx_analysis::{
-    fit_pce, network_with_params, optomechanics_scan_modes, optomechanics_with_stokes_meshes,
+    analyze_saw_bloch_sweep, analyze_saw_modes, analyze_saw_pair, fit_pce, network_with_params,
+    optomechanics_scan_modes, optomechanics_scan_triple_resonances, optomechanics_with_stokes_meshes, saw_with_params,
     tls_participation_quasi_electrostatic, transmission_line_with_vacuum_and_params, uq_cqed_with_companion_and_params,
     Analysis, BeamOverlapAnalysis, CapacitanceMatrixAnalysis, CavityMetricsAnalysis, DissipationAnalysis, EprAnalysis,
     FarFieldAnalysis, HamiltonianAnalysis, InductanceMatrixAnalysis, JonesAnalysis, KineticInductanceAnalysis,
     ModeAnalysis, ModeVolumeAnalysis, NetworkAnalysis, OptomechanicsAnalysis, OptomechanicsDomainMat,
     OptomechanicsOptions, PceDistribution, PceOptions, PceParamSpec, PiezoResonatorAnalysis, PolarizationAnalysis,
-    ThermoOpticAnalysis, TlsParticipationAnalysis, TransmissionLineAnalysis, UqCqedAnalysis, WallLossAnalysis,
+    SawAnalysis, SawBlochPointInput, SawOptions, ThermoOpticAnalysis, TlsParticipationAnalysis,
+    TransmissionLineAnalysis, TripleResonanceOptions, UqCqedAnalysis, WallLossAnalysis,
 };
 use nyx_physics::{
     CapacitanceMatrixData, CircuitRom, Ctx, Error, LabelResolver, MaterialAssign, ProblemSpec, Registry, SolveResult,
@@ -23,6 +25,9 @@ use nyx_physics::{
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+
+type StashedSlot = (String, Arc<MeshedModel>, Arc<SolveResult>, Option<ProblemSpec>);
+type SawBlochOwned = (f64, Arc<MeshedModel>, Arc<SolveResult>, Option<Arc<SolveResult>>);
 
 #[inline]
 fn solver_to_textbook_m6(m: &M6) -> M6 {
@@ -448,8 +453,77 @@ pub(crate) fn populate_optomechanics_options_from_specs(
     }
 }
 
+#[cfg(feature = "ems")]
+struct Chi2OverlapAnalysis;
+
+#[cfg(feature = "ems")]
+impl Analysis for Chi2OverlapAnalysis {
+    fn id(&self) -> &'static str {
+        "chi2_overlap"
+    }
+
+    fn name(&self) -> &'static str {
+        "Second-harmonic nonlinear chi(2) overlap & QPM phase-matching"
+    }
+
+    fn applies_to(&self, result: &SolveResult) -> bool {
+        result.physics == "ems" && result.study == "modes" && !result.solutions.is_empty()
+    }
+
+    fn run(&self, _mesh: &nyx_physics::Mesh, _result: &SolveResult) -> Result<Value, Error> {
+        Err(Error::invalid("chi2_overlap requires a second-harmonic result via 'harmonic_slot', 'harmonic_physics', or 'harmonic_result'"))
+    }
+}
+
+#[cfg(feature = "ems")]
+struct EoVpiAnalysis;
+
+#[cfg(feature = "ems")]
+impl Analysis for EoVpiAnalysis {
+    fn id(&self) -> &'static str {
+        "eo_vpi"
+    }
+
+    fn name(&self) -> &'static str {
+        "Electro-optic Pockels V_pi * L & RF-optical overlap"
+    }
+
+    fn applies_to(&self, result: &SolveResult) -> bool {
+        ((result.physics == "ems" && result.study == "modes")
+            || (result.physics == "dfs" && result.study == "electrostatic"))
+            && !result.solutions.is_empty()
+    }
+
+    fn run(&self, _mesh: &nyx_physics::Mesh, _result: &SolveResult) -> Result<Value, Error> {
+        Err(Error::invalid("eo_vpi requires both an optical 'ems::modes' solve and an electrostatic 'dfs' solve"))
+    }
+}
+
+#[cfg(feature = "ems")]
+struct NrpsAnalysis;
+
+#[cfg(feature = "ems")]
+impl Analysis for NrpsAnalysis {
+    fn id(&self) -> &'static str {
+        "nrps"
+    }
+
+    fn name(&self) -> &'static str {
+        "Non-reciprocal phase shift (NRPS) & MZI isolator metrics"
+    }
+
+    fn applies_to(&self, result: &SolveResult) -> bool {
+        result.physics == "ems" && result.study == "modes" && !result.solutions.is_empty()
+    }
+
+    fn run(&self, _mesh: &nyx_physics::Mesh, _result: &SolveResult) -> Result<Value, Error> {
+        Err(Error::invalid("nrps requires a backward mode solve via 'bwd_slot', 'bwd_physics', or 'bwd_result'"))
+    }
+}
+
 /// The analyses of this build.
 pub fn analyses() -> Vec<Box<dyn Analysis>> {
+    #[allow(unused_mut)]
     let mut out: Vec<Box<dyn Analysis>> = vec![
         Box::new(PolarizationAnalysis),
         Box::new(CapacitanceMatrixAnalysis),
@@ -462,6 +536,7 @@ pub fn analyses() -> Vec<Box<dyn Analysis>> {
         Box::new(NetworkAnalysis),
         Box::new(JonesAnalysis),
         Box::new(PiezoResonatorAnalysis),
+        Box::new(SawAnalysis),
         Box::new(UqCqedAnalysis),
         Box::new(FarFieldAnalysis),
         Box::new(BeamOverlapAnalysis),
@@ -476,6 +551,9 @@ pub fn analyses() -> Vec<Box<dyn Analysis>> {
     {
         out.push(Box::new(FdtdTimeMonitorAnalysis));
         out.push(Box::new(FdtdFieldMonitorAnalysis));
+        out.push(Box::new(Chi2OverlapAnalysis));
+        out.push(Box::new(EoVpiAnalysis));
+        out.push(Box::new(NrpsAnalysis));
     }
     out
 }
@@ -521,15 +599,12 @@ fn floating_pair_weights(cap_opt: Option<&CapacitanceMatrixData>, i_minus: usize
 }
 
 impl Engine {
-    /// The mesh a result was solved on, and the result itself (`Stored.model`, ADR 90).
+    /// The mesh a result was solved on, and the result itself (`Stored.model`, ADR 90), accepting active physics or stashed slots.
     pub(crate) fn analysis_inputs(
         &self,
         physics: &str,
     ) -> Result<(std::sync::Arc<crate::meshing::MeshedModel>, std::sync::Arc<nyx_physics::SolveResult>), Error> {
-        let stored = self
-            .results
-            .get(physics)
-            .ok_or_else(|| Error::invalid(format!("there is no result for '{physics}' yet; solve first")))?;
+        let stored = self.require_stored_result(physics)?;
         Ok((stored.model.clone(), stored.result.clone()))
     }
 
@@ -849,6 +924,18 @@ impl Engine {
         {
             return self.run_optomechanics_analysis(physics, params);
         }
+        #[cfg(feature = "ems")]
+        if matches!(analysis, "chi2_overlap" | "eo_vpi" | "nrps") {
+            return match analysis {
+                "chi2_overlap" => self.run_chi2_overlap_analysis(physics, params),
+                "eo_vpi" => self.run_eo_vpi_analysis(physics, params),
+                "nrps" => self.run_nrps_analysis(physics, params),
+                _ => unreachable!(),
+            };
+        }
+        if analysis == "saw" {
+            return self.run_saw_analysis(physics, params);
+        }
         if analysis == "network" && !self.results.contains_key(physics) && has_tabulated_network_inputs(params) {
             let placeholder = SolveResult::default();
             let mut v = network_with_params(&placeholder, params)?.to_json();
@@ -1019,6 +1106,15 @@ impl Engine {
                 Error::invalid(format!("result of '{physics}' does not carry cached EME cascade data"))
             })?;
 
+            let compute_peaks = match args.get("compute_peaks").filter(|v| !v.is_null()) {
+                None => true,
+                Some(v) => v.as_bool().ok_or_else(|| Error::invalid("`compute_peaks` must be a boolean"))?,
+            };
+            let include_s_matrix = match args.get("include_s_matrix").filter(|v| !v.is_null()) {
+                None => true,
+                Some(v) => v.as_bool().ok_or_else(|| Error::invalid("`include_s_matrix` must be a boolean"))?,
+            };
+
             let report = match mode {
                 "length" => {
                     let seg = match args.get("segment").filter(|v| !v.is_null()) {
@@ -1032,7 +1128,8 @@ impl Engine {
                         .get("lengths")
                         .ok_or_else(|| Error::invalid("`lengths` is required when mode = 'length'"))?;
                     let lengths = parse_f64_vec(lengths_val, "lengths")?;
-                    nyx_ems::eme_length_sweep(&data, seg, &lengths).map_err(Error::invalid)?
+                    nyx_ems::eme_length_sweep_with_options(&data, seg, &lengths, compute_peaks, include_s_matrix)
+                        .map_err(Error::invalid)?
                 }
                 "periodicity" => {
                     let subgrid = match args.get("subgrid").filter(|v| !v.is_null()) {
@@ -1053,7 +1150,8 @@ impl Engine {
                             })? as usize;
                         reps.push(r);
                     }
-                    nyx_ems::eme_periodicity_sweep(&data, subgrid, &reps).map_err(Error::invalid)?
+                    nyx_ems::eme_periodicity_sweep_with_options(&data, subgrid, &reps, compute_peaks, include_s_matrix)
+                        .map_err(Error::invalid)?
                 }
                 "modes" => {
                     let mc_arr = args.get("mode_counts").and_then(Value::as_array).ok_or_else(|| {
@@ -1068,7 +1166,8 @@ impl Engine {
                         })? as usize;
                         mode_counts.push(m);
                     }
-                    nyx_ems::eme_mode_sweep(&data, &mode_counts).map_err(Error::invalid)?
+                    nyx_ems::eme_mode_sweep_with_options(&data, &mode_counts, compute_peaks, include_s_matrix)
+                        .map_err(Error::invalid)?
                 }
                 other => {
                     return Err(Error::invalid(format!(
@@ -1268,75 +1367,638 @@ impl Engine {
         }
     }
 
-    fn run_optomechanics_analysis(&self, physics: &str, params: &Value) -> Result<Value, Error> {
-        type StashedSlot = (
-            String,
-            std::sync::Arc<crate::meshing::MeshedModel>,
-            std::sync::Arc<nyx_physics::SolveResult>,
-            Option<nyx_physics::ProblemSpec>,
-        );
-        let lookup_slot = |slot_key: &str| -> Result<Option<StashedSlot>, Error> {
-            let Some(v) = params.get(slot_key).filter(|v| !v.is_null()) else {
-                return Ok(None);
-            };
-            let name = v
+    fn resolve_slot_entry(&self, key: &str) -> Result<StashedSlot, Error> {
+        let (stored, spec) = self.stored_result_with_spec(key).ok_or_else(|| {
+            Error::invalid(format!(
+                "there is no stashed or solved result named '{key}' (call stash_result first){}",
+                self.available_results_suffix()
+            ))
+        })?;
+        Ok((stored.result.physics.clone(), stored.model.clone(), stored.result.clone(), spec.cloned()))
+    }
+
+    fn resolve_slot_array(&self, params: &Value, key: &str) -> Result<Vec<StashedSlot>, Error> {
+        let Some(v) = params.get(key).filter(|v| !v.is_null()) else {
+            return Ok(Vec::new());
+        };
+        let arr =
+            v.as_array().ok_or_else(|| Error::invalid(format!("parameter '{key}' must be an array of slot names")))?;
+        if arr.is_empty() {
+            return Err(Error::invalid(format!("parameter '{key}' must not be empty")));
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let name = item
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| Error::invalid(format!("parameter '{slot_key}' must be a non-empty slot name")))?;
-            let (stored, spec) = self.saved_results.get(name).ok_or_else(|| {
-                Error::invalid(format!("there is no stashed result named '{name}' (call stash_result first)"))
-            })?;
-            Ok(Some((stored.result.physics.clone(), stored.model.clone(), stored.result.clone(), spec.clone())))
-        };
+                .ok_or_else(|| Error::invalid(format!("parameter '{key}[{i}]' must be a non-empty slot name")))?;
+            out.push(self.resolve_slot_entry(name)?);
+        }
+        Ok(out)
+    }
 
-        let opt_slot = lookup_slot("optical_slot")?;
-        let stokes_slot = lookup_slot("stokes_slot")?;
-        let mech_slot = lookup_slot("mechanical_slot")?;
+    fn stamp_analysis_meta(
+        &self,
+        v: &mut Value,
+        analysis: &str,
+        physics: &str,
+        extra: &[(&str, &str)],
+        phys_keys: &[String],
+    ) {
+        let combined_stale = phys_keys.iter().any(|k| self.is_stale(k));
+        let validated = if phys_keys.len() > 1 { self.validated_of(phys_keys) } else { self.validated_json(physics) };
+        if let Some(o) = v.as_object_mut() {
+            o.insert("analysis".into(), json!(analysis));
+            o.insert("physics".into(), json!(physics));
+            for &(k, val) in extra {
+                o.insert(k.into(), json!(val));
+            }
+            o.insert("stale".into(), json!(combined_stale));
+            o.insert("age_s".into(), json!(self.result_age(physics)));
+            o.insert("validated".into(), validated);
+        }
+    }
 
-        let primary_is_sms = opt_slot.is_none()
-            && mech_slot.is_none()
-            && self.results.get(physics).is_some_and(|s| s.result.physics == "sms");
+    fn run_saw_analysis(&self, physics: &str, params: &Value) -> Result<Value, Error> {
+        let obj = params.as_object();
+        let has_slot_top = obj.is_some_and(|o| {
+            ["open_slot", "short_slot", "shorted_slot"].iter().any(|k| o.get(*k).is_some_and(|v| !v.is_null()))
+        });
+        let has_bloch_slots = obj.and_then(|o| o.get("bloch_sweep").and_then(Value::as_array)).is_some_and(|arr| {
+            arr.iter().any(|item| {
+                item.as_object().is_some_and(|io| {
+                    ["open_slot", "slot", "short_slot", "shorted_slot"]
+                        .iter()
+                        .any(|k| io.get(*k).is_some_and(|v| !v.is_null()))
+                })
+            })
+        });
 
-        let (opt_phys, opt_model, opt_result, opt_spec_saved) = if let Some(s) = opt_slot {
-            s
-        } else if primary_is_sms {
-            let op = params
-                .get("optical_physics")
-                .and_then(Value::as_str)
+        if !has_slot_top && !has_bloch_slots {
+            let (model, result) = self.analysis_inputs(physics)?;
+            if !SawAnalysis.applies_to(&result) {
+                return Err(Error::invalid(format!(
+                    "the saw analysis does not apply to the {} result of '{physics}'",
+                    result.study
+                )));
+            }
+            let mut v = saw_with_params(model.mesh(), &result, params)?;
+            self.stamp_analysis_meta(&mut v, "saw", physics, &[], &[physics.to_string()]);
+            return Ok(v);
+        }
+
+        let opts = SawOptions::from_params(params)?;
+        if has_bloch_slots {
+            let arr = obj.and_then(|o| o.get("bloch_sweep").and_then(Value::as_array)).unwrap();
+            if arr.is_empty() {
+                return Err(Error::invalid("parameter 'bloch_sweep' must not be empty"));
+            }
+            let mut owned: Vec<SawBlochOwned> = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                let io = item
+                    .as_object()
+                    .ok_or_else(|| Error::invalid(format!("bloch_sweep[{i}] must be a JSON object")))?;
+                let phase_rad = io
+                    .get("phase_rad")
+                    .or_else(|| io.get("bloch_phase_rad"))
+                    .and_then(Value::as_f64)
+                    .filter(|x| x.is_finite() && *x >= 0.0)
+                    .ok_or_else(|| {
+                        Error::invalid(format!("bloch_sweep[{i}].phase_rad must be non-negative and finite"))
+                    })?;
+                let (open_model, open_res) =
+                    if let Some(sv) = io.get("open_slot").or_else(|| io.get("slot")).filter(|v| !v.is_null()) {
+                        let sname = sv.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                            Error::invalid(format!("bloch_sweep[{i}].open_slot must be a non-empty slot name"))
+                        })?;
+                        let (_, m, r, _) = self.resolve_slot_entry(sname)?;
+                        (m, r)
+                    } else {
+                        let ov = io.get("open_result").or_else(|| io.get("result")).ok_or_else(|| {
+                            Error::invalid(format!("bloch_sweep[{i}] requires 'open_slot' or 'open_result'"))
+                        })?;
+                        let r: SolveResult = serde_json::from_value(ov.clone())
+                            .map_err(|e| Error::invalid(format!("invalid bloch_sweep[{i}].open_result: {e}")))?;
+                        let (m, _) = self.analysis_inputs(physics)?;
+                        (m, Arc::new(r))
+                    };
+                let short_res = if let Some(sv) =
+                    io.get("short_slot").or_else(|| io.get("shorted_slot")).filter(|v| !v.is_null())
+                {
+                    let sname = sv.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                        Error::invalid(format!("bloch_sweep[{i}].short_slot must be a non-empty slot name"))
+                    })?;
+                    let (_, _, r, _) = self.resolve_slot_entry(sname)?;
+                    Some(r)
+                } else if let Some(sv) =
+                    io.get("short_result").or_else(|| io.get("shorted_result")).filter(|v| !v.is_null())
+                {
+                    let r: SolveResult = serde_json::from_value(sv.clone())
+                        .map_err(|e| Error::invalid(format!("invalid bloch_sweep[{i}].short_result: {e}")))?;
+                    Some(Arc::new(r))
+                } else {
+                    None
+                };
+                owned.push((phase_rad, open_model, open_res, short_res));
+            }
+            let mesh = &owned[0].1;
+            let inputs: Vec<SawBlochPointInput<'_>> = owned
+                .iter()
+                .map(|(ph, _, o, s)| SawBlochPointInput {
+                    phase_rad: *ph,
+                    open_result: o.as_ref(),
+                    short_result: s.as_deref(),
+                })
+                .collect();
+            let mut v = analyze_saw_bloch_sweep(mesh.mesh(), &inputs, &opts)?.to_json();
+            self.stamp_analysis_meta(&mut v, "saw", physics, &[], &[physics.to_string()]);
+            return Ok(v);
+        }
+
+        let (open_model, open_res) = if let Some(sv) = obj.and_then(|o| o.get("open_slot")).filter(|v| !v.is_null()) {
+            let sname = sv
+                .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("ems");
-            let (om, or) = self.analysis_inputs(op)?;
-            (op.to_string(), om, or, None)
+                .ok_or_else(|| Error::invalid("parameter 'open_slot' must be a non-empty slot name"))?;
+            let (_, m, r, _) = self.resolve_slot_entry(sname)?;
+            (m, r)
+        } else if let Some(ov) = obj.and_then(|o| o.get("open_result")).filter(|v| !v.is_null()) {
+            let r: SolveResult = serde_json::from_value(ov.clone())
+                .map_err(|e| Error::invalid(format!("invalid 'open_result' in params: {e}")))?;
+            let (m, _) = self.analysis_inputs(physics)?;
+            (m, Arc::new(r))
         } else {
-            let (om, or) = self.analysis_inputs(physics)?;
-            (physics.to_string(), om, or, None)
+            let (m, r) = self.analysis_inputs(physics)?;
+            if !SawAnalysis.applies_to(&r) {
+                return Err(Error::invalid(format!(
+                    "the saw analysis does not apply to the {} result of '{physics}'",
+                    r.study
+                )));
+            }
+            (m, r)
         };
 
-        let (mech_phys, mech_model, mech_result, mech_spec_saved) = if let Some(s) = mech_slot {
-            s
-        } else if primary_is_sms {
-            let (mm, mr) = self.analysis_inputs(physics)?;
-            (physics.to_string(), mm, mr, None)
-        } else {
-            let mp = params
-                .get("mechanical_physics")
-                .and_then(Value::as_str)
+        let short_res = if let Some(sv) =
+            obj.and_then(|o| o.get("short_slot").or_else(|| o.get("shorted_slot"))).filter(|v| !v.is_null())
+        {
+            let sname = sv
+                .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("sms");
-            let (mm, mr) = self.analysis_inputs(mp)?;
-            (mp.to_string(), mm, mr, None)
+                .ok_or_else(|| Error::invalid("parameter 'short_slot' must be a non-empty slot name"))?;
+            let (_, _, r, _) = self.resolve_slot_entry(sname)?;
+            Some(r)
+        } else if let Some(sv) =
+            obj.and_then(|o| o.get("shorted_result").or_else(|| o.get("short_result"))).filter(|v| !v.is_null())
+        {
+            let r: SolveResult = serde_json::from_value(sv.clone())
+                .map_err(|e| Error::invalid(format!("invalid 'shorted_result' in params: {e}")))?;
+            Some(Arc::new(r))
+        } else {
+            None
         };
 
-        let mut opts = OptomechanicsOptions::from_params(params)?;
-        for d in &opt_model.labels().domains {
-            opts.opt_domain_names.entry(d.id).or_insert_with(|| d.name.clone());
+        let mut v = match short_res {
+            Some(ref sr) => analyze_saw_pair(open_model.mesh(), &open_res, sr, &opts)?.to_json(),
+            None => analyze_saw_modes(open_model.mesh(), &open_res, &opts)?.to_json(),
+        };
+        self.stamp_analysis_meta(&mut v, "saw", physics, &[], &[physics.to_string()]);
+        Ok(v)
+    }
+
+    #[cfg(feature = "ems")]
+    fn parse_mode_index_opt(params: &Value, idx_key: &str, one_based_key: &str) -> Result<Option<usize>, Error> {
+        if let Some(v) = params.get(idx_key).filter(|v| !v.is_null()) {
+            let idx = v
+                .as_u64()
+                .ok_or_else(|| Error::invalid(format!("parameter '{idx_key}' must be a non-negative integer")))?;
+            return Ok(Some(idx as usize));
         }
-        for b in &opt_model.labels().boundaries {
-            opts.opt_boundary_names.entry(b.id).or_insert_with(|| b.name.clone());
+        if let Some(v) = params.get(one_based_key).filter(|v| !v.is_null()) {
+            let m = v
+                .as_u64()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| Error::invalid(format!("parameter '{one_based_key}' must be an integer >= 1")))?;
+            return Ok(Some((m - 1) as usize));
         }
+        Ok(None)
+    }
+
+    #[cfg(feature = "ems")]
+    fn run_chi2_overlap_analysis(&self, physics: &str, params: &Value) -> Result<Value, Error> {
+        let (fund_phys, fund_model, fund_res, fund_spec_saved) =
+            if let Some(sv) = params.get("fundamental_slot").filter(|v| !v.is_null()) {
+                let name = sv
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid("parameter 'fundamental_slot' must be a non-empty slot name"))?;
+                self.resolve_slot_entry(name)?
+            } else if let Some(pv) = params.get("fundamental_physics").filter(|v| !v.is_null()) {
+                let p = pv
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid("parameter 'fundamental_physics' must be a non-empty key"))?;
+                self.resolve_slot_entry(p)?
+            } else if let Some(rv) = params.get("fundamental_result").filter(|v| !v.is_null()) {
+                let r: SolveResult = serde_json::from_value(rv.clone())
+                    .map_err(|e| Error::invalid(format!("invalid 'fundamental_result': {e}")))?;
+                let (m, _) = self.analysis_inputs(physics)?;
+                (physics.to_string(), m, Arc::new(r), self.project.spec(physics).cloned())
+            } else {
+                let (p, m, r, sp) = self.resolve_slot_entry(physics)?;
+                if !Chi2OverlapAnalysis.applies_to(&r) {
+                    return Err(Error::invalid(format!(
+                        "the chi2_overlap analysis does not apply to the {} result of '{physics}'",
+                        r.study
+                    )));
+                }
+                (p, m, r, sp)
+            };
+
+        let (harm_phys, _harm_model, harm_res, harm_spec_saved) =
+            if let Some(sv) = params.get("harmonic_slot").filter(|v| !v.is_null()) {
+                let name = sv
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid("parameter 'harmonic_slot' must be a non-empty slot name"))?;
+                self.resolve_slot_entry(name)?
+            } else if let Some(pv) = params.get("harmonic_physics").filter(|v| !v.is_null()) {
+                let p = pv
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid("parameter 'harmonic_physics' must be a non-empty key"))?;
+                self.resolve_slot_entry(p)?
+            } else if let Some(rv) = params.get("harmonic_result").filter(|v| !v.is_null()) {
+                let r: SolveResult = serde_json::from_value(rv.clone())
+                    .map_err(|e| Error::invalid(format!("invalid 'harmonic_result': {e}")))?;
+                (fund_phys.clone(), fund_model.clone(), Arc::new(r), None)
+            } else {
+                return Err(Error::invalid(
+                    "chi2_overlap requires 'harmonic_slot', 'harmonic_physics', or 'harmonic_result'",
+                ));
+            };
+
+        let mut opts = nyx_ems::Chi2OverlapOptions::default();
+        if let Some(i) = Self::parse_mode_index_opt(params, "fundamental_solution", "fundamental_mode")? {
+            opts.fundamental_solution = i;
+        }
+        if let Some(i) = Self::parse_mode_index_opt(params, "harmonic_solution", "harmonic_mode")? {
+            opts.harmonic_solution = i;
+        }
+        if let Some(v) = params.get("qpm_period_m").filter(|v| !v.is_null()) {
+            let p = v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| Error::invalid("parameter 'qpm_period_m' must be positive and finite"))?;
+            opts.qpm_period_m = Some(p);
+        }
+        if let Some(v) = params.get("qpm_order").filter(|v| !v.is_null()) {
+            let o = v
+                .as_u64()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| Error::invalid("parameter 'qpm_order' must be an integer >= 1"))?;
+            opts.qpm_order = Some(o as usize);
+        }
+        if let Some(v) = params.get("qpm_duty_cycle").filter(|v| !v.is_null()) {
+            let d = v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0 && *x < 1.0)
+                .ok_or_else(|| Error::invalid("parameter 'qpm_duty_cycle' must be strictly between 0 and 1"))?;
+            opts.qpm_duty_cycle = Some(d);
+        }
+        if let Some(v) = params.get("length_m").filter(|v| !v.is_null()) {
+            let l = v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| Error::invalid("parameter 'length_m' must be positive and finite"))?;
+            opts.length_m = l;
+        }
+        if let Some(v) = params.get("pump_power_w").filter(|v| !v.is_null()) {
+            let p = v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .ok_or_else(|| Error::invalid("parameter 'pump_power_w' must be finite and >= 0"))?;
+            opts.pump_power_w = p;
+        }
+
+        let fund_spec_ref = fund_spec_saved.as_ref().or_else(|| self.project.spec(&fund_phys));
+        let harm_spec_ref = harm_spec_saved.as_ref().or_else(|| self.project.spec(&harm_phys));
+
+        let f1 = if let Some(v) = params.get("freq_1_hz").filter(|v| !v.is_null()) {
+            v.as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| Error::invalid("parameter 'freq_1_hz' must be positive and finite"))?
+        } else if let Some(f) =
+            nyx_ems::read_mode_freq_hz(&fund_res).or_else(|| fund_spec_ref.and_then(infer_spec_opt_freq_hz))
+        {
+            f
+        } else {
+            return Err(Error::invalid("chi2_overlap could not determine fundamental frequency (pass 'freq_1_hz')"));
+        };
+        let f2 = if let Some(v) = params.get("freq_2_hz").filter(|v| !v.is_null()) {
+            v.as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| Error::invalid("parameter 'freq_2_hz' must be positive and finite"))?
+        } else {
+            nyx_ems::read_mode_freq_hz(&harm_res)
+                .or_else(|| harm_spec_ref.and_then(infer_spec_opt_freq_hz))
+                .unwrap_or(2.0 * f1)
+        };
+        opts.freq_1_hz = Some(f1);
+        opts.freq_2_hz = Some(f2);
+
+        let default_spec = ProblemSpec::new("ems", 1, "modes");
+        let fs = fund_spec_ref.unwrap_or(&default_spec);
+        let hs = harm_spec_ref.unwrap_or(fs);
+        let lib = self.library().ok();
+        let domain_mats = nyx_ems::chi2_domains_from_problem_specs(
+            fund_model.mesh(),
+            fs,
+            hs,
+            lib.as_ref(),
+            fund_model.as_ref(),
+            f1,
+            f2,
+        )
+        .map_err(Error::invalid)?;
+
+        let rep = nyx_ems::compute_chi2_overlap(fund_model.mesh(), &fund_res, &harm_res, &domain_mats, &opts)
+            .map_err(Error::invalid)?;
+        let mut v = serde_json::to_value(&rep).map_err(|e| Error::invalid(e.to_string()))?;
+        let keys =
+            if harm_phys != fund_phys { vec![fund_phys.clone(), harm_phys.clone()] } else { vec![fund_phys.clone()] };
+        self.stamp_analysis_meta(
+            &mut v,
+            "chi2_overlap",
+            physics,
+            &[("fundamental_physics", &fund_phys), ("harmonic_physics", &harm_phys)],
+            &keys,
+        );
+        Ok(v)
+    }
+
+    #[cfg(feature = "ems")]
+    fn run_eo_vpi_analysis(&self, physics: &str, params: &Value) -> Result<Value, Error> {
+        let primary_is_dfs = params.get("mode_slot").or_else(|| params.get("optical_slot")).is_none()
+            && self.stored_result(physics).is_some_and(|s| s.result.physics == "dfs");
+
+        let (opt_phys, opt_model, opt_res, opt_spec_saved) =
+            if let Some(sv) = params.get("mode_slot").or_else(|| params.get("optical_slot")).filter(|v| !v.is_null()) {
+                let name = sv
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid("parameter 'mode_slot' must be a non-empty slot name"))?;
+                self.resolve_slot_entry(name)?
+            } else if let Some(pv) = params.get("optical_physics").filter(|v| !v.is_null()) {
+                let p = pv
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid("parameter 'optical_physics' must be a non-empty key"))?;
+                self.resolve_slot_entry(p)?
+            } else if let Some(rv) = params.get("optical_result").filter(|v| !v.is_null()) {
+                let r: SolveResult = serde_json::from_value(rv.clone())
+                    .map_err(|e| Error::invalid(format!("invalid 'optical_result': {e}")))?;
+                let (m, _) = self.analysis_inputs(physics)?;
+                ("ems".to_string(), m, Arc::new(r), self.project.spec("ems").cloned())
+            } else if primary_is_dfs {
+                self.resolve_slot_entry("ems")?
+            } else {
+                let (p, m, r, sp) = self.resolve_slot_entry(physics)?;
+                if !EoVpiAnalysis.applies_to(&r) {
+                    return Err(Error::invalid(format!(
+                        "the eo_vpi analysis does not apply to the {} result of '{physics}'",
+                        r.study
+                    )));
+                }
+                (p, m, r, sp)
+            };
+
+        let (dc_phys, _dc_model, dc_res, _dc_spec_saved) = if let Some(sv) =
+            params.get("dc_slot").or_else(|| params.get("electrostatic_slot")).filter(|v| !v.is_null())
+        {
+            let name = sv
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::invalid("parameter 'dc_slot' must be a non-empty slot name"))?;
+            self.resolve_slot_entry(name)?
+        } else if let Some(pv) =
+            params.get("dc_physics").or_else(|| params.get("electrostatic_physics")).filter(|v| !v.is_null())
+        {
+            let p = pv
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::invalid("parameter 'dc_physics' must be a non-empty key"))?;
+            self.resolve_slot_entry(p)?
+        } else if let Some(rv) = params.get("dc_result").filter(|v| !v.is_null()) {
+            let r: SolveResult =
+                serde_json::from_value(rv.clone()).map_err(|e| Error::invalid(format!("invalid 'dc_result': {e}")))?;
+            ("dfs".to_string(), opt_model.clone(), Arc::new(r), None)
+        } else if primary_is_dfs {
+            self.resolve_slot_entry(physics)?
+        } else {
+            self.resolve_slot_entry("dfs")?
+        };
+
+        let mut opts = nyx_ems::EoVpiOptions::default();
+        if let Some(i) = Self::parse_mode_index_opt(params, "mode_solution", "mode")? {
+            opts.mode_solution = i;
+        }
+        if let Some(v) = params.get("dc_solution").filter(|v| !v.is_null()) {
+            opts.dc_solution =
+                v.as_u64().ok_or_else(|| Error::invalid("parameter 'dc_solution' must be a non-negative integer"))?
+                    as usize;
+        }
+        if let Some(v) = params.get("voltage_v").filter(|v| !v.is_null()) {
+            let vv = v
+                .as_f64()
+                .filter(|x| x.is_finite() && x.abs() > 1e-15)
+                .ok_or_else(|| Error::invalid("parameter 'voltage_v' must be non-zero and finite"))?;
+            opts.voltage_v = Some(vv);
+        }
+        if let Some(v) = params.get("gap_m").filter(|v| !v.is_null()) {
+            let g = v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| Error::invalid("parameter 'gap_m' must be positive and finite"))?;
+            opts.gap_m = Some(g);
+        }
+        if let Some(v) = params.get("length_m").filter(|v| !v.is_null()) {
+            let l = v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| Error::invalid("parameter 'length_m' must be positive and finite"))?;
+            opts.length_m = Some(l);
+        }
+
+        let opt_spec_ref = opt_spec_saved.as_ref().or_else(|| self.project.spec(&opt_phys));
+        let freq_hz = if let Some(v) = params.get("freq_hz").filter(|v| !v.is_null()) {
+            v.as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| Error::invalid("parameter 'freq_hz' must be positive and finite"))?
+        } else if let Some(f) =
+            nyx_ems::read_mode_freq_hz(&opt_res).or_else(|| opt_spec_ref.and_then(infer_spec_opt_freq_hz))
+        {
+            f
+        } else {
+            return Err(Error::invalid("eo_vpi could not determine optical frequency (pass 'freq_hz')"));
+        };
+        opts.freq_hz = Some(freq_hz);
+
+        let default_spec = ProblemSpec::new("ems", 1, "modes");
+        let os = opt_spec_ref.unwrap_or(&default_spec);
+        let lib = self.library().ok();
+        let domain_eo =
+            nyx_ems::eo_domains_from_problem_spec(opt_model.mesh(), os, lib.as_ref(), opt_model.as_ref(), freq_hz)
+                .map_err(Error::invalid)?;
+
+        let rep =
+            nyx_ems::compute_eo_vpi(opt_model.mesh(), &dc_res, &opt_res, &domain_eo, &opts).map_err(Error::invalid)?;
+        let mut v = serde_json::to_value(&rep).map_err(|e| Error::invalid(e.to_string()))?;
+        let keys = if dc_phys != opt_phys { vec![opt_phys.clone(), dc_phys.clone()] } else { vec![opt_phys.clone()] };
+        self.stamp_analysis_meta(
+            &mut v,
+            "eo_vpi",
+            physics,
+            &[("optical_physics", &opt_phys), ("dc_physics", &dc_phys)],
+            &keys,
+        );
+        Ok(v)
+    }
+
+    #[cfg(feature = "ems")]
+    fn run_nrps_analysis(&self, physics: &str, params: &Value) -> Result<Value, Error> {
+        let (fwd_phys, fwd_model, fwd_res, fwd_spec_saved) =
+            if let Some(sv) = params.get("fwd_slot").filter(|v| !v.is_null()) {
+                let name = sv
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid("parameter 'fwd_slot' must be a non-empty slot name"))?;
+                self.resolve_slot_entry(name)?
+            } else if let Some(pv) = params.get("fwd_physics").filter(|v| !v.is_null()) {
+                let p = pv
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid("parameter 'fwd_physics' must be a non-empty key"))?;
+                self.resolve_slot_entry(p)?
+            } else if let Some(rv) = params.get("fwd_result").filter(|v| !v.is_null()) {
+                let r: SolveResult = serde_json::from_value(rv.clone())
+                    .map_err(|e| Error::invalid(format!("invalid 'fwd_result': {e}")))?;
+                let (m, _) = self.analysis_inputs(physics)?;
+                (physics.to_string(), m, Arc::new(r), self.project.spec(physics).cloned())
+            } else {
+                let (p, m, r, sp) = self.resolve_slot_entry(physics)?;
+                if !NrpsAnalysis.applies_to(&r) {
+                    return Err(Error::invalid(format!(
+                        "the nrps analysis does not apply to the {} result of '{physics}'",
+                        r.study
+                    )));
+                }
+                (p, m, r, sp)
+            };
+
+        let (bwd_phys, _bwd_model, bwd_res, bwd_spec_saved) =
+            if let Some(sv) = params.get("bwd_slot").filter(|v| !v.is_null()) {
+                let name = sv
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid("parameter 'bwd_slot' must be a non-empty slot name"))?;
+                self.resolve_slot_entry(name)?
+            } else if let Some(pv) = params.get("bwd_physics").filter(|v| !v.is_null()) {
+                let p = pv
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid("parameter 'bwd_physics' must be a non-empty key"))?;
+                self.resolve_slot_entry(p)?
+            } else if let Some(rv) = params.get("bwd_result").filter(|v| !v.is_null()) {
+                let r: SolveResult = serde_json::from_value(rv.clone())
+                    .map_err(|e| Error::invalid(format!("invalid 'bwd_result': {e}")))?;
+                (fwd_phys.clone(), fwd_model.clone(), Arc::new(r), None)
+            } else {
+                return Err(Error::invalid("nrps requires 'bwd_slot', 'bwd_physics', or 'bwd_result'"));
+            };
+
+        let mut opts = nyx_ems::NrpsOptions {
+            fwd_solution: Self::parse_mode_index_opt(params, "fwd_solution", "fwd_mode")?,
+            bwd_solution: Self::parse_mode_index_opt(params, "bwd_solution", "bwd_mode")?,
+            ..Default::default()
+        };
+        if let Some(v) = params.get("length_m").filter(|v| !v.is_null()) {
+            let l = v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| Error::invalid("parameter 'length_m' must be positive and finite"))?;
+            opts.length_m = Some(l);
+        }
+        if let Some(v) = params.get("excess_loss_db").filter(|v| !v.is_null()) {
+            let e = v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .ok_or_else(|| Error::invalid("parameter 'excess_loss_db' must be finite and >= 0"))?;
+            opts.excess_loss_db = e;
+        }
+        let fwd_spec_ref = fwd_spec_saved.as_ref().or_else(|| self.project.spec(&fwd_phys));
+        let bwd_spec_ref = bwd_spec_saved.as_ref().or_else(|| self.project.spec(&bwd_phys));
+        if let Some(v) = params.get("freq_hz").filter(|v| !v.is_null()) {
+            let f = v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .ok_or_else(|| Error::invalid("parameter 'freq_hz' must be positive and finite"))?;
+            opts.freq_hz = Some(f);
+        } else {
+            opts.freq_hz = nyx_ems::read_mode_freq_hz(&fwd_res)
+                .or_else(|| nyx_ems::read_mode_freq_hz(&bwd_res))
+                .or_else(|| fwd_spec_ref.and_then(infer_spec_opt_freq_hz))
+                .or_else(|| bwd_spec_ref.and_then(infer_spec_opt_freq_hz));
+        }
+
+        let rep =
+            nyx_ems::compute_nrps_report(&fwd_res, &bwd_res, Some(fwd_model.mesh()), &opts).map_err(Error::invalid)?;
+        let mut v = serde_json::to_value(&rep).map_err(|e| Error::invalid(e.to_string()))?;
+        let keys = if bwd_phys != fwd_phys { vec![fwd_phys.clone(), bwd_phys.clone()] } else { vec![fwd_phys.clone()] };
+        self.stamp_analysis_meta(
+            &mut v,
+            "nrps",
+            physics,
+            &[("fwd_physics", &fwd_phys), ("bwd_physics", &bwd_phys)],
+            &keys,
+        );
+        Ok(v)
+    }
+
+    fn populate_engine_optomechanics_options(
+        &self,
+        params: &Value,
+        opt: &StashedSlot,
+        mech: &StashedSlot,
+        stokes_slot: Option<&StashedSlot>,
+        extra_models: &[&Arc<MeshedModel>],
+        opts: &mut OptomechanicsOptions,
+    ) {
+        let (opt_phys, opt_model, opt_result, opt_spec_saved) = opt;
+        let (mech_phys, mech_model, mech_result, mech_spec_saved) = mech;
+        let mut fill_opt_labels = |m: &Arc<MeshedModel>| {
+            for d in &m.labels().domains {
+                opts.opt_domain_names.entry(d.id).or_insert_with(|| d.name.clone());
+            }
+            for b in &m.labels().boundaries {
+                opts.opt_boundary_names.entry(b.id).or_insert_with(|| b.name.clone());
+            }
+        };
+        fill_opt_labels(opt_model);
         for d in &mech_model.labels().domains {
             opts.mech_domain_names.entry(d.id).or_insert_with(|| d.name.clone());
         }
@@ -1351,15 +2013,24 @@ impl Engine {
                 opts.stokes_boundary_names.entry(b.id).or_insert_with(|| b.name.clone());
             }
         }
+        for m in extra_models {
+            fill_opt_labels(m);
+            for d in &m.labels().domains {
+                opts.mech_domain_names.entry(d.id).or_insert_with(|| d.name.clone());
+            }
+            for b in &m.labels().boundaries {
+                opts.mech_boundary_names.entry(b.id).or_insert_with(|| b.name.clone());
+            }
+        }
 
-        let explicit_mat_keys: std::collections::BTreeSet<String> = params
+        let explicit_mat_keys: BTreeSet<String> = params
             .get("domain_materials")
             .and_then(Value::as_object)
             .map(|o| o.keys().cloned().collect())
             .unwrap_or_default();
 
         let lib = self.library().ok();
-        let opt_spec_ref = opt_spec_saved.as_ref().or_else(|| self.project.spec(&opt_phys));
+        let opt_spec_ref = opt_spec_saved.as_ref().or_else(|| self.project.spec(opt_phys));
         if let Some(opt_spec) = opt_spec_ref {
             if opts.optical_azimuthal_order.is_none() && opt_result.scalar("azimuthal_order").is_none() {
                 if let Some(m) = opt_spec.study.params.get("azimuthal_order").and_then(Value::as_i64) {
@@ -1376,17 +2047,7 @@ impl Engine {
                         })
                     })
                     .flatten();
-                if let Some(f) = solved_freq.or_else(|| {
-                    opt_spec
-                        .study
-                        .params
-                        .get("freq")
-                        .or_else(|| opt_spec.study.params.get("f_search"))
-                        .or_else(|| opt_spec.params.get("freq"))
-                        .or_else(|| opt_spec.params.get("f_search"))
-                        .and_then(Value::as_f64)
-                        .filter(|f| *f > 0.0 && f.is_finite())
-                }) {
+                if let Some(f) = solved_freq.or_else(|| infer_spec_opt_freq_hz(opt_spec)) {
                     opts.optical_freq_hz = Some(f);
                 }
             }
@@ -1394,7 +2055,7 @@ impl Engine {
             let mut ctx = Ctx::new(opt_model.as_ref());
             ctx.library = lib.clone();
             ctx.wavelength = wl;
-            let props = self.registry.get(&opt_phys).map(|p| p.properties()).unwrap_or_default();
+            let props = self.registry.get(opt_phys).map(|p| p.properties()).unwrap_or_default();
             if let Ok(mats) = nyx_physics::decode::materials_by_label(opt_spec, &ctx, &props) {
                 for d in &opt_model.labels().domains {
                     if explicit_mat_keys.contains(&d.name) {
@@ -1447,39 +2108,189 @@ impl Engine {
                             })
                         })
                         .flatten();
-                    if let Some(f) = solved_freq.or_else(|| {
-                        stokes_spec
-                            .study
-                            .params
-                            .get("freq")
-                            .or_else(|| stokes_spec.study.params.get("f_search"))
-                            .or_else(|| stokes_spec.params.get("freq"))
-                            .or_else(|| stokes_spec.params.get("f_search"))
-                            .and_then(Value::as_f64)
-                            .filter(|f| *f > 0.0 && f.is_finite())
-                    }) {
+                    if let Some(f) = solved_freq.or_else(|| infer_spec_opt_freq_hz(stokes_spec)) {
                         opts.stokes_freq_hz = Some(f);
                     }
                 }
             }
         }
 
-        let opt_spec_ref = opt_spec_saved.as_ref().or_else(|| self.project.spec(&opt_phys));
-        let mech_spec_ref = mech_spec_saved.as_ref().or_else(|| self.project.spec(&mech_phys));
+        let mech_spec_ref = mech_spec_saved.as_ref().or_else(|| self.project.spec(mech_phys));
         let dfs_pair = self.results.get("dfs").map(|s| (s.model.as_ref(), s.result.as_ref()));
         populate_optomechanics_options_from_specs(
             &self.registry,
             lib.as_ref(),
             opt_model.as_ref(),
             opt_spec_ref,
-            &opt_result,
+            opt_result,
             mech_model.as_ref(),
             mech_spec_ref,
-            &mech_result,
+            mech_result,
             dfs_pair,
             &explicit_mat_keys,
+            opts,
+        );
+    }
+
+    fn run_optomechanics_analysis(&self, physics: &str, params: &Value) -> Result<Value, Error> {
+        let lookup_slot = |slot_key: &str| -> Result<Option<StashedSlot>, Error> {
+            let Some(v) = params.get(slot_key).filter(|v| !v.is_null()) else {
+                return Ok(None);
+            };
+            let name = v
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::invalid(format!("parameter '{slot_key}' must be a non-empty slot name")))?;
+            let (stored, spec) = self.saved_results.get(name).ok_or_else(|| {
+                Error::invalid(format!("there is no stashed result named '{name}' (call stash_result first)"))
+            })?;
+            Ok(Some((stored.result.physics.clone(), stored.model.clone(), stored.result.clone(), spec.clone())))
+        };
+
+        let opt_slot = lookup_slot("optical_slot")?;
+        let stokes_slot = lookup_slot("stokes_slot")?;
+        let mech_slot = lookup_slot("mechanical_slot")?;
+        let opt_slots_arr = self.resolve_slot_array(params, "optical_slots")?;
+        let mech_slots_arr = self.resolve_slot_array(params, "mechanical_slots")?;
+
+        let has_opt_list = params.get("optical_results").is_some_and(|v| !v.is_null());
+        let has_mech_list = params.get("mechanical_results").is_some_and(|v| !v.is_null());
+        let scan_triple = params.get("scan_triple").and_then(Value::as_bool).unwrap_or(false)
+            || !opt_slots_arr.is_empty()
+            || !mech_slots_arr.is_empty()
+            || has_opt_list
+            || has_mech_list;
+
+        let primary_is_sms = opt_slot.is_none()
+            && mech_slot.is_none()
+            && self.stored_result(physics).is_some_and(|s| s.result.physics == "sms");
+
+        let default_opt = || -> Result<StashedSlot, Error> {
+            if primary_is_sms {
+                let op = params
+                    .get("optical_physics")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("ems");
+                let (om, or) = self.analysis_inputs(op)?;
+                Ok((op.to_string(), om, or, None))
+            } else {
+                let (om, or) = self.analysis_inputs(physics)?;
+                Ok((physics.to_string(), om, or, None))
+            }
+        };
+
+        let default_mech = || -> Result<StashedSlot, Error> {
+            if primary_is_sms {
+                let (mm, mr) = self.analysis_inputs(physics)?;
+                Ok((physics.to_string(), mm, mr, None))
+            } else {
+                let mp = params
+                    .get("mechanical_physics")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("sms");
+                let (mm, mr) = self.analysis_inputs(mp)?;
+                Ok((mp.to_string(), mm, mr, None))
+            }
+        };
+
+        let mut opts = OptomechanicsOptions::from_params(params)?;
+        if scan_triple {
+            let triple_opts = TripleResonanceOptions::from_params(params)?;
+            let mut opt_entries: Vec<StashedSlot> = Vec::new();
+            if let Some(s) = opt_slot {
+                opt_entries.push(s);
+            }
+            opt_entries.extend(opt_slots_arr);
+            if let Some(s) = stokes_slot.clone() {
+                opt_entries.push(s);
+            }
+            let base_opt = if opt_entries.is_empty() { default_opt()? } else { opt_entries[0].clone() };
+            if opt_entries.is_empty() && !has_opt_list {
+                opt_entries.push(base_opt.clone());
+            }
+            if let Some(v) = params.get("optical_results").filter(|v| !v.is_null()) {
+                let extra: Vec<SolveResult> = serde_json::from_value(v.clone())
+                    .map_err(|e| Error::invalid(format!("invalid 'optical_results' array in params: {e}")))?;
+                for r in extra {
+                    opt_entries.push((base_opt.0.clone(), base_opt.1.clone(), Arc::new(r), base_opt.3.clone()));
+                }
+            }
+
+            let mut mech_entries: Vec<StashedSlot> = Vec::new();
+            if let Some(s) = mech_slot {
+                mech_entries.push(s);
+            }
+            mech_entries.extend(mech_slots_arr);
+            let base_mech = if mech_entries.is_empty() { default_mech()? } else { mech_entries[0].clone() };
+            if mech_entries.is_empty() && !has_mech_list {
+                mech_entries.push(base_mech.clone());
+            }
+            if let Some(v) = params.get("mechanical_results").filter(|v| !v.is_null()) {
+                let extra: Vec<SolveResult> = serde_json::from_value(v.clone())
+                    .map_err(|e| Error::invalid(format!("invalid 'mechanical_results' array in params: {e}")))?;
+                for r in extra {
+                    mech_entries.push((base_mech.0.clone(), base_mech.1.clone(), Arc::new(r), base_mech.3.clone()));
+                }
+            }
+            if opt_entries.is_empty() || mech_entries.is_empty() {
+                return Err(Error::invalid(
+                    "optomechanics triple-resonance scan requires at least one optical and one mechanical result",
+                ));
+            }
+
+            let extra_models: Vec<&Arc<MeshedModel>> =
+                opt_entries.iter().chain(mech_entries.iter()).map(|e| &e.1).collect();
+            self.populate_engine_optomechanics_options(
+                params,
+                &opt_entries[0],
+                &mech_entries[0],
+                stokes_slot.as_ref(),
+                &extra_models,
+                &mut opts,
+            );
+            let opt_refs: Vec<(&nyx_physics::Mesh, &SolveResult)> =
+                opt_entries.iter().map(|(_, m, r, _)| (m.mesh().as_ref(), r.as_ref())).collect();
+            let mech_refs: Vec<(&nyx_physics::Mesh, &SolveResult)> =
+                mech_entries.iter().map(|(_, m, r, _)| (m.mesh().as_ref(), r.as_ref())).collect();
+            let mut v = optomechanics_scan_triple_resonances(&opt_refs, &mech_refs, &opts, &triple_opts)?.to_json();
+            let keys = if opt_entries[0].0 != mech_entries[0].0 {
+                vec![opt_entries[0].0.clone(), mech_entries[0].0.clone()]
+            } else {
+                vec![opt_entries[0].0.clone()]
+            };
+            self.stamp_analysis_meta(
+                &mut v,
+                "optomechanics",
+                physics,
+                &[("optical_physics", &opt_entries[0].0), ("mechanical_physics", &mech_entries[0].0)],
+                &keys,
+            );
+            return Ok(v);
+        }
+
+        let opt_entry = match opt_slot {
+            Some(s) => s,
+            None => default_opt()?,
+        };
+        let mech_entry = match mech_slot {
+            Some(s) => s,
+            None => default_mech()?,
+        };
+        self.populate_engine_optomechanics_options(
+            params,
+            &opt_entry,
+            &mech_entry,
+            stokes_slot.as_ref(),
+            &[],
             &mut opts,
         );
+        let (opt_phys, opt_model, opt_result, _) = opt_entry;
+        let (mech_phys, mech_model, mech_result, _) = mech_entry;
 
         let stokes_pair = stokes_slot.as_ref().map(|(_, sm, sr, _)| (sm.mesh().as_ref(), sr.as_ref()));
         let mut v = if opts.scan_modes {
@@ -1502,21 +2313,15 @@ impl Engine {
             )?
             .to_json()
         };
-        let combined_stale = self.is_stale(&opt_phys) || self.is_stale(&mech_phys);
-        let validated = if opt_phys != mech_phys {
-            self.validated_of(&[opt_phys.clone(), mech_phys.clone()])
-        } else {
-            self.validated_json(physics)
-        };
-        if let Some(o) = v.as_object_mut() {
-            o.insert("analysis".into(), json!("optomechanics"));
-            o.insert("physics".into(), json!(physics));
-            o.insert("optical_physics".into(), json!(opt_phys));
-            o.insert("mechanical_physics".into(), json!(mech_phys));
-            o.insert("stale".into(), json!(combined_stale));
-            o.insert("age_s".into(), json!(self.result_age(physics)));
-            o.insert("validated".into(), validated);
-        }
+        let keys =
+            if opt_phys != mech_phys { vec![opt_phys.clone(), mech_phys.clone()] } else { vec![physics.to_string()] };
+        self.stamp_analysis_meta(
+            &mut v,
+            "optomechanics",
+            physics,
+            &[("optical_physics", &opt_phys), ("mechanical_physics", &mech_phys)],
+            &keys,
+        );
         Ok(v)
     }
 

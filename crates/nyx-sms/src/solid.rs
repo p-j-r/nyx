@@ -7357,6 +7357,9 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
     tl: &mut Instant,
     source: &S,
 ) -> Result<SolveResult, String> {
+    if D == 2 && spec.plane == Plane::Generalized && matches!(spec.study, Study::Eigenfrequency { .. }) {
+        return crate::cross_section::solve_generalized_eigen_mixed(raw_mesh, mixed, spec);
+    }
     mixed_check_boundary_labels(mixed, &spec.bcs)?;
     let mut spec_owned = None;
     let spec = maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;
@@ -7806,6 +7809,9 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
     tl: &mut Instant,
     source: &S,
 ) -> Result<SolveResult, String> {
+    if D == 2 && spec.plane == Plane::Generalized && matches!(spec.study, Study::Eigenfrequency { .. }) {
+        return crate::cross_section::solve_generalized_eigen(mesh, spec);
+    }
     check_labels(mesh, &spec.bcs)?;
     let mut spec_owned = None;
     let spec = maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;

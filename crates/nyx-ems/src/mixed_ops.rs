@@ -112,7 +112,7 @@ pub struct EmPmlTable {
 }
 
 impl EmPmlTable {
-    /// Builds a resolved PML table for a `SimplexMesh` (`Discretisation`).
+    /// Builds a resolved PML table for a `SimplexMesh` (`Discretisation`) using planar 2D cylindrical defaults.
     pub fn from_simplex(
         mesh: &Discretisation,
         materials: &Materials,
@@ -120,35 +120,28 @@ impl EmPmlTable {
         is_eigen: bool,
         is_iterative: bool,
     ) -> Self {
-        let mut dom_pts: BTreeMap<i32, Vec<[f64; 3]>> = BTreeMap::new();
-        for ci in 0..mesh.n_cells() {
-            let dom = mesh.cell_labels[ci];
-            if materials.pml.contains_key(&dom) {
-                let entry = dom_pts.entry(dom).or_default();
-                for &v in mesh.cell(ci) {
-                    entry.push(wafer_point(mesh.point(v as usize), mesh.dim));
-                }
-            }
-        }
-        Self::build_from_domain_points(
-            mesh.dim,
-            &mesh.cell_labels,
-            &mesh.domain_labels(),
-            dom_pts,
-            materials,
-            f_ref,
-            is_eigen,
-            is_iterative,
-        )
+        Self::from_simplex_with_axisym(mesh, materials, f_ref, is_eigen, is_iterative, false)
     }
 
-    /// Builds a resolved PML table for a `MixedDiscretisation`.
-    pub fn from_mixed(
-        mesh: &MixedDiscretisation,
+    /// Builds a resolved PML table for a 2D axisymmetric `(r, z)` `SimplexMesh` (`AX-16`),
+    /// defaulting zero cylindrical PML axes to symmetry axis `+z = [0, 0, 1]`.
+    pub fn from_simplex_axisym(
+        mesh: &Discretisation,
         materials: &Materials,
         f_ref: f64,
         is_eigen: bool,
         is_iterative: bool,
+    ) -> Self {
+        Self::from_simplex_with_axisym(mesh, materials, f_ref, is_eigen, is_iterative, true)
+    }
+
+    fn from_simplex_with_axisym(
+        mesh: &Discretisation,
+        materials: &Materials,
+        f_ref: f64,
+        is_eigen: bool,
+        is_iterative: bool,
+        is_axisym: bool,
     ) -> Self {
         let mut dom_pts: BTreeMap<i32, Vec<[f64; 3]>> = BTreeMap::new();
         for ci in 0..mesh.n_cells() {
@@ -169,6 +162,61 @@ impl EmPmlTable {
             f_ref,
             is_eigen,
             is_iterative,
+            is_axisym,
+        )
+    }
+
+    /// Builds a resolved PML table for a `MixedDiscretisation` using planar 2D cylindrical defaults.
+    pub fn from_mixed(
+        mesh: &MixedDiscretisation,
+        materials: &Materials,
+        f_ref: f64,
+        is_eigen: bool,
+        is_iterative: bool,
+    ) -> Self {
+        Self::from_mixed_with_axisym(mesh, materials, f_ref, is_eigen, is_iterative, false)
+    }
+
+    /// Builds a resolved PML table for a 2D axisymmetric `(r, z)` `MixedDiscretisation` (`AX-16`),
+    /// defaulting zero cylindrical PML axes to symmetry axis `+z = [0, 0, 1]`.
+    pub fn from_mixed_axisym(
+        mesh: &MixedDiscretisation,
+        materials: &Materials,
+        f_ref: f64,
+        is_eigen: bool,
+        is_iterative: bool,
+    ) -> Self {
+        Self::from_mixed_with_axisym(mesh, materials, f_ref, is_eigen, is_iterative, true)
+    }
+
+    fn from_mixed_with_axisym(
+        mesh: &MixedDiscretisation,
+        materials: &Materials,
+        f_ref: f64,
+        is_eigen: bool,
+        is_iterative: bool,
+        is_axisym: bool,
+    ) -> Self {
+        let mut dom_pts: BTreeMap<i32, Vec<[f64; 3]>> = BTreeMap::new();
+        for ci in 0..mesh.n_cells() {
+            let dom = mesh.cell_labels[ci];
+            if materials.pml.contains_key(&dom) {
+                let entry = dom_pts.entry(dom).or_default();
+                for &v in mesh.cell(ci) {
+                    entry.push(wafer_point(mesh.point(v as usize), mesh.dim));
+                }
+            }
+        }
+        Self::build_from_domain_points(
+            mesh.dim,
+            &mesh.cell_labels,
+            &mesh.domain_labels(),
+            dom_pts,
+            materials,
+            f_ref,
+            is_eigen,
+            is_iterative,
+            is_axisym,
         )
     }
 
@@ -182,6 +230,7 @@ impl EmPmlTable {
         f_ref: f64,
         is_eigen: bool,
         is_iterative: bool,
+        is_axisym: bool,
     ) -> Self {
         let (lam_min_all, lam_max_all) = estimate_wavelength_range(all_domains, materials, f_ref);
         let mut domains = BTreeMap::new();
@@ -209,7 +258,7 @@ impl EmPmlTable {
                     let an = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
                     let a_hat = if an > 1e-30 {
                         [axis[0] / an, axis[1] / an, axis[2] / an]
-                    } else if dim == 2 {
+                    } else if dim == 2 && !is_axisym {
                         [0.0, 1.0, 0.0]
                     } else {
                         [0.0, 0.0, 1.0]

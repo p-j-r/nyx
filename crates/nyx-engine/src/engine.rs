@@ -851,6 +851,50 @@ impl Engine {
         Some(&self.results.get(physics)?.model)
     }
 
+    /// Looks up a solved result by active physics id (`results`) or stashed slot name (`saved_results`).
+    pub(crate) fn stored_result(&self, key: &str) -> Option<&Stored> {
+        self.results.get(key).or_else(|| self.saved_results.get(key).map(|(s, _)| s))
+    }
+
+    /// Looks up a solved result and any stashed problem spec by active physics id or stashed slot name.
+    pub(crate) fn stored_result_with_spec(&self, key: &str) -> Option<(&Stored, Option<&nyx_physics::ProblemSpec>)> {
+        if let Some(s) = self.results.get(key) {
+            return Some((s, self.project.spec(key)));
+        }
+        self.saved_results.get(key).map(|(s, spec)| (s, spec.as_ref()))
+    }
+
+    /// All available result keys: active physics ids followed by distinct stashed slot names.
+    pub(crate) fn available_result_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.results.keys().cloned().collect();
+        for slot in self.saved_results.keys() {
+            if !self.results.contains_key(slot) {
+                keys.push(slot.clone());
+            }
+        }
+        keys
+    }
+
+    /// Formatted suffix listing currently solved or stashed result keys when non-empty.
+    pub(crate) fn available_results_suffix(&self) -> String {
+        let keys = self.available_result_keys();
+        if keys.is_empty() {
+            String::new()
+        } else {
+            format!(" (the results are: {})", keys.join(", "))
+        }
+    }
+
+    /// Returns the stored active or stashed result for `key`, or a user-facing error naming available keys.
+    pub(crate) fn require_stored_result(&self, key: &str) -> Result<&Stored, Error> {
+        self.stored_result(key).ok_or_else(|| {
+            Error::invalid(format!(
+                "there is no result for '{key}' yet; solve first{}",
+                self.available_results_suffix()
+            ))
+        })
+    }
+
     /// Saves a named snapshot of the latest solved result (and its problem spec) of `physics`
     /// so later `analyse("optomechanics", ...)` calls can reference it via `optical_slot`, `stokes_slot`,
     /// or `mechanical_slot` after overwriting `physics` with another azimuthal order, wavevector, or backward mode.
