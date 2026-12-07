@@ -13,8 +13,8 @@
 
 use nyx_engine::{Engine, FemcoreMesher};
 use nyx_physics::{
-    BcDesc, CellField, Ctx, Dims, DrivenPortData, Error, Field, FieldDesc, FieldLink, Mesh, ParamDesc, Physics,
-    ProblemSpec, PropDesc, Registry, Scalar, Sizing, Solution, SolveResult, StudyDesc,
+    BcDesc, BcSpec, CellField, Ctx, Dims, DrivenPortData, Error, Field, FieldDesc, FieldLink, MaterialAssign, Mesh,
+    ParamDesc, Physics, ProblemSpec, PropDesc, Registry, Scalar, Sizing, Solution, SolveResult, StudyDesc,
 };
 use serde_json::{json, Value};
 use std::f64::consts::PI;
@@ -1021,4 +1021,251 @@ fn bench_pr3_add_cpw_add_contour_add_size_box_and_cavity_companion_slot_e2e() {
         assert!(z0 > 35.0 && z0 < 75.0, "{label}: unexpected CPW Z0 = {z0} Ohm");
         assert!(eps_eff > 4.0 && eps_eff < 7.0, "{label}: unexpected CPW eps_eff = {eps_eff}");
     }
+}
+
+#[test]
+fn bench_pr4_zener_ted_silicon_beam_and_axisym_e2e() {
+    // 1. O6-1 / H4-1: Single-crystal Si [100] cantilever (plane stress) -> sms::eigenfrequency -> analyse("thermoelastic_q")
+    let (l_beam, h_beam) = (360.0e-6_f64, 12.0e-6_f64);
+    let mut e = Engine::new();
+    cmd(&mut e, "project_new", json!({ "title": "PR4 Si Zener TED", "dim": 2, "h": 3.0e-6, "ephemeral": true }));
+    cmd(&mut e, "add_rect", json!({ "name": "beam_r", "min": [0.0, -0.5 * h_beam], "max": [l_beam, 0.5 * h_beam] }));
+    cmd(&mut e, "add_overlay", json!({ "regions": [{ "name": "beam", "input": "beam_r" }] }));
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "sms",
+            "study": "eigenfrequency",
+            "order": 2,
+            "study_params": { "n_modes": 2, "f_search": 100.0e3 }
+        }),
+    );
+    cmd(&mut e, "set_physics_params", json!({ "physics": "sms", "params": { "plane": "stress" } }));
+    cmd(&mut e, "set_material", json!({ "physics": "sms", "region": "beam", "material": "silicon" }));
+    cmd(
+        &mut e,
+        "set_condition",
+        json!({ "physics": "sms", "on": "outer & plane(x = 0)", "kind": "fixed", "params": { "ux": 0.0, "uz": 0.0 } }),
+    );
+    cmd(&mut e, "solve_run", json!({ "physics": "sms" }));
+
+    // Silicon [100] constants matching materials/silicon.toml
+    let (c11, c12) = (165.6e9_f64, 63.9e9_f64);
+    let e_100 = c11 - 2.0 * c12 * c12 / (c11 + c12);
+    let (rho_si, cp_si, k_si, alpha_si, t0) = (2329.0_f64, 700.0_f64, 148.0_f64, 2.6e-6_f64, 293.15_f64);
+    let chi = k_si / (rho_si * cp_si);
+    let delta_e = e_100 * alpha_si * alpha_si * t0 / (rho_si * cp_si);
+
+    for sol_idx in [0usize, 1usize] {
+        let rep = cmd(
+            &mut e,
+            "analyse",
+            json!({ "analysis": "thermoelastic_q", "physics": "sms", "params": { "solution": sol_idx } }),
+        );
+        let f_hz = rep["freq_hz"].as_f64().unwrap();
+        let omega = 2.0 * PI * f_hz;
+        let xi_t = h_beam * (omega / (2.0 * chi)).sqrt();
+        let ratio = (xi_t.sinh() + xi_t.sin()) / (xi_t.cosh() + xi_t.cos());
+        let lr_q_inv = delta_e * (6.0 / (xi_t * xi_t) - 6.0 / (xi_t * xi_t * xi_t) * ratio);
+
+        let q_inv = rep["q_ted_inv"].as_f64().unwrap();
+        let rel_err = (q_inv - lr_q_inv).abs() / lr_q_inv;
+        assert!(
+            rel_err < 0.03,
+            "Si cantilever mode {sol_idx} (f={f_hz:.1} Hz): q_ted_inv={q_inv:.3e} vs Lifshitz-Roukes={lr_q_inv:.3e} (rel={rel_err:.3e})"
+        );
+        assert!(rep["q_ted"].as_f64().unwrap() > 1.0e3);
+        assert!(rep["delta_f_over_f"].as_f64().unwrap() > 0.0);
+        assert!(rep["energy_balance_rel_err"].as_f64().unwrap() < 1.0e-8);
+        assert!(rep["algebraic_residual"].as_f64().unwrap() < 1.0e-10);
+    }
+
+    // 2. Axisymmetric annular Si disk -> sms::axisymmetric_eigenfrequency -> analyse("thermoelastic_q")
+    let mut ea = Engine::new();
+    cmd(&mut ea, "project_new", json!({ "title": "PR4 Si Axisym TED", "dim": 2, "h": 4.0e-6, "ephemeral": true }));
+    cmd(&mut ea, "add_rect", json!({ "name": "disk_r", "min": [20.0e-6, -8.0e-6], "max": [180.0e-6, 8.0e-6] }));
+    cmd(&mut ea, "add_overlay", json!({ "regions": [{ "name": "disk", "input": "disk_r" }] }));
+    cmd(
+        &mut ea,
+        "add_physics",
+        json!({
+            "physics": "sms",
+            "study": "axisymmetric_eigenfrequency",
+            "order": 2,
+            "study_params": { "n_modes": 1, "f_search": 100.0e3, "azimuthal_order": 0 }
+        }),
+    );
+    cmd(&mut ea, "set_material", json!({ "physics": "sms", "region": "disk", "material": "silicon" }));
+    cmd(
+        &mut ea,
+        "set_condition",
+        json!({ "physics": "sms", "on": "outer & plane(x = 2e-5)", "kind": "fixed", "params": { "ux": 0.0, "uz": 0.0 } }),
+    );
+    cmd(&mut ea, "solve_run", json!({ "physics": "sms" }));
+    let rep_ax = cmd(&mut ea, "analyse", json!({ "analysis": "thermoelastic_q", "physics": "sms" }));
+    assert_eq!(rep_ax["axisymmetric"], json!(true));
+    assert!(rep_ax["q_ted_inv"].as_f64().unwrap() > 0.0);
+    assert!(rep_ax["q_ted"].as_f64().unwrap().is_finite());
+    assert!(rep_ax["delta_f_over_f"].as_f64().unwrap() > 0.0);
+    assert!(rep_ax["energy_balance_rel_err"].as_f64().unwrap() < 1.0e-6);
+    assert!(rep_ax["algebraic_residual"].as_f64().unwrap() < 1.0e-10);
+}
+
+#[test]
+fn bench_pr4_magnetodynamic_coupled_loop_and_inductance_matrix_e2e() {
+    let tcr_coil_toml = r#"
+format = 2
+name = "tcr_coil"
+kind = "metal"
+reference_temperature = "300 K"
+density = "8000 kg/m^3"
+source = { cite = "Synthetic PR4 electrothermal coil material", verified = "2026-12-07" }
+
+[thermal]
+conductivity = "40.0 W/(m*K)"
+specific_heat = "450 J/(kg*K)"
+
+[electrical]
+conductivity = { form = "tabulated_T", T = [250.0, 600.0, 900.0], values = [2.0e6, 0.8e6, 0.5e6], unit = "S/m" }
+permeability = 1.0
+"#;
+    let air_toml = r#"
+format = 2
+name = "air_therm"
+kind = "dielectric"
+reference_temperature = "300 K"
+density = "1.2 kg/m^3"
+source = { cite = "Synthetic PR4 insulating air for electrothermal envelope", verified = "2026-12-07" }
+
+[thermal]
+conductivity = "4.0 W/(m*K)"
+specific_heat = "1000 J/(kg*K)"
+
+[electrical]
+conductivity = "0.0 S/m"
+permeability = 1.0
+"#;
+
+    // 1. 2D planar magnetodynamic <-> heat_stationary Anderson coupled loop + complex Z(f) inductance_matrix
+    let mut e2 = Engine::new();
+    cmd(
+        &mut e2,
+        "project_new",
+        json!({ "title": "PR4 2D Eddy Electrothermal", "dim": 2, "h": 1.0e-3, "ephemeral": true }),
+    );
+    cmd(&mut e2, "add_rect", json!({ "name": "air_r", "min": [-4.0e-3, -4.0e-3], "max": [6.0e-3, 6.0e-3] }));
+    cmd(&mut e2, "add_rect", json!({ "name": "wire_r", "min": [0.0, 0.0], "max": [2.0e-3, 2.0e-3] }));
+    cmd(
+        &mut e2,
+        "add_overlay",
+        json!({ "regions": [{ "name": "air", "input": "air_r" }, { "name": "wire", "input": "wire_r" }] }),
+    );
+    cmd(&mut e2, "add_size", json!({ "name": "wire_sz", "sel": "region(wire)", "h": 3.5e-4 }));
+    cmd(&mut e2, "add_material", json!({ "name": "tcr_coil", "toml": tcr_coil_toml }));
+    cmd(&mut e2, "add_material", json!({ "name": "air_therm", "toml": air_toml }));
+    cmd(&mut e2, "add_physics", json!({ "physics": "dfs", "study": "heat_stationary", "order": 2 }));
+    cmd(&mut e2, "set_material", json!({ "physics": "dfs", "region": "wire", "material": "tcr_coil" }));
+    cmd(&mut e2, "set_material", json!({ "physics": "dfs", "region": "air", "material": "air_therm" }));
+    cmd(
+        &mut e2,
+        "add_condition",
+        json!({ "physics": "dfs", "on": "outer", "kind": "convection", "params": { "h": 500.0, "t_ext": 300.0 } }),
+    );
+
+    let mut md_spec = ProblemSpec::new("dfs", 2, "magnetodynamic");
+    md_spec.study.params = json!({ "freq": 50.0e3, "formulation": "cross_section" });
+    md_spec.materials.insert("wire".into(), MaterialAssign::Named("tcr_coil".into()));
+    md_spec.materials.insert("air".into(), MaterialAssign::Named("air_therm".into()));
+    md_spec.bcs.push(BcSpec {
+        on: "wire".into(),
+        kind: "coil".into(),
+        params: json!({ "name": "wire", "current": 70.0, "turns": 1, "stranded": false }),
+    });
+    md_spec.bcs.push(BcSpec { on: "outer".into(), kind: "ground".into(), params: json!({}) });
+
+    cmd(
+        &mut e2,
+        "set_coupled_loop",
+        json!({
+            "max_iters": 12,
+            "rtol": 1.0e-7,
+            "anderson_m": 5,
+            "auxiliary": serde_json::to_value(&md_spec).unwrap()
+        }),
+    );
+    cmd(&mut e2, "solve_run", json!({ "physics": "dfs" }));
+
+    let res2 = &e2.result("dfs").unwrap().0;
+    let iters2 = res2.scalar("coupled_iterations").unwrap();
+    let t_max2 = res2.scalar("T max (K)").unwrap();
+    let ratio2 = res2.scalar("R_ac_over_R_dc").unwrap();
+    assert!(iters2 <= 10.0, "2D eddy electrothermal took {iters2} iterations");
+    assert!(t_max2 > 315.0, "expected significant Joule heating in 2D strip, got T_max={t_max2} K");
+    assert!(ratio2 > 1.0, "expected skin-effect R_ac/R_dc > 1, got {ratio2}");
+
+    let ind2 = cmd(&mut e2, "analyse", json!({ "analysis": "inductance_matrix", "physics": "dfs" }));
+    assert!(ind2["inductance_matrix_H"][0][0].as_f64().unwrap() > 0.0);
+    let z2 = &ind2["impedance_matrix_Ohm"];
+    assert!(z2["r_ac"][0].as_f64().unwrap() > z2["r_dc"][0].as_f64().unwrap());
+
+    // 2. 2D axisymmetric magnetodynamic <-> axisymmetric_heat_stationary + complex Z(f)
+    let mut ea = Engine::new();
+    cmd(
+        &mut ea,
+        "project_new",
+        json!({ "title": "PR4 Axisym Eddy Electrothermal", "dim": 2, "h": 1.5e-3, "ephemeral": true }),
+    );
+    cmd(&mut ea, "add_rect", json!({ "name": "air_r", "min": [0.0, -0.01], "max": [0.015, 0.01] }));
+    cmd(&mut ea, "add_rect", json!({ "name": "coil_r", "min": [0.005, -0.001], "max": [0.007, 0.001] }));
+    cmd(
+        &mut ea,
+        "add_overlay",
+        json!({ "regions": [{ "name": "air", "input": "air_r" }, { "name": "coil", "input": "coil_r" }] }),
+    );
+    cmd(&mut ea, "add_size", json!({ "name": "coil_sz", "sel": "region(coil)", "h": 3.5e-4 }));
+    cmd(&mut ea, "add_material", json!({ "name": "tcr_coil", "toml": tcr_coil_toml }));
+    cmd(&mut ea, "add_material", json!({ "name": "air_therm", "toml": air_toml }));
+    cmd(&mut ea, "add_physics", json!({ "physics": "dfs", "study": "axisymmetric_heat_stationary", "order": 2 }));
+    cmd(&mut ea, "set_material", json!({ "physics": "dfs", "region": "coil", "material": "tcr_coil" }));
+    cmd(&mut ea, "set_material", json!({ "physics": "dfs", "region": "air", "material": "air_therm" }));
+    cmd(
+        &mut ea,
+        "add_condition",
+        json!({ "physics": "dfs", "on": "outer & !plane(x = 0)", "kind": "temperature", "params": { "value": 300.0 } }),
+    );
+
+    let mut ax_spec = ProblemSpec::new("dfs", 2, "axisymmetric_magnetodynamic");
+    ax_spec.study.params = json!({ "freq": 50.0e3 });
+    ax_spec.materials.insert("coil".into(), MaterialAssign::Named("tcr_coil".into()));
+    ax_spec.materials.insert("air".into(), MaterialAssign::Named("air_therm".into()));
+    ax_spec.bcs.push(BcSpec {
+        on: "coil".into(),
+        kind: "coil".into(),
+        params: json!({ "name": "loop", "current": 80.0, "turns": 1, "stranded": false }),
+    });
+    ax_spec.bcs.push(BcSpec { on: "outer & !plane(x = 0)".into(), kind: "ground".into(), params: json!({}) });
+
+    cmd(
+        &mut ea,
+        "set_coupled_loop",
+        json!({
+            "max_iters": 12,
+            "rtol": 1.0e-7,
+            "anderson_m": 5,
+            "auxiliary": serde_json::to_value(&ax_spec).unwrap()
+        }),
+    );
+    cmd(&mut ea, "solve_run", json!({ "physics": "dfs" }));
+
+    let resa = &ea.result("dfs").unwrap().0;
+    let iters_a = resa.scalar("coupled_iterations").unwrap();
+    let t_max_a = resa.scalar("T max (K)").unwrap();
+    assert!(iters_a <= 10.0, "axisym eddy electrothermal took {iters_a} iterations");
+    assert!(t_max_a > 305.0, "expected Joule heating in axisym coil, got T_max={t_max_a} K");
+
+    let ind_a = cmd(&mut ea, "analyse", json!({ "analysis": "inductance_matrix", "physics": "dfs" }));
+    assert!(ind_a["inductance_matrix_H"][0][0].as_f64().unwrap() > 0.0);
+    let z_a = &ind_a["impedance_matrix_Ohm"];
+    assert!(z_a["r_ac"][0].as_f64().unwrap() > z_a["r_dc"][0].as_f64().unwrap());
 }
