@@ -2392,6 +2392,31 @@ fn op_form(
                 .changed()
             });
         }
+        Op::ImportPlc {
+            asset_hash,
+            name_prefix,
+            unit_scale,
+        } => {
+            c |= one(ui, "unit scale", "", unit_scale, chk);
+            c |= row(ui, "role prefix", |ui| {
+                ui.add(
+                    TextEdit::singleline(name_prefix)
+                        .id(ui.make_persistent_id("plc_prefix"))
+                        .min_size(egui::vec2(104.0, 28.0))
+                        .desired_width(120.0),
+                )
+                .changed()
+            });
+            row(ui, "asset hash", |ui| {
+                ui.label(
+                    RichText::new(asset_hash.as_str())
+                        .monospace()
+                        .weak()
+                        .small(),
+                );
+                false
+            });
+        }
     }
     c
 }
@@ -3029,6 +3054,7 @@ pub(crate) fn op_glyph(op: &Op) -> &'static str {
         Op::Chamfer3d { .. } => "⟋",
         Op::Fillet3d { .. } => "◜",
         Op::Shell { .. } => "⌸",
+        Op::ImportPlc { .. } => "⬡",
         Op::Overlay { .. } => "◫",
         Op::Pml { .. } => "▤",
         Op::Cut { .. } => "✂",
@@ -3301,6 +3327,22 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
             Some(sel) => format!("shell {} t={} open({sel})", nm(*target), v(thickness)),
             None => format!("shell {} t={}", nm(*target), v(thickness)),
         },
+        Op::ImportPlc {
+            asset_hash,
+            name_prefix,
+            unit_scale,
+        } => {
+            let short = if asset_hash.len() > 14 {
+                &asset_hash[..14]
+            } else {
+                asset_hash.as_str()
+            };
+            if name_prefix.is_empty() {
+                format!("plc {short} × {}", v(unit_scale))
+            } else {
+                format!("plc {name_prefix} ({short}) × {}", v(unit_scale))
+            }
+        }
         Op::Overlay { regions, .. } => {
             if regions.is_empty() {
                 "0 regions".into()

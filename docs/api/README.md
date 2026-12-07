@@ -2,7 +2,7 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:91e9f0564b7a5882ed41fac945e1bdad` · 144 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:250d44181e2de98472206bb0899a4b47` · 150 commands. `nyx api list` and `nyx api show <command>` print the same text.
 
 | Command | Access | What it does |
 |---|---|---|
@@ -22,6 +22,7 @@ Catalog hash: `b3:91e9f0564b7a5882ed41fac945e1bdad` · 144 commands. `nyx api li
 | [`add_extrude`](add_extrude.md) | edit | Extrude |
 | [`add_fillet2d`](add_fillet2d.md) | edit | 2D fillet |
 | [`add_fillet3d`](add_fillet3d.md) | edit | 3D Fillet |
+| [`add_import_plc`](add_import_plc.md) | edit | Imported 3D PLC |
 | [`add_imprint`](add_imprint.md) | edit | Imprint |
 | [`add_intersect`](add_intersect.md) | edit | Intersection |
 | [`add_lattice`](add_lattice.md) | edit | Add a 2D or 3D photonic-crystal lattice |
@@ -64,7 +65,11 @@ Catalog hash: `b3:91e9f0564b7a5882ed41fac945e1bdad` · 144 commands. `nyx api li
 | [`driven_sparams`](driven_sparams.md) | read | Read driven port S-parameters and power |
 | [`eme_sweep`](eme_sweep.md) | read | Run an analytical EME sweep |
 | [`evaluate_material`](evaluate_material.md) | read | Evaluate a material at temperature, frequency and wavelength |
+| [`export_gds`](export_gds.md) | expensive | Export 2D layout or layer stack to binary GDSII |
+| [`export_glb`](export_glb.md) | expensive | Export 3D model or mesh surface to binary glTF 2.0 |
 | [`export_results`](export_results.md) | expensive | Write the results to an HDF5 file |
+| [`export_step`](export_step.md) | expensive | Export 3D CAD B-Rep geometry to STEP |
+| [`export_vtu`](export_vtu.md) | expensive | Export mesh and solved fields to ParaView VTU |
 | [`extremum`](extremum.md) | read | Largest or smallest value of an expression |
 | [`fetch_material`](fetch_material.md) | expensive | Download a material from an open database |
 | [`field`](field.md) | read | A handle to a field |
@@ -76,6 +81,7 @@ Catalog hash: `b3:91e9f0564b7a5882ed41fac945e1bdad` · 144 commands. `nyx api li
 | [`get_guide`](get_guide.md) | read | Read a nyx guide |
 | [`import_gds`](import_gds.md) | edit | Import GDSII conductive sheets |
 | [`import_material`](import_material.md) | edit | Import an external material record |
+| [`import_plc`](import_plc.md) | edit | Import 3D CAD surface mesh |
 | [`integrate`](integrate.md) | read | Integrate an expression over a region |
 | [`job_cancel`](job_cancel.md) | expensive | Cancel a job |
 | [`job_list`](job_list.md) | read | List the jobs |

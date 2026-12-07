@@ -13,6 +13,7 @@ mod electro_amr;
 mod expr_grammar;
 mod face_size;
 mod frame;
+mod fuzz_import_plc;
 mod g2a1_circular_face_mesh;
 mod geom_meshes;
 mod linalg_contract;

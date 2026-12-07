@@ -471,6 +471,7 @@ impl Engine {
             "store_open",
             "open_results",
             "import_gds",
+            "import_plc",
             "import_material",
         ];
         self.catalog()
@@ -1196,8 +1197,9 @@ fn run_streaming_qmc_job(
                 Some(m) => m,
                 None => {
                     let sizing = sample_eng.sizing();
-                    let m = Arc::new(mesher.mesh(
-                        &sample_eng.project.geometry,
+                    let m = Arc::new(crate::meshing::mesh_project(
+                        mesher.as_ref(),
+                        &sample_eng.project,
                         &sample_eng.project.mesh,
                         sizing.as_ref(),
                     )?);

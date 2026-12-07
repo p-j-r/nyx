@@ -1008,6 +1008,51 @@
   },
   {
     "access": "edit",
+    "name": "import_plc",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "crease_angle_deg": {
+          "type": "number"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
+        },
+        "relative_weld_tol": {
+          "type": "number"
+        },
+        "unit_scale": {
+          "type": "number"
+        },
+        "up_axis": {
+          "default": "Z",
+          "enum": [
+            "Z",
+            "Y",
+            "X"
+          ],
+          "type": "string"
+        },
+        "weld_tol": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "path",
+        "unit_scale"
+      ],
+      "type": "object"
+    },
+    "title": "Import 3D CAD surface mesh"
+  },
+  {
+    "access": "edit",
     "name": "add_lattice",
     "schema": {
       "additionalProperties": false,
@@ -4072,6 +4117,139 @@
   },
   {
     "access": "expensive",
+    "name": "export_step",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "product_name": {
+          "type": "string"
+        },
+        "schema": {
+          "enum": [
+            "ap242",
+            "ap214"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "title": "Export 3D CAD B-Rep geometry to STEP"
+  },
+  {
+    "access": "expensive",
+    "name": "export_vtu",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "compressed": {
+          "type": "boolean"
+        },
+        "include_quality": {
+          "type": "boolean"
+        },
+        "p2": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "physics": {
+          "type": "string"
+        },
+        "solution": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "title": "Export mesh and solved fields to ParaView VTU"
+  },
+  {
+    "access": "expensive",
+    "name": "export_glb",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "physics": {
+          "type": "string"
+        },
+        "source": {
+          "enum": [
+            "geometry",
+            "mesh"
+          ],
+          "type": "string"
+        },
+        "z_scale": {
+          "exclusiveMinimum": 0.0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "title": "Export 3D model or mesh surface to binary glTF 2.0"
+  },
+  {
+    "access": "expensive",
+    "name": "export_gds",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "dbu_m": {
+          "exclusiveMinimum": 0.0,
+          "type": "number"
+        },
+        "lib_name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "physics": {
+          "type": "string"
+        },
+        "threshold": {
+          "exclusiveMaximum": 1.0,
+          "exclusiveMinimum": 0.0,
+          "type": "number"
+        },
+        "topology_datatype": {
+          "maximum": 32767,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "topology_layer": {
+          "maximum": 32767,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "title": "Export 2D layout or layer stack to binary GDSII"
+  },
+  {
+    "access": "expensive",
     "name": "vvuq_export",
     "schema": {
       "additionalProperties": false,
@@ -6892,6 +7070,44 @@
       "type": "object"
     },
     "title": "3D Shell"
+  },
+  {
+    "access": "edit",
+    "name": "add_import_plc",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_hash": {
+          "title": "content-addressed BLAKE3 hash of the normalized TaggedPlc asset in `project.plc_assets`",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "name_prefix": {
+          "default": "",
+          "title": "prefix for logical imported face selector roles",
+          "type": "string"
+        },
+        "unit_scale": {
+          "default": 1.0,
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "additional uniform coordinate multiplier applied to the stored asset (default 1.0)"
+        }
+      },
+      "required": [
+        "asset_hash"
+      ],
+      "type": "object"
+    },
+    "title": "Imported 3D PLC"
   },
   {
     "access": "edit",

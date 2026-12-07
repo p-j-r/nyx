@@ -450,6 +450,9 @@ pub struct Project {
     /// when true, marks an in-memory scratch project that suppresses automatic workspace creation (`auto_store`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ephemeral: bool,
+    /// content-addressed watertight CAD surface PLC assets keyed by BLAKE3 digest (`b3:...`) referenced by `Op::ImportPlc`
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub plc_assets: std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
 }
 
 impl Project {
@@ -467,6 +470,7 @@ impl Project {
             strict_material_range: false,
             coupled_loop: None,
             ephemeral: false,
+            plc_assets: Default::default(),
         }
     }
 
@@ -606,7 +610,7 @@ impl Project {
         let has_overlay =
             self.geometry.features.iter().any(|f| !f.suppressed && matches!(f.op, geom::model::Op::Overlay { .. }));
         let evaluated = if has_overlay && !self.physics.is_empty() {
-            let ev = femcore::meshing::geomdrive::evaluate(&self.geometry)
+            let ev = femcore::meshing::geomdrive::evaluate_with_assets(geometry, &self.plc_assets)
                 .map_err(|e| Error::invalid(format!("geometry: {e}")))?;
             let labels = ev.label_map().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
             Some((ev, labels))
@@ -620,7 +624,7 @@ impl Project {
         if let Some(aux) = self.coupled_loop.as_ref().and_then(|c| c.auxiliary.as_ref()) {
             let p = crate::physics_for(registry, &aux.physics)?;
             let eval_aux = if has_overlay && evaluated.is_none() {
-                let ev = femcore::meshing::geomdrive::evaluate(&self.geometry)
+                let ev = femcore::meshing::geomdrive::evaluate_with_assets(geometry, &self.plc_assets)
                     .map_err(|e| Error::invalid(format!("geometry: {e}")))?;
                 let labels = ev.label_map().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
                 Some((ev, labels))

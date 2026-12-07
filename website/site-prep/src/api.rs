@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-const EXPECTED_COMMAND_COUNT: usize = 144;
-const EXPECTED_CATALOG_HASH: &str = "b3:91e9f0564b7a5882ed41fac945e1bdad";
+const EXPECTED_COMMAND_COUNT: usize = 150;
+const EXPECTED_CATALOG_HASH: &str = "b3:250d44181e2de98472206bb0899a4b47";
 
 #[derive(Debug, Serialize)]
 pub struct ApiArgument {
@@ -266,6 +266,7 @@ fn categorize_command(name: &str) -> &'static str {
         | "add_extrude"
         | "add_fillet2d"
         | "add_fillet3d"
+        | "add_import_plc"
         | "add_imprint"
         | "add_intersect"
         | "add_offset2d"
@@ -291,7 +292,11 @@ fn categorize_command(name: &str) -> &'static str {
         | "geometry_clearance"
         | "geometry_names"
         | "geometry_probe"
+        | "export_gds"
+        | "export_glb"
+        | "export_step"
         | "import_gds"
+        | "import_plc"
         | "list_operations"
         | "mesh_build"
         | "place_on"
@@ -335,8 +340,8 @@ fn categorize_command(name: &str) -> &'static str {
         | "sweep_table" => "Solving & Sweeps",
 
         "analyse" | "circuit_export" | "circuit_inspect" | "confinement" | "driven_sparams"
-        | "extremum" | "field" | "field_op" | "figure" | "integrate" | "line_cut"
-        | "list_analyses" | "overlap" | "probe" | "result_field" | "result_info"
+        | "export_vtu" | "extremum" | "field" | "field_op" | "figure" | "integrate"
+        | "line_cut" | "list_analyses" | "overlap" | "probe" | "result_field" | "result_info"
         | "vvuq_export" => "Analyses & Fields",
 
         "check_project" | "export_results" | "open_results" | "project_info" | "project_json"

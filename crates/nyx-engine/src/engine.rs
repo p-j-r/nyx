@@ -674,7 +674,16 @@ impl Engine {
 
     /// The hash of the geometry, the mesh settings and the sizing: what a mesh depends on.
     pub fn mesh_key(&self) -> String {
-        let v = json!({ "geometry": self.project.geometry, "mesh": self.project.mesh, "sizing": self.sizing() });
+        let v = if self.project.plc_assets.is_empty() {
+            json!({ "geometry": self.project.geometry, "mesh": self.project.mesh, "sizing": self.sizing() })
+        } else {
+            json!({
+                "geometry": self.project.geometry,
+                "plc_assets": self.project.plc_assets,
+                "mesh": self.project.mesh,
+                "sizing": self.sizing()
+            })
+        };
         hash_of(&nyx_physics::canonical_json(&v).to_string())
     }
 
@@ -936,7 +945,7 @@ impl Engine {
     pub(crate) fn install_seeded_results(&mut self, stored: &crate::h5io::Stored) -> Result<(), Error> {
         let ev = Arc::new(
             geom::eval::Evaluator::new()
-                .eval(&self.project.geometry, geom::eval::Tier::Complex)
+                .eval_with_assets(&self.project.geometry, geom::eval::Tier::Complex, &self.project.plc_assets)
                 .map_err(|e| Error::invalid(format!("seed geometry eval failed: {e}")))?,
         );
         let labels = Arc::new(ev.label_map().map_err(|e| Error::invalid(format!("seed label map failed: {e}")))?);
@@ -982,8 +991,13 @@ impl Engine {
     pub fn start_mesh_with(&mut self, opts: &QueueOpts) -> Result<JobId, Error> {
         self.project.geometry.validate().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
         let key = self.mesh_key();
-        let (mesher, geometry, settings, sizing) =
-            (self.mesher.clone(), self.project.geometry.clone(), self.project.mesh.clone(), self.sizing());
+        let (mesher, geometry, plc_assets, settings, sizing) = (
+            self.mesher.clone(),
+            self.project.geometry.clone(),
+            self.project.plc_assets.clone(),
+            self.project.mesh.clone(),
+            self.sizing(),
+        );
         let stages = self.stages.clone();
         let mesh_key = key.clone();
         let submit = self.submission("mesh", Lane::Heavy, opts, "mesh");
@@ -997,7 +1011,11 @@ impl Engine {
                 let _stage = femcore::progress::stage("mesh: the same mesh was built by an earlier request");
                 return Ok(JobOutput::Mesh(m));
             }
-            let m = Arc::new(mesher.mesh(&geometry, &settings, sizing.as_ref())?);
+            let m = Arc::new(if plc_assets.is_empty() {
+                mesher.mesh(&geometry, &settings, sizing.as_ref())?
+            } else {
+                mesher.mesh_with_assets(&geometry, &plc_assets, &settings, sizing.as_ref())?
+            });
             stages.put_mesh(&mesh_key, &m);
             Ok(JobOutput::Mesh(m))
         });
@@ -2344,7 +2362,7 @@ fn resolve_solve_mesh(
     if let Some(m) = stages.mesh(mesh_key) {
         return Ok(m);
     }
-    let m = Arc::new(mesher.mesh(&project.geometry, &project.mesh, sizing.as_ref())?);
+    let m = Arc::new(crate::meshing::mesh_project(mesher.as_ref(), project, &project.mesh, sizing.as_ref())?);
     stages.put_mesh(mesh_key, &m);
     Ok(m)
 }

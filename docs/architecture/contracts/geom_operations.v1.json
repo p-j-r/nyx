@@ -2462,6 +2462,70 @@
   },
   {
     "dims": [
+      3
+    ],
+    "doc": "Watertight closed 3D surface mesh imported from STL/MSH/OBJ and referenced by content-addressed `asset_hash` in `project.plc_assets`.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "content-addressed BLAKE3 hash of the normalized TaggedPlc asset in `project.plc_assets`",
+        "name": "asset_hash",
+        "required": true,
+        "type": "Text"
+      },
+      {
+        "default": "",
+        "doc": "prefix for logical imported face selector roles",
+        "name": "name_prefix",
+        "required": false,
+        "type": "Text"
+      },
+      {
+        "default": 1.0,
+        "doc": "additional uniform coordinate multiplier applied to the stored asset (default 1.0)",
+        "name": "unit_scale",
+        "required": false,
+        "type": "Expr"
+      }
+    ],
+    "group": "shape",
+    "kind": "ImportPlc",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_hash": {
+          "title": "content-addressed BLAKE3 hash of the normalized TaggedPlc asset in `project.plc_assets`",
+          "type": "string"
+        },
+        "name_prefix": {
+          "default": "",
+          "title": "prefix for logical imported face selector roles",
+          "type": "string"
+        },
+        "unit_scale": {
+          "default": 1.0,
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "additional uniform coordinate multiplier applied to the stored asset (default 1.0)"
+        }
+      },
+      "required": [
+        "asset_hash"
+      ],
+      "type": "object"
+    },
+    "title": "Imported 3D PLC",
+    "tool": "add_import_plc"
+  },
+  {
+    "dims": [
       2,
       3
     ],

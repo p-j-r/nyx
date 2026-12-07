@@ -332,6 +332,9 @@ pub fn to_rust(l: &FeatureList) -> String {
                 opt(min_layers)
             ),
             Op::Tag { sel, name } => format!("m.tag({n}, Selector::parse({:?})?, {name:?})", sel.to_string()),
+            Op::ImportPlc { asset_hash, name_prefix, unit_scale } => {
+                format!("m.import_plc({n}, {asset_hash:?}, {name_prefix:?}, {})", e(unit_scale))
+            }
             op => format!("m.push({n}, {})", dbg(op)),
         };
         s.push_str(&format!("let f{id} = {call};\n"));

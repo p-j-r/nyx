@@ -4174,11 +4174,16 @@ pub fn needs_plc3(list: &FeatureList) -> bool {
         return true;
     }
 
-    // 0b. 3D non-destructive Imprint / Split / Chamfer3d / Fillet3d / Shell always route through Option 1.5 plc3.
+    // 0b. 3D non-destructive Imprint / Split / Chamfer3d / Fillet3d / Shell / ImportPlc always route through Option 1.5 plc3.
     let has_imprint_or_split = list.features.iter().filter(|f| !f.suppressed && reachable.contains(&f.id)).any(|f| {
         matches!(
             f.op,
-            Op::Imprint { .. } | Op::Split { .. } | Op::Chamfer3d { .. } | Op::Fillet3d { .. } | Op::Shell { .. }
+            Op::Imprint { .. }
+                | Op::Split { .. }
+                | Op::Chamfer3d { .. }
+                | Op::Fillet3d { .. }
+                | Op::Shell { .. }
+                | Op::ImportPlc { .. }
         )
     });
     if has_imprint_or_split {
@@ -4368,6 +4373,7 @@ impl ProfileExpr2 {
 struct Plc3Builder<'a> {
     list: &'a FeatureList,
     env: &'a Env,
+    plc_assets: &'a BTreeMap<String, crate::surface3::TaggedPlc>,
     prims3: Vec<Prim3>,
     prim_taper_rad: Vec<f64>,
     memo: BTreeMap<Plc3MemoKey, usize>,
@@ -6236,6 +6242,39 @@ impl Plc3Builder<'_> {
                     }
                 }
             }
+            Op::ImportPlc { asset_hash, name_prefix, unit_scale } => {
+                solid_only(self)?;
+                let scale = self.ev(unit_scale, f, "unit_scale")?;
+                if !(scale > 0.0 && scale.is_finite()) {
+                    return Err(GeomError(format!(
+                        "ImportPlc '{}': unit_scale must be finite and positive (got {scale})",
+                        f.name
+                    )));
+                }
+                let Some(plc) = self.plc_assets.get(asset_hash) else {
+                    return Err(GeomError(format!(
+                        "ImportPlc '{}': missing PLC asset '{asset_hash}' in Evaluator plc_assets",
+                        f.name
+                    )));
+                };
+                let breps = crate::cad3::tagged_plc_to_breps(plc, &f.name, name_prefix)?;
+                let total_pose = if scale == 1.0 {
+                    pose
+                } else {
+                    pose.after(&Pose3 { origin: [0.0; 3], axes: Pose3::ID.axes, scale })
+                };
+                let mut nodes = Vec::with_capacity(breps.len());
+                for (reg, brep) in breps {
+                    let solid = SolidGeom::Brep(brep);
+                    let mut sh = Hasher64::new();
+                    solid.key(&mut sh);
+                    let s_hash = sh.finish();
+                    let key = (f.id, Self::pose_hash(&total_pose), suffix.to_string(), s_hash, reg as u64, 0, 8);
+                    let p3 = Prim3::new(f.id, format!("{}{suffix}", f.name), total_pose, solid, false);
+                    nodes.push(self.push_prim(key, p3, 0.0));
+                }
+                Ok(if nodes.len() == 1 { nodes.remove(0) } else { Node::Union(nodes) })
+            }
             op => Err(GeomError(format!("feature '{}' ({}) cannot be used as a shape", f.name, op.kind()))),
         }
     }
@@ -6421,8 +6460,18 @@ impl Plc3Builder<'_> {
     }
 }
 
-/// Builds a world-frame posed 3D [`Plc3Scene`] from `list`.
-pub fn build_plc3_scene(list: &FeatureList, _cache: &mut Cache) -> GeomResult<Plc3Scene> {
+/// Builds a world-frame posed 3D [`Plc3Scene`] from `list` with an empty PLC asset map.
+pub fn build_plc3_scene(list: &FeatureList, cache: &mut Cache) -> GeomResult<Plc3Scene> {
+    let empty = BTreeMap::new();
+    build_plc3_scene_with_assets(list, &empty, cache)
+}
+
+/// Builds a world-frame posed 3D [`Plc3Scene`] from `list`, resolving `Op::ImportPlc` assets from `plc_assets`.
+pub fn build_plc3_scene_with_assets(
+    list: &FeatureList,
+    plc_assets: &BTreeMap<String, crate::surface3::TaggedPlc>,
+    _cache: &mut Cache,
+) -> GeomResult<Plc3Scene> {
     list.validate()?;
     if list.dim != 3 {
         return Err(GeomError("build_plc3_scene requires a 3D FeatureList".into()));
@@ -6444,6 +6493,7 @@ pub fn build_plc3_scene(list: &FeatureList, _cache: &mut Cache) -> GeomResult<Pl
     let mut b = Plc3Builder {
         list,
         env: &env,
+        plc_assets,
         prims3: Vec::new(),
         prim_taper_rad: Vec::new(),
         memo: BTreeMap::new(),

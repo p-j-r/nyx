@@ -117,7 +117,16 @@ fn mesh_cache() -> &'static Mutex<BTreeMap<String, Weak<MeshedModel>>> {
 
 /// The key of a per-physics mesh: the hash of the canonical geometry, mesh settings and sizing (what a mesh depends on).
 pub(crate) fn physics_mesh_key(project: &Project, physics: &str, sizing: Option<&Sizing>) -> String {
-    let v = serde_json::json!({ "geometry": project.geometry, "mesh": project.mesh_for(physics), "sizing": sizing });
+    let v = if project.plc_assets.is_empty() {
+        serde_json::json!({ "geometry": project.geometry, "mesh": project.mesh_for(physics), "sizing": sizing })
+    } else {
+        serde_json::json!({
+            "geometry": project.geometry,
+            "plc_assets": project.plc_assets,
+            "mesh": project.mesh_for(physics),
+            "sizing": sizing
+        })
+    };
     nyx_store::util::hash_bytes(nyx_physics::canonical_json(&v).to_string().as_bytes())
 }
 
@@ -167,7 +176,7 @@ fn model_for_physics(
         "meshing the geometry for '{physics}' (its own element size {} m)",
         settings.h
     ));
-    let mut model = mesher.mesh(&project.geometry, settings, sizing.as_ref())?;
+    let mut model = crate::meshing::mesh_project(mesher, project, settings, sizing.as_ref())?;
     if let Some(active) = &settings.active_domains {
         model = model.restrict_to_active(active)?;
     }

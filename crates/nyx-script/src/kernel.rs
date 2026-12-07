@@ -78,6 +78,10 @@ fn is_disk_write_command(cmd: &str, args: &Value) -> bool {
         cmd,
         "project_save"
             | "export_results"
+            | "export_step"
+            | "export_vtu"
+            | "export_glb"
+            | "export_gds"
             | "circuit_export"
             | "macromodel_export"
             | "vvuq_export"

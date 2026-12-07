@@ -25,6 +25,7 @@ mod regressions_phase0;
 mod selectors;
 mod sheet_2d;
 mod stack3d;
+mod step_export;
 mod stepb;
 mod sweep_axes;
 mod sweep_loft;

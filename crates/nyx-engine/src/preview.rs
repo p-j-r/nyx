@@ -88,6 +88,7 @@ fn heavy_warning(dim: u8, cells: u64) -> Option<String> {
 pub struct SizeTask {
     mesher: Arc<dyn Mesher>,
     geometry: FeatureList,
+    plc_assets: std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
     settings: MeshSettings,
     sizing: Option<Sizing>,
     history: Arc<History>,
@@ -100,7 +101,11 @@ impl SizeTask {
     /// offered for).
     pub fn run(self) -> Result<SizePreview, Error> {
         let t = Instant::now();
-        let model = self.mesher.mesh(&self.geometry, &self.settings, self.sizing.as_ref())?;
+        let model = if self.plc_assets.is_empty() {
+            self.mesher.mesh(&self.geometry, &self.settings, self.sizing.as_ref())?
+        } else {
+            self.mesher.mesh_with_assets(&self.geometry, &self.plc_assets, &self.settings, self.sizing.as_ref())?
+        };
         let mesh_seconds = t.elapsed().as_secs_f64();
         let cells = model.mesh().n_cells() as u64;
         let dim = model.mesh().dim() as u8;
@@ -144,6 +149,7 @@ impl Engine {
         Ok(SizeTask {
             mesher: self.mesher.clone(),
             geometry,
+            plc_assets: self.project.plc_assets.clone(),
             settings: mesh,
             sizing,
             history: self.history.clone(),

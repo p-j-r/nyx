@@ -472,6 +472,30 @@ pub trait Mesher: Send + Sync {
         settings: &MeshSettings,
         sizing: Option<&Sizing>,
     ) -> Result<MeshedModel, Error>;
+
+    fn mesh_with_assets(
+        &self,
+        geometry: &FeatureList,
+        _plc_assets: &std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
+        settings: &MeshSettings,
+        sizing: Option<&Sizing>,
+    ) -> Result<MeshedModel, Error> {
+        self.mesh(geometry, settings, sizing)
+    }
+}
+
+/// Meshes `project` using its content-addressed `plc_assets` when populated.
+pub(crate) fn mesh_project(
+    mesher: &dyn Mesher,
+    project: &crate::project::Project,
+    settings: &MeshSettings,
+    sizing: Option<&Sizing>,
+) -> Result<MeshedModel, Error> {
+    if project.plc_assets.is_empty() {
+        mesher.mesh(&project.geometry, settings, sizing)
+    } else {
+        mesher.mesh_with_assets(&project.geometry, &project.plc_assets, settings, sizing)
+    }
 }
 
 /// A message of the mesher as an error: the text of a cancelled job is `Cancelled`, anything else an invalid model.
@@ -624,7 +648,18 @@ pub(crate) fn build_mesh_request(
 
 impl Mesher for FemcoreMesher {
     fn mesh(&self, geometry: &FeatureList, s: &MeshSettings, sizing: Option<&Sizing>) -> Result<MeshedModel, Error> {
-        let model = self.mesh_all(geometry, s, sizing)?;
+        let empty = std::collections::BTreeMap::new();
+        self.mesh_with_assets(geometry, &empty, s, sizing)
+    }
+
+    fn mesh_with_assets(
+        &self,
+        geometry: &FeatureList,
+        plc_assets: &std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
+        s: &MeshSettings,
+        sizing: Option<&Sizing>,
+    ) -> Result<MeshedModel, Error> {
+        let model = self.mesh_all_with_assets(geometry, plc_assets, s, sizing)?;
         match &s.active_domains {
             Some(active) => model.restrict_to_active(active),
             None => Ok(model),
@@ -634,9 +669,10 @@ impl Mesher for FemcoreMesher {
 
 impl FemcoreMesher {
     /// Every region of the model meshed (`active_domains` is applied by `mesh`).
-    fn mesh_all(
+    fn mesh_all_with_assets(
         &self,
         geometry: &FeatureList,
+        plc_assets: &std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
         s: &MeshSettings,
         sizing: Option<&Sizing>,
     ) -> Result<MeshedModel, Error> {
@@ -653,7 +689,7 @@ impl FemcoreMesher {
                 if !(scale_factor > 0.0 && scale_factor.is_finite()) {
                     return Err(Error::invalid("the adaptation scale must be positive"));
                 }
-                let ev = femcore::meshing::geomdrive::evaluate(geometry).map_err(mesh_error)?;
+                let ev = femcore::meshing::geomdrive::evaluate_with_assets(geometry, plc_assets).map_err(mesh_error)?;
                 let pml_mode = s.resolved_pml_mode();
                 if pml_mode == PmlModeRequest::Inline && ev.pml_regions().iter().any(|p| p.mode == PmlGrowMode::Outward)
                 {
@@ -771,8 +807,13 @@ impl FemcoreMesher {
         // the stage a job reports while it meshes (its log gets the mesher's laps below it)
         let _stage = femcore::progress::stage(format!("meshing the geometry (element size {} m)", s.h));
         let (mesh, labels, eval, _adapt, report, _warnings) =
-            femcore::meshing::request::mesh_request_native_active(geometry, &req, s.active_domains.as_deref())
-                .map_err(mesh_error)?;
+            femcore::meshing::request::mesh_request_native_active_with_assets(
+                geometry,
+                &req,
+                s.active_domains.as_deref(),
+                plc_assets,
+            )
+            .map_err(mesh_error)?;
         if let Some(layers) = &s.sweep {
             let sweep_axis = s.resolved_sweep_axis();
             let ls = resolve_sweep_layers(layers, &labels)?;

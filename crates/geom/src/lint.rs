@@ -1302,7 +1302,7 @@ fn eval_overlay_input_alone(ev: &Evaluated, r_def: &RegionDef) -> Option<(f64, A
         naming: NameScheme::Feature,
     };
     sub.features.push(solo_ov);
-    let solo_ev = Evaluator::new().eval(&sub, Tier::Complex).ok()?;
+    let solo_ev = Evaluator::new().eval_with_assets(&sub, Tier::Complex, &ev.plc_assets).ok()?;
     let solo_cx = solo_ev.complex.as_ref()?;
     let total_m: f64 = solo_cx.regions.iter().map(|r| r.measure).sum();
     let total_bb = solo_cx.regions.iter().fold(Aabb::EMPTY, |a, r| a.union(&r.bbox));

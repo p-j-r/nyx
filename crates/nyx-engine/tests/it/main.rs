@@ -22,6 +22,7 @@ mod curved;
 mod dwr_amr;
 mod engine;
 mod examples;
+mod export_interop;
 mod figure;
 mod figure3d;
 mod format;
@@ -35,6 +36,7 @@ mod geomdesc;
 #[cfg(feature = "hdf5")]
 mod h5;
 mod import_gds;
+mod import_plc;
 mod jobs;
 mod latency;
 mod lint;

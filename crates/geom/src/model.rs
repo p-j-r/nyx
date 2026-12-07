@@ -52,6 +52,10 @@ fn default_pml_grading() -> Expr {
     Expr::Num(2.0)
 }
 
+fn default_one_expr() -> Expr {
+    Expr::Num(1.0)
+}
+
 /// Whether an absorbing layer slices inward from an oversized CAD domain around a `window` (legacy mode)
 /// or extrudes outward from the physical exterior boundary (primary zero-padding mode).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -648,6 +652,13 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         open_faces: Option<Selector>,
     },
+    /// Watertight imported 3D surface mesh resolved by content-addressed `asset_hash` in `plc_assets`.
+    ImportPlc {
+        asset_hash: String,
+        name_prefix: String,
+        #[serde(default = "default_one_expr")]
+        unit_scale: Expr,
+    },
     /// the root: region order is painter priority, later wins
     Overlay {
         regions: Vec<RegionDef>,
@@ -738,6 +749,7 @@ impl Op {
             Op::Chamfer3d { .. } => "Chamfer3d",
             Op::Fillet3d { .. } => "Fillet3d",
             Op::Shell { .. } => "Shell",
+            Op::ImportPlc { .. } => "ImportPlc",
             Op::Overlay { .. } => "Overlay",
             Op::Pml { .. } => "Pml",
             Op::Cut { .. } => "Cut",
@@ -876,6 +888,7 @@ impl Op {
             Op::Chamfer3d { dist, .. } => vec![dist],
             Op::Fillet3d { radius, .. } => vec![radius],
             Op::Shell { thickness, .. } => vec![thickness],
+            Op::ImportPlc { unit_scale, .. } => vec![unit_scale],
             Op::Periodic { translation, .. } => translation.iter().collect(),
             Op::Size { h, max_deviation, min_layers, .. } => {
                 [h, max_deviation, min_layers].into_iter().flatten().collect()
@@ -1032,6 +1045,11 @@ impl FeatureList {
                     }
                 }
                 Op::Tag { name, .. } => check_name("tag", name)?,
+                Op::ImportPlc { asset_hash, .. } => {
+                    if asset_hash.trim().is_empty() {
+                        return Err(GeomError(format!("ImportPlc '{}' needs a non-empty asset_hash", f.name)));
+                    }
+                }
                 Op::Polygon { names, .. } => {
                     for n in names {
                         check_name("polygon edge", n)?;
@@ -1709,6 +1727,22 @@ impl Model {
     }
     pub fn tag(&mut self, name: &str, sel: Selector, tag: &str) -> FeatureId {
         self.push(name, Op::Tag { sel, name: tag.to_string() })
+    }
+    pub fn import_plc(
+        &mut self,
+        name: &str,
+        asset_hash: &str,
+        name_prefix: &str,
+        unit_scale: impl Into<Expr>,
+    ) -> FeatureId {
+        self.push(
+            name,
+            Op::ImportPlc {
+                asset_hash: asset_hash.to_string(),
+                name_prefix: name_prefix.to_string(),
+                unit_scale: unit_scale.into(),
+            },
+        )
     }
 
     /// Lowers a trapezoidal/arched airbridge spanning between inner landing edges `p0` and `p1`

@@ -131,7 +131,12 @@ pub(crate) fn read_and_mesh(
         let model = {
             let _installed = femcore::progress::install(progress);
             let _stage = femcore::progress::stage("meshing the project of the file again");
-            std::sync::Arc::new(mesher.mesh(&project.geometry, &project.mesh, sizing.as_ref())?)
+            std::sync::Arc::new(crate::meshing::mesh_project(
+                mesher.as_ref(),
+                &project,
+                &project.mesh,
+                sizing.as_ref(),
+            )?)
         };
         let model = if !stored.fields_saved {
             model

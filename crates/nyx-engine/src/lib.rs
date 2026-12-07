@@ -22,13 +22,16 @@ pub mod commands;
 pub mod convergence;
 pub mod engine;
 pub mod estimate;
+pub mod export;
 mod figure;
 pub mod gds;
 pub mod geomdesc;
 pub mod geometry;
+pub mod glb_export;
 pub mod guide;
 #[cfg(feature = "hdf5")]
 pub mod h5io;
+pub mod import_plc;
 pub mod jobs;
 pub mod lint;
 pub mod material_fetch;

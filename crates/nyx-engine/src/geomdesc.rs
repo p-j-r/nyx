@@ -285,6 +285,11 @@ pub fn all() -> Vec<OpDesc> {
             req("thickness", Expr, "inward wall thickness [m] (> 0)"),
             opt("open_faces", Ty::OptSelector, "optional selector of planar faces to open (omit or null for closed hollow shell)", Value::Null),
         ]),
+        d("ImportPlc", "Imported 3D PLC", "Watertight closed 3D surface mesh imported from STL/MSH/OBJ and referenced by content-addressed `asset_hash` in `project.plc_assets`.", Shape, &[3], vec![
+            req("asset_hash", Text, "content-addressed BLAKE3 hash of the normalized TaggedPlc asset in `project.plc_assets`"),
+            opt("name_prefix", Text, "prefix for logical imported face selector roles", json!("")),
+            opt("unit_scale", Expr, "additional uniform coordinate multiplier applied to the stored asset (default 1.0)", json!(1.0)),
+        ]),
         d("Overlay", "Regions (overlay)", "The root of the model: names the regions, in painter order (a later region wins where they overlap). A list has one overlay. Pins fix the integer label of selected boundaries.", Labels, &[2, 3], vec![
             req("regions", Regions, "regions in painter order: { name, input (feature name), kind (Material | Hole | Pml | Void), pinned_id }"),
             opt("pins", Pins, "label pins: { sel (selector text), id }", json!([])),
@@ -359,6 +364,7 @@ pub fn kind_of(op: &Op) -> &'static str {
         Op::Chamfer3d { .. } => "Chamfer3d",
         Op::Fillet3d { .. } => "Fillet3d",
         Op::Shell { .. } => "Shell",
+        Op::ImportPlc { .. } => "ImportPlc",
         Op::Overlay { .. } => "Overlay",
         Op::Pml { .. } => "Pml",
         Op::Cut { .. } => "Cut",

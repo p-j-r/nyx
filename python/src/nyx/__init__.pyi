@@ -452,6 +452,27 @@ class Session:
 
         z: wafer-normal z height of the imported conductive sheets in metres, default 0"""
         ...
+    def import_plc(self, *, path: Any, unit_scale: Any, crease_angle_deg: Any = ..., name: Any = ..., region: Any = ..., relative_weld_tol: Any = ..., up_axis: Any = ..., weld_tol: Any = ...) -> Any:
+        """Import 3D CAD surface mesh
+
+        Reads a binary/ASCII .stl, .msh v4.1, or .obj closed surface mesh in a 3D project, applies mandatory coordinate scaling (`unit_scale`) and optional `up_axis` normalization to Nyx Z-up metres, welds vertices scale-invariantly, verifies watertightness and consistent outward normals, segments STL surfaces by `crease_angle_deg`, stores the content-addressed asset in `project.plc_assets`, and adds an `ImportPlc` feature (plus optional `Overlay` region). Returns `{ feature, id, asset_hash, region, bbox, verts, tris, faces, creases, corners }`.
+
+        crease_angle_deg: dihedral angle threshold in degrees (0..180) for STL face segmentation and crease extraction, default 30
+
+        name: optional feature identifier for the added ImportPlc feature
+
+        path: file path to the .stl, .msh (v4.1 binary/ASCII), or .obj surface mesh
+
+        region: optional region name to add to the project's Overlay feature (creating one if absent)
+
+        relative_weld_tol: scale-relative vertex welding tolerance as a fraction of bounding-box diagonal when weld_tol is omitted, default 1e-7
+
+        unit_scale: mandatory uniform coordinate scale factor converting input CAD units to SI metres (> 0, e.g. 0.001 for mm or 1.0 for m)
+
+        up_axis: input coordinate up-axis rotated deterministically into Nyx Z-up right-handed metres
+
+        weld_tol: optional explicit vertex welding tolerance in metres (omit for automatic scale-relative welding at relative_weld_tol * bbox_diag)"""
+        ...
     def add_lattice(self, *, nx: Any, ny: Any, height: Any = ..., kind: Any = ..., name: Any = ..., omit: Any = ..., origin: Any = ..., pitch: Any = ..., pitch_x: Any = ..., pitch_y: Any = ..., radius: Any = ..., shape: Any = ..., shift: Any = ..., size: Any = ..., union: Any = ..., z0: Any = ...) -> Any:
         """Add a 2D or 3D photonic-crystal lattice
 
@@ -1371,6 +1392,66 @@ class Session:
 
         wait: wait for the file, default true; false starts a job that writes what the engine holds now, under its name only when complete"""
         ...
+    def export_step(self, *, path: Any, product_name: Any = ..., schema: Any = ...) -> Any:
+        """Export 3D CAD B-Rep geometry to STEP
+
+        Evaluates the current 3D project geometry at Tier::Complex (including imported PLC assets) and writes an ISO 10303-21 ASCII STEP AP242 or AP214 file (`export_step`), with exact analytic surfaces (cylinders, planes, spheres, cones, tori) and watertight tessellated fallbacks. Returns `{ path, bytes, schema, solid_count, analytic_faces, faceted_faces, warnings, euler_chars }`.
+
+        path: output file path (.step or .stp)
+
+        product_name: STEP PRODUCT entity identifier, default project title or "nyx"
+
+        schema: STEP application protocol schema, default "ap242""""
+        ...
+    def export_vtu(self, *, path: Any, compressed: Any = ..., include_quality: Any = ..., p2: Any = ..., physics: Any = ..., solution: Any = ...) -> Any:
+        """Export mesh and solved fields to ParaView VTU
+
+        Exports the native mixed P1 or P2 mesh (`Tri`, `Quad`, `Tet`, `Prism`, `Hex` and quadratic VTK types 22/23/28/24/26/25) to VTK XML UnstructuredGrid (`.vtu`) with `<CellData>` `domain` and `quality`, plus mapped scalar/vector `<PointData>` and `<CellData>` fields (splitting complex phasors into `_re`, `_im`, `_mag`) when `physics` is solved. Returns `{ path, bytes, points, cells, p2, compressed, fields }`.
+
+        compressed: compress data arrays with vtkZLibDataCompressor, default true
+
+        include_quality: include CellData 'quality' (scaled Jacobian min), default true
+
+        p2: emit quadratic P2 VTK cells; defaults to true when curved or order >= 2, else false
+
+        path: output file path (.vtu)
+
+        physics: solved physics code whose fields are mapped onto points and cells (optional)
+
+        solution: 1-based solution index within the physics result, default 1"""
+        ...
+    def export_glb(self, *, path: Any, physics: Any = ..., source: Any = ..., z_scale: Any = ...) -> Any:
+        """Export 3D model or mesh surface to binary glTF 2.0
+
+        Exports evaluated 3D/2D geometry (`source: "geometry"`, default) or mixed mesh boundary surfaces (`source: "mesh"`, filtering `Void` regions) transformed from Nyx Z-up metres to glTF Y-up binary `.glb` with per-region PBR materials and named nodes. Returns `{ path, bytes, nodes, meshes, triangles }`.
+
+        path: output file path (.glb)
+
+        physics: physics code used when source = "mesh" (optional)
+
+        source: surface source ('geometry' or 'mesh'), default "geometry"
+
+        z_scale: positive vertical z exaggeration around z_mid, default 1.0"""
+        ...
+    def export_gds(self, *, path: Any, dbu_m: Any = ..., lib_name: Any = ..., physics: Any = ..., threshold: Any = ..., topology_datatype: Any = ..., topology_layer: Any = ...) -> Any:
+        """Export 2D layout or layer stack to binary GDSII
+
+        Exports evaluated 2D regions or 3D `LayerStack` layers to binary GDSII (`.gds`). When solved 2D `topology_density` cell fields are available (for `physics` or the active physics), extracts closed iso-contour `BOUNDARY` polygons at `threshold` (default 0.5) on `(topology_layer, topology_datatype)` (default `[100, 0]`). Returns `{ path, bytes, dbu_m, cells, polygons, topology_contours }`.
+
+        dbu_m: GDSII database unit in metres, default 1e-9
+
+        lib_name: top GDSII library and structure name, default "NYX"
+
+        path: output file path (.gds)
+
+        physics: solved 2D physics code used to extract "topology_density" iso-contours (optional)
+
+        threshold: iso-contour threshold for topology_density, default 0.5
+
+        topology_datatype: GDSII datatype for extracted topology contours, default 0
+
+        topology_layer: GDSII layer number for extracted topology contours, default 100"""
+        ...
     def vvuq_export(self, *, path: Any, export_h5: Any = ...) -> Any:
         """Export canonical VVUQ provenance and error-budget report
 
@@ -2085,6 +2166,19 @@ class Session:
         target: the name of an earlier feature (or its id)
 
         thickness: a number in metres (or the unit of the field) or an expression over the model parameters"""
+        ...
+    def add_import_plc(self, *, asset_hash: Any, name: Any = ..., name_prefix: Any = ..., unit_scale: Any = ...) -> Any:
+        """Imported 3D PLC
+
+        Watertight closed 3D surface mesh imported from STL/MSH/OBJ and referenced by content-addressed `asset_hash` in `project.plc_assets`. [shape; dimensions [3]]
+
+        asset_hash: 
+
+        name: a name for the feature; default the kind and a number (`rect1`)
+
+        name_prefix: 
+
+        unit_scale: a number in metres (or the unit of the field) or an expression over the model parameters"""
         ...
     def add_overlay(self, *, regions: Any, name: Any = ..., naming: Any = ..., pins: Any = ...) -> Any:
         """Regions (overlay)

@@ -498,7 +498,7 @@ impl ConvergenceJob {
         let scratch = self.scratch(project.clone());
         project.check(&self.registry)?;
         let sizing = scratch.sizing();
-        Ok(Arc::new(self.mesher.mesh(&project.geometry, &project.mesh, sizing.as_ref())?))
+        Ok(Arc::new(crate::meshing::mesh_project(&*self.mesher, project, &project.mesh, sizing.as_ref())?))
     }
 
     /// Solves `targets` of `project` on `model`, dispatching via worker + admission when enabled, else falling back locally.

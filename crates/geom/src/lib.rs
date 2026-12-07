@@ -29,6 +29,7 @@ pub mod select;
 pub mod sim;
 pub mod ssi_tier1;
 pub mod stack;
+pub mod step_export;
 pub mod surface3;
 pub mod sweep_loft;
 pub mod tess;

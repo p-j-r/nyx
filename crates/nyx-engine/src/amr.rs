@@ -370,7 +370,8 @@ pub(crate) fn solve_dfs_with_amr_opts(
                     .as_ref()
                     .ok_or_else(|| Error::invalid("Sheet2dZ requires a 3D stack geometry"))?;
                 let (m2_next, _) = adapt_overlay_2d(&st.overlay, m2, &met2, &a2).map_err(Error::Invalid)?;
-                let ev_next = femcore::meshing::geomdrive::evaluate(&project.geometry).map_err(Error::Invalid)?;
+                let ev_next = femcore::meshing::geomdrive::evaluate_with_assets(&project.geometry, &project.plc_assets)
+                    .map_err(Error::Invalid)?;
                 let g_next =
                     extrude_overlay_2d_with_plan(ev_next, &m2_next, &plan, None, None).map_err(Error::Invalid)?;
                 m2_opt = Some(m2_next);

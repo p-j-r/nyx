@@ -283,8 +283,17 @@ impl MeshedGeom {
 
 /// Evaluates a feature list to the tier the mesher needs.
 pub fn evaluate(list: &FeatureList) -> Result<Evaluated, String> {
+    let empty = BTreeMap::new();
+    evaluate_with_assets(list, &empty)
+}
+
+/// Evaluates a feature list to `Tier::Complex`, resolving `Op::ImportPlc` assets from `plc_assets`.
+pub fn evaluate_with_assets(
+    list: &FeatureList,
+    plc_assets: &BTreeMap<String, geom::surface3::TaggedPlc>,
+) -> Result<Evaluated, String> {
     geom::eval::Evaluator::new()
-        .eval(list, Tier::Complex)
+        .eval_with_assets(list, Tier::Complex, plc_assets)
         .map_err(|e| e.to_string())
 }
 

@@ -581,6 +581,17 @@ impl Engine {
                     ("layer_bbox", boolean("when true (default), return bbox over imported layers only; when false, return full top-cell bbox")),
                     ("lateral_pad", number("non-negative lateral buffer margin in metres added around the returned bbox, default 0")),
                 ], &["path", "layers"])),
+            cmd("import_plc", "Import 3D CAD surface mesh", "Reads a binary/ASCII .stl, .msh v4.1, or .obj closed surface mesh in a 3D project, applies mandatory coordinate scaling (`unit_scale`) and optional `up_axis` normalization to Nyx Z-up metres, welds vertices scale-invariantly, verifies watertightness and consistent outward normals, segments STL surfaces by `crease_angle_deg`, stores the content-addressed asset in `project.plc_assets`, and adds an `ImportPlc` feature (plus optional `Overlay` region). Returns `{ feature, id, asset_hash, region, bbox, verts, tris, faces, creases, corners }`.", Edit,
+                schema(vec![
+                    ("path", text("file path to the .stl, .msh (v4.1 binary/ASCII), or .obj surface mesh")),
+                    ("unit_scale", number("mandatory uniform coordinate scale factor converting input CAD units to SI metres (> 0, e.g. 0.001 for mm or 1.0 for m)")),
+                    ("up_axis", json!({ "type": "string", "enum": ["Z", "Y", "X"], "default": "Z", "description": "input coordinate up-axis rotated deterministically into Nyx Z-up right-handed metres" })),
+                    ("weld_tol", number("optional explicit vertex welding tolerance in metres (omit for automatic scale-relative welding at relative_weld_tol * bbox_diag)")),
+                    ("relative_weld_tol", number("scale-relative vertex welding tolerance as a fraction of bounding-box diagonal when weld_tol is omitted, default 1e-7")),
+                    ("crease_angle_deg", number("dihedral angle threshold in degrees (0..180) for STL face segmentation and crease extraction, default 30")),
+                    ("name", text("optional feature identifier for the added ImportPlc feature")),
+                    ("region", text("optional region name to add to the project's Overlay feature (creating one if absent)")),
+                ], &["path", "unit_scale"])),
             cmd("add_lattice", "Add a 2D or 3D photonic-crystal lattice", "Expands into `Circle`/`Rect` (2D) or `Cylinder`/`Box` (3D when `height` is given) primitives and an optional `Union` feature without adding new `geom::Op` variants. Supports `hexagonal`, `square`, and `rectangular` grids with optional `omit` defects and per-site `shift` offsets.", Edit,
                 schema(vec![
                     ("name", text("base feature name (and union name when union is true), default \"lattice\"")),
@@ -897,6 +908,70 @@ impl Engine {
                     ("dry_run", boolean("only build the comparison mesh(es) and answer their cells and what a solve of each is expected to cost; nothing is solved")),
                     ("wait", boolean("wait for the answer, default true; false starts a job that job_list, job_status and job_cancel see and job_wait answers"))], &["physics"])),
             cmd("export_results", "Write the results to an HDF5 file", "Writes the project, the mesh and the latest result of every solved physics (all fields, compressed, exact) into an HDF5 file and an XDMF index of the stored datasets next to it, for nyx and its tools only (not for ParaView or VisIt). Needs a build with HDF5 support; `parallel` also needs `phdf5`.", Expensive, schema(vec![("path", text("file path, .h5")), ("parallel", boolean("write with the MPI-IO driver; every process of an MPI run calls this with the same arguments and writes its own rows (needs a build with the `phdf5` feature)")), ("wait", boolean("wait for the file, default true; false starts a job that writes what the engine holds now, under its name only when complete"))], &["path"])),
+            cmd(
+                "export_step",
+                "Export 3D CAD B-Rep geometry to STEP",
+                "Evaluates the current 3D project geometry at Tier::Complex (including imported PLC assets) and writes an ISO 10303-21 ASCII STEP AP242 or AP214 file (`export_step`), with exact analytic surfaces (cylinders, planes, spheres, cones, tori) and watertight tessellated fallbacks. Returns `{ path, bytes, schema, solid_count, analytic_faces, faceted_faces, warnings, euler_chars }`.",
+                Expensive,
+                schema(
+                    vec![
+                        ("path", text("output file path (.step or .stp)")),
+                        ("schema", json!({ "type": "string", "enum": ["ap242", "ap214"], "description": "STEP application protocol schema, default \"ap242\"" })),
+                        ("product_name", text("STEP PRODUCT entity identifier, default project title or \"nyx\"")),
+                    ],
+                    &["path"],
+                ),
+            ),
+            cmd(
+                "export_vtu",
+                "Export mesh and solved fields to ParaView VTU",
+                "Exports the native mixed P1 or P2 mesh (`Tri`, `Quad`, `Tet`, `Prism`, `Hex` and quadratic VTK types 22/23/28/24/26/25) to VTK XML UnstructuredGrid (`.vtu`) with `<CellData>` `domain` and `quality`, plus mapped scalar/vector `<PointData>` and `<CellData>` fields (splitting complex phasors into `_re`, `_im`, `_mag`) when `physics` is solved. Returns `{ path, bytes, points, cells, p2, compressed, fields }`.",
+                Expensive,
+                schema(
+                    vec![
+                        ("path", text("output file path (.vtu)")),
+                        ("physics", text("solved physics code whose fields are mapped onto points and cells (optional)")),
+                        ("solution", json!({ "type": "integer", "minimum": 1, "description": "1-based solution index within the physics result, default 1" })),
+                        ("compressed", boolean("compress data arrays with vtkZLibDataCompressor, default true")),
+                        ("p2", boolean("emit quadratic P2 VTK cells; defaults to true when curved or order >= 2, else false")),
+                        ("include_quality", boolean("include CellData 'quality' (scaled Jacobian min), default true")),
+                    ],
+                    &["path"],
+                ),
+            ),
+            cmd(
+                "export_glb",
+                "Export 3D model or mesh surface to binary glTF 2.0",
+                "Exports evaluated 3D/2D geometry (`source: \"geometry\"`, default) or mixed mesh boundary surfaces (`source: \"mesh\"`, filtering `Void` regions) transformed from Nyx Z-up metres to glTF Y-up binary `.glb` with per-region PBR materials and named nodes. Returns `{ path, bytes, nodes, meshes, triangles }`.",
+                Expensive,
+                schema(
+                    vec![
+                        ("path", text("output file path (.glb)")),
+                        ("source", json!({ "type": "string", "enum": ["geometry", "mesh"], "description": "surface source ('geometry' or 'mesh'), default \"geometry\"" })),
+                        ("physics", text("physics code used when source = \"mesh\" (optional)")),
+                        ("z_scale", json!({ "type": "number", "exclusiveMinimum": 0.0, "description": "positive vertical z exaggeration around z_mid, default 1.0" })),
+                    ],
+                    &["path"],
+                ),
+            ),
+            cmd(
+                "export_gds",
+                "Export 2D layout or layer stack to binary GDSII",
+                "Exports evaluated 2D regions or 3D `LayerStack` layers to binary GDSII (`.gds`). When solved 2D `topology_density` cell fields are available (for `physics` or the active physics), extracts closed iso-contour `BOUNDARY` polygons at `threshold` (default 0.5) on `(topology_layer, topology_datatype)` (default `[100, 0]`). Returns `{ path, bytes, dbu_m, cells, polygons, topology_contours }`.",
+                Expensive,
+                schema(
+                    vec![
+                        ("path", text("output file path (.gds)")),
+                        ("lib_name", text("top GDSII library and structure name, default \"NYX\"")),
+                        ("dbu_m", json!({ "type": "number", "exclusiveMinimum": 0.0, "description": "GDSII database unit in metres, default 1e-9" })),
+                        ("physics", text("solved 2D physics code used to extract \"topology_density\" iso-contours (optional)")),
+                        ("threshold", json!({ "type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 1.0, "description": "iso-contour threshold for topology_density, default 0.5" })),
+                        ("topology_layer", json!({ "type": "integer", "minimum": 0, "maximum": 32767, "description": "GDSII layer number for extracted topology contours, default 100" })),
+                        ("topology_datatype", json!({ "type": "integer", "minimum": 0, "maximum": 32767, "description": "GDSII datatype for extracted topology contours, default 0" })),
+                    ],
+                    &["path"],
+                ),
+            ),
             cmd(
                 "vvuq_export",
                 "Export canonical VVUQ provenance and error-budget report",
@@ -1247,8 +1322,9 @@ impl Engine {
                     .get("on")
                     .filter(|v| !v.is_null())
                     .ok_or_else(|| Error::invalid("`on` is required"))?;
-                geometry::place_on(
+                geometry::place_on_with_assets(
                     &mut self.project.geometry,
+                    &self.project.plc_assets,
                     target,
                     on,
                     opt_str(args, "face"),
@@ -1266,8 +1342,9 @@ impl Engine {
                     .get("to")
                     .filter(|v| !v.is_null())
                     .ok_or_else(|| Error::invalid("`to` is required"))?;
-                geometry::align(
+                geometry::align_with_assets(
                     &mut self.project.geometry,
+                    &self.project.plc_assets,
                     target,
                     to,
                     args.get("axes"),
@@ -1277,7 +1354,12 @@ impl Engine {
                 )
             }
             "geometry_names" => self.geometry_names(),
-            "geometry_clearance" => geometry::clearance(&self.project.geometry, get_str(args, "sel_a")?, get_str(args, "sel_b")?),
+            "geometry_clearance" => geometry::clearance_with_assets(
+                &self.project.geometry,
+                &self.project.plc_assets,
+                get_str(args, "sel_a")?,
+                get_str(args, "sel_b")?,
+            ),
             "geometry_probe" => {
                 let arr = args
                     .get("points")
@@ -1297,7 +1379,7 @@ impl Engine {
                     }
                     pts.push(coords);
                 }
-                geometry::probe(&self.project.geometry, &pts)
+                geometry::probe_with_assets(&self.project.geometry, &self.project.plc_assets, &pts)
             }
             "list_physics" => Ok(json!(self.registry.ids().iter().map(|id| {
                 let p = self.registry.get(id).expect("listed");
@@ -1388,6 +1470,7 @@ impl Engine {
             "set_coupled_loop" => self.set_coupled_loop(args),
             "check_project" => self.check_project_cmd(),
             "import_gds" => self.import_gds(args),
+            "import_plc" => self.import_plc(args),
             "add_lattice" => self.add_lattice(args),
             "add_chip_stack" => self.add_chip_stack(args),
             "set_mesh" => self.set_mesh(args),
@@ -1604,6 +1687,10 @@ impl Engine {
                     Ok(json!({ "job": self.start_export_results(get_str(args, "path")?, parallel)? }))
                 }
             }
+            "export_step" => self.export_step(args),
+            "export_vtu" => self.export_vtu(args),
+            "export_glb" => self.export_glb(args),
+            "export_gds" => self.export_gds(args),
             "vvuq_export" => self.vvuq_export(get_str(args, "path")?, opt_bool(args, "export_h5", false)),
             "results_file_info" => self.results_file_info(get_str(args, "path")?),
             "open_results" => {
@@ -1730,7 +1817,7 @@ impl Engine {
     }
 
     fn geometry_names(&self) -> R {
-        let (mut v, ev) = geometry::names_with_eval(&self.project.geometry)?;
+        let (mut v, ev) = geometry::names_with_eval_assets(&self.project.geometry, &self.project.plc_assets)?;
         let mut sweep_ends: Vec<String> = Vec::new();
         if self.project.mesh.sweep.is_some() {
             let (lo, hi) = crate::meshing::sweep_end_names(self.project.mesh.resolved_sweep_axis());
@@ -1803,7 +1890,11 @@ impl Engine {
         if self.project.geometry.features.is_empty() {
             return Ok(());
         }
-        let Ok(ev) = geom::eval::Evaluator::new().eval(&self.project.geometry, geom::eval::Tier::Complex) else {
+        let Ok(ev) = geom::eval::Evaluator::new().eval_with_assets(
+            &self.project.geometry,
+            geom::eval::Tier::Complex,
+            &self.project.plc_assets,
+        ) else {
             return Ok(());
         };
         let Ok(labels) = ev.label_map() else {
@@ -2199,8 +2290,11 @@ impl Engine {
 
             if (has_pml_op || has_pml_bc) && !self.project.geometry.features.is_empty() {
                 if let Some(lam) = lambda0 {
-                    if let Ok(ev) = geom::eval::Evaluator::new().eval(&self.project.geometry, geom::eval::Tier::Complex)
-                    {
+                    if let Ok(ev) = geom::eval::Evaluator::new().eval_with_assets(
+                        &self.project.geometry,
+                        geom::eval::Tier::Complex,
+                        &self.project.plc_assets,
+                    ) {
                         if let Ok(labels) = ev.label_map() {
                             let mut pml_doms = std::collections::BTreeSet::new();
                             for bc in resolved_ems.bcs.iter().filter(|b| b.kind == "pml") {
@@ -2363,7 +2457,11 @@ impl Engine {
         }
         let mut out = json!({ "ok": true, "warnings": warnings });
         if !self.project.geometry.features.is_empty() {
-            if let Ok(ev) = geom::eval::Evaluator::new().eval(&self.project.geometry, geom::eval::Tier::Complex) {
+            if let Ok(ev) = geom::eval::Evaluator::new().eval_with_assets(
+                &self.project.geometry,
+                geom::eval::Tier::Complex,
+                &self.project.plc_assets,
+            ) {
                 let lib = self.library().ok();
                 let opts = crate::lint::lint_options_for_project(&self.project, &ev);
                 let report = crate::lint::lint_project(&self.project, &ev, &self.registry, lib.as_deref(), &opts);
@@ -2408,8 +2506,11 @@ impl Engine {
                     .iter()
                     .any(|f| !f.suppressed && matches!(f.op, geom::model::Op::Overlay { .. }));
                 if has_overlay {
-                    let ev = femcore::meshing::geomdrive::evaluate(&self.project.geometry)
-                        .map_err(|e| Error::invalid(format!("geometry: {e}")))?;
+                    let ev = femcore::meshing::geomdrive::evaluate_with_assets(
+                        &self.project.geometry,
+                        &self.project.plc_assets,
+                    )
+                    .map_err(|e| Error::invalid(format!("geometry: {e}")))?;
                     let labels = ev.label_map().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
                     let doms = crate::meshing::resolve_domains(&labels, on_trim)?;
                     matched = Some(doms.len());
@@ -2423,8 +2524,11 @@ impl Engine {
                     .iter()
                     .any(|f| !f.suppressed && matches!(f.op, geom::model::Op::Overlay { .. }));
                 if has_overlay {
-                    let ev = femcore::meshing::geomdrive::evaluate(&self.project.geometry)
-                        .map_err(|e| Error::invalid(format!("geometry: {e}")))?;
+                    let ev = femcore::meshing::geomdrive::evaluate_with_assets(
+                        &self.project.geometry,
+                        &self.project.plc_assets,
+                    )
+                    .map_err(|e| Error::invalid(format!("geometry: {e}")))?;
                     let labels = ev.label_map().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
                     let mesh_settings = self.project.mesh_for(&physics_id);
 

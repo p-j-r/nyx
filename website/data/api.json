@@ -1,6 +1,6 @@
 {
-  "command_count": 144,
-  "catalog_hash": "b3:91e9f0564b7a5882ed41fac945e1bdad",
+  "command_count": 150,
+  "catalog_hash": "b3:250d44181e2de98472206bb0899a4b47",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -805,6 +805,46 @@
       ],
       "example": "{\"cmd\":\"add_fillet3d\",\"args\":{\"edges\":\"<edges>\",\"radius\":0.0,\"target\":\"<target>\"}}",
       "doc_file": "docs/api/add_fillet3d.md"
+    },
+    {
+      "name": "add_import_plc",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "Imported 3D PLC",
+      "description": "Watertight closed 3D surface mesh imported from STL/MSH/OBJ and referenced by content-addressed `asset_hash` in `project.plc_assets`. [shape; dimensions [3]]",
+      "signature": "add_import_plc(asset_hash: text, [name: text], [name_prefix: text], [unit_scale: number or text])",
+      "arguments": [
+        {
+          "name": "asset_hash",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "content-addressed BLAKE3 hash of the normalized TaggedPlc asset in `project.plc_assets`"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "name_prefix",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "prefix for logical imported face selector roles"
+        },
+        {
+          "name": "unit_scale",
+          "type": "number or text",
+          "required": false,
+          "default": "1.0",
+          "description": "additional uniform coordinate multiplier applied to the stored asset (default 1.0). a number in metres (or the unit of the field) or an expression over the model parameters"
+        }
+      ],
+      "example": "{\"cmd\":\"add_import_plc\",\"args\":{\"asset_hash\":\"<asset_hash>\"}}",
+      "doc_file": "docs/api/add_import_plc.md"
     },
     {
       "name": "add_imprint",
@@ -3739,6 +3779,107 @@
       "doc_file": "docs/api/evaluate_material.md"
     },
     {
+      "name": "export_gds",
+      "category": "Geometry & Meshing",
+      "access": "expensive",
+      "summary": "Export 2D layout or layer stack to binary GDSII",
+      "description": "Exports evaluated 2D regions or 3D `LayerStack` layers to binary GDSII (`.gds`). When solved 2D `topology_density` cell fields are available (for `physics` or the active physics), extracts closed iso-contour `BOUNDARY` polygons at `threshold` (default 0.5) on `(topology_layer, topology_datatype)` (default `[100, 0]`). Returns `{ path, bytes, dbu_m, cells, polygons, topology_contours }`.",
+      "signature": "export_gds(path: text, [dbu_m: number], [lib_name: text], [physics: text], [threshold: number], [topology_datatype: integer], [topology_layer: integer])",
+      "arguments": [
+        {
+          "name": "dbu_m",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "GDSII database unit in metres, default 1e-9"
+        },
+        {
+          "name": "lib_name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "top GDSII library and structure name, default \"NYX\""
+        },
+        {
+          "name": "path",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "output file path (.gds)"
+        },
+        {
+          "name": "physics",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "solved 2D physics code used to extract \"topology_density\" iso-contours (optional)"
+        },
+        {
+          "name": "threshold",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "iso-contour threshold for topology_density, default 0.5"
+        },
+        {
+          "name": "topology_datatype",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "GDSII datatype for extracted topology contours, default 0"
+        },
+        {
+          "name": "topology_layer",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "GDSII layer number for extracted topology contours, default 100"
+        }
+      ],
+      "example": "{\"cmd\":\"export_gds\",\"args\":{\"path\":\"<path>\"}}",
+      "doc_file": "docs/api/export_gds.md"
+    },
+    {
+      "name": "export_glb",
+      "category": "Geometry & Meshing",
+      "access": "expensive",
+      "summary": "Export 3D model or mesh surface to binary glTF 2.0",
+      "description": "Exports evaluated 3D/2D geometry (`source: \"geometry\"`, default) or mixed mesh boundary surfaces (`source: \"mesh\"`, filtering `Void` regions) transformed from Nyx Z-up metres to glTF Y-up binary `.glb` with per-region PBR materials and named nodes. Returns `{ path, bytes, nodes, meshes, triangles }`.",
+      "signature": "export_glb(path: text, [physics: text], [source: text: `geometry`, `mesh`], [z_scale: number])",
+      "arguments": [
+        {
+          "name": "path",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "output file path (.glb)"
+        },
+        {
+          "name": "physics",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "physics code used when source = \"mesh\" (optional)"
+        },
+        {
+          "name": "source",
+          "type": "text: `geometry`, `mesh`",
+          "required": false,
+          "default": null,
+          "description": "surface source ('geometry' or 'mesh'), default \"geometry\""
+        },
+        {
+          "name": "z_scale",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "positive vertical z exaggeration around z_mid, default 1.0"
+        }
+      ],
+      "example": "{\"cmd\":\"export_glb\",\"args\":{\"path\":\"<path>\"}}",
+      "doc_file": "docs/api/export_glb.md"
+    },
+    {
       "name": "export_results",
       "category": "Projects & Storage",
       "access": "expensive",
@@ -3770,6 +3911,93 @@
       ],
       "example": "{\"cmd\":\"export_results\",\"args\":{\"path\":\"<path>\"}}",
       "doc_file": "docs/api/export_results.md"
+    },
+    {
+      "name": "export_step",
+      "category": "Geometry & Meshing",
+      "access": "expensive",
+      "summary": "Export 3D CAD B-Rep geometry to STEP",
+      "description": "Evaluates the current 3D project geometry at Tier::Complex (including imported PLC assets) and writes an ISO 10303-21 ASCII STEP AP242 or AP214 file (`export_step`), with exact analytic surfaces (cylinders, planes, spheres, cones, tori) and watertight tessellated fallbacks. Returns `{ path, bytes, schema, solid_count, analytic_faces, faceted_faces, warnings, euler_chars }`.",
+      "signature": "export_step(path: text, [product_name: text], [schema: text: `ap242`, `ap214`])",
+      "arguments": [
+        {
+          "name": "path",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "output file path (.step or .stp)"
+        },
+        {
+          "name": "product_name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "STEP PRODUCT entity identifier, default project title or \"nyx\""
+        },
+        {
+          "name": "schema",
+          "type": "text: `ap242`, `ap214`",
+          "required": false,
+          "default": null,
+          "description": "STEP application protocol schema, default \"ap242\""
+        }
+      ],
+      "example": "{\"cmd\":\"export_step\",\"args\":{\"path\":\"<path>\"}}",
+      "doc_file": "docs/api/export_step.md"
+    },
+    {
+      "name": "export_vtu",
+      "category": "Analyses & Fields",
+      "access": "expensive",
+      "summary": "Export mesh and solved fields to ParaView VTU",
+      "description": "Exports the native mixed P1 or P2 mesh (`Tri`, `Quad`, `Tet`, `Prism`, `Hex` and quadratic VTK types 22/23/28/24/26/25) to VTK XML UnstructuredGrid (`.vtu`) with `<CellData>` `domain` and `quality`, plus mapped scalar/vector `<PointData>` and `<CellData>` fields (splitting complex phasors into `_re`, `_im`, `_mag`) when `physics` is solved. Returns `{ path, bytes, points, cells, p2, compressed, fields }`.",
+      "signature": "export_vtu(path: text, [compressed: true or false], [include_quality: true or false], [p2: true or false], [physics: text], [solution: integer])",
+      "arguments": [
+        {
+          "name": "compressed",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "compress data arrays with vtkZLibDataCompressor, default true"
+        },
+        {
+          "name": "include_quality",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "include CellData 'quality' (scaled Jacobian min), default true"
+        },
+        {
+          "name": "p2",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "emit quadratic P2 VTK cells; defaults to true when curved or order >= 2, else false"
+        },
+        {
+          "name": "path",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "output file path (.vtu)"
+        },
+        {
+          "name": "physics",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "solved physics code whose fields are mapped onto points and cells (optional)"
+        },
+        {
+          "name": "solution",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "1-based solution index within the physics result, default 1"
+        }
+      ],
+      "example": "{\"cmd\":\"export_vtu\",\"args\":{\"path\":\"<path>\"}}",
+      "doc_file": "docs/api/export_vtu.md"
     },
     {
       "name": "extremum",
@@ -4433,6 +4661,74 @@
       ],
       "example": "{\"cmd\":\"import_material\",\"args\":{\"content\":\"<content>\",\"format\":\"rii\",\"name\":\"<name>\"}}",
       "doc_file": "docs/api/import_material.md"
+    },
+    {
+      "name": "import_plc",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "Import 3D CAD surface mesh",
+      "description": "Reads a binary/ASCII .stl, .msh v4.1, or .obj closed surface mesh in a 3D project, applies mandatory coordinate scaling (`unit_scale`) and optional `up_axis` normalization to Nyx Z-up metres, welds vertices scale-invariantly, verifies watertightness and consistent outward normals, segments STL surfaces by `crease_angle_deg`, stores the content-addressed asset in `project.plc_assets`, and adds an `ImportPlc` feature (plus optional `Overlay` region). Returns `{ feature, id, asset_hash, region, bbox, verts, tris, faces, creases, corners }`.",
+      "signature": "import_plc(path: text, unit_scale: number, [crease_angle_deg: number], [name: text], [region: text], [relative_weld_tol: number], [up_axis: text: `Z`, `Y`, `X`], [weld_tol: number])",
+      "arguments": [
+        {
+          "name": "crease_angle_deg",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "dihedral angle threshold in degrees (0..180) for STL face segmentation and crease extraction, default 30"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "optional feature identifier for the added ImportPlc feature"
+        },
+        {
+          "name": "path",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "file path to the .stl, .msh (v4.1 binary/ASCII), or .obj surface mesh"
+        },
+        {
+          "name": "region",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "optional region name to add to the project's Overlay feature (creating one if absent)"
+        },
+        {
+          "name": "relative_weld_tol",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "scale-relative vertex welding tolerance as a fraction of bounding-box diagonal when weld_tol is omitted, default 1e-7"
+        },
+        {
+          "name": "unit_scale",
+          "type": "number",
+          "required": true,
+          "default": null,
+          "description": "mandatory uniform coordinate scale factor converting input CAD units to SI metres (> 0, e.g. 0.001 for mm or 1.0 for m)"
+        },
+        {
+          "name": "up_axis",
+          "type": "text: `Z`, `Y`, `X`",
+          "required": false,
+          "default": "Z",
+          "description": "input coordinate up-axis rotated deterministically into Nyx Z-up right-handed metres"
+        },
+        {
+          "name": "weld_tol",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "optional explicit vertex welding tolerance in metres (omit for automatic scale-relative welding at relative_weld_tol * bbox_diag)"
+        }
+      ],
+      "example": "{\"cmd\":\"import_plc\",\"args\":{\"path\":\"<path>\",\"unit_scale\":0.0}}",
+      "doc_file": "docs/api/import_plc.md"
     },
     {
       "name": "integrate",

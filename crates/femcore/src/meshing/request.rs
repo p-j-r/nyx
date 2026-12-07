@@ -1001,6 +1001,16 @@ pub fn mesh_request(
     list: &FeatureList,
     req: &MeshRequest,
 ) -> Result<(MeshedGeom, MeshReport), String> {
+    let empty = BTreeMap::new();
+    mesh_request_with_assets(list, req, &empty)
+}
+
+/// Like [`mesh_request`], resolving `Op::ImportPlc` assets from `plc_assets`.
+pub fn mesh_request_with_assets(
+    list: &FeatureList,
+    req: &MeshRequest,
+    plc_assets: &BTreeMap<String, geom::surface3::TaggedPlc>,
+) -> Result<(MeshedGeom, MeshReport), String> {
     let plan = req.plan();
     let (g, adapt, pml_rep) = match &req.waves {
         Some(w) => {
@@ -1014,10 +1024,12 @@ pub fn mesh_request(
                 pml_relax,
                 eigen_headroom: w.eigen_headroom,
             };
-            crate::meshing::mesh_for_sizing_with_pml_report(list, &plan, &w.sizing, &sz)?
+            crate::meshing::mesh_for_sizing_with_pml_report_and_assets(
+                list, &plan, &w.sizing, &sz, plc_assets,
+            )?
         }
         None => {
-            let ev = crate::meshing::geomdrive::evaluate(list)?;
+            let ev = crate::meshing::geomdrive::evaluate_with_assets(list, plc_assets)?;
             crate::meshing::mesh_evaluated_with_pml_report(ev, &plan)?
         }
     };
@@ -1065,6 +1077,17 @@ pub fn mesh_request_native_active(
     req: &MeshRequest,
     active_domains: Option<&[String]>,
 ) -> Result<NativeMeshTuple, String> {
+    let empty = BTreeMap::new();
+    mesh_request_native_active_with_assets(list, req, active_domains, &empty)
+}
+
+/// Like [`mesh_request_native_active`], resolving `Op::ImportPlc` assets from `plc_assets`.
+pub fn mesh_request_native_active_with_assets(
+    list: &FeatureList,
+    req: &MeshRequest,
+    active_domains: Option<&[String]>,
+    plc_assets: &BTreeMap<String, geom::surface3::TaggedPlc>,
+) -> Result<NativeMeshTuple, String> {
     let plan = req.plan();
     match &req.waves {
         Some(w) => {
@@ -1078,16 +1101,17 @@ pub fn mesh_request_native_active(
                 pml_relax,
                 eigen_headroom: w.eigen_headroom,
             };
-            crate::meshing::mesh_for_sizing_native_with_active(
+            crate::meshing::mesh_for_sizing_native_with_assets_and_active(
                 list,
                 &plan,
                 &w.sizing,
                 &sz,
                 active_domains,
+                plc_assets,
             )
         }
         None => {
-            let ev = crate::meshing::geomdrive::evaluate(list)?;
+            let ev = crate::meshing::geomdrive::evaluate_with_assets(list, plc_assets)?;
             crate::meshing::mesh_evaluated_native_report_with_active(ev, &plan, active_domains)
         }
     }

@@ -50,7 +50,8 @@ pub use crate::meshing::curve2::{
     sheet_rim_vertices_d2,
 };
 use crate::meshing::geomdrive::{
-    evaluate, mesh_geom_2d_with_skip, size_map_with_skip, GeomMeshOpts, MeshedGeom,
+    evaluate, evaluate_with_assets, mesh_geom_2d_with_skip, size_map_with_skip, GeomMeshOpts,
+    MeshedGeom,
 };
 pub use crate::meshing::pml_geom::{
     structured_pml, structured_pml_native_with_curved, structured_pml_with_curved, PmlMode,
@@ -61,10 +62,11 @@ use geom::eval::{Evaluated, Evaluator, Tier};
 use geom::labels::LabelMap;
 use geom::model::{FeatureList, PmlGrowMode};
 use geom::select::EntityKind;
+use geom::surface3::TaggedPlc;
 use geomdrive3::Sizes3;
 use physics_size::PhysicsSizing;
 pub use sizing::Sizing;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Settings of the adaptive mesher.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -428,7 +430,18 @@ pub(crate) fn mesh_for_sizing_with_pml_report(
     sizing: &Sizing,
     sz: &PhysicsSizing,
 ) -> Result<(MeshedGeom, Option<AdaptReport>, Option<PmlReport>), String> {
-    let ev = evaluate(list)?;
+    let empty = BTreeMap::new();
+    mesh_for_sizing_with_pml_report_and_assets(list, plan, sizing, sz, &empty)
+}
+
+pub(crate) fn mesh_for_sizing_with_pml_report_and_assets(
+    list: &FeatureList,
+    plan: &MeshPlan,
+    sizing: &Sizing,
+    sz: &PhysicsSizing,
+    plc_assets: &BTreeMap<String, TaggedPlc>,
+) -> Result<(MeshedGeom, Option<AdaptReport>, Option<PmlReport>), String> {
+    let ev = evaluate_with_assets(list, plc_assets)?;
     check_outward_inline_guard(&ev, plan.pml)?;
     let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
     let mut eff_sz = *sz;
@@ -466,8 +479,28 @@ pub fn mesh_for_sizing_native_with_active(
     sz: &PhysicsSizing,
     active_domains: Option<&[String]>,
 ) -> Result<NativeMeshTuple, String> {
+    let empty = BTreeMap::new();
+    mesh_for_sizing_native_with_assets_and_active(list, plan, sizing, sz, active_domains, &empty)
+}
+
+/// Like [`mesh_for_sizing_native_with_active`], resolving `Op::ImportPlc` assets from `plc_assets`.
+pub fn mesh_for_sizing_native_with_assets_and_active(
+    list: &FeatureList,
+    plan: &MeshPlan,
+    sizing: &Sizing,
+    sz: &PhysicsSizing,
+    active_domains: Option<&[String]>,
+    plc_assets: &BTreeMap<String, TaggedPlc>,
+) -> Result<NativeMeshTuple, String> {
     let (mesh, labels, eval, adapt, pml_rep, warnings, eff_sz) =
-        mesh_for_sizing_native_inner_with_active(list, plan, sizing, sz, active_domains)?;
+        mesh_for_sizing_native_inner_with_assets_and_active(
+            list,
+            plan,
+            sizing,
+            sz,
+            active_domains,
+            plc_assets,
+        )?;
     let wave_sizes: Vec<Option<f64>> = wave_sizes_by_region(&eval, &labels, sizing, &eff_sz)?
         .into_iter()
         .map(|h| h.is_finite().then_some(h))
@@ -487,6 +520,7 @@ pub fn mesh_for_sizing_native_with_active(
     Ok((mesh, labels, eval, adapt, report, warnings))
 }
 
+#[allow(dead_code)]
 pub(crate) fn mesh_for_sizing_native_inner_with_active(
     list: &FeatureList,
     plan: &MeshPlan,
@@ -494,7 +528,26 @@ pub(crate) fn mesh_for_sizing_native_inner_with_active(
     sz: &PhysicsSizing,
     active_domains: Option<&[String]>,
 ) -> Result<NativeSizingRawTuple, String> {
-    let ev = evaluate(list)?;
+    let empty = BTreeMap::new();
+    mesh_for_sizing_native_inner_with_assets_and_active(
+        list,
+        plan,
+        sizing,
+        sz,
+        active_domains,
+        &empty,
+    )
+}
+
+pub(crate) fn mesh_for_sizing_native_inner_with_assets_and_active(
+    list: &FeatureList,
+    plan: &MeshPlan,
+    sizing: &Sizing,
+    sz: &PhysicsSizing,
+    active_domains: Option<&[String]>,
+    plc_assets: &BTreeMap<String, TaggedPlc>,
+) -> Result<NativeSizingRawTuple, String> {
+    let ev = evaluate_with_assets(list, plc_assets)?;
     check_outward_inline_guard(&ev, plan.pml)?;
     let use_structured = plan.pml.is_structured(!ev.pml_regions().is_empty());
     let mut eff_sz = *sz;

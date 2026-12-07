@@ -1030,7 +1030,7 @@ impl Engine {
         out
     }
 
-    fn figure_mesh_model(&self, physics: Option<&str>) -> Result<Arc<MeshedModel>, Error> {
+    pub(crate) fn figure_mesh_model(&self, physics: Option<&str>) -> Result<Arc<MeshedModel>, Error> {
         self.project.geometry.validate().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
         if let Some(p) = physics {
             if self.project.has_own_mesh(p) {
@@ -1044,7 +1044,7 @@ impl Engine {
                 } else {
                     None
                 };
-                let mut m = self.mesher.mesh(&self.project.geometry, &settings, sizing.as_ref())?;
+                let mut m = crate::meshing::mesh_project(&*self.mesher, &self.project, &settings, sizing.as_ref())?;
                 if let Some(active) = &settings.active_domains {
                     m = m.restrict_to_active(active)?;
                 }
@@ -1059,7 +1059,7 @@ impl Engine {
             return Ok(m);
         }
         let sizing = self.sizing();
-        let mut m = self.mesher.mesh(&self.project.geometry, &self.project.mesh, sizing.as_ref())?;
+        let mut m = crate::meshing::mesh_project(&*self.mesher, &self.project, &self.project.mesh, sizing.as_ref())?;
         if let Some(active) = &self.project.mesh.active_domains {
             m = m.restrict_to_active(active)?;
         }
@@ -1272,7 +1272,7 @@ impl Engine {
             FigureSource::Geometry => {
                 self.project.geometry.validate().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
                 let ev = Evaluator::new()
-                    .eval(&self.project.geometry, Tier::Complex)
+                    .eval_with_assets(&self.project.geometry, Tier::Complex, &self.project.plc_assets)
                     .map_err(|e| Error::invalid(format!("the geometry does not evaluate: {e}")))?;
                 let labels = ev.label_map().ok();
                 let overlay_tags = collect_overlay_tags(&self.project, physics, &ev, labels.as_ref(), None);

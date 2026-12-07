@@ -295,6 +295,17 @@ pub(crate) fn eval_target_for_cad3(
     env: &Env,
     ctx_name: &str,
 ) -> GeomResult<Evaluated> {
+    eval_target_for_cad3_with_assets(list, target, env, ctx_name, &BTreeMap::new())
+}
+
+/// Evaluates `target` with its active ancestor history and optional `plc_assets` as a standalone 3D region.
+pub(crate) fn eval_target_for_cad3_with_assets(
+    list: &FeatureList,
+    target: FeatureId,
+    env: &Env,
+    ctx_name: &str,
+    plc_assets: &BTreeMap<String, crate::surface3::TaggedPlc>,
+) -> GeomResult<Evaluated> {
     let mut by_id: BTreeMap<FeatureId, &Feature> = BTreeMap::new();
     for f in &list.features {
         by_id.insert(f.id, f);
@@ -342,11 +353,193 @@ pub(crate) fn eval_target_for_cad3(
     });
     let params = env.vars.iter().map(|(k, v)| crate::model::Param { name: k.clone(), value: Expr::Num(*v) }).collect();
     let sub = FeatureList { format: crate::model::FORMAT, dim: 3, params, features };
-    let ev = Evaluator::new().eval_plc3(&sub, Tier::Complex)?;
+    let ev = Evaluator::new().eval_plc3_with_assets(&sub, Tier::Complex, plc_assets)?;
     if ev.regions().len() != 1 || ev.regions()[0].measure <= 0.0 {
         return Err(GeomError(format!("{ctx_name}: target feature must evaluate to a single non-empty 3D solid")));
     }
     Ok(ev)
+}
+
+/// Converts a watertight [`crate::surface3::TaggedPlc`] into one [`BrepSolid3`] per enclosed
+/// region with planar `Plane3` surface patches preserving logical `FaceId` roles cleanly.
+pub(crate) fn tagged_plc_to_breps(
+    plc: &crate::surface3::TaggedPlc,
+    feat_name: &str,
+    name_prefix: &str,
+) -> GeomResult<Vec<(u32, BrepSolid3)>> {
+    if plc.verts.is_empty() || plc.tris.is_empty() {
+        return Err(GeomError(format!("ImportPlc '{feat_name}': PLC asset has no geometry")));
+    }
+    plc.watertight_check()?;
+
+    let mut regions: BTreeSet<u32> = BTreeSet::new();
+    for t in &plc.tris {
+        if let Some(r) = t.region_neg {
+            regions.insert(r);
+        }
+        if !t.is_sheet {
+            if let Some(r) = t.region_pos {
+                regions.insert(r);
+            }
+        }
+    }
+    if regions.is_empty() {
+        return Err(GeomError(format!("ImportPlc '{feat_name}': PLC asset contains no volumetric solid regions")));
+    }
+
+    let mut out = Vec::with_capacity(regions.len());
+    for reg in regions {
+        let mut raw_faces: BTreeMap<u32, Vec<[u32; 3]>> = BTreeMap::new();
+        let mut used_verts = vec![false; plc.verts.len()];
+        for t in &plc.tris {
+            if t.region_neg == Some(reg) {
+                for &vi in &t.v {
+                    used_verts[vi as usize] = true;
+                }
+                raw_faces.entry(t.face_id.0).or_default().push(t.v);
+            } else if !t.is_sheet && t.region_pos == Some(reg) {
+                let flipped = [t.v[0], t.v[2], t.v[1]];
+                for &vi in &flipped {
+                    used_verts[vi as usize] = true;
+                }
+                raw_faces.entry(t.face_id.0).or_default().push(flipped);
+            }
+        }
+        if raw_faces.is_empty() {
+            continue;
+        }
+
+        let mut remap = vec![u32::MAX; plc.verts.len()];
+        let mut local_verts: Vec<V3> = Vec::new();
+        for (old_vi, &keep) in used_verts.iter().enumerate() {
+            if keep {
+                remap[old_vi] = local_verts.len() as u32;
+                local_verts.push(plc.verts[old_vi]);
+            }
+        }
+        let mut bb = Aabb::EMPTY;
+        for &v in &local_verts {
+            bb.grow(v);
+        }
+        let diag = bb.diagonal().max(1e-30);
+        let plane_tol = 1e-8 * diag;
+
+        let mut patches: Vec<BrepPatch> = Vec::new();
+        for (fid, mut ftris) in raw_faces {
+            for tri in &mut ftris {
+                *tri = [remap[tri[0] as usize], remap[tri[1] as usize], remap[tri[2] as usize]];
+            }
+            let role = if name_prefix.is_empty() || name_prefix == feat_name {
+                format!("f{fid}")
+            } else {
+                format!("{name_prefix}_f{fid}")
+            };
+
+            let mut best_area2 = -1.0_f64;
+            let mut rep_plane: Option<(V3, V3)> = None;
+            for &tri in &ftris {
+                let a = local_verts[tri[0] as usize];
+                let b = local_verts[tri[1] as usize];
+                let c = local_verts[tri[2] as usize];
+                let n = cross3(sub3(b, a), sub3(c, a));
+                let l = norm3(n);
+                if l > best_area2 && l > 0.0 {
+                    best_area2 = l;
+                    rep_plane = Some((a, mul3(n, 1.0 / l)));
+                }
+            }
+            let Some((p0, n_rep)) = rep_plane else {
+                continue;
+            };
+            let is_planar = ftris.iter().all(|&tri| {
+                let a = local_verts[tri[0] as usize];
+                let b = local_verts[tri[1] as usize];
+                let c = local_verts[tri[2] as usize];
+                let n = cross3(sub3(b, a), sub3(c, a));
+                let l = norm3(n);
+                let align_ok = l <= 0.0 || dot3(mul3(n, 1.0 / l), n_rep) >= 0.999;
+                align_ok
+                    && dot3(sub3(a, p0), n_rep).abs() <= plane_tol
+                    && dot3(sub3(b, p0), n_rep).abs() <= plane_tol
+                    && dot3(sub3(c, p0), n_rep).abs() <= plane_tol
+            });
+
+            if is_planar {
+                patches.push(BrepPatch { surface: Arc::new(Plane3::new(p0, n_rep)), role, tris: ftris });
+            } else {
+                // Partition curved faceted faces into coplanar sub-patches sharing the same `role`.
+                let mut buckets: Vec<(V3, V3, Vec<[u32; 3]>)> = Vec::new();
+                let mut q_index: BTreeMap<[i64; 4], Vec<usize>> = BTreeMap::new();
+                let q = |x: f64| -> i64 { (x * 1e5).round() as i64 };
+                for tri in ftris {
+                    let a = local_verts[tri[0] as usize];
+                    let b = local_verts[tri[1] as usize];
+                    let c = local_verts[tri[2] as usize];
+                    let n = cross3(sub3(b, a), sub3(c, a));
+                    let l = norm3(n);
+                    if l <= 0.0 {
+                        continue;
+                    }
+                    let nu = mul3(n, 1.0 / l);
+                    let d_norm = dot3(nu, a) / diag;
+                    let key = [q(nu[0]), q(nu[1]), q(nu[2]), q(d_norm)];
+                    let mut matched = None;
+                    'outer: for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            for dz in -1..=1 {
+                                for dd in -1..=1 {
+                                    if let Some(cands) =
+                                        q_index.get(&[key[0] + dx, key[1] + dy, key[2] + dz, key[3] + dd])
+                                    {
+                                        for &bi in cands {
+                                            let (bp0, bn, _) = &buckets[bi];
+                                            if dot3(nu, *bn) >= 0.999999
+                                                && dot3(sub3(a, *bp0), *bn).abs() <= plane_tol
+                                                && dot3(sub3(b, *bp0), *bn).abs() <= plane_tol
+                                                && dot3(sub3(c, *bp0), *bn).abs() <= plane_tol
+                                            {
+                                                matched = Some(bi);
+                                                break 'outer;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(bi) = matched {
+                        buckets[bi].2.push(tri);
+                    } else {
+                        let bi = buckets.len();
+                        buckets.push((a, nu, vec![tri]));
+                        q_index.entry(key).or_default().push(bi);
+                    }
+                }
+                for (bp0, bn, btris) in buckets {
+                    patches.push(BrepPatch {
+                        surface: Arc::new(Plane3::new(bp0, bn)),
+                        role: role.clone(),
+                        tris: btris,
+                    });
+                }
+            }
+        }
+
+        let mut kh = Hasher64::new();
+        kh.u64(0x19C0_3D51).u64(reg as u64).u64(local_verts.len() as u64);
+        for &v in &local_verts {
+            kh.f64(v[0]).f64(v[1]).f64(v[2]);
+        }
+        for p in &patches {
+            kh.str(&p.role).u64(p.tris.len() as u64);
+        }
+        out.push((reg, BrepSolid3::from_parts(local_verts, patches, None, kh.finish())));
+    }
+
+    if out.is_empty() {
+        return Err(GeomError(format!("ImportPlc '{feat_name}': no closed solid patches produced")));
+    }
+    Ok(out)
 }
 
 #[inline]

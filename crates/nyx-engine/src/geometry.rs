@@ -189,8 +189,17 @@ pub fn names(list: &FeatureList) -> Result<Value, Error> {
 
 /// Evaluates the model at `Tier::Complex` and returns both the `geometry_names` JSON payload and the evaluated model.
 pub fn names_with_eval(list: &FeatureList) -> Result<(Value, geom::eval::Evaluated), Error> {
+    let empty = std::collections::BTreeMap::new();
+    names_with_eval_assets(list, &empty)
+}
+
+/// Evaluates the model at `Tier::Complex` with `plc_assets` and returns `(geometry_names, evaluated)`.
+pub fn names_with_eval_assets(
+    list: &FeatureList,
+    plc_assets: &std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
+) -> Result<(Value, geom::eval::Evaluated), Error> {
     let ev = geom::eval::Evaluator::new()
-        .eval(list, geom::eval::Tier::Complex)
+        .eval_with_assets(list, geom::eval::Tier::Complex, plc_assets)
         .map_err(|e| Error::invalid(format!("the geometry does not evaluate: {e}")))?;
     let labels = ev.label_map().map_err(|e| Error::invalid(format!("the geometry has no consistent names: {e}")))?;
     let mut boundaries: Vec<String> = labels.boundaries.iter().map(|b| b.name.clone()).collect();
@@ -250,8 +259,19 @@ fn resolve_clearance_selector(ev: &geom::eval::Evaluated, raw: &str) -> Result<g
 
 /// Computes exact minimum Euclidean clearance between two resolved selector strings without meshing.
 pub fn clearance(list: &FeatureList, sel_a: &str, sel_b: &str) -> Result<Value, Error> {
+    let empty = std::collections::BTreeMap::new();
+    clearance_with_assets(list, &empty, sel_a, sel_b)
+}
+
+/// Like [`clearance`], resolving `Op::ImportPlc` assets from `plc_assets`.
+pub fn clearance_with_assets(
+    list: &FeatureList,
+    plc_assets: &std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
+    sel_a: &str,
+    sel_b: &str,
+) -> Result<Value, Error> {
     let ev = geom::eval::Evaluator::new()
-        .eval(list, geom::eval::Tier::Complex)
+        .eval_with_assets(list, geom::eval::Tier::Complex, plc_assets)
         .map_err(|e| Error::invalid(format!("the geometry does not evaluate: {e}")))?;
     let sa = resolve_clearance_selector(&ev, sel_a)?;
     let sb = resolve_clearance_selector(&ev, sel_b)?;
@@ -268,6 +288,16 @@ pub fn clearance(list: &FeatureList, sel_a: &str, sel_b: &str) -> Result<Value, 
 
 /// Fast point-in-region and primitive SDF bound probe (`Tier::Classify`, no arrangement/mesh built).
 pub fn probe(list: &FeatureList, points: &[Vec<f64>]) -> Result<Value, Error> {
+    let empty = std::collections::BTreeMap::new();
+    probe_with_assets(list, &empty, points)
+}
+
+/// Like [`probe`], resolving `Op::ImportPlc` assets from `plc_assets`.
+pub fn probe_with_assets(
+    list: &FeatureList,
+    plc_assets: &std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
+    points: &[Vec<f64>],
+) -> Result<Value, Error> {
     if points.is_empty() {
         return Err(Error::invalid("points must be a non-empty array of [x, z] or [x, y, z] coordinates"));
     }
@@ -289,7 +319,7 @@ pub fn probe(list: &FeatureList, points: &[Vec<f64>]) -> Result<Value, Error> {
         coords.push(pt3);
     }
     let ev = geom::eval::Evaluator::new()
-        .eval(list, geom::eval::Tier::Classify)
+        .eval_with_assets(list, geom::eval::Tier::Classify, plc_assets)
         .map_err(|e| Error::invalid(format!("the geometry does not evaluate: {e}")))?;
     let b = ev.bounds();
     let diag = if b.is_empty() { 1.0 } else { b.diagonal().max(1.0) };
@@ -426,7 +456,13 @@ fn eval_scalar_arg(env: &Env, v: Option<&Value>, default: f64, what: &str) -> Re
     }
 }
 
-fn eval_isolated_bbox(list: &FeatureList, feat_id: FeatureId, eval_dim: u8, ctx: &str) -> Result<Aabb, Error> {
+fn eval_isolated_bbox_with_assets(
+    list: &FeatureList,
+    plc_assets: &std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
+    feat_id: FeatureId,
+    eval_dim: u8,
+    ctx: &str,
+) -> Result<Aabb, Error> {
     let mut needed = BTreeSet::new();
     let mut stack = vec![feat_id];
     while let Some(id) = stack.pop() {
@@ -464,7 +500,7 @@ fn eval_isolated_bbox(list: &FeatureList, feat_id: FeatureId, eval_dim: u8, ctx:
     });
     let scratch = FeatureList { format: geom::model::FORMAT, dim: eval_dim, params: list.params.clone(), features };
     let ev = geom::eval::Evaluator::new()
-        .eval(&scratch, geom::eval::Tier::Complex)
+        .eval_with_assets(&scratch, geom::eval::Tier::Complex, plc_assets)
         .map_err(|e| Error::invalid(format!("{ctx}: failed to evaluate feature bounding box: {e}")))?;
     let mut bb = Aabb::EMPTY;
     for r in ev.regions() {
@@ -482,7 +518,12 @@ fn eval_isolated_bbox(list: &FeatureList, feat_id: FeatureId, eval_dim: u8, ctx:
 }
 
 /// Evaluates the world-space bounding box of feature `idx`, returning `(bbox, is_2d_profile_in_3d)`.
-fn feature_bbox(list: &FeatureList, idx: usize, ctx: &str) -> Result<(Aabb, bool), Error> {
+fn feature_bbox_with_assets(
+    list: &FeatureList,
+    plc_assets: &std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
+    idx: usize,
+    ctx: &str,
+) -> Result<(Aabb, bool), Error> {
     let f = &list.features[idx];
     if f.suppressed {
         return Err(Error::invalid(format!("{ctx}: feature '{}' is suppressed", f.name)));
@@ -491,11 +532,11 @@ fn feature_bbox(list: &FeatureList, idx: usize, ctx: &str) -> Result<(Aabb, bool
         return Err(Error::invalid(format!("{ctx}: feature '{}' ({}) has no bounding box", f.name, kind_of(&f.op))));
     }
     if list.dim == 2 {
-        let bb = eval_isolated_bbox(list, f.id, 2, ctx)?;
+        let bb = eval_isolated_bbox_with_assets(list, plc_assets, f.id, 2, ctx)?;
         return Ok((bb, false));
     }
     if is_2d_profile_tree(list, f.id, 0) {
-        let bb2 = eval_isolated_bbox(list, f.id, 2, ctx)?;
+        let bb2 = eval_isolated_bbox_with_assets(list, plc_assets, f.id, 2, ctx)?;
         return Ok((Aabb { lo: [bb2.lo[0], bb2.lo[2], 0.0], hi: [bb2.hi[0], bb2.hi[2], 0.0] }, true));
     }
     if let Op::Sheet { input, z, thickness, etch_depth } = &f.op {
@@ -503,13 +544,13 @@ fn feature_bbox(list: &FeatureList, idx: usize, ctx: &str) -> Result<(Aabb, bool
         let z0 = env.eval(z, "Sheet.z").map_err(|e| Error::invalid(format!("{ctx}: {e}")))?;
         let tm = env.eval(thickness, "Sheet.thickness").map_err(|e| Error::invalid(format!("{ctx}: {e}")))?;
         let te = env.eval(etch_depth, "Sheet.etch_depth").map_err(|e| Error::invalid(format!("{ctx}: {e}")))?;
-        let bb2 = eval_isolated_bbox(list, *input, 2, ctx)?;
+        let bb2 = eval_isolated_bbox_with_assets(list, plc_assets, *input, 2, ctx)?;
         return Ok((
             Aabb { lo: [bb2.lo[0], bb2.lo[2], z0 - te.max(0.0)], hi: [bb2.hi[0], bb2.hi[2], z0 + tm.max(0.0)] },
             false,
         ));
     }
-    let bb = eval_isolated_bbox(list, f.id, 3, ctx)?;
+    let bb = eval_isolated_bbox_with_assets(list, plc_assets, f.id, 3, ctx)?;
     Ok((bb, false))
 }
 
@@ -605,6 +646,22 @@ pub fn place_on(
     align: Option<&Value>,
     name: Option<&str>,
 ) -> Result<Value, Error> {
+    let empty = std::collections::BTreeMap::new();
+    place_on_with_assets(list, &empty, target, on, face, clearance, align, name)
+}
+
+/// Like [`place_on`], resolving `Op::ImportPlc` assets from `plc_assets`.
+#[allow(clippy::too_many_arguments)]
+pub fn place_on_with_assets(
+    list: &mut FeatureList,
+    plc_assets: &std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
+    target: &Value,
+    on: &Value,
+    face: Option<&str>,
+    clearance: Option<&Value>,
+    align: Option<&Value>,
+    name: Option<&str>,
+) -> Result<Value, Error> {
     transact(list, |l| {
         let t_idx = resolve_feature_index(l, target, "place_on.target")?;
         let r_idx = resolve_feature_index(l, on, "place_on.on")?;
@@ -612,8 +669,8 @@ pub fn place_on(
         let t_name = l.features[t_idx].name.clone();
         let r_name = l.features[r_idx].name.clone();
 
-        let (t_bb, t_2d_prof) = feature_bbox(l, t_idx, "place_on.target")?;
-        let (r_bb, r_2d_prof) = feature_bbox(l, r_idx, "place_on.on")?;
+        let (t_bb, t_2d_prof) = feature_bbox_with_assets(l, plc_assets, t_idx, "place_on.target")?;
+        let (r_bb, r_2d_prof) = feature_bbox_with_assets(l, plc_assets, r_idx, "place_on.on")?;
         if l.dim == 3 && t_2d_prof != r_2d_prof {
             return Err(Error::invalid(
                 "place_on cannot mix a 2D profile feature and a 3D feature; extrude, revolve, or sweep the 2D profile first",
@@ -761,6 +818,22 @@ pub fn align(
     offset: Option<&Value>,
     name: Option<&str>,
 ) -> Result<Value, Error> {
+    let empty = std::collections::BTreeMap::new();
+    align_with_assets(list, &empty, target, to, axes, mode, offset, name)
+}
+
+/// Like [`align`], resolving `Op::ImportPlc` assets from `plc_assets`.
+#[allow(clippy::too_many_arguments)]
+pub fn align_with_assets(
+    list: &mut FeatureList,
+    plc_assets: &std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
+    target: &Value,
+    to: &Value,
+    axes: Option<&Value>,
+    mode: Option<&Value>,
+    offset: Option<&Value>,
+    name: Option<&str>,
+) -> Result<Value, Error> {
     transact(list, |l| {
         let t_idx = resolve_feature_index(l, target, "align.target")?;
         let r_idx = resolve_feature_index(l, to, "align.to")?;
@@ -768,8 +841,8 @@ pub fn align(
         let t_name = l.features[t_idx].name.clone();
         let r_name = l.features[r_idx].name.clone();
 
-        let (t_bb, t_2d_prof) = feature_bbox(l, t_idx, "align.target")?;
-        let (r_bb, r_2d_prof) = feature_bbox(l, r_idx, "align.to")?;
+        let (t_bb, t_2d_prof) = feature_bbox_with_assets(l, plc_assets, t_idx, "align.target")?;
+        let (r_bb, r_2d_prof) = feature_bbox_with_assets(l, plc_assets, r_idx, "align.to")?;
         if l.dim == 3 && t_2d_prof != r_2d_prof {
             return Err(Error::invalid(
                 "align cannot mix a 2D profile feature and a 3D feature; extrude, revolve, or sweep the 2D profile first",

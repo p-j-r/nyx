@@ -10,6 +10,8 @@ use crate::error::GeomResult;
 use crate::math::*;
 use crate::model::*;
 use crate::scene::{build_scene, Cache, Scene, Stats};
+use crate::surface3::TaggedPlc;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
@@ -28,12 +30,14 @@ pub struct Evaluated {
     pub warnings: Vec<String>,
     pub(crate) sim: crate::sim::SimData,
     pub(crate) feature_hashes: Vec<(FeatureId, u64)>,
+    pub(crate) plc_assets: BTreeMap<String, TaggedPlc>,
     bounds: Aabb,
 }
 
 #[derive(Default)]
 pub struct Evaluator {
     pub cache: Cache,
+    pub plc_assets: BTreeMap<String, TaggedPlc>,
 }
 
 impl Evaluator {
@@ -41,23 +45,58 @@ impl Evaluator {
         Evaluator::default()
     }
 
+    pub fn set_plc_assets(&mut self, assets: BTreeMap<String, TaggedPlc>) {
+        self.plc_assets = assets;
+    }
+
+    pub fn with_plc_assets(mut self, assets: BTreeMap<String, TaggedPlc>) -> Self {
+        self.plc_assets = assets;
+        self
+    }
+
     pub fn stats(&self) -> Stats {
         self.cache.stats
     }
 
     pub fn eval(&mut self, list: &FeatureList, tier: Tier) -> GeomResult<Evaluated> {
-        self.eval_inner(list, tier, false)
+        self.eval_inner(list, tier, false, None)
     }
 
+    pub fn eval_with_assets(
+        &mut self,
+        list: &FeatureList,
+        tier: Tier,
+        plc_assets: &BTreeMap<String, TaggedPlc>,
+    ) -> GeomResult<Evaluated> {
+        self.eval_inner(list, tier, false, Some(plc_assets))
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn eval_plc3(&mut self, list: &FeatureList, tier: Tier) -> GeomResult<Evaluated> {
-        self.eval_inner(list, tier, true)
+        self.eval_inner(list, tier, true, None)
     }
 
-    fn eval_inner(&mut self, list: &FeatureList, tier: Tier, force_plc3: bool) -> GeomResult<Evaluated> {
+    pub(crate) fn eval_plc3_with_assets(
+        &mut self,
+        list: &FeatureList,
+        tier: Tier,
+        plc_assets: &BTreeMap<String, TaggedPlc>,
+    ) -> GeomResult<Evaluated> {
+        self.eval_inner(list, tier, true, Some(plc_assets))
+    }
+
+    fn eval_inner(
+        &mut self,
+        list: &FeatureList,
+        tier: Tier,
+        force_plc3: bool,
+        extra_assets: Option<&BTreeMap<String, TaggedPlc>>,
+    ) -> GeomResult<Evaluated> {
+        let assets = extra_assets.unwrap_or(&self.plc_assets);
         let use_plc3 = list.dim == 3 && (force_plc3 || crate::scene::needs_plc3(list));
         let use_planar = !use_plc3 && crate::planar::needs_planar(list);
         let (scene, plc3_scene) = if use_plc3 {
-            let ps = crate::scene::build_plc3_scene(list, &mut self.cache)?;
+            let ps = crate::scene::build_plc3_scene_with_assets(list, assets, &mut self.cache)?;
             let sc = ps.to_scene();
             (sc, Some(ps))
         } else if use_planar {
@@ -81,6 +120,18 @@ impl Evaluator {
             }
         };
         let mut warnings = scene.warnings.clone();
+        let used_plc_assets: BTreeMap<String, TaggedPlc> = list
+            .features
+            .iter()
+            .filter_map(|f| {
+                if !f.suppressed {
+                    if let Op::ImportPlc { asset_hash, .. } = &f.op {
+                        return assets.get(asset_hash).map(|p| (asset_hash.clone(), p.clone()));
+                    }
+                }
+                None
+            })
+            .collect();
         let mut ev = Evaluated {
             list: list.clone(),
             tier,
@@ -90,6 +141,7 @@ impl Evaluator {
             warnings: vec![],
             sim: Default::default(),
             feature_hashes: vec![],
+            plc_assets: used_plc_assets,
             bounds,
         };
         if tier >= Tier::Complex {
@@ -282,5 +334,88 @@ mod tests {
         let ev2 = m2.eval(Tier::Complex).unwrap();
         assert!(ev2.complex3().is_none());
         assert!(ev2.tagged_plc().is_none());
+    }
+
+    #[test]
+    fn import_plc_evaluates_with_overlay_difference_selector_and_pml() {
+        use super::Evaluator;
+        use crate::model::{Model, PmlCoordKind, Side};
+        use crate::select::Selector;
+        use crate::surface3::{CornerId, CreaseId, FaceId, PlcCorner, PlcCreaseEdge, PlcTri, SurfaceId, TaggedPlc};
+        use std::collections::BTreeMap;
+
+        let verts = vec![
+            [-0.25, -0.25, -0.25],
+            [0.25, -0.25, -0.25],
+            [0.25, 0.25, -0.25],
+            [-0.25, 0.25, -0.25],
+            [-0.25, -0.25, 0.25],
+            [0.25, -0.25, 0.25],
+            [0.25, 0.25, 0.25],
+            [-0.25, 0.25, 0.25],
+        ];
+        let raw_tris = [
+            ([0, 3, 2], 0),
+            ([0, 2, 1], 0),
+            ([4, 5, 6], 1),
+            ([4, 6, 7], 1),
+            ([0, 1, 5], 2),
+            ([0, 5, 4], 2),
+            ([3, 7, 6], 3),
+            ([3, 6, 2], 3),
+            ([0, 4, 7], 4),
+            ([0, 7, 3], 4),
+            ([1, 2, 6], 5),
+            ([1, 6, 5], 5),
+        ];
+        let mut tris = Vec::new();
+        for (v, fid) in raw_tris {
+            tris.push(PlcTri {
+                v,
+                face_id: FaceId(fid),
+                surface_id: SurfaceId(fid),
+                region_pos: None,
+                region_neg: Some(0),
+                is_sheet: false,
+            });
+        }
+        let corners: Vec<PlcCorner> = verts
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| PlcCorner { v: i as u32, corner_id: CornerId(i as u32), p_exact: p })
+            .collect();
+        let plc = TaggedPlc {
+            verts,
+            tris,
+            creases: vec![PlcCreaseEdge { v: [0, 1], crease_id: CreaseId(0), is_periodic_twin: None }],
+            corners,
+        };
+        let mut assets = BTreeMap::new();
+        assets.insert("b3:test_cube".to_string(), plc);
+
+        let mut m = Model::new_3d();
+        let air = m.box_("air", (-1.0, -1.0, -1.0), (1.0, 1.0, 1.0));
+        let part = m.import_plc("part", "b3:test_cube", "part", 1.0);
+        let hole = m.box_("hole", (-0.1, -0.1, -0.5), (0.1, 0.1, 0.5));
+        let slotted = m.difference("slotted", part, &[hole]);
+        m.overlay(&[("air", air), ("part", slotted)]);
+        m.pml_outward("pml", PmlCoordKind::Cartesian, &[Side::XMax], 0.25, 2, 2.0);
+
+        let ev = Evaluator::new()
+            .with_plc_assets(assets)
+            .eval(&m.list, Tier::Complex)
+            .expect("Op::ImportPlc in Overlay + Difference + Pml must evaluate cleanly");
+
+        let part_r = ev.regions().iter().find(|r| r.name == "part").expect("part region");
+        // 0.5^3 cube minus 0.2*0.2*0.5 slot = 0.125 - 0.02 = 0.105
+        assert!((part_r.measure - 0.105).abs() < 1e-6, "unexpected volume {}", part_r.measure);
+        let reg_sel = ev.resolve(&Selector::parse("region(part)").unwrap()).unwrap().set;
+        assert!(!reg_sel.ids.is_empty());
+        let bnd_sel = ev.resolve(&Selector::parse("boundary(region(part))").unwrap()).unwrap().set;
+        assert!(!bnd_sel.ids.is_empty());
+        let iface_sel = ev.resolve(&Selector::parse("interface(air, part)").unwrap()).unwrap().set;
+        assert!(!iface_sel.ids.is_empty());
+        let sharp_sel = ev.resolve(&Selector::parse("sharp(20)").unwrap()).unwrap().set;
+        assert!(!sharp_sel.ids.is_empty());
     }
 }

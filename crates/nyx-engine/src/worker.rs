@@ -1689,7 +1689,7 @@ fn build_model_from_stored(
     };
     let ev = Arc::new(
         geom::eval::Evaluator::new()
-            .eval(&proj.geometry, geom::eval::Tier::Complex)
+            .eval_with_assets(&proj.geometry, geom::eval::Tier::Complex, &proj.plc_assets)
             .map_err(|e| Error::invalid(format!("worker geometry eval failed: {e}")))?,
     );
     let labels = ev.label_map().map_err(|e| Error::invalid(format!("worker label map failed: {e}")))?;
