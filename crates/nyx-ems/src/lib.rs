@@ -108,10 +108,10 @@ pub use ports::{
     assemble_lumped_ports_3d, assemble_waveports_3d, validate_port_contacts_3d, AssembledLumpedPort, AssembledWavePort,
 };
 pub use problem::{
-    decode, symmetry_facet_flags, BlochBandsSpec, BlochKPoint, DiffractionPortBc, LumpedJjBc, LumpedPortBc, Problem,
-    Sheet2dBc, Study, SurfaceImpedanceBc, Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc,
-    BLOCH_BANDS_POL_CHOICES, CAVITY_SOLVER_CHOICES, DRIVEN_SOLVER_CHOICES, IBC_MODE_CHOICES, SYMMETRY_CHOICES,
-    TD_BACKEND_CHOICES, TD_PRECISION_CHOICES,
+    decode, symmetry_facet_flags, BlochBandsSpec, BlochKPoint, DiffractionPortBc, LumpedElementBc,
+    LumpedElementTopology, LumpedJjBc, LumpedPortBc, LumpedPortSource, Problem, Sheet2dBc, Study, SurfaceImpedanceBc,
+    Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc, BLOCH_BANDS_POL_CHOICES, CAVITY_SOLVER_CHOICES,
+    DRIVEN_SOLVER_CHOICES, IBC_MODE_CHOICES, SYMMETRY_CHOICES, TD_BACKEND_CHOICES, TD_PRECISION_CHOICES,
 };
 pub use qnm::{
     assemble_dispersive_qnm, solve_dispersive_qnm, solve_dispersive_qnm_modes, DispersiveQnmAssembly,
@@ -997,10 +997,36 @@ impl Physics for Ems {
                 params: vec![
                     ParamDesc::text("name", "Port name", "", "unique port identifier").required(),
                     ParamDesc::number("Z_0", "Reference impedance", "Ohm", 50.0, "reference port impedance").range(Some(f64::MIN_POSITIVE), None),
+                    ParamDesc::number("z0_ohm", "Reference impedance alias", "Ohm", 0.0, "optional alias for Z_0 in Ohms").range(Some(0.0), None),
+                    ParamDesc::number("v_source", "Open-circuit source voltage", "V", 0.0, "optional Thevenin open-circuit voltage amplitude V_s for driven field excitation"),
+                    ParamDesc::number("v_source_phase_deg", "Source voltage phase", "deg", 0.0, "phase of the Thevenin open-circuit source voltage in degrees"),
+                    ParamDesc::number("z_source", "Source internal impedance", "Ohm", 0.0, "optional internal source impedance Z_s in Ohms (omit to use port Z_0; 0 selects an ideal voltage source)").range(Some(0.0), None),
                     ParamDesc::vector("direction", "Direction", "", 3, "unit vector along port current flow").default_vector(vec![1.0, 0.0, 0.0]),
                     ParamDesc::boolean("complex_damping", "Complex port damping", false, "include resistive port damping directly in 3D cavity eigensolve (when false, cavity stays real and exports port damping in CircuitRom)"),
                     ParamDesc::choice("mode", "Port mode", &["single", "cpw_even"], "single", "single-gap port ('single') or balanced two-slot CPW even mode ('cpw_even')"),
                 ],
+            },
+            BcDesc {
+                kind: "lumped_element".into(),
+                name: "Passive lumped RLC element".into(),
+                doc: "Passive lumped resistor/inductor/capacitor sheet across two conductors in a 3D cavity or driven study (parallel or series R-L-C branch).".into(),
+                applies: Applies::Boundary,
+                params: vec![
+                    ParamDesc::text("name", "Element name", "", "optional passive element identifier"),
+                    ParamDesc::number("r_ohm", "Resistance", "Ohm", 0.0, "lumped resistance R in Ohms (0 leaves resistive branch unconnected)").range(Some(0.0), None),
+                    ParamDesc::number("l_h", "Inductance", "H", 0.0, "lumped inductance L in Henries (0 omits inductive branch)").range(Some(0.0), None),
+                    ParamDesc::number("c_f", "Capacitance", "F", 0.0, "lumped capacitance C in Farads (0 omits capacitive branch)").range(Some(0.0), None),
+                    ParamDesc::choice("topology", "Branch topology", &["parallel", "series"], "parallel", "connection topology of the active R, L, and C components"),
+                    ParamDesc::vector("direction", "Direction", "", 3, "unit vector along element current flow").default_vector(vec![1.0, 0.0, 0.0]),
+                    ParamDesc::choice("mode", "Gap mode", &["single", "cpw_even"], "single", "single-gap sheet ('single') or balanced two-slot CPW even mode ('cpw_even')"),
+                ],
+            },
+            BcDesc {
+                kind: "radiation".into(),
+                name: "First-order radiation absorbing boundary".into(),
+                doc: "First-order Silver-Müller / Sommerfeld absorbing boundary condition (n x (curl E) + i k_0 sqrt(eps_r/mu_r) E_t = 0) on an exterior radiation box face.".into(),
+                applies: Applies::Boundary,
+                params: vec![],
             },
             BcDesc {
                 kind: "waveport".into(),
@@ -1012,6 +1038,7 @@ impl Physics for Ems {
                     ParamDesc::integer("mode", "Mode index", 1, 1, "1-based index of the guided/TEM boundary mode"),
                     ParamDesc::number("n_eff_guess", "Effective index guess", "", 0.0, "optional target effective index for 2D boundary-mode selection (sorts propagating modes by |n_eff - n_eff_guess|)").range(Some(0.0), None),
                     ParamDesc::number("z0_ohm", "Reference circuit impedance", "Ohm", 0.0, "optional circuit reference impedance Z_0 for DrivenPortData and S->Z/Y conversion (0 or null uses TEM Laplace Z_0 when tem=true or modal wave impedance otherwise)").range(Some(0.0), None),
+                    ParamDesc::number("Z_0", "Reference circuit impedance alias", "Ohm", 0.0, "optional alias for z0_ohm").range(Some(0.0), None),
                     ParamDesc::boolean("tem", "TEM mode", false, "solve the 2D electrostatic Laplace problem between disjoint port conductors for a TEM / quasi-TEM mode and compute characteristic impedance Z_0 = sqrt(L'/C')"),
                 ],
             },

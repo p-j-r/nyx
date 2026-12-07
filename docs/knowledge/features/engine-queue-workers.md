@@ -42,6 +42,7 @@ decisions:
 - Single command catalog drives GUI, `.nys` scripts, CLI, and `docs/api/`; persisted artifacts obey `format: 1`, `b3:` identity, and per-physics `problem_key` staleness.
 - `FlatDag` reductions (`BLOCK = 2048`) execute single-pass bit-exactly across thread counts; workers enforce `ChildJob`/`PR_SET_PDEATHSIG` isolation and `solve_history.jsonl` admission estimates.
 - `Engine::call` and `sweep_run_qmc` enforce `isolate_locked` boundaries cleanly.
+- `project::validate` and `solve_spec_with_inputs_opts` expand wildcard `pml`/`infinite_element` selectors (`*`) prior to selector/spec validation, emit orphan PML warnings, and normalize `add_condition`/`set_study` sugar (`abc`/`open` -> `radiation`, `lumped_port.excitation`, `lumped_element.{R,L,C}`, `driven.freq_grid`).
 
 ## Known Limits
 - Phases 1–3B-1 eliminate idle queue `order.json`/FFI storms, support `RemoteDone::meshes` for MCP `mesh_by_physics`, stream `canonical_mesh_blake3`, cache effective `Library`, wire `compute_cell_fields` skips, stage worker `results.h5` under `<workspace>/.tmp-jobs/` for O(1) store placement, add DOF-gated (`<= 5_000`) allowlisted local fast-path execution, and isolate `sweep_run_qmc` samples in `nyx-worker`.

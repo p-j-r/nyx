@@ -789,10 +789,15 @@ fn check_problem_selectors(
         let applies =
             bc_kinds.iter().find(|d| d.kind == bc.kind).map(|d| d.applies).unwrap_or(nyx_physics::Applies::Boundary);
         match (applies, evaluated) {
-            (nyx_physics::Applies::Domain, Some((_, labels))) => {
-                crate::meshing::resolve_domains(labels, on_trim).map_err(|e| {
-                    Error::invalid(format!("{}: condition {} ('{}'): {e}", s.physics, idx + 1, bc.kind))
-                })?;
+            (nyx_physics::Applies::Domain, Some((ev, labels))) => {
+                let matched_pml_glob = matches!(bc.kind.as_str(), "pml" | "infinite_element")
+                    && on_trim.contains('*')
+                    && !crate::pml::matching_pml_regions(ev, labels, on_trim).is_empty();
+                if !matched_pml_glob {
+                    crate::meshing::resolve_domains(labels, on_trim).map_err(|e| {
+                        Error::invalid(format!("{}: condition {} ('{}'): {e}", s.physics, idx + 1, bc.kind))
+                    })?;
+                }
             }
             (nyx_physics::Applies::Boundary, Some((ev, labels))) => {
                 crate::meshing::check_boundary_selector(on_trim, ev, labels, mesh_settings).map_err(|e| {

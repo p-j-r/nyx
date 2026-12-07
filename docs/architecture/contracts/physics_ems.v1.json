@@ -727,6 +727,58 @@
           "unit": "Ohm"
         },
         {
+          "doc": "optional alias for Z_0 in Ohms",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Reference impedance alias",
+          "name": "z0_ohm",
+          "required": false,
+          "unit": "Ohm"
+        },
+        {
+          "doc": "optional Thevenin open-circuit voltage amplitude V_s for driven field excitation",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Open-circuit source voltage",
+          "name": "v_source",
+          "required": false,
+          "unit": "V"
+        },
+        {
+          "doc": "phase of the Thevenin open-circuit source voltage in degrees",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Source voltage phase",
+          "name": "v_source_phase_deg",
+          "required": false,
+          "unit": "deg"
+        },
+        {
+          "doc": "optional internal source impedance Z_s in Ohms (omit to use port Z_0; 0 selects an ideal voltage source)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Source internal impedance",
+          "name": "z_source",
+          "required": false,
+          "unit": "Ohm"
+        },
+        {
           "doc": "unit vector along port current flow",
           "kind": {
             "default": [
@@ -769,6 +821,117 @@
           "unit": ""
         }
       ]
+    },
+    {
+      "applies": "boundary",
+      "doc": "Passive lumped resistor/inductor/capacitor sheet across two conductors in a 3D cavity or driven study (parallel or series R-L-C branch).",
+      "kind": "lumped_element",
+      "name": "Passive lumped RLC element",
+      "params": [
+        {
+          "doc": "optional passive element identifier",
+          "kind": {
+            "default": "",
+            "type": "text"
+          },
+          "label": "Element name",
+          "name": "name",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "lumped resistance R in Ohms (0 leaves resistive branch unconnected)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Resistance",
+          "name": "r_ohm",
+          "required": false,
+          "unit": "Ohm"
+        },
+        {
+          "doc": "lumped inductance L in Henries (0 omits inductive branch)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Inductance",
+          "name": "l_h",
+          "required": false,
+          "unit": "H"
+        },
+        {
+          "doc": "lumped capacitance C in Farads (0 omits capacitive branch)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Capacitance",
+          "name": "c_f",
+          "required": false,
+          "unit": "F"
+        },
+        {
+          "doc": "connection topology of the active R, L, and C components",
+          "kind": {
+            "default": "parallel",
+            "options": [
+              "parallel",
+              "series"
+            ],
+            "type": "choice"
+          },
+          "label": "Branch topology",
+          "name": "topology",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "unit vector along element current flow",
+          "kind": {
+            "default": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "len": 3,
+            "type": "vector"
+          },
+          "label": "Direction",
+          "name": "direction",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "single-gap sheet ('single') or balanced two-slot CPW even mode ('cpw_even')",
+          "kind": {
+            "default": "single",
+            "options": [
+              "single",
+              "cpw_even"
+            ],
+            "type": "choice"
+          },
+          "label": "Gap mode",
+          "name": "mode",
+          "required": false,
+          "unit": ""
+        }
+      ]
+    },
+    {
+      "applies": "boundary",
+      "doc": "First-order Silver-Müller / Sommerfeld absorbing boundary condition (n x (curl E) + i k_0 sqrt(eps_r/mu_r) E_t = 0) on an exterior radiation box face.",
+      "kind": "radiation",
+      "name": "First-order radiation absorbing boundary",
+      "params": []
     },
     {
       "applies": "boundary",
@@ -823,6 +986,19 @@
           },
           "label": "Reference circuit impedance",
           "name": "z0_ohm",
+          "required": false,
+          "unit": "Ohm"
+        },
+        {
+          "doc": "optional alias for z0_ohm",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Reference circuit impedance alias",
+          "name": "Z_0",
           "required": false,
           "unit": "Ohm"
         },
@@ -3607,11 +3783,137 @@
                       "default": "",
                       "description": "Port name. unique port identifier",
                       "type": "string"
+                    },
+                    "v_source": {
+                      "default": 0.0,
+                      "description": "Open-circuit source voltage [V]. optional Thevenin open-circuit voltage amplitude V_s for driven field excitation",
+                      "type": "number"
+                    },
+                    "v_source_phase_deg": {
+                      "default": 0.0,
+                      "description": "Source voltage phase [deg]. phase of the Thevenin open-circuit source voltage in degrees",
+                      "type": "number"
+                    },
+                    "z0_ohm": {
+                      "default": 0.0,
+                      "description": "Reference impedance alias [Ohm]. optional alias for Z_0 in Ohms",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "z_source": {
+                      "default": 0.0,
+                      "description": "Source internal impedance [Ohm]. optional internal source impedance Z_s in Ohms (omit to use port Z_0; 0 selects an ideal voltage source)",
+                      "minimum": 0.0,
+                      "type": "number"
                     }
                   },
                   "required": [
                     "name"
                   ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "on",
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Passive lumped resistor/inductor/capacitor sheet across two conductors in a 3D cavity or driven study (parallel or series R-L-C branch).",
+              "properties": {
+                "kind": {
+                  "const": "lumped_element"
+                },
+                "on": {
+                  "description": "a region name or a boundary selector",
+                  "type": "string"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "c_f": {
+                      "default": 0.0,
+                      "description": "Capacitance [F]. lumped capacitance C in Farads (0 omits capacitive branch)",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "direction": {
+                      "default": [
+                        1.0,
+                        0.0,
+                        0.0
+                      ],
+                      "description": "Direction. unit vector along element current flow",
+                      "items": {
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    },
+                    "l_h": {
+                      "default": 0.0,
+                      "description": "Inductance [H]. lumped inductance L in Henries (0 omits inductive branch)",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "mode": {
+                      "default": "single",
+                      "description": "Gap mode. single-gap sheet ('single') or balanced two-slot CPW even mode ('cpw_even')",
+                      "enum": [
+                        "single",
+                        "cpw_even"
+                      ],
+                      "type": "string"
+                    },
+                    "name": {
+                      "default": "",
+                      "description": "Element name. optional passive element identifier",
+                      "type": "string"
+                    },
+                    "r_ohm": {
+                      "default": 0.0,
+                      "description": "Resistance [Ohm]. lumped resistance R in Ohms (0 leaves resistive branch unconnected)",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "topology": {
+                      "default": "parallel",
+                      "description": "Branch topology. connection topology of the active R, L, and C components",
+                      "enum": [
+                        "parallel",
+                        "series"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "on",
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "First-order Silver-Müller / Sommerfeld absorbing boundary condition (n x (curl E) + i k_0 sqrt(eps_r/mu_r) E_t = 0) on an exterior radiation box face.",
+              "properties": {
+                "kind": {
+                  "const": "radiation"
+                },
+                "on": {
+                  "description": "a region name or a boundary selector",
+                  "type": "string"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {},
+                  "required": [],
                   "type": "object"
                 }
               },
@@ -3635,6 +3937,12 @@
                 "params": {
                   "additionalProperties": false,
                   "properties": {
+                    "Z_0": {
+                      "default": 0.0,
+                      "description": "Reference circuit impedance alias [Ohm]. optional alias for z0_ohm",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
                     "mode": {
                       "default": 1,
                       "description": "Mode index. 1-based index of the guided/TEM boundary mode",
@@ -4890,12 +5198,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   }
@@ -5036,12 +5362,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   }
@@ -5096,12 +5440,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   }
@@ -5176,12 +5538,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   }
@@ -5283,12 +5663,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   }
@@ -5400,12 +5798,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   },
@@ -5594,12 +6010,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   }
@@ -5680,12 +6114,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   }
@@ -5852,12 +6304,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   },
@@ -6006,12 +6476,30 @@
                       "none",
                       "pec_x",
                       "pmc_x",
+                      "pec_y",
+                      "pmc_y",
                       "pec_z",
                       "pmc_z",
+                      "pec_x_pec_y",
+                      "pec_x_pmc_y",
+                      "pmc_x_pec_y",
+                      "pmc_x_pmc_y",
                       "pec_x_pmc_z",
                       "pmc_x_pec_z",
                       "pmc_x_pmc_z",
-                      "pec_x_pec_z"
+                      "pec_x_pec_z",
+                      "pec_y_pec_z",
+                      "pec_y_pmc_z",
+                      "pmc_y_pec_z",
+                      "pmc_y_pmc_z",
+                      "pec_x_pec_y_pec_z",
+                      "pec_x_pec_y_pmc_z",
+                      "pec_x_pmc_y_pec_z",
+                      "pec_x_pmc_y_pmc_z",
+                      "pmc_x_pec_y_pec_z",
+                      "pmc_x_pec_y_pmc_z",
+                      "pmc_x_pmc_y_pec_z",
+                      "pmc_x_pmc_y_pmc_z"
                     ],
                     "type": "string"
                   },
@@ -6107,12 +6595,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -6308,12 +6814,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -6390,12 +6914,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -6511,12 +7053,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -6671,12 +7231,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -6878,12 +7456,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -7188,12 +7784,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -7318,12 +7932,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -7629,12 +8261,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },
@@ -7858,12 +8508,30 @@
               "none",
               "pec_x",
               "pmc_x",
+              "pec_y",
+              "pmc_y",
               "pec_z",
               "pmc_z",
+              "pec_x_pec_y",
+              "pec_x_pmc_y",
+              "pmc_x_pec_y",
+              "pmc_x_pmc_y",
               "pec_x_pmc_z",
               "pmc_x_pec_z",
               "pmc_x_pmc_z",
-              "pec_x_pec_z"
+              "pec_x_pec_z",
+              "pec_y_pec_z",
+              "pec_y_pmc_z",
+              "pmc_y_pec_z",
+              "pmc_y_pmc_z",
+              "pec_x_pec_y_pec_z",
+              "pec_x_pec_y_pmc_z",
+              "pec_x_pmc_y_pec_z",
+              "pec_x_pmc_y_pmc_z",
+              "pmc_x_pec_y_pec_z",
+              "pmc_x_pec_y_pmc_z",
+              "pmc_x_pmc_y_pec_z",
+              "pmc_x_pmc_y_pmc_z"
             ],
             "type": "choice"
           },

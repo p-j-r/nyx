@@ -1,4 +1,4 @@
-use super::{ensure_len, ConvTest, ConvergedReason, SolveInfo, Tolerances};
+use super::{ensure_len, ConvTest, ConvergedReason, SolveInfo, StagnationMonitor, Tolerances};
 use crate::linalg::basis::Basis;
 use crate::linalg::linop::{LinearOperator, Preconditioner};
 use crate::linalg::scalar::Scalar;
@@ -148,6 +148,7 @@ impl<T: Scalar> Gmres<T> {
         let mut first_cycle = true;
         let mut last_rnorm = -1.0f64;
         let mut its = 0usize;
+        let mut stagnation: Option<StagnationMonitor> = None;
 
         'outer: loop {
             // Initial residual of this cycle in v[0]: left: M⁻¹(b − A x), else b − A x.
@@ -188,6 +189,7 @@ impl<T: Scalar> Gmres<T> {
                     res
                 };
                 conv.set_reference(reference);
+                stagnation = Some(StagnationMonitor::new(res));
                 if opts.record_history {
                     info.history.push(res);
                 }
@@ -215,6 +217,10 @@ impl<T: Scalar> Gmres<T> {
             let mut reason = None;
             let mut res_k = res;
             while k < restart && its < opts.tol.max_it {
+                if crate::progress::is_cancelled() {
+                    reason = Some(ConvergedReason::DivergedBreakdown);
+                    break;
+                }
                 {
                     let (vk, w) = v.col_pair_mut(k, k + 1);
                     if left {
@@ -276,6 +282,14 @@ impl<T: Scalar> Gmres<T> {
                 reason = conv.check(res_k);
                 if happy && reason.is_none() {
                     reason = Some(ConvergedReason::DivergedBreakdown);
+                }
+                if reason.is_none()
+                    && stagnation
+                        .as_mut()
+                        .expect("stagnation monitor initialized on first cycle")
+                        .record_and_check(its, res_k, opts.tol.rtol)
+                {
+                    reason = Some(ConvergedReason::DivergedStagnation);
                 }
                 if reason.is_some() {
                     break;
@@ -364,5 +378,118 @@ fn orthogonalize<T: Scalar>(
             }
             vecops::norm2(w)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linalg::linop::{FnOperator, Identity};
+    use crate::progress::{install, Progress};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Invertible `n x n` operator `I + 2 S` (`S` = cyclic shift, `n` odd) whose GMRES/GCRO-DR
+    /// residuals on `b = e_0` stay bounded below by `sqrt(3/4)` for all `its < n - 1` without
+    /// breakdown, exercising sliding-window stagnation exit.
+    fn stalled_shift_op(n: usize) -> FnOperator<impl Fn(&[f64], &mut [f64])> {
+        FnOperator::new(n, move |x: &[f64], y: &mut [f64]| {
+            y[0] = x[0] + 2.0 * x[n - 1];
+            for i in 1..n {
+                y[i] = x[i] + 2.0 * x[i - 1];
+            }
+        })
+    }
+
+    #[test]
+    fn gmres_exits_early_on_stagnation() {
+        let n = 201;
+        let op = stalled_shift_op(n);
+        let mut b = vec![0.0_f64; n];
+        b[0] = 1.0;
+        let mut x = vec![0.0_f64; n];
+        let opts = GmresOptions {
+            tol: Tolerances {
+                rtol: 1e-8,
+                atol: 1e-30,
+                dtol: 1e4,
+                max_it: 800,
+            },
+            restart: 20,
+            side: PcSide::Right,
+            ..Default::default()
+        };
+        let info = Gmres::new(opts).solve(&op, &Identity, &b, &mut x);
+        assert_eq!(info.reason, ConvergedReason::DivergedStagnation);
+        assert!(info.reason.is_diverged());
+        assert!(!info.reason.is_converged());
+        assert!(
+            info.iterations < 120,
+            "expected early stagnation exit < 120, got {}",
+            info.iterations
+        );
+        assert!(
+            info.residual_norm >= 0.8 && info.residual_norm.is_finite(),
+            "unexpected residual_norm {}",
+            info.residual_norm
+        );
+    }
+
+    #[test]
+    fn gmres_skips_stagnation_when_residual_below_1e_3_rtol() {
+        let n = 201;
+        let op = stalled_shift_op(n);
+        let mut b = vec![0.0_f64; n];
+        b[0] = 1e-7;
+        let mut x = vec![0.0_f64; n];
+        let opts = GmresOptions {
+            tol: Tolerances {
+                rtol: 1e-2,
+                atol: 1e-30,
+                dtol: 1e4,
+                max_it: 70,
+            },
+            restart: 20,
+            side: PcSide::Right,
+            ..Default::default()
+        };
+        let info = Gmres::new(opts).solve(&op, &Identity, &b, &mut x);
+        assert_eq!(info.reason, ConvergedReason::DivergedIts);
+        assert_eq!(info.iterations, 70);
+    }
+
+    #[test]
+    fn gmres_stops_cleanly_on_cancellation() {
+        let n = 201;
+        let p = Progress::new();
+        let _guard = install(&p);
+        let calls = AtomicUsize::new(0);
+        let p_ref = p.clone();
+        let op = FnOperator::new(n, move |x: &[f64], y: &mut [f64]| {
+            if calls.fetch_add(1, Ordering::Relaxed) + 1 >= 5 {
+                p_ref.cancel();
+            }
+            y[0] = x[0] + 2.0 * x[n - 1];
+            for i in 1..n {
+                y[i] = x[i] + 2.0 * x[i - 1];
+            }
+        });
+        let mut b = vec![0.0_f64; n];
+        b[0] = 1.0;
+        let mut x = vec![0.0_f64; n];
+        let opts = GmresOptions {
+            tol: Tolerances {
+                rtol: 1e-8,
+                atol: 1e-30,
+                dtol: 1e4,
+                max_it: 800,
+            },
+            restart: 20,
+            side: PcSide::Right,
+            ..Default::default()
+        };
+        let info = Gmres::new(opts).solve(&op, &Identity, &b, &mut x);
+        assert_eq!(info.reason, ConvergedReason::DivergedBreakdown);
+        assert!(info.iterations < 20, "iterations = {}", info.iterations);
+        assert!(info.residual_norm.is_finite());
     }
 }

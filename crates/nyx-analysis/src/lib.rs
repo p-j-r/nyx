@@ -25,6 +25,7 @@ pub mod epr;
 pub mod farfield;
 pub mod figure;
 pub mod hamiltonian;
+pub mod ieee370;
 pub mod macromodel;
 pub mod mode_volume;
 pub mod modes;
@@ -75,12 +76,13 @@ pub use epr::{epr, epr_applies, epr_with_params, is_nonlinear_port, squid_effect
 pub use farfield::{
     farfield_applies, farfield_with_params, medium_from_params, sample_surface, surface_flux, surface_from_params,
     CellSampler, Equivalence, FarFieldAnalysis, FieldSelection, Medium, Radiator, SampledSurface, Sampling,
-    SurfaceSample, SurfaceSpec,
+    SurfaceSample, SurfaceSpec, SymmetryPlane, SymmetryWall,
 };
 pub use hamiltonian::{
     hamiltonian, hamiltonian_applies, hamiltonian_with_params, resolve_sweep_port, FluxSweepPoint, HamiltonianAnalysis,
     HamiltonianReport,
 };
+pub use ieee370::{compute_p370_quality, P370QualityReport};
 pub use macromodel::{
     emit_spice_subcircuit, emit_verilog_a, eval_macromodel_s, fit_s_macromodel, verify_spice_subcircuit_s_matrix,
     MacromodelOptions, MacromodelReport, PassivityReport, PoleResidue,
@@ -89,8 +91,8 @@ pub use mode_volume::{mode_volume_applies, mode_volume_with_params, ModeVolumeAn
 pub use modes::{analyze_modes, AnalysisOptions, GroupReport, ModeAnalysis, ModeInput, ModeRow, ResolveAxis, Resolved};
 pub use network::{
     bbq_from_tabulated_admittance, bbq_from_touchstone_s1p, network, network_applies, network_with_params,
-    parse_touchstone_s1p, BbqMode, NetworkAnalysis, NetworkReport, QepMode, S21CircleFit, TabulatedBbqReport,
-    TouchstoneGrid,
+    parse_touchstone_s1p, BbqMode, MixedModeReport, NetworkAnalysis, NetworkReport, QepMode, S21CircleFit,
+    TabulatedBbqReport, TouchstoneGrid,
 };
 pub use optomechanics::{
     average_electro_optic_about_z, average_photoelastic_about_z, compute_brillouin_phonon_heating,

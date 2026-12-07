@@ -402,6 +402,181 @@ fn ok() -> R {
     Ok(json!({ "ok": true }))
 }
 
+fn normalize_condition_sugar(physics: &str, kind: &mut String, params: &mut Value) {
+    if physics == "ems" && matches!(kind.as_str(), "abc" | "open") {
+        *kind = "radiation".to_string();
+    }
+    let Some(obj) = params.as_object_mut() else {
+        return;
+    };
+    if kind == "lumped_port" {
+        if let Some(exc) = obj.remove("excitation") {
+            if let Some(eobj) = exc.as_object() {
+                if !obj.contains_key("v_source") {
+                    if let Some(v) =
+                        ["v_source", "voltage_v", "amplitude_v", "voltage", "v"].iter().find_map(|k| eobj.get(*k))
+                    {
+                        obj.insert("v_source".into(), v.clone());
+                    }
+                }
+                if !obj.contains_key("v_source_phase_deg") {
+                    if let Some(ph) = ["v_source_phase_deg", "phase_deg", "phase"].iter().find_map(|k| eobj.get(*k)) {
+                        obj.insert("v_source_phase_deg".into(), ph.clone());
+                    }
+                }
+                if !obj.contains_key("z_source") {
+                    if let Some(zs) =
+                        ["z_source", "z_source_ohm", "impedance_ohm", "z_ohm", "z"].iter().find_map(|k| eobj.get(*k))
+                    {
+                        obj.insert("z_source".into(), zs.clone());
+                    }
+                }
+            }
+        }
+    } else if kind == "lumped_element" {
+        for (canonical, aliases) in [("r_ohm", &["R", "r"][..]), ("l_h", &["L", "l"][..]), ("c_f", &["C", "c"][..])] {
+            if !obj.contains_key(canonical) {
+                for &alias in aliases {
+                    if let Some(v) = obj.remove(alias) {
+                        obj.insert(canonical.into(), v);
+                        break;
+                    }
+                }
+            } else {
+                for &alias in aliases {
+                    obj.remove(alias);
+                }
+            }
+        }
+    }
+}
+
+fn normalize_study_sugar(physics: &str, kind: &str, params: &mut Value) -> Result<(), Error> {
+    if physics != "ems" || kind != "driven" {
+        return Ok(());
+    }
+    let Some(obj) = params.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(fg) = obj.remove("freq_grid") else {
+        return Ok(());
+    };
+    if obj.get("freqs_hz").is_some_and(|v| !v.is_null()) {
+        return Ok(());
+    }
+    let get_num = |m: &Map<String, Value>, keys: &[&str]| -> Option<f64> {
+        keys.iter().find_map(|k| m.get(*k).or_else(|| obj.get(*k)).and_then(Value::as_f64))
+    };
+    let get_cnt = |m: &Map<String, Value>, keys: &[&str]| -> Option<usize> {
+        keys.iter().find_map(|k| m.get(*k).or_else(|| obj.get(*k)).and_then(Value::as_u64)).map(|n| n as usize)
+    };
+    let empty = Map::new();
+    let (grid_kind, fg_map): (&str, &Map<String, Value>) = match &fg {
+        Value::String(s) => (s.trim(), &empty),
+        Value::Object(m) => {
+            let k = m
+                .get("kind")
+                .or_else(|| m.get("scale"))
+                .or_else(|| m.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("harmonic")
+                .trim();
+            (k, m)
+        }
+        _ => return Err(Error::invalid("`freq_grid` must be a string ('harmonic'|'log'|'linear') or object")),
+    };
+    let freqs: Vec<f64> = match grid_kind.to_ascii_lowercase().as_str() {
+        "harmonic" => {
+            if let Some(harr) = fg_map.get("harmonics").and_then(Value::as_array) {
+                let f0 = get_num(fg_map, &["f_0", "f0", "df_hz", "f_min"]).ok_or_else(|| {
+                    Error::invalid("`freq_grid` 'harmonic' with `harmonics` requires `f_0` / `df_hz`")
+                })?;
+                if !(f0 > 0.0 && f0.is_finite()) {
+                    return Err(Error::invalid("`freq_grid` fundamental frequency must be positive finite"));
+                }
+                let mut fs = Vec::with_capacity(harr.len());
+                for hv in harr {
+                    let mult = hv
+                        .as_f64()
+                        .filter(|&x| x > 0.0 && x.is_finite())
+                        .ok_or_else(|| Error::invalid("`freq_grid.harmonics` entries must be positive numbers"))?;
+                    fs.push(f0 * mult);
+                }
+                fs
+            } else {
+                let df_opt = fg_map
+                    .get("df_hz")
+                    .or_else(|| fg_map.get("f_0"))
+                    .or_else(|| fg_map.get("f0"))
+                    .and_then(Value::as_f64);
+                let f_min_opt = get_num(fg_map, &["f_min"]);
+                let f_max_opt = get_num(fg_map, &["f_max"]);
+                let n_opt = get_cnt(fg_map, &["n_harmonics", "n_points"]);
+                let (df, n_harm) = match (df_opt, f_max_opt, n_opt) {
+                    (Some(df), _, Some(n)) => (df, n),
+                    (Some(df), Some(fmax), None) => (df, ((fmax / df).floor() as usize).max(1)),
+                    (None, Some(fmax), Some(n)) if n >= 1 => (fmax / (n as f64), n),
+                    _ => {
+                        return Err(Error::invalid(
+                            "`freq_grid` 'harmonic' requires (`df_hz` or `f_max`) and (`n_harmonics` or `n_points`)",
+                        ));
+                    }
+                };
+                if !(df > 0.0 && df.is_finite()) || n_harm == 0 {
+                    return Err(Error::invalid("`freq_grid` 'harmonic' requires positive `df` and `n >= 1`"));
+                }
+                let mut fs: Vec<f64> = (1..=n_harm).map(|k| df * (k as f64)).collect();
+                if let Some(fmin) = f_min_opt.filter(|&x| x > 0.0 && fg_map.contains_key("df_hz")) {
+                    fs.retain(|&f| f >= fmin * (1.0 - 1e-12));
+                }
+                fs
+            }
+        }
+        "log" | "logarithmic" => {
+            let f_min =
+                get_num(fg_map, &["f_min"]).ok_or_else(|| Error::invalid("`freq_grid` 'log' requires `f_min`"))?;
+            let f_max =
+                get_num(fg_map, &["f_max"]).ok_or_else(|| Error::invalid("`freq_grid` 'log' requires `f_max`"))?;
+            let n = get_cnt(fg_map, &["n_points"]).unwrap_or(201);
+            if !(f_min > 0.0 && f_max >= f_min && f_max.is_finite()) || n == 0 {
+                return Err(Error::invalid("`freq_grid` 'log' requires 0 < f_min <= f_max and n_points >= 1"));
+            }
+            if n == 1 {
+                vec![f_min]
+            } else {
+                let ratio = f_max / f_min;
+                (0..n).map(|k| f_min * ratio.powf((k as f64) / ((n - 1) as f64))).collect()
+            }
+        }
+        "linear" => {
+            let f_min =
+                get_num(fg_map, &["f_min"]).ok_or_else(|| Error::invalid("`freq_grid` 'linear' requires `f_min`"))?;
+            let f_max =
+                get_num(fg_map, &["f_max"]).ok_or_else(|| Error::invalid("`freq_grid` 'linear' requires `f_max`"))?;
+            let n = get_cnt(fg_map, &["n_points"]).unwrap_or(201);
+            if !(f_min > 0.0 && f_max >= f_min && f_max.is_finite()) || n == 0 {
+                return Err(Error::invalid("`freq_grid` 'linear' requires 0 < f_min <= f_max and n_points >= 1"));
+            }
+            if n == 1 {
+                vec![f_min]
+            } else {
+                let step = (f_max - f_min) / ((n - 1) as f64);
+                (0..n).map(|k| f_min + step * (k as f64)).collect()
+            }
+        }
+        other => {
+            return Err(Error::invalid(format!(
+                "unknown `freq_grid` mode '{other}' (expected 'harmonic', 'log', or 'linear')"
+            )))
+        }
+    };
+    if freqs.is_empty() {
+        return Err(Error::invalid("`freq_grid` expanded to an empty frequency grid"));
+    }
+    obj.insert("freqs_hz".into(), json!(freqs));
+    Ok(())
+}
+
 // ------------------------------------------------------------------------------------------------------------- the catalog
 
 impl Engine {
@@ -664,8 +839,13 @@ impl Engine {
                 ], &["objective", "params"])),
             cmd("poll_jobs", "Apply finished jobs", "Applies every job that has finished since the last call and returns what each came to.", Read, schema(vec![], &[])),
             cmd("result_info", "Describe the results", "For each physics solved: the study, size, time, `time_convention: \"exp(+j*omega*t)\"` (`Im f > 0` indicates temporal decay), `degeneracy_groups` (`indices`, `center`, `spread_rel`, `multiplicity`), `warnings` (including degenerate-multiplet truncation alerts), structured `ports` (`names`, `freqs_hz`, `s_matrix` as `[re, im]` pairs, `s21_db`), solutions with unified `value`, `eigenvalue: [re, im]`, `Q` (`|Re| / (2 |Im|)`, or `null` when lossless), `n_g`, `multiplicity`, nodal `fields` (node-averaged, real) and `cell_fields` (per-cell complex/real fields the reductions read), scalars, unconditional solver `diagnostics` and numerical `error_budget`, `stale` (whether what this result was made from has changed since: its own problem, the materials, the mesh or a physics it takes fields from) and `age_s` (seconds since it was stored), and `validated`: `{state, tier, reason, check?}` where `state` is `exploratory` (no mesh-convergence check with a tolerance has passed on this problem), `checked` (one did or flux bounds certified it) or `check_not_affordable` (not checked, and a check is expected not to fit this machine). A stale result is never checked; every answer that carries `stale` carries `validated`.", Read, schema(vec![("physics", phys())], &[])),
-            cmd("driven_sparams", "Read driven port S-parameters and power", "Returns structured complex S-parameters (`ports` as a list of verbatim port names preserving commas such as `top:(0,0)TE`, `freqs_hz`, `z0_ohm`, `s_matrix` as `[re, im]` pairs, `s21_db`) together with per-port/channel power (`channel_power`) and summed logical-port power `reflectance` and `transmittance` for the selected incident `port` (index or verbatim name, default 0).", Read,
-                schema(vec![("physics", phys()), ("port", json!({ "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }], "description": "optional incident port name (preserved verbatim, including commas such as 'top:(0,0)TE') or 0-based port index; default 0" }))], &[])),
+            cmd("driven_sparams", "Read driven port S-parameters and power", "Returns structured complex S-parameters (`ports` as a list of verbatim port names preserving commas such as `top:(0,0)TE`, `freqs_hz`, `z0_ohm`, `s_matrix` as `[re, im]` pairs, `s21_db`, optionally renormalized to `z_ref_ohm`) together with per-port/channel power (`channel_power`) and summed logical-port power `reflectance` and `transmittance` for the selected incident `port` (index or verbatim name, default 0).", Read,
+                schema(vec![
+                    ("physics", phys()),
+                    ("port", json!({ "oneOf": [{ "type": "string" }, { "type": "integer", "minimum": 0 }], "description": "optional incident port name (preserved verbatim, including commas such as 'top:(0,0)TE') or 0-based port index; default 0" })),
+                    ("z_ref_ohm", json!({ "oneOf": [{ "type": "number", "exclusiveMinimum": 0.0 }, { "type": "array", "items": { "type": "number", "exclusiveMinimum": 0.0 }, "minItems": 1 }], "description": "optional scalar or per-port target circuit reference impedance Z_ref (Ohm) for Kurokawa S-matrix renormalization" })),
+                    ("z_ref", json!({ "oneOf": [{ "type": "number", "exclusiveMinimum": 0.0 }, { "type": "array", "items": { "type": "number", "exclusiveMinimum": 0.0 }, "minItems": 1 }], "description": "alias for `z_ref_ohm`" }))
+                ], &[])),
             cmd("result_field", "Read a field", "The values of one field of one solution (sampled evenly when there are more than `max_values`), with `stale` and `age_s` of the result it was read from.", Read,
                 schema(vec![("physics", phys()), ("solution", int("solution number from 0, default 0")), ("field", text("field name")), ("max_values", int("default 2000"))], &["physics", "field"])),
             cmd("get_guide", "Read a nyx guide", "Read a short guide. Call with topic nyx-instructions before using other nyx tools. Other topics: geometry, optical-modes (reading mode tables), cqed (superconducting qubit capacitance, inductance, EPR, Hamiltonian and TLS participation), phononics-mems (solid mechanics, prestressed modal, MEMS, piezoelectric, thermal coupling), troubleshooting (errors).", Read,
@@ -724,7 +904,7 @@ impl Engine {
                     ("auto_scale", boolean("jointly auto-calibrate strength, profile, and kappa_max/curvature from study wavelengths across materials sharing each PML slab/shell")),
                     ("target_reflection", number("target normal-incidence amplitude reflection R_0 when auto_scale is enabled, default 1e-6")),
                 ], &["physics"])),
-            cmd("pml_diagnostics", "Absorbing-layer mesh and stability diagnostics", "Returns absorbing-layer diagnostics across all PML domains: uncut `element_counts`, `min_pml_scaled_jacobian`, `pml_warnings`, normalized penetration depth `s_dist_bounds` `[0.0, 1.0]`, and pre-solve Christoffel backward-wave check (`has_backward_wave`, `min_projection`, `recommended_mpml_ratio`).", Read, schema(vec![], &[])),
+            cmd("pml_diagnostics", "Absorbing-layer mesh and stability diagnostics", "Returns absorbing-layer diagnostics across all PML domains: uncut `element_counts`, `min_pml_scaled_jacobian`, `pml_warnings`, normalized penetration depth `s_dist_bounds` `[0.0, 1.0]`, analytical electrical thickness (`electrical_thickness_min`) and reflection estimate (`theoretical_r0_max`, `theoretical_r0_db`), conductor/port clearance (`min_conductor_clearance_m`, `min_port_clearance_m`), `suggestions`, and pre-solve Christoffel backward-wave check (`has_backward_wave`, `min_projection`, `recommended_mpml_ratio`).", Read, schema(vec![], &[])),
             cmd("list_materials", "List the materials", "The materials a problem can name: those of the library (material files) and those the project carries.", Read, schema(vec![], &[])),
             cmd("describe_material", "Describe a material", "What a material gives (elastic class, optical model, thermal, electrical) and its TOML text.", Read, schema(vec![("name", text("material name"))], &["name"])),
             cmd("add_material", "Add a material to the project", "Adds (or replaces) a material the project carries, as TOML text (units are written in the file; `extends = \"silicon\"` starts from a library material). Read at once, so a mistake is reported here.", Edit,
@@ -851,10 +1031,18 @@ impl Engine {
                     ("reps", json!({ "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1, "description": "unit-cell repetition counts (>= 1) for mode = 'periodicity'" })),
                     ("mode_counts", json!({ "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1, "description": "modal truncation counts (>= 1) per slice for mode = 'modes'" })),
                 ], &["mode"])),
+            cmd("active_reflection", "Run a Floquet active-reflection scan", "Sweeps oblique Floquet scan angles `(theta_deg, phi_deg)` on the configured 3D `ems` unit-cell `driven` problem with `periodic` Bloch pairs and `diffraction_port`, returning `(0,0)` TE/TM active reflection coefficient `s00`, `active_reflection_mag`, `active_reflection_db`, `scan_vswr`, `scan_loss_db`, and normalized `scan_impedance_norm`.", Expensive,
+                schema(vec![
+                    ("physics", phys()),
+                    ("theta_deg", json!({ "oneOf": [{ "type": "number" }, { "type": "array", "items": { "type": "number" }, "minItems": 1 }], "description": "polar scan angle(s) from broadside in degrees (e.g. [0, 15, 30, 45])" })),
+                    ("phi_deg", json!({ "oneOf": [{ "type": "number" }, { "type": "array", "items": { "type": "number" }, "minItems": 1 }], "description": "azimuthal scan plane angle(s) in degrees (default [0])" })),
+                    ("angles", json!({ "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }, "minItems": 1, "description": "explicit [theta_deg, phi_deg] scan pairs (alternative to theta_deg x phi_deg)" })),
+                    ("port", text("optional diffraction_port name when multiple Floquet ports exist")),
+                ], &[])),
             cmd("stash_result", "Stash a solved result under a name", "Saves an in-memory snapshot of the latest solved result (and its problem spec) for `physics` under `name` so subsequent solves can overwrite `physics` (for example with another azimuthal order, wavevector, or backward effective-index target) and `analyse(\"optomechanics\", ...)` can pair them via `optical_slot`, `stokes_slot`, or `mechanical_slot`.", Edit,
                 schema(vec![("physics", phys()), ("name", text("slot name (1..64 ASCII alphanumeric, '_', or '-')"))], &["physics", "name"])),
-            cmd("analyse", "Analyse a result", "Runs an analysis on the latest result of a physics: polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, farfield, overlap_beam, thermo_optic, mode_volume, optomechanics, transmission_line, wall_loss, cavity_metrics, or dissipation. For `polarization`, degenerate eigenmodes on symmetric structures span an invariant subspace whose individual linear `psi_deg` angles (e.g. +-45 deg) reflect the solver's arbitrary basis choice (inspect `groups` for basis-independent metrics); for `axisymmetric_modes`, each row also carries `axisymmetric_class` (`pol`, `m`, `n_r`, `n_z`, `l_est`, `radial_e_fraction`, `azimuthal_fraction`) and normalized non-PML electric energy shares (`share in <region> N`). For `capacitance_matrix`, optional `params` perform ground projection or floating Schur elimination (`ground`, `eliminate: \"drop\" | \"floating_schur\"`), grounded/differential lumped qubit reduction (`qubits: [{ name, pads, E_J_Hz? }]`), resonator ZPF / dispersive coupling extraction (`resonators: [{ name, terminal, f_r_Hz, Z0_ohm?, resonator_type?, C_r_F? }]`), and matched-asymptotic finite-metal-thickness correction (`metal_thickness_m`, `edge_cutoff_m`). For `hamiltonian`, outputs include `f_cav_Hz`, `g_matrix_Hz`, `kappa_cav_Hz`, and `t1_purcell_s`, and `params` accept `sweep_port` (0-based index or port name), `squid_asymmetry`, `squid_flux_sweep`, and `ej_hz_sweep`. For `tls_participation`, interface thicknesses/permittivities/loss tangents auto-load from the material TOML `[interfaces.{ma,ms,sa}]`, `params` accept `trench_depth_m` (substrate over-etch depth in metres) and `distance_profile` (`{ origin | region | boundary, radii_m }`, where `origin` is `[x, y(, z)]`, `region` is a domain name/ID/array, and `boundary` is a boundary name/ID/array), and passing `electrostatic_physics` (e.g. `\"dfs\"`, with optional `port_terminals`, `modal_voltages`, `modal_freqs_hz`) evaluates hybrid quasi-electrostatic modal TLS participation and `T1_TLS_s` on the fine electrostatic mesh. For `network`, extracts damped companion-QEP modes, ROM-synthesized Z/Y/S matrices, Schur-complement Black-Box Quantization (`bbq_modes`), Taubin algebraic circle-fit resonator parameters (`s21_fit`), Wigner–Smith time-delay matrices (`wigner_smith`), Bode–Fano broadband matching bounds (`bode_fano`), and Touchstone v1.1 (`.sNp`) text from `CircuitRom`, `DrivenPortData`, or tabulated/Touchstone `Y(w)` (`freqs_hz` + `y_re`/`y_im` or `touchstone`/`s1p`, even without a prior FEM solve). For `piezo_resonator`, extracts series/parallel resonance frequencies (`f_s_Hz`, `f_p_Hz`), IEEE coupling factors (`k_t2`, `k_eff2`), unwrapped phase-slope quality factors (`Q_s`, `Q_p`), and bounded 6-parameter mBVD equivalent circuit (`C_0`, `R_0`, `R_s`, `C_m`, `L_m`, `R_m`) from `DrivenPortData`. For `uq_cqed`, propagates fabrication and constitutive 1-sigma `uncertainties` (plus `seed`, `n_samples`, `electrostatic_physics` companion bounds) through zero-solve EPR/Hamiltonian/Capacitance/TLS post-processing while keeping ASME V&V 20 epistemic brackets strictly separated from aleatoric variances. For `farfield`, computes Stratton–Chu / equivalence far-field radiation patterns, directivity, RCS, and closed-surface Poynting-flux radiation Q estimates (`Q_rad_flux`, `Q_rad_farfield`, `P_rad_flux_w`, `U_stored_j`) for 3D PEC-box cavities. For `overlap_beam`, evaluates four-field Poynting coupling efficiency `eta` against `gaussian`, `thin_lens`, or `lp` beams on a `plane` (`axis`, `position`, `lo`, `hi`, `n` or `h`, `normal_sign`); `P_field_w = 0.5 Re int (E x H*) . n` is the real time-averaged Poynting flux for a unit-power waveport, so total coupling efficiency is `eta * P_field_w`. For `thermo_optic`, evaluates confinement factors `gamma`, group index `n_g` (via Poynting energy ratio), effective thermo-optic slope `dn_eff_dT_per_k`, `delta_n_eff`, and `d_lambda_dT_pm_per_k` (auto-importing solved `dfs` temperature fields or taking `delta_t_k`). For `mode_volume`, computes effective mode volume `v_eff_m3` / `v_eff_lambda_n3` (3D/axisymmetric) or effective area `a_eff_m2` (2D), `localisation_fraction`, and per-domain `confinement_by_domain`. For `optomechanics`, evaluates photoelastic (`g_pe_hz`, plus indirect piezo-Pockels `electro_optic` contribution when piezoelectricity + `r^S_Ik` are present), moving-boundary (`g_mb_hz`, via anisotropic Schur complement), total vacuum optomechanical coupling (`g_0_hz`, `m_eff_kg = \\int \\rho |u|^2 dV / \\max |u|^2` normalized to peak displacement which also sets `x_zpf_m` and `g_0_hz`), and stimulated Brillouin scattering gain (`sbs_gain_w_inv_m_inv`) across shared or independent optical (`optical_physics`, `optical_slot`, `stokes_slot`) and mechanical (`mechanical_physics`, `mechanical_slot`) meshes, supporting 2D waveguides (FSBS/BSBS with signed $\\beta_s < 0$, $q = \\beta_p - \\beta_s = \\beta_p + |\\beta_s| \\approx 2\\beta$ exported as `q_expected_rad_per_m` and checked by `phase_matched`), 2D axisymmetric WGM disks/rings ($2\\pi r$ weighting, $m_p - m_s = M$, azimuthal `v_g` fallback for `sbs_gain_w_inv_m_inv`), and 3D swept/native/periodic Bloch cavities (`bloch_wavevector`, `kappa_opt_hz` for cooperativity $C_0$, ADR 141, ADR 148). Pointwise thermal fields (`temperature_field`, `opt_temperature_field`) and domain properties (`t_ref_k`, `dn_dt_per_k`, `c_temp_curve`, `viscosity_temp_curve`, `electro_optic`) auto-load from solved `dfs`/material specs; pass `propagation_length_m` (+ `pump_power_w`, `stokes_power_w`, `alpha_p_per_m`, `alpha_s_per_m`, `stokes_orders`, `propagation_steps`) to integrate 1D axial SBS envelope evolution. Every report emits a stable nullable schema (`frequency_matched`, `freq_detuning_hz`, `freq_detuning_over_linewidth` for triple-resonance checks, `q_expected_rad_per_m`, `sbs_gain_*`). Note that `optical_mode`, `stokes_mode`, and `mechanical_mode` are 1-based (`0` is rejected), while `optical_mode_index`, `stokes_mode_index`, and `mechanical_mode_index` are 0-based; pass `scan_modes: true` to scan all non-rigid mechanical modes (`> 1 kHz`). For `transmission_line`, computes per-unit-length `c_per_m`, `c0_per_m`, `l_per_m`, characteristic impedance `z0_ohm`, effective permittivity `eps_eff`, and phase velocity `v_phase_m_s` from solved `dfs` capacitance (pass `vacuum_solve: true` to run the matched $\\varepsilon_r = 1$ vacuum solve automatically, or provide `c0_per_m` / `vacuum_result`). For `wall_loss`, integrates surface magnetic-field conductive wall losses `P_wall = 0.5 R_s \\int |H_t|^2 dS`, total power `p_total_w`, and conductor quality factor `q_c` on selected boundaries (with `r_s_ohm` and optional `boundaries`/`exclude_boundaries`/`solution`/`beta`). For `cavity_metrics`, evaluates SRF geometry factor `g_ohm`, `q0`, stored energies (`u_j`, `u_e_j`, `u_m_j`, `equipartition_err`, emitting `\"h_boundary_underresolved\"` warning when > 2%), optional seam losses via `seams` (`[{ name, boundary | point, g_seam_s_per_m | r_seam_ohm_m | r_s_ohm, width_m?, length_m? }]` -> `p_seam_w`, `q_wall`, `q_seam`, `q_total`, `y_seam_per_ohm_m`), cell-to-cell coupling `k_cc` (from `f_companion_hz`, `companion_slot`, or `passband_modes`), peak surface magnetic/electric fields `b_pk_t`/`e_pk_v_m`, `v_acc_v`, `transit_time_factor`, and `r_over_q_linac_ohm` / `r_over_q_circuit_ohm` on `ems` cavity/eigenmode solves. For `dissipation`, evaluates structural/piezoelectric harmonic strain energy and material loss-angle dissipation `phi_eff`, `q_mech`, `p_loss_w`, and per-domain loss fractions on `sms` solves. The reply carries `stale`, `age_s`, and `validated` of the result it was run on.", Read,
-                schema(vec![("analysis", text("analysis id (list_analyses)")), ("physics", phys()), ("params", object("optional analysis parameters (capacitance_matrix: ground, eliminate, qubits, resonators, metal_thickness_m, edge_cutoff_m; hamiltonian: basis, fock_trunc, sweep_port, flux_sweep, squid_asymmetry, squid_flux_sweep, ej_hz_sweep; tls_participation: trench_depth_m, t_ma/t_ms/t_sa, distance_profile, tagged_layers, electrostatic_physics, port_terminals, modal_voltages, modal_freqs_hz; network: freqs_hz, y_re, y_im, touchstone, s1p, terminations_ohm, active_ports, s21_ports, resonator_branch, touchstone_format, wigner_smith, bode_fano; piezo_resonator: port, terminations, f_window_hz, z_ref_ohm, fix_r_s_ohm; uq_cqed: seed, n_samples, basis, uncertainties, electrostatic_physics, qubits, resonators, metal_thickness_m; farfield: surface, radius_m, box, theta_deg, phi_deg, solution; overlap_beam: plane {axis, position, lo, hi, n, h, normal_sign}, beam {kind, waist_m, na, focus, direction, polarization, l, m, core_radius_m, n_core, n_clad}, mode, solution; thermo_optic: solution, n_g, delta_t_k, t_ref_k, temperature_field, delta_t_field, wavelength_m; mode_volume: solution, regions, excluded_domains, wavelength_m; optomechanics: optical_physics, mechanical_physics, optical_slot, stokes_slot, mechanical_slot, optical_mode (1-based) or optical_mode_index (0-based), stokes_mode (1-based) or stokes_mode_index (0-based), mechanical_mode (1-based) or mechanical_mode_index (0-based), scan_modes, scattering, axisymmetric, wavevector, bloch_wavevector, check_phase_matching, q_mech, kappa_opt_hz, temperature_k, temperature_field, opt_temperature_field, propagation_length_m, pump_power_w, stokes_power_w, alpha_p_per_m, alpha_s_per_m, stokes_orders, propagation_steps, domain_materials, core_domains, interface_boundaries, acoustic_q; transmission_line: vacuum_solve, c0_per_m, vacuum_result, length_m, dv_v, voltage_v, terminal, terminal_index, mode, terminal_a, terminal_b; wall_loss: r_s_ohm, boundaries, exclude_boundaries, solution, beta, freq_hz; cavity_metrics: r_s_ohm, boundaries, exclude_boundaries, seams, f_companion_hz, companion_slot, companion_solution, passband_modes, solution, b0_axis, azimuthal_order, axisymmetric, length_m, cell_count, v_acc_v, z_range, beam_origin, beta; dissipation: phi, loss_angle, loss_angles, domains, e_pa, nu, temperature_k, freq_hz, f0_n, axisymmetric, plane, thickness_m, inactive, solution; epr options)"))], &["analysis", "physics"])),
+            cmd("analyse", "Analyse a result", "Runs an analysis on the latest result of a physics: polarization, capacitance_matrix, inductance_matrix, epr, hamiltonian, tls_participation, network, piezo_resonator, uq_cqed, farfield, overlap_beam, thermo_optic, mode_volume, optomechanics, transmission_line, wall_loss, cavity_metrics, or dissipation. For `polarization`, degenerate eigenmodes on symmetric structures span an invariant subspace whose individual linear `psi_deg` angles (e.g. +-45 deg) reflect the solver's arbitrary basis choice (inspect `groups` for basis-independent metrics); for `axisymmetric_modes`, each row also carries `axisymmetric_class` (`pol`, `m`, `n_r`, `n_z`, `l_est`, `radial_e_fraction`, `azimuthal_fraction`) and normalized non-PML electric energy shares (`share in <region> N`). For `capacitance_matrix`, optional `params` perform ground projection or floating Schur elimination (`ground`, `eliminate: \"drop\" | \"floating_schur\"`), grounded/differential lumped qubit reduction (`qubits: [{ name, pads, E_J_Hz? }]`), resonator ZPF / dispersive coupling extraction (`resonators: [{ name, terminal, f_r_Hz, Z0_ohm?, resonator_type?, C_r_F? }]`), and matched-asymptotic finite-metal-thickness correction (`metal_thickness_m`, `edge_cutoff_m`). For `hamiltonian`, outputs include `f_cav_Hz`, `g_matrix_Hz`, `kappa_cav_Hz`, and `t1_purcell_s`, and `params` accept `sweep_port` (0-based index or port name), `squid_asymmetry`, `squid_flux_sweep`, and `ej_hz_sweep`. For `tls_participation`, interface thicknesses/permittivities/loss tangents auto-load from the material TOML `[interfaces.{ma,ms,sa}]`, `params` accept `trench_depth_m` (substrate over-etch depth in metres) and `distance_profile` (`{ origin | region | boundary, radii_m }`, where `origin` is `[x, y(, z)]`, `region` is a domain name/ID/array, and `boundary` is a boundary name/ID/array), and passing `electrostatic_physics` (e.g. `\"dfs\"`, with optional `port_terminals`, `modal_voltages`, `modal_freqs_hz`) evaluates hybrid quasi-electrostatic modal TLS participation and `T1_TLS_s` on the fine electrostatic mesh. For `network`, extracts damped companion-QEP modes, ROM-synthesized Z/Y/S matrices, Schur-complement Black-Box Quantization (`bbq_modes`), Taubin algebraic circle-fit resonator parameters (`s21_fit`), Wigner–Smith time-delay matrices (`wigner_smith`), Bode–Fano broadband matching bounds (`bode_fano`), Touchstone v1.1/v2.0 (`.sNp`, `touchstone_version`, `frequency_scale`, `z_ref_ohm`), mixed-mode balanced S-parameters (`mixed_mode`), IEEE Std 370 quality metrics (`quality: \"p370\"`), causal DC extrapolation (`include_dc`), and fixture `deembed` (`plane_shifts`, `2x_thru`, `1x_reflect`) from `CircuitRom`, `DrivenPortData`, or tabulated/Touchstone inputs (`freqs_hz` + `y_re`/`y_im` or `touchstone`/`s1p`/`s2p`, even without a prior FEM solve). For `piezo_resonator`, extracts series/parallel resonance frequencies (`f_s_Hz`, `f_p_Hz`), IEEE coupling factors (`k_t2`, `k_eff2`), unwrapped phase-slope quality factors (`Q_s`, `Q_p`), and bounded 6-parameter mBVD equivalent circuit (`C_0`, `R_0`, `R_s`, `C_m`, `L_m`, `R_m`) from `DrivenPortData`. For `uq_cqed`, propagates fabrication and constitutive 1-sigma `uncertainties` (plus `seed`, `n_samples`, `electrostatic_physics` companion bounds) through zero-solve EPR/Hamiltonian/Capacitance/TLS post-processing while keeping ASME V&V 20 epistemic brackets strictly separated from aleatoric variances. For `farfield`, computes Stratton–Chu / equivalence far-field radiation patterns (and near/mid-zone fields at `radius_m`), directivity, gain, radiation efficiency (`use_port_power`), `realized_gain`, principal `cut` (`e_plane`, `h_plane`, `both`, `phi_cut_deg`), image `symmetry`, RCS, and closed-surface Poynting-flux radiation Q estimates (`Q_rad_flux`, `Q_rad_farfield`, `P_rad_flux_w`, `U_stored_j`) for 3D PEC-box cavities and driven PML results. For `overlap_beam`, evaluates four-field Poynting coupling efficiency `eta` against `gaussian`, `thin_lens`, or `lp` beams on a `plane` (`axis`, `position`, `lo`, `hi`, `n` or `h`, `normal_sign`); `P_field_w = 0.5 Re int (E x H*) . n` is the real time-averaged Poynting flux for a unit-power waveport, so total coupling efficiency is `eta * P_field_w`. For `thermo_optic`, evaluates confinement factors `gamma`, group index `n_g` (via Poynting energy ratio), effective thermo-optic slope `dn_eff_dT_per_k`, `delta_n_eff`, and `d_lambda_dT_pm_per_k` (auto-importing solved `dfs` temperature fields or taking `delta_t_k`). For `mode_volume`, computes effective mode volume `v_eff_m3` / `v_eff_lambda_n3` (3D/axisymmetric) or effective area `a_eff_m2` (2D), `localisation_fraction`, and per-domain `confinement_by_domain`. For `optomechanics`, evaluates photoelastic (`g_pe_hz`, plus indirect piezo-Pockels `electro_optic` contribution when piezoelectricity + `r^S_Ik` are present), moving-boundary (`g_mb_hz`, via anisotropic Schur complement), total vacuum optomechanical coupling (`g_0_hz`, `m_eff_kg = \\int \\rho |u|^2 dV / \\max |u|^2` normalized to peak displacement which also sets `x_zpf_m` and `g_0_hz`), and stimulated Brillouin scattering gain (`sbs_gain_w_inv_m_inv`) across shared or independent optical (`optical_physics`, `optical_slot`, `stokes_slot`) and mechanical (`mechanical_physics`, `mechanical_slot`) meshes, supporting 2D waveguides (FSBS/BSBS with signed $\\beta_s < 0$, $q = \\beta_p - \\beta_s = \\beta_p + |\\beta_s| \\approx 2\\beta$ exported as `q_expected_rad_per_m` and checked by `phase_matched`), 2D axisymmetric WGM disks/rings ($2\\pi r$ weighting, $m_p - m_s = M$, azimuthal `v_g` fallback for `sbs_gain_w_inv_m_inv`), and 3D swept/native/periodic Bloch cavities (`bloch_wavevector`, `kappa_opt_hz` for cooperativity $C_0$, ADR 141, ADR 148). Pointwise thermal fields (`temperature_field`, `opt_temperature_field`) and domain properties (`t_ref_k`, `dn_dt_per_k`, `c_temp_curve`, `viscosity_temp_curve`, `electro_optic`) auto-load from solved `dfs`/material specs; pass `propagation_length_m` (+ `pump_power_w`, `stokes_power_w`, `alpha_p_per_m`, `alpha_s_per_m`, `stokes_orders`, `propagation_steps`) to integrate 1D axial SBS envelope evolution. Every report emits a stable nullable schema (`frequency_matched`, `freq_detuning_hz`, `freq_detuning_over_linewidth` for triple-resonance checks, `q_expected_rad_per_m`, `sbs_gain_*`). Note that `optical_mode`, `stokes_mode`, and `mechanical_mode` are 1-based (`0` is rejected), while `optical_mode_index`, `stokes_mode_index`, and `mechanical_mode_index` are 0-based; pass `scan_modes: true` to scan all non-rigid mechanical modes (`> 1 kHz`). For `transmission_line`, computes per-unit-length `c_per_m`, `c0_per_m`, `l_per_m`, characteristic impedance `z0_ohm`, effective permittivity `eps_eff`, and phase velocity `v_phase_m_s` from solved `dfs` capacitance (pass `vacuum_solve: true` to run the matched $\\varepsilon_r = 1$ vacuum solve automatically, or provide `c0_per_m` / `vacuum_result`). For `wall_loss`, integrates surface magnetic-field conductive wall losses `P_wall = 0.5 R_s \\int |H_t|^2 dS`, total power `p_total_w`, and conductor quality factor `q_c` on selected boundaries (with `r_s_ohm` and optional `boundaries`/`exclude_boundaries`/`solution`/`beta`). For `cavity_metrics`, evaluates SRF geometry factor `g_ohm`, `q0`, stored energies (`u_j`, `u_e_j`, `u_m_j`, `equipartition_err`, emitting `\"h_boundary_underresolved\"` warning when > 2%), optional seam losses via `seams` (`[{ name, boundary | point, g_seam_s_per_m | r_seam_ohm_m | r_s_ohm, width_m?, length_m? }]` -> `p_seam_w`, `q_wall`, `q_seam`, `q_total`, `y_seam_per_ohm_m`), cell-to-cell coupling `k_cc` (from `f_companion_hz`, `companion_slot`, or `passband_modes`), peak surface magnetic/electric fields `b_pk_t`/`e_pk_v_m`, `e_acc_v_m`, `v_acc_v`, `transit_time_factor`, `r_over_q_ohm` / `r_over_q_linac_ohm` / `r_over_q_circuit_ohm`, and `r_shunt_ohm` on `ems` cavity/eigenmode solves. For `dissipation`, evaluates structural/piezoelectric harmonic strain energy and material loss-angle dissipation `phi_eff`, `q_mech`, `p_loss_w`, and per-domain loss fractions on `sms` solves. The reply carries `stale`, `age_s`, and `validated` of the result it was run on.", Read,
+                schema(vec![("analysis", text("analysis id (list_analyses)")), ("physics", phys()), ("params", object("optional analysis parameters (capacitance_matrix: ground, eliminate, qubits, resonators, metal_thickness_m, edge_cutoff_m; hamiltonian: basis, fock_trunc, sweep_port, flux_sweep, squid_asymmetry, squid_flux_sweep, ej_hz_sweep; tls_participation: trench_depth_m, t_ma/t_ms/t_sa, distance_profile, tagged_layers, electrostatic_physics, port_terminals, modal_voltages, modal_freqs_hz; network: freqs_hz, y_re, y_im, touchstone, s1p, s2p, terminations_ohm, z_ref_ohm, active_ports, s21_ports, resonator_branch, touchstone_format, touchstone_version, frequency_scale, mixed_mode, quality, include_dc, deembed, wigner_smith, bode_fano; piezo_resonator: port, terminations, f_window_hz, z_ref_ohm, fix_r_s_ohm; uq_cqed: seed, n_samples, basis, uncertainties, electrostatic_physics, qubits, resonators, metal_thickness_m; farfield: surface, radius_m, box, symmetry, use_port_power, cut, phi_cut_deg, theta_deg, phi_deg, solution; overlap_beam: plane {axis, position, lo, hi, n, h, normal_sign}, beam {kind, waist_m, na, focus, direction, polarization, l, m, core_radius_m, n_core, n_clad}, mode, solution; thermo_optic: solution, n_g, delta_t_k, t_ref_k, temperature_field, delta_t_field, wavelength_m; mode_volume: solution, regions, excluded_domains, wavelength_m; optomechanics: optical_physics, mechanical_physics, optical_slot, stokes_slot, mechanical_slot, optical_mode (1-based) or optical_mode_index (0-based), stokes_mode (1-based) or stokes_mode_index (0-based), mechanical_mode (1-based) or mechanical_mode_index (0-based), scan_modes, scattering, axisymmetric, wavevector, bloch_wavevector, check_phase_matching, q_mech, kappa_opt_hz, temperature_k, temperature_field, opt_temperature_field, propagation_length_m, pump_power_w, stokes_power_w, alpha_p_per_m, alpha_s_per_m, stokes_orders, propagation_steps, domain_materials, core_domains, interface_boundaries, acoustic_q; transmission_line: vacuum_solve, c0_per_m, vacuum_result, length_m, dv_v, voltage_v, terminal, terminal_index, mode, terminal_a, terminal_b; wall_loss: r_s_ohm, boundaries, exclude_boundaries, solution, beta, freq_hz; cavity_metrics: r_s_ohm, boundaries, exclude_boundaries, seams, f_companion_hz, companion_slot, companion_solution, passband_modes, solution, b0_axis, azimuthal_order, axisymmetric, length_m, cell_count, v_acc_v, z_range, beam_origin, beta; dissipation: phi, loss_angle, loss_angles, domains, e_pa, nu, temperature_k, freq_hz, f0_n, axisymmetric, plane, thickness_m, inactive, solution; epr options)"))], &["analysis", "physics"])),
             cmd("figure", "Draw the modes or 3D fields of a result", "Writes a 2D or 3D figure of the latest result of a physics as SVG or PNG (the extension of `path` decides). 2D kinds (`gallery`, `components`) align each mode's phase and draw on the mesh section with region outlines and in-plane arrows. 3D kinds (`slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`) evaluate `expr` (e.g. `re(Ex)`, `abs2(E)`) directly on un-averaged 8-subtet P2 `CellFields` so normal-field discontinuities across material interfaces stay sharp, render with Z-buffered/translucent orthographic projection (`camera`, `show_edges`), and support zero-copy Bloch unit-cell tiling (`repeat_periodic` with `exp(-i m periodic_phase)` applied before `expr`).", Read,
                 schema(vec![("physics", phys()), ("path", text("file to write, .svg or .png")),
                     ("kind", json!({ "type": "string", "enum": ["gallery", "components", "slice3d", "cutaway3d", "isosurface3d", "mesh3d"], "description": "figure layout: gallery (default), components, slice3d (3D planar slice), cutaway3d (3D clipped cutaway), isosurface3d (3D translucent marching-tets isosurfaces) or mesh3d (3D region/element surface view)" })),
@@ -1174,9 +1362,11 @@ impl Engine {
             }
             "add_physics" => self.add_physics(args),
             "set_study" => {
+                let physics_id = get_str(args, "physics")?.to_string();
                 let (kind, order) = (get_str(args, "kind")?.to_string(), args.get("order").and_then(Value::as_u64));
-                let params = args.get("params").cloned().unwrap_or(Value::Null);
-                let spec = self.project.need_spec(get_str(args, "physics")?)?;
+                let mut params = args.get("params").cloned().unwrap_or(Value::Null);
+                normalize_study_sugar(&physics_id, &kind, &mut params)?;
+                let spec = self.project.need_spec(&physics_id)?;
                 spec.study = StudySpec { kind, params };
                 if let Some(o) = order {
                     spec.order = o as u8;
@@ -1194,10 +1384,13 @@ impl Engine {
             "add_condition" => self.add_condition(args),
             "set_condition" => {
                 let physics = get_str(args, "physics")?.to_string();
+                let mut kind = get_str(args, "kind")?.to_string();
+                let mut params = args.get("params").cloned().unwrap_or(Value::Null);
+                normalize_condition_sugar(&physics, &mut kind, &mut params);
                 let mut bc = BcSpec {
                     on: get_str(args, "on")?.into(),
-                    kind: get_str(args, "kind")?.into(),
-                    params: args.get("params").cloned().unwrap_or(Value::Null),
+                    kind,
+                    params,
                 };
                 self.fill_omitted_absorbing_bc_bounds(&physics, &bc.on, &bc.kind, &mut bc.params)?;
                 self.validate_condition(&physics, &bc)?;
@@ -1485,6 +1678,7 @@ impl Engine {
             "figure" => self.figure(args),
             "list_analyses" => Ok(self.list_analyses()),
             "eme_sweep" => self.eme_sweep(args),
+            "active_reflection" => self.active_reflection(args),
             "stash_result" => self.stash_result(get_str(args, "physics")?, get_str(args, "name")?),
             "analyse" => {
                 let analysis = get_str(args, "analysis")?;
@@ -1567,7 +1761,9 @@ impl Engine {
         };
         let order = args.get("order").and_then(Value::as_u64).unwrap_or(1) as u8;
         let mut spec = ProblemSpec::new(&id, order, &kind);
-        spec.study.params = args.get("study_params").cloned().unwrap_or(Value::Null);
+        let mut study_params = args.get("study_params").cloned().unwrap_or(Value::Null);
+        normalize_study_sugar(&id, &kind, &mut study_params)?;
+        spec.study.params = study_params;
         self.project.physics.push(spec);
         if self.project.active.is_none() {
             self.project.active = Some(id.clone());
@@ -1681,7 +1877,9 @@ impl Engine {
 
         match bc_desc.applies {
             nyx_physics::Applies::Domain => {
-                if labels.domains.is_empty() {
+                if labels.domains.is_empty()
+                    || (matches!(bc.kind.as_str(), "pml" | "infinite_element") && bc.on.contains('*'))
+                {
                     return Ok(());
                 }
                 if let Err(err) = crate::meshing::resolve_domains(&labels, bc.on.trim()) {
@@ -2241,8 +2439,9 @@ impl Engine {
     fn add_condition(&mut self, args: &Value) -> R {
         let physics_id = get_str(args, "physics")?.to_string();
         let on_raw = get_str(args, "on")?.to_string();
-        let kind = get_str(args, "kind")?.to_string();
+        let mut kind = get_str(args, "kind")?.to_string();
         let mut params = args.get("params").cloned().unwrap_or(Value::Null);
+        normalize_condition_sugar(&physics_id, &mut kind, &mut params);
         let on_trim = on_raw.trim();
         if on_trim.is_empty() {
             return Err(Error::invalid("`on` cannot be empty: pass a boundary name, tag, or selector"));
@@ -2279,7 +2478,10 @@ impl Engine {
 
         match applies {
             nyx_physics::Applies::Domain => {
-                self.check_region(on_trim)?;
+                let is_wc_pml = matches!(kind.as_str(), "pml" | "infinite_element") && on_trim.contains('*');
+                if !is_wc_pml {
+                    self.check_region(on_trim)?;
+                }
                 let has_overlay = self
                     .project
                     .geometry
@@ -2290,16 +2492,25 @@ impl Engine {
                     let ev = femcore::meshing::geomdrive::evaluate(&self.project.geometry)
                         .map_err(|e| Error::invalid(format!("geometry: {e}")))?;
                     let labels = ev.label_map().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
-                    let doms = crate::meshing::resolve_domains(&labels, on_trim).map_err(|err| {
-                        let dom_names: Vec<String> = labels.domains.iter().map(|d| d.name.clone()).collect();
-                        let near = crate::apiref::nearest(&dom_names, on_trim);
-                        if near.is_empty() {
-                            err
-                        } else {
-                            Error::invalid(format!("{err}; did you mean: {}?", near.join(", ")))
+                    if is_wc_pml {
+                        let regs = crate::pml::matching_pml_regions(&ev, &labels, on_trim);
+                        matched = Some(regs.len());
+                        if regs.is_empty() {
+                            warning =
+                                Some(format!("wildcard PML selector '{on_trim}' currently matches 0 PML regions"));
                         }
-                    })?;
-                    matched = Some(doms.len());
+                    } else {
+                        let doms = crate::meshing::resolve_domains(&labels, on_trim).map_err(|err| {
+                            let dom_names: Vec<String> = labels.domains.iter().map(|d| d.name.clone()).collect();
+                            let near = crate::apiref::nearest(&dom_names, on_trim);
+                            if near.is_empty() {
+                                err
+                            } else {
+                                Error::invalid(format!("{err}; did you mean: {}?", near.join(", ")))
+                            }
+                        })?;
+                        matched = Some(doms.len());
+                    }
                 }
             }
             nyx_physics::Applies::Boundary => {
@@ -3089,9 +3300,14 @@ impl Engine {
             .results
             .get(&physics)
             .ok_or_else(|| Error::invalid(format!("there is no result for '{physics}' yet; solve first")))?;
-        let pd = nyx_physics::DrivenPortData::of(&stored.result).ok_or_else(|| {
+        let mut pd = nyx_physics::DrivenPortData::of(&stored.result).ok_or_else(|| {
             Error::invalid(format!("the latest '{physics}' result contains no driven port S-parameters"))
         })?;
+        if let Some(z_ref) = args.get("z_ref_ohm").or_else(|| args.get("z_ref")).filter(|v| !v.is_null()) {
+            let rep = nyx_analysis::network_with_params(&stored.result, &json!({ "z_ref_ohm": z_ref }))?;
+            pd.s_matrix = rep.s_matrix;
+            pd.z0_ohm = rep.z0_ohm;
+        }
 
         let port_groups = driven_port_groups(&stored.result, &pd.ports);
         let src_idx = resolve_incident_port_index(args.get("port"), &pd.ports)?;

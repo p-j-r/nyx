@@ -1178,9 +1178,12 @@ fn parse_resonators(
     for (ri, item) in arr.iter().enumerate() {
         let obj = item.as_object().ok_or_else(|| Error::invalid(format!("resonators[{ri}] must be an object")))?;
         for k in obj.keys() {
-            if !matches!(k.as_str(), "name" | "terminal" | "f_r_Hz" | "Z0_ohm" | "resonator_type" | "C_r_F") {
+            if !matches!(
+                k.as_str(),
+                "name" | "terminal" | "f_r_Hz" | "Z0_ohm" | "z0_ohm" | "Z_0" | "z_ref_ohm" | "resonator_type" | "C_r_F"
+            ) {
                 return Err(Error::invalid(format!(
-                    "unknown field '{k}' in resonators[{ri}] (expected: name, terminal, f_r_Hz, Z0_ohm, resonator_type, C_r_F)"
+                    "unknown field '{k}' in resonators[{ri}] (expected: name, terminal, f_r_Hz, Z0_ohm/z0_ohm/Z_0/z_ref_ohm, resonator_type, C_r_F)"
                 )));
             }
         }
@@ -1217,10 +1220,13 @@ fn parse_resonators(
             .filter(|&x| x.is_finite() && x > 0.0)
             .ok_or_else(|| Error::invalid(format!("resonator '{name}' requires finite positive 'f_r_Hz'")))?;
 
-        let z0_ohm = match obj.get("Z0_ohm") {
-            None | Some(Value::Null) => 50.0,
-            Some(v) => v.as_f64().filter(|&x| x.is_finite() && x > 0.0).ok_or_else(|| {
-                Error::invalid(format!("resonator '{name}' 'Z0_ohm' must be a finite positive impedance in Ohm"))
+        let z0_ohm = match ["Z0_ohm", "z0_ohm", "Z_0", "z_ref_ohm"]
+            .iter()
+            .find_map(|k| obj.get(*k).filter(|v| !v.is_null()).map(|v| (*k, v)))
+        {
+            None => 50.0,
+            Some((key, v)) => v.as_f64().filter(|&x| x.is_finite() && x > 0.0).ok_or_else(|| {
+                Error::invalid(format!("resonator '{name}' '{key}' must be a finite positive impedance in Ohm"))
             })?,
         };
 

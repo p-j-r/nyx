@@ -137,8 +137,8 @@ fn own_sizing(
 }
 
 /// The mesh `physics` is solved on: `base` unless it has settings of its own, else its own mesh (from the chain's cache, the process cache,
-/// or made here and cached).
-fn model_for_physics(
+/// (internal) resolves or reuses the per-physics mesh model.
+pub(crate) fn model_for_physics(
     registry: &Registry,
     project: &Project,
     physics: &str,
@@ -229,9 +229,26 @@ fn solve_spec_with_inputs_opts(
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let resolved_spec = crate::project::resolve_spec_param_exprs(&project.geometry, spec)?;
+    let mut resolved_spec = crate::project::resolve_spec_param_exprs(&project.geometry, spec)?;
+    let p = physics_for(registry, &resolved_spec.physics)?;
+    let mut pml_warnings: Vec<DiagnosticWarning> = Vec::new();
+    let has_pml_feat =
+        project.geometry.features.iter().any(|f| !f.suppressed && matches!(f.op, geom::model::Op::Pml { .. }));
+    let has_wildcard_pml =
+        resolved_spec.bcs.iter().any(|b| matches!(b.kind.as_str(), "pml" | "infinite_element") && b.on.contains('*'));
+    if has_pml_feat || has_wildcard_pml {
+        if let Ok(ev) = femcore::meshing::geomdrive::evaluate(&project.geometry) {
+            pml_warnings.extend(crate::pml::resolve_wildcard_pml_bcs(
+                p,
+                &project.geometry,
+                Some(library),
+                Some(&ev),
+                &mut resolved_spec,
+            )?);
+            pml_warnings.extend(crate::pml::audit_orphan_pml_regions(&ev, &resolved_spec, &resolved_spec.physics));
+        }
+    }
     let spec = &resolved_spec;
-    let p = physics_for(registry, &spec.physics)?;
     validate_spec(p, spec)?;
     let _pin_mixed = if !matches!(spec.study.kind.as_str(), "fdtd" | "dgtd" | "eme") {
         Some(model.prepared().check_and_mixed()?)
@@ -345,6 +362,18 @@ fn solve_spec_with_inputs_opts(
     name_domains(&mut result, model);
     crate::material_warnings::finalize(&mut result, p, spec, &ctx, project.strict_material_range, pre_audit)?;
     append_mesh_warnings(&mut result, model);
+    if !pml_warnings.is_empty() {
+        let diag = result.diagnostics.get_or_insert_with(|| SolverDiagnostics {
+            solver_kind: "direct".into(),
+            converged: true,
+            ..Default::default()
+        });
+        for w in pml_warnings {
+            if !diag.warnings.iter().any(|e| e.code == w.code && e.message == w.message) {
+                diag.warnings.push(w);
+            }
+        }
+    }
     Ok(result)
 }
 

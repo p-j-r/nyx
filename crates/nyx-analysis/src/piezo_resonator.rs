@@ -624,9 +624,23 @@ fn piezo_resonator_from_eigen(result: &SolveResult, params: &Value) -> Result<Pi
         });
     }
 
+    let z_ref_ohm = match ["z_ref_ohm", "z0_ohm", "Z_0", "Z0_ohm"]
+        .iter()
+        .find_map(|k| params.get(*k).filter(|v| !v.is_null()).map(|v| (*k, v)))
+    {
+        Some((key, v)) => {
+            let z = v.as_f64().ok_or_else(|| Error::invalid(format!("parameter '{key}' must be a number")))?;
+            if !z.is_finite() || z <= 0.0 {
+                return Err(Error::invalid(format!("parameter '{key}' must be positive, got {z}")));
+            }
+            z
+        }
+        None => 50.0,
+    };
+
     Ok(PiezoResonatorReport {
         port: params.get("port").and_then(Value::as_str).unwrap_or("eigenfrequency").to_string(),
-        z_ref_ohm: 50.0,
+        z_ref_ohm,
         f_s_hz,
         f_p_hz,
         k_eff2,
@@ -708,11 +722,14 @@ pub fn piezo_resonator_with_params(result: &SolveResult, params: &Value) -> Resu
         .map(|pair| pair[0])
         .filter(|z| z.is_finite() && *z > 0.0)
         .unwrap_or(50.0);
-    let z_ref_ohm = match params.get("z_ref_ohm").filter(|v| !v.is_null()) {
-        Some(v) => {
-            let z = v.as_f64().ok_or_else(|| Error::invalid("parameter 'z_ref_ohm' must be a number"))?;
+    let z_ref_ohm = match ["z_ref_ohm", "z0_ohm", "Z_0", "Z0_ohm"]
+        .iter()
+        .find_map(|k| params.get(*k).filter(|v| !v.is_null()).map(|v| (*k, v)))
+    {
+        Some((key, v)) => {
+            let z = v.as_f64().ok_or_else(|| Error::invalid(format!("parameter '{key}' must be a number")))?;
             if !z.is_finite() || z <= 0.0 {
-                return Err(Error::invalid(format!("parameter 'z_ref_ohm' must be positive, got {z}")));
+                return Err(Error::invalid(format!("parameter '{key}' must be positive, got {z}")));
             }
             z
         }

@@ -358,3 +358,246 @@ fn fr_s4_1_and_fr_s4_2_circuit_purcell_and_chi_convention() {
     assert!(res["t1_purcell_s"].as_f64().is_some_and(|x| x > 0.0 && x.is_finite()), "{res}");
     assert_eq!(res["chi_convention"], json!("full_shift_2chi"), "{res}");
 }
+
+#[test]
+fn pr1_engine_condition_study_sugar_and_wildcard_pml_diagnostics() {
+    // 1. Study sugar (`freq_grid` "harmonic" / "log") + wildcard PML expansion + orphan PML warning in solve_run.
+    let mut e = Engine::new();
+    cmd(&mut e, "project_new", json!({ "title": "PR1 Sugar & Wildcard PML", "dim": 2, "h": 0.2, "ephemeral": true }));
+    cmd(&mut e, "add_rect", json!({ "name": "air_b", "min": [0.0, 0.0], "max": [1.0, 1.0] }));
+    cmd(&mut e, "add_rect", json!({ "name": "extra_b", "min": [0.0, -0.5], "max": [1.0, 0.0] }));
+    cmd(
+        &mut e,
+        "add_overlay",
+        json!({ "regions": [{ "name": "air", "input": "air_b" }, { "name": "extra", "input": "extra_b" }] }),
+    );
+    cmd(&mut e, "add_absorbing_layer", json!({ "name": "pml", "sides": ["XMax"], "thickness": 0.3, "layers": 5.0 }));
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "driven",
+            "order": 1,
+            "study_params": { "freq_grid": { "kind": "harmonic", "df_hz": 1.0e9, "n_harmonics": 3 } }
+        }),
+    );
+    assert_eq!(
+        e.project().spec("ems").unwrap().study.params["freqs_hz"],
+        json!([1.0e9, 2.0e9, 3.0e9]),
+        "harmonic freq_grid must expand"
+    );
+
+    cmd(
+        &mut e,
+        "set_study",
+        json!({
+            "physics": "ems",
+            "kind": "driven",
+            "params": { "freq_grid": { "kind": "log", "f_min": 1.0e9, "f_max": 1.0e10, "n_points": 3 } }
+        }),
+    );
+    let f_log = e.project().spec("ems").unwrap().study.params["freqs_hz"].as_array().unwrap().clone();
+    assert!((f_log[1].as_f64().unwrap() - 10.0_f64.sqrt() * 1e9).abs() < 1e3);
+
+    // Switch 2D project to `modes` for solve_run with wildcard PML on `air.pml_*` and orphan `extra.pml_xmax`
+    cmd(
+        &mut e,
+        "set_study",
+        json!({
+            "physics": "ems",
+            "kind": "modes",
+            "params": { "freq": 1.0e14, "n_target": 1.0, "n_modes": 1 }
+        }),
+    );
+    cmd(&mut e, "set_material", json!({ "physics": "ems", "region": "air*", "material": { "eps_r": 2.25 } }));
+    cmd(&mut e, "set_material", json!({ "physics": "ems", "region": "extra*", "material": { "eps_r": 1.0 } }));
+    cmd(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "ems", "on": "air.pml_*", "kind": "pml", "params": { "auto_scale": true } }),
+    );
+    let sol = cmd(&mut e, "solve_run", json!({}));
+    let warns = sol["results"][0]["diagnostics"]["warnings"].as_array().unwrap();
+    assert!(
+        warns
+            .iter()
+            .any(|w| w["code"] == "orphan_pml_region"
+                || w["message"].as_str().is_some_and(|s| s.contains("extra.pml_xmax"))),
+        "expected orphan PML warning for extra.pml_xmax: {warns:?}"
+    );
+
+    // 2. Condition sugar ("abc" -> "radiation", lumped_port excitation, lumped_element R/L/C) on 3D driven
+    let mut e3 = Engine::new();
+    cmd(&mut e3, "project_new", json!({ "title": "PR1 Cond Sugar 3D", "dim": 3, "h": 0.4e-3, "ephemeral": true }));
+    cmd(&mut e3, "add_box", json!({ "name": "box1", "min": [0.0, 0.0, 0.0], "max": [1.0e-3, 1.0e-3, 1.0e-3] }));
+    cmd(&mut e3, "add_overlay", json!({ "regions": [{ "name": "air", "input": "box1" }] }));
+    cmd(
+        &mut e3,
+        "add_physics",
+        json!({ "physics": "ems", "study": "driven", "order": 1, "study_params": { "freqs_hz": [10.0e9] } }),
+    );
+    cmd(&mut e3, "set_material", json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0 } }));
+    cmd(&mut e3, "add_condition", json!({ "physics": "ems", "on": "extreme(+y)", "kind": "abc", "params": {} }));
+    cmd(
+        &mut e3,
+        "add_condition",
+        json!({
+            "physics": "ems",
+            "on": "extreme(-y)",
+            "kind": "lumped_port",
+            "params": { "name": "p1", "Z_0": 50.0, "direction": [1.0, 0.0, 0.0], "excitation": { "voltage_v": 2.0, "phase_deg": 45.0, "z_source_ohm": 50.0 } }
+        }),
+    );
+    cmd(
+        &mut e3,
+        "add_condition",
+        json!({
+            "physics": "ems",
+            "on": "extreme(+z)",
+            "kind": "lumped_element",
+            "params": { "name": "shunt", "R": 100.0, "L": 1.0e-9, "C": 1.0e-12, "direction": [1.0, 0.0, 0.0] }
+        }),
+    );
+    let info3 = cmd(&mut e3, "project_info", json!({}));
+    let bcs = info3["physics"][0]["conditions"].as_array().unwrap();
+    assert!(bcs.iter().any(|b| b["kind"] == "radiation"), "abc must normalize to radiation: {bcs:?}");
+    let lp = bcs.iter().find(|b| b["kind"] == "lumped_port").unwrap();
+    assert_eq!(lp["params"]["v_source"], json!(2.0));
+    assert_eq!(lp["params"]["z_source"], json!(50.0));
+    let le = bcs.iter().find(|b| b["kind"] == "lumped_element").unwrap();
+    assert_eq!(le["params"]["r_ohm"], json!(100.0));
+}
+
+#[test]
+fn pr1_engine_driven_sparams_network_farfield_and_active_reflection() {
+    // 1. 3D rectangular waveguide with symmetry="pmc_y", radiation on +y, waveport on -y + second 2-port guide
+    let mut e = Engine::new();
+    let (a, l, b) = (22.86e-3, 12.0e-3, 10.16e-3);
+    cmd(
+        &mut e,
+        "project_new",
+        json!({ "title": "PR1 Driven Network & Farfield", "dim": 3, "h": 5.5e-3, "ephemeral": true }),
+    );
+    cmd(&mut e, "add_box", json!({ "name": "guide", "min": [0.0, 0.0, 0.0], "max": [a, l, b] }));
+    cmd(&mut e, "add_overlay", json!({ "regions": [{ "name": "air", "input": "guide" }] }));
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "driven",
+            "order": 2,
+            "study_params": { "freqs_hz": [10.0e9, 11.0e9], "symmetry": "pmc_y" }
+        }),
+    );
+    cmd(&mut e, "set_material", json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0 } }));
+    cmd(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "ems", "on": "extreme(+y)", "kind": "waveport", "params": { "name": "wp1", "mode": 1 } }),
+    );
+    cmd(&mut e, "solve_run", json!({}));
+
+    let sp_def = cmd(&mut e, "driven_sparams", json!({ "physics": "ems" }));
+    let sp_75 = cmd(&mut e, "driven_sparams", json!({ "physics": "ems", "z_ref_ohm": 75.0 }));
+    assert!(sp_def["s_matrix"].is_array() && sp_75["s_matrix"].is_array());
+    assert_ne!(sp_def["s_matrix"], sp_75["s_matrix"], "z_ref_ohm=75 must renormalize S matrix");
+
+    let ff = cmd(
+        &mut e,
+        "analyse",
+        json!({
+            "analysis": "farfield",
+            "physics": "ems",
+            "params": {
+                "surface": { "kind": "box", "lo": [2.0e-3, 1.0e-3, 1.0e-3], "hi": [20.0e-3, 11.0e-3, 9.0e-3] },
+                "n_theta": 5,
+                "n_phi": 5
+            }
+        }),
+    );
+    assert!(
+        ff["realized_gain"].is_array() && ff["G_realized_max_dbi"].is_f64(),
+        "expected farfield realized_gain via auto use_port_power: {ff}"
+    );
+
+    // Standalone .s2p network analysis + Touchstone v2 + mixed_mode + IEEE P370 + include_dc + deembed
+    let s2p = "! 2-port test\n# GHz S RI R 50\n1.0 0.0 0.0 0.9 -0.1 0.9 -0.1 0.0 0.0\n2.0 0.0 0.0 0.85 -0.2 0.85 -0.2 0.0 0.0\n";
+    let net = cmd(
+        &mut e,
+        "analyse",
+        json!({
+            "analysis": "network",
+            "physics": "ems",
+            "params": {
+                "s2p": s2p,
+                "touchstone_version": "2.0",
+                "touchstone_format": "DB",
+                "quality": "p370",
+                "include_dc": true,
+                "mixed_mode": { "pairs": [[1, 2]], "touchstone": true },
+                "deembed": { "plane_shifts": [{ "port": 1, "length_m": 1.0e-3, "n_eff": 1.0 }] }
+            }
+        }),
+    );
+    let ts_str = net["touchstone_snp"].as_str().unwrap_or_default();
+    assert!(ts_str.contains("[Version] 2.0"), "expected Touchstone v2.0 header:\n{ts_str}");
+    assert!(net["mixed_mode"].is_object() && net["mixed_mode"]["touchstone_sdd"].is_string(), "{net}");
+    assert_eq!(net["freqs_Hz"], json!([0.0, 1.0e9, 2.0e9]), "expected include_dc DC point at 0 Hz");
+    assert!(net["p370"].is_object(), "{net}");
+
+    // 2. Floquet periodic + diffraction_port active_reflection scan (FR-G-5)
+    let mut ef = Engine::new();
+    let lam = 1.0e-6;
+    let ac = 0.4 * lam;
+    let hc = 0.8 * lam;
+    cmd(&mut ef, "project_new", json!({ "title": "PR1 Floquet Scan", "dim": 3, "h": 0.25 * lam, "ephemeral": true }));
+    cmd(&mut ef, "add_box", json!({ "name": "cell", "min": [0.0, 0.0, 0.0], "max": [ac, ac, hc] }));
+    cmd(&mut ef, "add_overlay", json!({ "regions": [{ "name": "air", "input": "cell" }] }));
+    cmd(
+        &mut ef,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "driven",
+            "order": 2,
+            "study_params": { "freqs_hz": [299_792_458.0 / lam] }
+        }),
+    );
+    cmd(&mut ef, "set_material", json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0 } }));
+    cmd(
+        &mut ef,
+        "add_condition",
+        json!({ "physics": "ems", "on": "extreme(-x)", "kind": "periodic", "params": { "dest": "extreme(+x)", "phase": 0.0 } }),
+    );
+    cmd(
+        &mut ef,
+        "add_condition",
+        json!({ "physics": "ems", "on": "extreme(-y)", "kind": "periodic", "params": { "dest": "extreme(+y)", "phase": 0.0 } }),
+    );
+    cmd(
+        &mut ef,
+        "add_condition",
+        json!({ "physics": "ems", "on": "extreme(-z)", "kind": "diffraction_port", "params": { "name": "bot", "m_max": 0, "n_max": 0 } }),
+    );
+    cmd(
+        &mut ef,
+        "add_condition",
+        json!({ "physics": "ems", "on": "extreme(+z)", "kind": "diffraction_port", "params": { "name": "top", "m_max": 0, "n_max": 0 } }),
+    );
+
+    let ar = cmd(&mut ef, "active_reflection", json!({ "physics": "ems", "theta_deg": [0.0, 15.0], "phi_deg": 0.0 }));
+    let pts = ar["points"].as_array().unwrap();
+    assert_eq!(pts.len(), 4, "2 angles x (TE, TM): {ar}");
+    assert!(
+        pts.iter().all(|pt| pt["active_reflection_mag"].as_f64().is_some_and(|v| v < 0.05)),
+        "air unit cell reflection must be near 0: {ar}"
+    );
+    let ar_pairs = cmd(
+        &mut ef,
+        "active_reflection",
+        json!({ "physics": "ems", "port": "top", "angles": [[0.0, 0.0], [15.0, 45.0]] }),
+    );
+    assert_eq!(ar_pairs["count"], json!(4), "{ar_pairs}");
+}

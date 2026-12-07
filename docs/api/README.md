@@ -2,12 +2,13 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:0a3bdf74ffee697499c25634f5761ae0` · 133 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:6e4bb3b76f4b66df2ecfa30d0f340065` · 134 commands. `nyx api list` and `nyx api show <command>` print the same text.
 
 Geometry selectors (`docs/ux/selectors.md`) use the 2D `(x, z)` cross-section plane (`in_box([x0, z0], [x1, z1])` or `[x0, 0, z0]`), expose `<contour>.<role>` segment names from `add_contour`, and support bounded local refinement via `add_size(..., box=[min3, max3])`.
 
 | Command | Access | What it does |
 |---|---|---|
+| [`active_reflection`](active_reflection.md) | expensive | Run a Floquet active-reflection scan |
 | [`add_absorbing_layer`](add_absorbing_layer.md) | edit | Add an outward absorbing layer |
 | [`add_box`](add_box.md) | edit | Box |
 | [`add_chip_stack`](add_chip_stack.md) | edit | Add a 3D chip dielectric stack |
