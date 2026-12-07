@@ -1399,3 +1399,309 @@ fn run_determinism_3d_workload() -> Vec<f64> {
     }
     out
 }
+
+#[test]
+fn pcbc1_grid_aligned_pec_slot_preserves_aperture_and_warns_thin_pec() {
+    // 3D air domain [-0.02, 0.02]^3 with grid vertices every dl = 2.5 mm (`shift = 0`)
+    // and an explicit PEC plate at z in [0, 5 mm] (2 cells) with a 20 mm x 5 mm slot (`y in [-2.5 mm, +2.5 mm]`).
+    let vx: Vec<f64> = (-8..=8).map(|i| (i as f64) * 0.0025).collect();
+    let vy: Vec<f64> = (-4..=4).map(|j| (j as f64) * 0.0025).collect();
+    let vz: Vec<f64> = (-4..=6).map(|k| (k as f64) * 0.0025).collect();
+    let nx = vx.len() - 1;
+    let ny = vy.len() - 1;
+    let nz = vz.len() - 1;
+    let vid = |i: usize, j: usize, k: usize| -> u32 { ((i * (ny + 1) + j) * (nz + 1) + k) as u32 };
+
+    let mut pts = Vec::with_capacity(3 * (nx + 1) * (ny + 1) * (nz + 1));
+    for &x in &vx {
+        for &y in &vy {
+            for &z in &vz {
+                pts.extend_from_slice(&[x, y, z]);
+            }
+        }
+    }
+
+    let mut cells = Vec::new();
+    let mut cell_labels = Vec::new();
+    let mut facets = Vec::new();
+    let mut facet_labels = Vec::new();
+
+    for i in 0..nx {
+        let xc = 0.5 * (vx[i] + vx[i + 1]);
+        for j in 0..ny {
+            let yc = 0.5 * (vy[j] + vy[j + 1]);
+            for k in 0..nz {
+                let zc = 0.5 * (vz[k] + vz[k + 1]);
+                let in_plate_z = zc > 0.0 && zc < 0.005;
+                let in_slot = xc.abs() < 0.01 && yc.abs() < 0.0025;
+                let lab = if in_plate_z && !in_slot { 2 } else { 1 };
+                let v = [
+                    vid(i, j, k),
+                    vid(i + 1, j, k),
+                    vid(i + 1, j + 1, k),
+                    vid(i, j + 1, k),
+                    vid(i, j, k + 1),
+                    vid(i + 1, j, k + 1),
+                    vid(i + 1, j + 1, k + 1),
+                    vid(i, j + 1, k + 1),
+                ];
+                let tets = [
+                    [v[0], v[1], v[2], v[6]],
+                    [v[0], v[2], v[3], v[6]],
+                    [v[0], v[1], v[5], v[6]],
+                    [v[0], v[5], v[4], v[6]],
+                    [v[0], v[4], v[7], v[6]],
+                    [v[0], v[7], v[3], v[6]],
+                ];
+                for t in tets {
+                    cells.extend_from_slice(&t);
+                    cell_labels.push(lab);
+                }
+
+                // Tag slot wall facets y = -2.5 mm and y = +2.5 mm at z in [0, 5mm], |x| < 10mm as explicit PEC label 55
+                if in_plate_z && xc.abs() < 0.01 && yc > -0.0025 && yc < 0.0025 {
+                    if (vy[j] + 0.0025).abs() < 1e-9 {
+                        facets.extend_from_slice(&[vid(i, j, k), vid(i + 1, j, k), vid(i + 1, j, k + 1)]);
+                        facet_labels.push(55);
+                        facets.extend_from_slice(&[vid(i, j, k), vid(i + 1, j, k + 1), vid(i, j, k + 1)]);
+                        facet_labels.push(55);
+                    }
+                    if (vy[j + 1] - 0.0025).abs() < 1e-9 {
+                        facets.extend_from_slice(&[vid(i, j + 1, k), vid(i + 1, j + 1, k), vid(i + 1, j + 1, k + 1)]);
+                        facet_labels.push(55);
+                        facets.extend_from_slice(&[vid(i, j + 1, k), vid(i + 1, j + 1, k + 1), vid(i, j + 1, k + 1)]);
+                        facet_labels.push(55);
+                    }
+                }
+            }
+        }
+    }
+
+    let simplex = SimplexMesh::new(3, pts, cells, cell_labels, facets, facet_labels);
+    let mesh = Mesh::from_solver_mesh(&simplex).unwrap();
+
+    let mut cfg = FdtdStudyConfig {
+        max_steps: 20,
+        subpixel: SubpixelMode::Polarized,
+        conformal_pec: true,
+        pec_domains: vec![2],
+        ..Default::default()
+    };
+    cfg.grid.explicit_vertices = Some([vx.clone(), vy.clone(), vz.clone()]);
+    cfg.sources.push(FdtdSourceSpec::PointDipole {
+        name: "src".into(),
+        position: [0.0, 0.0, -0.005],
+        component: 1,
+        magnetic: false,
+        waveform: FdtdWaveform::Ricker { f0_hz: 8.0e9, amplitude: 1.0 },
+    });
+
+    let mut prob = Problem::new(Study::Fdtd(Box::new(cfg)), 1);
+    prob.materials.set(1, "eps_r", 1.0);
+    prob.pec.push(55);
+
+    let asm = nyx_ems::fdtd::assemble_fdtd(&mesh, &prob).expect("assemble aligned slot");
+    let ix_mid = 8usize; // x = 0.0
+    let iz_mid = 5usize; // z = 0.0025 (midplane of plate)
+                         // j = 3 spans y = [-2.5mm, 0.0]; j = 4 spans y = [0.0, +2.5mm] -> BOTH Ey edges inside slot must remain open!
+    assert!(
+        asm.mats.pec_len_y.as_slice()[asm.grid.idx(ix_mid, 3, iz_mid)] > 0.9,
+        "Ey in bottom half of 2-cell aligned slot was falsely clamped!"
+    );
+    assert!(
+        asm.mats.pec_len_y.as_slice()[asm.grid.idx(ix_mid, 4, iz_mid)] > 0.9,
+        "Ey in top half of 2-cell aligned slot was falsely clamped!"
+    );
+    // Tangential Ex on slot walls y = -2.5mm (j=3) and y = +2.5mm (j=5) must deterministically clamp to PEC!
+    assert_eq!(asm.mats.pec_len_x.as_slice()[asm.grid.idx(ix_mid, 3, iz_mid)], 0.0);
+    assert_eq!(asm.mats.pec_len_x.as_slice()[asm.grid.idx(ix_mid, 5, iz_mid)], 0.0);
+
+    let solved = nyx_ems::fdtd::solve_fdtd(&asm).expect("solve aligned slot");
+    let res = nyx_ems::fdtd::fdtd_fields(&asm, &solved).expect("fields aligned slot");
+    let warns = &res.diagnostics.as_ref().unwrap().warnings;
+    assert!(
+        warns.iter().any(|w| w.code == "fdtd_thin_pec_feature"),
+        "expected thin PEC warning for 2-cell plate/slot, got {warns:?}"
+    );
+}
+
+#[test]
+fn pcbc6_and_pcbc10_stacked_stability_resonances_and_gaussian_dc_warning() {
+    let lx = 0.030;
+    let ly = 0.020;
+    let lz = 0.015;
+    let mesh = Mesh::from_solver_mesh(&kuhn_3d_mesh([0.0, 0.0, 0.0], [lx, ly, lz], [9, 6, 6], |_| 1)).unwrap();
+
+    // 1. PCBC-10: low f0/fwidth GaussianPulse emits explicit DC warning
+    let mut cfg_dc = FdtdStudyConfig {
+        max_steps: 20,
+        boundaries: FdtdBoundaries { faces: [FdtdBcFace::Pec; 6] },
+        ..Default::default()
+    };
+    cfg_dc.grid.uniform_dl = Some([lx / 9.0, ly / 6.0, lz / 6.0]);
+    cfg_dc.sources.push(FdtdSourceSpec::PointDipole {
+        name: "low_q_gauss".into(),
+        position: [0.008, 0.007, 0.005],
+        component: 2,
+        magnetic: false,
+        waveform: FdtdWaveform::GaussianPulse {
+            f0_hz: 6.0e9,
+            fwidth_hz: 3.0e9, // f0 / fwidth = 2.0 -> exp(-2) = 0.135 > 1e-3
+            amplitude: 1.0,
+            phase_rad: 0.0,
+            peak_offset_sigma: 4.5,
+        },
+    });
+    let mut prob_dc = Problem::new(Study::Fdtd(Box::new(cfg_dc)), 1);
+    prob_dc.materials.set(1, "eps_r", 1.0);
+    let res_dc = run_fdtd(&mesh, &prob_dc).unwrap();
+    assert!(
+        res_dc.diagnostics.as_ref().unwrap().warnings.iter().any(|w| w.code == "fdtd_gaussian_dc_content"),
+        "expected Gaussian DC warning"
+    );
+
+    // 2. PCBC-6: Zero-DC Ricker + stacked multi-probe fit + stability filter + order/window controls on lossy PEC cavity
+    // TE101 exact frequency: (C0/2) * sqrt((1/0.03)^2 + (1/0.02)^2) = 9.013878e9 Hz
+    let f101_exact = 0.5 * C0 * ((1.0 / lx).powi(2) + (1.0 / ly).powi(2)).sqrt();
+    let tan_d = 0.01;
+    let eps_im = 1.0 * tan_d;
+    let mut cfg_stack = FdtdStudyConfig {
+        run_time_s: 2.0e-9,
+        shutoff_energy_ratio: 0.0,
+        boundaries: FdtdBoundaries { faces: [FdtdBcFace::Pec; 6] },
+        resonance_finder: nyx_ems::fdtd::ResonanceFinderConfig {
+            method: Some("prony".into()),
+            freq_range_hz: Some([6.5e9, 13.0e9]),
+            max_modes: Some(12),
+            order: Some(36),
+            start_time_s: Some(3.2e-10),
+            end_time_s: Some(1.9e-9),
+            window: Some("tukey".into()),
+            stability_filter: true,
+            stacked: true,
+            min_amplitude_ratio: Some(1e-3),
+        },
+        ..Default::default()
+    };
+    cfg_stack.grid.uniform_dl = Some([lx / 9.0, ly / 6.0, lz / 6.0]);
+    cfg_stack.sources.push(FdtdSourceSpec::PointDipole {
+        name: "ricker_dip".into(),
+        position: [0.008, 0.007, 0.006],
+        component: 2,
+        magnetic: false,
+        waveform: FdtdWaveform::Ricker { f0_hz: 9.5e9, amplitude: 1.0 },
+    });
+    cfg_stack.monitors.push(FdtdMonitorSpec::FieldTimeMonitor {
+        name: "p1".into(),
+        position: [0.021, 0.013, 0.007],
+        component: 2,
+        sample_stride: 1,
+        prony_freq_range_hz: None,
+        prony_start_time_s: None,
+        resonance_finder: None,
+    });
+    cfg_stack.monitors.push(FdtdMonitorSpec::FieldTimeMonitor {
+        name: "p2".into(),
+        position: [0.012, 0.014, 0.005],
+        component: 2,
+        sample_stride: 2, // Mix stride=1 and stride=2 probes to test synchronous resampling!
+        prony_freq_range_hz: None,
+        prony_start_time_s: None,
+        resonance_finder: None,
+    });
+
+    let mut prob_stack = Problem::new(Study::Fdtd(Box::new(cfg_stack)), 1);
+    prob_stack.materials.set(1, "eps_r", 1.0);
+    prob_stack.materials.set(1, "eps_r_im", eps_im);
+    let res_stack = run_fdtd(&mesh, &prob_stack).unwrap();
+    assert!(!res_stack.diagnostics.as_ref().unwrap().warnings.iter().any(|w| w.code == "fdtd_gaussian_dc_content"));
+    let md = FdtdMonitorData::of(&res_stack).unwrap();
+    assert!(!md.stacked_resonances.is_empty(), "expected non-empty stacked resonances");
+    let m101 = md
+        .stacked_resonances
+        .iter()
+        .min_by(|a, b| (a.freq_hz - f101_exact).abs().total_cmp(&(b.freq_hz - f101_exact).abs()))
+        .unwrap();
+    assert!(
+        (m101.freq_hz - f101_exact).abs() / f101_exact < 0.03,
+        "TE101 frequency {} too far from {f101_exact}",
+        m101.freq_hz
+    );
+    assert!(m101.q_factor > 50.0 && m101.q_factor < 180.0, "unexpected TE101 Q: {}", m101.q_factor);
+}
+
+#[test]
+fn pcbc7_pcbc8_pcbc9_point_dft_matches_time_dft_and_scales_linearly_with_dipole_moment() {
+    let d = 0.015;
+    let mesh = Mesh::from_solver_mesh(&kuhn_3d_mesh([-d, -d, -d], [d, d, d], [8, 8, 8], |_| 1)).unwrap();
+
+    let f0 = 6.0e9;
+    let probe_pt = [0.0041, -0.0023, 0.0011]; // Intentionally off-cell-center to verify exact Yee StaggeredStencil8!
+    let dl = 2.0 * d / 8.0;
+    let mut cfg_unit = FdtdStudyConfig {
+        max_steps: 90,
+        shutoff_energy_ratio: 0.0,
+        boundaries: FdtdBoundaries { faces: std::array::from_fn(|_| FdtdBcFace::default_cpml(3)) },
+        ..Default::default()
+    };
+    cfg_unit.grid.uniform_dl = Some([dl, dl, dl]);
+    cfg_unit.sources.push(FdtdSourceSpec::point_dipole(
+        "unit_dip",
+        [0.0, 0.0, 0.0],
+        2,
+        false,
+        1.0,
+        1.0,
+        FdtdWaveform::Ricker { f0_hz: f0, amplitude: 1.0 },
+    ));
+    cfg_unit.monitors.push(FdtdMonitorSpec::FieldMonitor {
+        name: "pt_exact".into(),
+        lo: Some(probe_pt),
+        hi: Some(probe_pt),
+        freqs_hz: vec![f0, 8.0e9],
+    });
+    cfg_unit.monitors.push(FdtdMonitorSpec::FieldTimeMonitor {
+        name: "pt_time".into(),
+        position: probe_pt,
+        component: 2,
+        sample_stride: 1,
+        prony_freq_range_hz: None,
+        prony_start_time_s: None,
+        resonance_finder: None,
+    });
+
+    let mut prob_unit = Problem::new(Study::Fdtd(Box::new(cfg_unit.clone())), 1);
+    prob_unit.materials.set(1, "eps_r", 1.0);
+    let res_unit = run_fdtd(&mesh, &prob_unit).unwrap();
+    let md_unit = FdtdMonitorData::of(&res_unit).unwrap();
+
+    let fmon = md_unit.field_monitor("pt_exact").expect("point FieldMonitor present in FdtdMonitorData");
+    assert_eq!(fmon.position, probe_pt);
+    let tdft = md_unit.dft_time_monitor("pt_time", &[f0, 8.0e9], true, None, None, None).unwrap();
+    for fi in 0..2 {
+        let e_fmon = c(fmon.ez[fi][0], fmon.ez[fi][1]);
+        let e_tdft = c(tdft.normalized[fi][0], tdft.normalized[fi][1]);
+        let rel = (e_fmon - e_tdft).norm() / e_fmon.norm().max(1e-30);
+        assert!(rel < 1e-4, "point FieldMonitor Ez vs dft_time_monitor mismatch at fi={fi}: {rel}");
+    }
+
+    // Calibrated moment scale (`current_a * length_m = 2.5 * 0.004 = 0.01`) scales linearity of E(f) identically
+    let mut cfg_scaled = cfg_unit;
+    cfg_scaled.sources[0] = FdtdSourceSpec::point_dipole(
+        "scaled_dip",
+        [0.0, 0.0, 0.0],
+        2,
+        false,
+        2.5,
+        0.004,
+        FdtdWaveform::Ricker { f0_hz: f0, amplitude: 1.0 },
+    );
+    let mut prob_scaled = Problem::new(Study::Fdtd(Box::new(cfg_scaled)), 1);
+    prob_scaled.materials.set(1, "eps_r", 1.0);
+    let res_scaled = run_fdtd(&mesh, &prob_scaled).unwrap();
+    let md_scaled = FdtdMonitorData::of(&res_scaled).unwrap();
+    let fmon_sc = md_scaled.field_monitor("pt_exact").unwrap();
+    let ez0 = c(fmon.ez[0][0], fmon.ez[0][1]).norm();
+    let ez_sc = c(fmon_sc.ez[0][0], fmon_sc.ez[0][1]).norm();
+    assert!((ez_sc - 0.01 * ez0).abs() / ez0 < 1e-10, "dipole moment scaling mismatch: {ez_sc} vs {}", 0.01 * ez0);
+}

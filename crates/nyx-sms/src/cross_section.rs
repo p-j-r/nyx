@@ -10,7 +10,6 @@ use crate::floquet::mixed_nodal_relations;
 use crate::lrb::AMPLIFYING_IM_TOL;
 use crate::pml::{outer_clamped_dofs_mixed, outer_clamped_dofs_simplex, ResolvedPmlDomains};
 use crate::problem::*;
-use femcore::fem::check_boundary_labels;
 use femcore::fem::*;
 use femcore::fem_mixed::{
     assemble_mass_mixed, lagrange_shape, lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace,
@@ -27,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 fn check_labels(mesh: &Discretisation, bcs: &[Bc]) -> Result<(), String> {
-    check_boundary_labels(mesh, bcs.iter().flat_map(|b| b.labels.iter().copied()))
+    crate::solid::check_active_boundary_labels_groups(&mesh.boundary_labels(), bcs)
 }
 
 fn to_complex(a: &Csr) -> CCsr {

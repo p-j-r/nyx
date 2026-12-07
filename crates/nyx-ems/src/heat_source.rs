@@ -174,6 +174,94 @@ pub fn compute_3d_heat_source_simplex_ext(
     inc_e: Option<&(dyn Fn([f64; 3]) -> [C; 3] + Sync)>,
     target_order: usize,
 ) -> Result<(Vec<f64>, f64), String> {
+    compute_3d_heat_source_simplex_impl(
+        mesh,
+        ned,
+        x_phys,
+        freq_hz,
+        pml_cells,
+        eps_phys_im,
+        mur_phys,
+        pec_labels,
+        surface_impedance,
+        f_ibc_default,
+        pert_ibc_tris,
+        pert_inv_scale,
+        sheet_2d,
+        imported_potential,
+        temperature_field,
+        inc_e,
+        target_order,
+        false,
+    )
+}
+
+/// Variant of [`compute_3d_heat_source_simplex_ext`] used by `UX-K1` (`perturbative_q`) cavity solves,
+/// where direct IBC sheets retained lossless `alpha_k = mu_0 / L_k_sq` in Stage 1/2 (`g_pert = R_s / (omega L_k_sq)^2`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_3d_heat_source_simplex_pert_q(
+    mesh: &Discretisation,
+    ned: &Ned3,
+    x_phys: &[C],
+    freq_hz: f64,
+    pml_cells: &[bool],
+    eps_phys_im: CellRef<'_, M3>,
+    mur_phys: CellRef<'_, f64>,
+    pec_labels: &[i32],
+    surface_impedance: &[SurfaceImpedanceBc],
+    f_ibc_default: f64,
+    pert_ibc_tris: &[PerturbativeIbcTri],
+    pert_inv_scale: f64,
+    sheet_2d: &[Sheet2dBc],
+    imported_potential: Option<&[f64]>,
+    temperature_field: Option<&[f64]>,
+    inc_e: Option<&(dyn Fn([f64; 3]) -> [C; 3] + Sync)>,
+    target_order: usize,
+    pert_q_direct: bool,
+) -> Result<(Vec<f64>, f64), String> {
+    compute_3d_heat_source_simplex_impl(
+        mesh,
+        ned,
+        x_phys,
+        freq_hz,
+        pml_cells,
+        eps_phys_im,
+        mur_phys,
+        pec_labels,
+        surface_impedance,
+        f_ibc_default,
+        pert_ibc_tris,
+        pert_inv_scale,
+        sheet_2d,
+        imported_potential,
+        temperature_field,
+        inc_e,
+        target_order,
+        pert_q_direct,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_3d_heat_source_simplex_impl(
+    mesh: &Discretisation,
+    ned: &Ned3,
+    x_phys: &[C],
+    freq_hz: f64,
+    pml_cells: &[bool],
+    eps_phys_im: CellRef<'_, M3>,
+    mur_phys: CellRef<'_, f64>,
+    pec_labels: &[i32],
+    surface_impedance: &[SurfaceImpedanceBc],
+    f_ibc_default: f64,
+    pert_ibc_tris: &[PerturbativeIbcTri],
+    pert_inv_scale: f64,
+    sheet_2d: &[Sheet2dBc],
+    imported_potential: Option<&[f64]>,
+    temperature_field: Option<&[f64]>,
+    inc_e: Option<&(dyn Fn([f64; 3]) -> [C; 3] + Sync)>,
+    target_order: usize,
+    pert_q_direct: bool,
+) -> Result<(Vec<f64>, f64), String> {
     let nc = mesh.n_cells();
     let nv = mesh.n_points();
     let omega = (2.0 * PI * freq_hz).max(1e-300);
@@ -312,7 +400,15 @@ pub fn compute_3d_heat_source_simplex_ext(
                 let f_ref = if bc.f_ref > 0.0 { bc.f_ref } else { f_ibc_default };
                 let omega_ref = 2.0 * PI * f_ref;
                 let (r_s, l_k_sq) = bc.eval_zs_at(f_ref);
-                let (_, g_eff) = ibc_parallel_params(r_s, l_k_sq, omega_ref);
+                let g_eff = if (pert_q_direct || bc.ibc_mode == "perturbative_q") && l_k_sq > 0.0 {
+                    if bc.lossless {
+                        0.0
+                    } else {
+                        r_s / (omega_ref * l_k_sq).powi(2)
+                    }
+                } else {
+                    ibc_parallel_params(r_s, l_k_sq, omega_ref).1
+                };
                 for f in 0..mesh.n_facets() {
                     if !bc.labels.contains(&mesh.facet_labels[f]) {
                         continue;
@@ -588,6 +684,85 @@ pub fn compute_3d_heat_source_mixed_ext(
     temperature_field: Option<&[f64]>,
     target_order: usize,
 ) -> Result<(Vec<f64>, f64), String> {
+    compute_3d_heat_source_mixed_impl(
+        mixed,
+        ned,
+        x_phys,
+        freq_hz,
+        pml_cells,
+        eps_phys_im,
+        pec_labels,
+        surface_impedance,
+        f_ibc_default,
+        pert_ibc_loss_w,
+        pert_ibc_tris,
+        sheet_2d,
+        imported_potential,
+        temperature_field,
+        target_order,
+        false,
+    )
+}
+
+/// Variant of [`compute_3d_heat_source_mixed_ext`] supporting `UX-K1` (`perturbative_q`) cavity solves.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_3d_heat_source_mixed_pert_q(
+    mixed: &MixedDiscretisation,
+    ned: &NedMixed,
+    x_phys: &[C],
+    freq_hz: f64,
+    pml_cells: &[bool],
+    eps_phys_im: CellRef<'_, M3>,
+    pec_labels: &[i32],
+    surface_impedance: &[SurfaceImpedanceBc],
+    f_ibc_default: f64,
+    pert_ibc_loss_w: f64,
+    pert_ibc_tris: &[PerturbativeIbcTri],
+    sheet_2d: &[Sheet2dBc],
+    imported_potential: Option<&[f64]>,
+    temperature_field: Option<&[f64]>,
+    target_order: usize,
+    pert_q_direct: bool,
+) -> Result<(Vec<f64>, f64), String> {
+    compute_3d_heat_source_mixed_impl(
+        mixed,
+        ned,
+        x_phys,
+        freq_hz,
+        pml_cells,
+        eps_phys_im,
+        pec_labels,
+        surface_impedance,
+        f_ibc_default,
+        pert_ibc_loss_w,
+        pert_ibc_tris,
+        sheet_2d,
+        imported_potential,
+        temperature_field,
+        target_order,
+        pert_q_direct,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_3d_heat_source_mixed_impl(
+    mixed: &MixedDiscretisation,
+    ned: &NedMixed,
+    x_phys: &[C],
+    freq_hz: f64,
+    pml_cells: &[bool],
+    eps_phys_im: CellRef<'_, M3>,
+    pec_labels: &[i32],
+    surface_impedance: &[SurfaceImpedanceBc],
+    f_ibc_default: f64,
+    pert_ibc_loss_w: f64,
+    pert_ibc_tris: &[PerturbativeIbcTri],
+    sheet_2d: &[Sheet2dBc],
+    imported_potential: Option<&[f64]>,
+    temperature_field: Option<&[f64]>,
+    target_order: usize,
+    pert_q_direct: bool,
+) -> Result<(Vec<f64>, f64), String> {
     let nv = mixed.n_points();
     let m_v = lumped_p1_vertex_mass_mixed(mixed);
 
@@ -698,8 +873,17 @@ pub fn compute_3d_heat_source_mixed_ext(
         }
         for bc in surface_impedance {
             let f_ref = if bc.f_ref > 0.0 { bc.f_ref } else { f_ibc_default };
+            let omega_ref = 2.0 * PI * f_ref;
             let (r_s, l_k_sq) = bc.eval_zs_at(f_ref);
-            let (_, g_eff) = ibc_parallel_params(r_s, l_k_sq, 2.0 * PI * f_ref);
+            let g_eff = if (pert_q_direct || bc.ibc_mode == "perturbative_q") && l_k_sq > 0.0 {
+                if bc.lossless {
+                    0.0
+                } else {
+                    r_s / (omega_ref * l_k_sq).powi(2)
+                }
+            } else {
+                ibc_parallel_params(r_s, l_k_sq, omega_ref).1
+            };
             for f in 0..mixed.n_facets() {
                 if !bc.labels.contains(&mixed.facet_labels[f]) {
                     continue;

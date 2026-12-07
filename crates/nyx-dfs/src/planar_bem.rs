@@ -8,10 +8,10 @@
 //! dense eigendecomposition / Cholesky, computes `C = K^T P^-1 K`, and optionally performs 1->4 panel subdivision with
 //! log-space SPD Richardson extrapolation (`richardson = true`).
 
+use crate::common::check_bcs_active_simplex;
 use crate::diag::DfsDiag;
 use crate::electro::EPS0;
 use crate::problem::{BcKind, Problem};
-use femcore::fem::check_boundary_labels;
 use femcore::linalg::driver::dense_eigh;
 use femcore::linalg::hmat2d::{dense_cholesky_solve_many, HMatrix2d, HMatrix2dOptions};
 use femcore::linalg::linop::LinearOperator;
@@ -1479,16 +1479,14 @@ pub fn solve_planar_bem_with_stack(
 ) -> Result<SolveResult, String> {
     let t0 = Instant::now();
     let order = spec.order;
-    check_boundary_labels(
-        mesh,
-        spec.bcs
-            .iter()
-            .filter(|b| !matches!(b.kind, BcKind::InfiniteElement(_)))
-            .flat_map(|b| b.labels.iter().copied()),
-    )?;
-    if spec.bcs.iter().any(|b| matches!(b.kind, BcKind::FarField { .. } | BcKind::InfiniteElement(_))) {
+    check_bcs_active_simplex(mesh, &spec.bcs, &[])?;
+    if spec
+        .bcs
+        .iter()
+        .any(|b| matches!(b.kind, BcKind::Open { .. } | BcKind::FarField { .. } | BcKind::InfiniteElement(_)))
+    {
         return Err(
-            "unsupported: planar_bem models open half-spaces via its layered Green's function and does not support volumetric 'far_field' or 'infinite_element' conditions".into(),
+            "unsupported: planar_bem models open half-spaces via its layered Green's function and does not support volumetric 'open', 'far_field', or 'infinite_element' conditions".into(),
         );
     }
     if spec.flux_bounds != "none" {

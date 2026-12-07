@@ -27,8 +27,8 @@ pub mod tensor;
 pub mod units;
 
 pub use bcs::{
-    bcs_gap, bcs_surface_impedance, surface_impedance_from_params, BcsEval, FilmModel,
-    Superconducting, BCS_GAP_RATIO, EV_TO_J, HBAR, K_B, MU0,
+    bcs_gap, bcs_surface_impedance, normal_metal_surface_impedance, surface_impedance_from_params,
+    BcsEval, FilmModel, RoughnessModel, Superconducting, BCS_GAP_RATIO, EV_TO_J, HBAR, K_B, MU0,
 };
 pub use coupled::{
     Dielectric, ElectroOptic, InterfaceLayer, Interfaces, Photoelastic, PiezoForm, Piezoelectric,
@@ -47,11 +47,11 @@ pub use sheet2d::{
     chemical_potential_from_gate_potential, gate_oxide_capacitance, kubo_graphene_interband,
     kubo_graphene_isotropic, kubo_graphene_tensor, sheet2d_fresnel_normal_tra,
     tm_plasmon_wavenumber_nonretarded, tm_plasmon_wavenumber_retarded_symmetric, Sheet2d,
-    Sheet2dModel, Sheet2dPole, DEFAULT_GRAPHENE_VF, EPS0 as SHEET2D_EPS0, ETA0 as SHEET2D_ETA0,
-    E_CHARGE, GRAPHENE_SIGMA0, SHEET_2D_KEYS,
+    Sheet2dEval, Sheet2dModel, Sheet2dPole, DEFAULT_GRAPHENE_VF, EPS0 as SHEET2D_EPS0,
+    ETA0 as SHEET2D_ETA0, E_CHARGE, GRAPHENE_SIGMA0, SHEET_2D_KEYS,
 };
 pub use source::Source;
-pub use spec::{merge_over, BaseLibrary, Library, MaterialSpec};
+pub use spec::{merge_over, BaseLibrary, EoState, Library, MaterialSpec};
 pub use state_t::{
     AxisClamp, CheckedTempEval, ComponentClamp, CrystalSetting, MaterialKind, PointGroup,
     TempClampInfo, TempCurve, TempTensor, TEMP_CURVE_KEYS,

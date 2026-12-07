@@ -100,11 +100,82 @@ pub enum DomainDispersion {
     /// Sellmeier permittivity converted to angular frequency:
     /// `ε(ω) = a + Σ_i b_i ω_{s,i}^2 / (ω_{s,i}^2 - ω^2)`, `ω_{s,i} = 2π c_0 / √c_{m2,i}`.
     Sellmeier { a: f64, b: Vec<f64>, c_m2: Vec<f64> },
+    /// Wideband causal Djordjevic-Sarkar dielectric dispersion under `exp(+i ω t)`:
+    /// `ε(ω) = ε_ref + K_ds * (ln((ω_2 + i ω) / (ω_1 + i ω)) - L_ref)`.
+    DjordjevicSarkar { eps_ref: f64, k_ds: f64, omega1: f64, omega2: f64, log_term_ref: f64 },
+    /// Multi-pole Debye relaxation model under `exp(+i ω t)`:
+    /// `ε(ω) = ε_∞ + Σ_k Δε_k / (1 + i ω τ_k)`.
+    Debye { eps_inf: C, poles: Vec<[f64; 2]> },
     /// Three orthogonal principal crystal dispersions rotated to the wafer frame via `euler_deg`.
     AnisotropicAxes { axes: [Box<DomainDispersion>; 3], euler_deg: [f64; 3] },
 }
 
 impl DomainDispersion {
+    /// Converts a causal library `[dielectric]` (`"djordjevic_sarkar"` or `"debye"`) specification
+    /// to an analytic [`DomainDispersion`] model when frequency-dependent.
+    pub fn from_dielectric(
+        d: &material::Dielectric,
+        euler_deg: [f64; 3],
+        temperature_k: Option<f64>,
+        e_field_v_per_m: Option<f64>,
+        prefer_free: bool,
+    ) -> Option<Self> {
+        if !d.is_frequency_dependent() {
+            return None;
+        }
+        let ((re_c0, _im_loss_c0), _) =
+            d.complex_permittivity_checked(None, temperature_k, e_field_v_per_m, prefer_free)?;
+        let model = d.model.as_deref().unwrap_or(if !d.debye_poles.is_empty() { "debye" } else { "constant" });
+        let mut axes_disp: Vec<Self> = Vec::with_capacity(3);
+        match model {
+            "djordjevic_sarkar" => {
+                let f_ref = d.loss_ref_freq.unwrap_or(1.0e9).max(1.0);
+                let f_lo = d.f_low.unwrap_or(1.0e3).max(1e-6);
+                let f_hi = d.f_high.unwrap_or(1.0e12).max(f_lo * 1.01);
+                let w_ref = 2.0 * PI * f_ref;
+                let omega1 = 2.0 * PI * f_lo;
+                let omega2 = 2.0 * PI * f_hi;
+                let den = ((w_ref / omega1).atan() - (w_ref / omega2).atan()).max(1e-18);
+                let log_term_ref = 0.5 * ((omega2 * omega2 + w_ref * w_ref) / (omega1 * omega1 + w_ref * w_ref)).ln();
+                // Evaluate constant reference point via checked helper at f_ref for base_re + static tan_d loss_ref.
+                let ((base_re_at_ref, loss_at_ref), _) =
+                    d.complex_permittivity_checked(Some(f_ref), temperature_k, e_field_v_per_m, prefer_free)?;
+                let atan_ref = ((w_ref / omega1).atan() - (w_ref / omega2).atan()).max(1e-18);
+                for a in 0..3 {
+                    let eps_ref = base_re_at_ref[a][a];
+                    let k_ds = loss_at_ref[a][a] / atan_ref;
+                    let _ = den;
+                    axes_disp.push(Self::DjordjevicSarkar { eps_ref, k_ds, omega1, omega2, log_term_ref });
+                }
+            }
+            "debye" => {
+                let d_sum: f64 = d.debye_poles.iter().map(|&[de, _]| de).sum();
+                let eps_inf_mat = d.eps_inf.as_ref().map(material::TensorProp::matrix).unwrap_or_else(|| {
+                    let mut m = re_c0;
+                    for (i, row) in m.iter_mut().enumerate() {
+                        row[i] = (row[i] - d_sum).max(1.0);
+                    }
+                    m
+                });
+                let ((_, loss_base), _) =
+                    d.complex_permittivity_checked(Some(0.0), temperature_k, e_field_v_per_m, prefer_free)?;
+                for a in 0..3 {
+                    axes_disp.push(Self::Debye {
+                        eps_inf: c(eps_inf_mat[a][a], -loss_base[a][a]),
+                        poles: d.debye_poles.clone(),
+                    });
+                }
+            }
+            _ => return None,
+        }
+        if axes_disp[0] == axes_disp[1] && axes_disp[1] == axes_disp[2] {
+            Some(axes_disp.into_iter().next().unwrap())
+        } else {
+            let [d0, d1, d2]: [Self; 3] = axes_disp.try_into().ok()?;
+            Some(Self::AnisotropicAxes { axes: [Box::new(d0), Box::new(d1), Box::new(d2)], euler_deg })
+        }
+    }
+
     /// Converts a library `[optical]` specification to an analytic QNM dispersion model when supported.
     pub fn from_optical(opt: &Optical, euler_deg: [f64; 3]) -> Option<Self> {
         let cvt_axis = |ax: &AxisModel| -> Option<Self> {
@@ -180,6 +251,19 @@ impl DomainDispersion {
                 }
                 eps
             }
+            Self::DjordjevicSarkar { eps_ref, k_ds, omega1, omega2, log_term_ref } => {
+                let z1 = c(*omega1, 0.0) + c(0.0, 1.0) * omega;
+                let z2 = c(*omega2, 0.0) + c(0.0, 1.0) * omega;
+                c(*eps_ref, 0.0) + ((z2 / z1).ln() - c(*log_term_ref, 0.0)).scale(*k_ds)
+            }
+            Self::Debye { eps_inf, poles } => {
+                let j = c(0.0, 1.0);
+                let mut eps = *eps_inf;
+                for &[de, tau] in poles {
+                    eps += c(de, 0.0) / (c(1.0, 0.0) + j * omega.scale(tau));
+                }
+                eps
+            }
             Self::AnisotropicAxes { axes, .. } => {
                 (axes[0].eval_scalar(omega) + axes[1].eval_scalar(omega) + axes[2].eval_scalar(omega)).scale(1.0 / 3.0)
             }
@@ -219,8 +303,77 @@ impl DomainDispersion {
                 }
                 deps
             }
+            Self::DjordjevicSarkar { k_ds, omega1, omega2, .. } => {
+                let z1 = c(*omega1, 0.0) + c(0.0, 1.0) * omega;
+                let z2 = c(*omega2, 0.0) + c(0.0, 1.0) * omega;
+                c(0.0, *k_ds) * (c(1.0, 0.0) / z2 - c(1.0, 0.0) / z1)
+            }
+            Self::Debye { poles, .. } => {
+                let j = c(0.0, 1.0);
+                let mut deps = c(0.0, 0.0);
+                for &[de, tau] in poles {
+                    let den = c(1.0, 0.0) + j * omega.scale(tau);
+                    deps += c(0.0, -de * tau) / (den * den);
+                }
+                deps
+            }
             Self::AnisotropicAxes { axes, .. } => {
                 (axes[0].deriv_scalar(omega) + axes[1].deriv_scalar(omega) + axes[2].deriv_scalar(omega))
+                    .scale(1.0 / 3.0)
+            }
+        }
+    }
+
+    /// Evaluates analytic second frequency derivative `d^2 ε_r / dω^2` at complex `ω`.
+    pub fn d2eval_scalar(&self, omega: C) -> C {
+        match self {
+            Self::Constant(_) => c(0.0, 0.0),
+            Self::DrudeLorentz { plasma, drude, lorentz, .. } => {
+                let j = c(0.0, 1.0);
+                let wp2 = plasma * plasma;
+                let mut d2 = c(0.0, 0.0);
+                if let Some([f0, g0]) = drude {
+                    let q = omega * omega - j * omega.scale(*g0);
+                    let dq = omega.scale(2.0) - j * *g0;
+                    // d/dw [ (dq * f0*wp2) / q^2 ] = f0*wp2 * (2*q - 2*dq^2) / q^3
+                    d2 += ((q.scale(2.0) - dq * dq.scale(2.0)) / (q * q * q)).scale(f0 * wp2);
+                }
+                for &[f, w0, g] in lorentz {
+                    let dd = c(w0 * w0, 0.0) - omega * omega + j * omega.scale(g);
+                    let ddd = omega.scale(2.0) - j * g;
+                    d2 += ((dd.scale(2.0) + ddd * ddd.scale(2.0)) / (dd * dd * dd)).scale(f * wp2);
+                }
+                d2
+            }
+            Self::Sellmeier { b, c_m2, .. } => {
+                let twopi_c = 2.0 * PI * C0;
+                let w2 = omega * omega;
+                let mut d2 = c(0.0, 0.0);
+                for (&bi, &ci) in b.iter().zip(c_m2) {
+                    if ci > 0.0 {
+                        let ws2 = (twopi_c * twopi_c) / ci;
+                        let den = c(ws2, 0.0) - w2;
+                        d2 += ((c(ws2, 0.0) + w2.scale(3.0)) / (den * den * den)).scale(2.0 * bi * ws2);
+                    }
+                }
+                d2
+            }
+            Self::DjordjevicSarkar { k_ds, omega1, omega2, .. } => {
+                let z1 = c(*omega1, 0.0) + c(0.0, 1.0) * omega;
+                let z2 = c(*omega2, 0.0) + c(0.0, 1.0) * omega;
+                c(*k_ds, 0.0) * (c(1.0, 0.0) / (z2 * z2) - c(1.0, 0.0) / (z1 * z1))
+            }
+            Self::Debye { poles, .. } => {
+                let j = c(0.0, 1.0);
+                let mut d2 = c(0.0, 0.0);
+                for &[de, tau] in poles {
+                    let den = c(1.0, 0.0) + j * omega.scale(tau);
+                    d2 += c(-2.0 * de * tau * tau, 0.0) / (den * den * den);
+                }
+                d2
+            }
+            Self::AnisotropicAxes { axes, .. } => {
+                (axes[0].d2eval_scalar(omega) + axes[1].d2eval_scalar(omega) + axes[2].d2eval_scalar(omega))
                     .scale(1.0 / 3.0)
             }
         }
@@ -289,6 +442,17 @@ impl DomainDispersion {
                         let ws = twopi_c / ci.sqrt();
                         out.push(c(ws, 0.0));
                         out.push(c(-ws, 0.0));
+                    }
+                }
+            }
+            Self::DjordjevicSarkar { omega1, omega2, .. } => {
+                out.push(c(0.0, *omega1));
+                out.push(c(0.0, *omega2));
+            }
+            Self::Debye { poles, .. } => {
+                for &[de, tau] in poles {
+                    if de != 0.0 && tau > 0.0 {
+                        out.push(c(0.0, 1.0 / tau));
                     }
                 }
             }
@@ -387,7 +551,7 @@ pub struct DispersiveQnmSolve {
 
 /// Helper to assemble a reduced Nédélec matrix over a subset of cells `predicate(ci)` with custom
 /// per-cell `(eps_ci, mu_inv_ci)` evaluated via `which` (`0 = curl-curl`, `1 = mass`).
-fn assemble_cell_subset_red(
+pub(crate) fn assemble_cell_subset_red(
     mesh: &Discretisation,
     ned: &Ned3,
     pmat: &CCsr,

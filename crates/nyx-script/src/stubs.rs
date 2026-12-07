@@ -125,7 +125,14 @@ pub fn nyx_pyi(engine: &Engine) -> String {
     {
         s.push_str(&method(&c).replacen("    def ", "    async def ", 1));
     }
-    s.push_str("\nclass _Nyx:\n    aio: _NyxAio\n");
+    s.push_str("class _NyxSpecial:\n    \"\"\"Fast special mathematical functions (`nyx.special`) accepting scalar `float` or sequence `list[float]` inputs.\"\"\"\n");
+    s.push_str("    def sph_jn(self, n: int, x: Any) -> Any:\n        \"\"\"Spherical Bessel function of the first kind j_n(x) (scalar or list).\"\"\"\n        ...\n");
+    s.push_str("    def sph_yn(self, n: int, x: Any) -> Any:\n        \"\"\"Spherical Bessel function of the second kind y_n(x) (scalar or list, x != 0).\"\"\"\n        ...\n");
+    s.push_str("    def sph_jn_all(self, n_max: int, x: Any) -> list[Any]:\n        \"\"\"Spherical Bessel functions [j_0(x), ..., j_{n_max}(x)].\"\"\"\n        ...\n");
+    s.push_str("    def sph_yn_all(self, n_max: int, x: Any) -> list[Any]:\n        \"\"\"Spherical Bessel functions [y_0(x), ..., y_{n_max}(x)] (x != 0).\"\"\"\n        ...\n");
+    s.push_str("    def bessel_j(self, n: int, x: Any) -> Any:\n        \"\"\"Cylindrical Bessel function of the first kind J_n(x) (integer n >= 0, scalar or list).\"\"\"\n        ...\n");
+    s.push_str("    def bessel_y(self, n: int, x: Any) -> Any:\n        \"\"\"Cylindrical Neumann function Y_n(x) (integer n >= 0, x > 0, scalar or list).\"\"\"\n        ...\n\n");
+    s.push_str("class _Nyx:\n    aio: _NyxAio\n    special: _NyxSpecial\n");
     s.push_str("    def call(self, name: str, args: dict[str, Any] = ..., /, **kwargs: Any) -> Any:\n        \"\"\"Any command by name, with its arguments as keywords or as one dict.\"\"\"\n        ...\n");
     for c in engine.catalog() {
         s.push_str(&method(&c));

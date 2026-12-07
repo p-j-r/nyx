@@ -381,6 +381,43 @@
     },
     {
       "applies": "boundary",
+      "doc": "2D cylindrical asymptotic outer boundary condition (du/dn + (1/(2r)) u = 0) for waveguide 'modes' studies; replaces the default outer PEC wall so guided modes decay radially without artificial box reflections (unsupported on 3D studies).",
+      "kind": "open",
+      "name": "Open boundary (2D asymptotic)",
+      "params": [
+        {
+          "doc": "Optional reference origin [x, y, z] for radial distance r; defaults to mesh bounding-box centroid",
+          "kind": {
+            "default": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "len": 3,
+            "type": "vector"
+          },
+          "label": "Reference center",
+          "name": "origin",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "Exterior relative permittivity used to characterize radiative cutoff (default 1.0)",
+          "kind": {
+            "default": 1.0,
+            "max": null,
+            "min": 2.2250738585072014e-308,
+            "type": "number"
+          },
+          "label": "Exterior relative permittivity",
+          "name": "eps_ext",
+          "required": false,
+          "unit": ""
+        }
+      ]
+    },
+    {
+      "applies": "boundary",
       "doc": "Electromagnetic mirror symmetry on any boundary plane: 'even' imposes PMC (tangential E even, normal E odd; H_y = 0 in TE) and 'odd' imposes PEC (tangential E odd, tangential E = 0; E_y = 0 in TM).",
       "kind": "symmetry",
       "name": "Mirror symmetry plane",
@@ -404,7 +441,7 @@
     },
     {
       "applies": "boundary",
-      "doc": "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 is given (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)). When `material` carries a [superconducting] block, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.",
+      "doc": "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 or `copper_foil` is set (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)) with optional Hammerstad-Jensen or Huray surface-roughness resistance scaling. When `material` or inline BCS parameters (`tc`, `gap_0_eV`, `lambda_l`, `xi_0`, `mean_free_path`, `sigma_n`, `dynes_gamma_eV`, `r_res`, `x_qp_floor`) are supplied, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.",
       "kind": "surface_impedance",
       "name": "Superconducting / resistive surface impedance",
       "params": [
@@ -448,6 +485,17 @@
           "unit": "S/m"
         },
         {
+          "doc": "PCB copper foil preset (sigma = 5.8e7 S/m, mu_r = 1, defaulting to Hammerstad roughness R_q = 1 um when roughness_model is omitted)",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Copper foil preset",
+          "name": "copper_foil",
+          "required": false,
+          "unit": ""
+        },
+        {
           "doc": "relative permeability used with normal-metal bulk conductivity sigma",
           "kind": {
             "default": 1.0,
@@ -457,6 +505,61 @@
           },
           "label": "Relative permeability",
           "name": "mu_r",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "conductor surface roughness model scaling skin-effect R_s",
+          "kind": {
+            "default": "none",
+            "options": [
+              "none",
+              "hammerstad",
+              "huray"
+            ],
+            "type": "choice"
+          },
+          "label": "Surface roughness model",
+          "name": "roughness_model",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "Hammerstad-Jensen RMS roughness height R_q",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "RMS surface roughness R_q",
+          "name": "roughness_rq",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "Huray snowball nodule sphere radius a",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Huray sphere radius a",
+          "name": "huray_radius",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "Huray snowball surface area ratio N * 4 pi a^2 / A_flat",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Huray snowball area ratio",
+          "name": "huray_ratio",
           "required": false,
           "unit": ""
         },
@@ -485,7 +588,7 @@
           "unit": "m"
         },
         {
-          "doc": "operating temperature for material surface impedance",
+          "doc": "operating temperature for material surface impedance (defaults to global params.temp_k when present)",
           "kind": {
             "default": 0.01,
             "max": null,
@@ -498,7 +601,7 @@
           "unit": "K"
         },
         {
-          "doc": "reference frequency for Z_s evaluation (0 or null uses the study/mode frequency)",
+          "doc": "reference frequency for Z_s evaluation (0 or null uses the study/mode/sweep frequency)",
           "kind": {
             "default": 0.0,
             "max": null,
@@ -538,18 +641,136 @@
           "unit": ""
         },
         {
-          "doc": "surface-impedance formulation: 'direct' adds Robin stiffness directly to the system matrix, 'perturbative' enforces strong PEC during eigensolve and computes Wheeler surface-current shifts in Stage 3, and 'auto' selects 'perturbative' for sub-grid P1 thin films",
+          "doc": "surface-impedance formulation: 'direct' adds Robin stiffness directly to the system matrix, 'perturbative' enforces strong PEC during eigensolve and computes Wheeler surface-current shifts in Stage 3, 'perturbative_q' keeps reactive inductance in a real symmetric eigensolve and computes resistive Q in Stage 3, and 'auto' selects 'perturbative' for sub-grid P1 thin films",
           "kind": {
             "default": "direct",
             "options": [
               "direct",
               "perturbative",
-              "auto"
+              "auto",
+              "perturbative_q"
             ],
             "type": "choice"
           },
           "label": "IBC formulation mode",
           "name": "ibc_mode",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "inline BCS superconductor critical temperature T_c (> 0 enables inline BCS surface impedance)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "BCS critical temperature T_c",
+          "name": "tc",
+          "required": false,
+          "unit": "K"
+        },
+        {
+          "doc": "inline zero-temperature superconducting gap in eV (0 uses 1.7638 k_B T_c)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "BCS zero-T gap Delta(0)",
+          "name": "gap_0_eV",
+          "required": false,
+          "unit": "eV"
+        },
+        {
+          "doc": "inline clean-limit London penetration depth",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "London penetration depth lambda_L",
+          "name": "lambda_l",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "inline Pippard/BCS coherence length",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "BCS coherence length xi_0",
+          "name": "xi_0",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "inline electron mean free path",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Electron mean free path ell",
+          "name": "mean_free_path",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "inline normal-state conductivity just above T_c",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Normal-state conductivity sigma_n",
+          "name": "sigma_n",
+          "required": false,
+          "unit": "S/m"
+        },
+        {
+          "doc": "inline Dynes pair-breaking broadening Gamma in eV",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Dynes broadening Gamma",
+          "name": "dynes_gamma_eV",
+          "required": false,
+          "unit": "eV"
+        },
+        {
+          "doc": "inline non-BCS residual sheet resistance floor",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Residual surface resistance R_res",
+          "name": "r_res",
+          "required": false,
+          "unit": "Ohm/sq"
+        },
+        {
+          "doc": "inline normalized excess quasiparticle density floor",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Quasiparticle floor x_qp",
+          "name": "x_qp_floor",
           "required": false,
           "unit": ""
         }
@@ -1192,6 +1413,32 @@
           "unit": "S"
         },
         {
+          "doc": "inline antisymmetric Hall real part sigma_xy = -sigma_yx",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Antisymmetric Hall real conductivity",
+          "name": "sigma_xy_re",
+          "required": false,
+          "unit": "S"
+        },
+        {
+          "doc": "inline antisymmetric Hall imaginary part sigma_xy = -sigma_yx",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Antisymmetric Hall imag conductivity",
+          "name": "sigma_xy_im",
+          "required": false,
+          "unit": "S"
+        },
+        {
           "doc": "gate oxide capacitance per unit area C_ox for electrostatic chemical-potential gating",
           "kind": {
             "default": 0.0,
@@ -1273,7 +1520,7 @@
     },
     {
       "applies": "boundary",
-      "doc": "Planar unit-cell face of a transversely Floquet-periodic driven study expanded in orthonormal TE/TM Rayleigh-Floquet harmonics; every propagating order is an S-matrix channel ('name:(m,n)TE|TM', |S|^2 = diffraction efficiency), evanescent orders enter the exact DtN operator.",
+      "doc": "Planar unit-cell face of a transversely Floquet-periodic driven study expanded in orthonormal TE/TM Rayleigh-Floquet harmonics; every propagating order is an S-matrix channel ('name:(m,n)TE|TM', |S|^2 = diffraction efficiency, S[to][from]), evanescent orders enter the exact DtN operator. Polarisation basis: tm_hat = kt/|kt| for oblique modes or axes_t[0] (e1, +x on a z-normal face) at normal incidence kt=0; te_hat = a_n x tm_hat (+y on a z-normal face with a_n=+z).",
       "kind": "diffraction_port",
       "name": "Floquet diffraction port",
       "params": [
@@ -2744,7 +2991,23 @@
     }
   ],
   "name": "Electromagnetic waves",
-  "params": [],
+  "params": [
+    {
+      "doc": "selects high-frequency clamped linear electro-optic Pockels tensor r^S ('clamped') or low-frequency free tensor r^T = r^S + p d ('free')",
+      "kind": {
+        "default": "clamped",
+        "options": [
+          "clamped",
+          "free"
+        ],
+        "type": "choice"
+      },
+      "label": "Electro-optic strain state",
+      "name": "eo_state",
+      "required": false,
+      "unit": ""
+    }
+  ],
   "properties": [
     {
       "default": 1.0,
@@ -2777,6 +3040,54 @@
       "name": "mu_r",
       "needed_by": [],
       "unit": ""
+    },
+    {
+      "default": 0.0,
+      "kind": "scalar",
+      "label": "Enable Djordjevic-Sarkar dispersion (0 or 1)",
+      "name": "djordjevic_sarkar",
+      "needed_by": [],
+      "unit": ""
+    },
+    {
+      "default": 1000000000.0,
+      "kind": "scalar",
+      "label": "Dispersion loss reference frequency",
+      "name": "loss_ref_freq",
+      "needed_by": [],
+      "unit": "Hz"
+    },
+    {
+      "default": 1000.0,
+      "kind": "scalar",
+      "label": "Djordjevic-Sarkar lower cutoff frequency",
+      "name": "f_low",
+      "needed_by": [],
+      "unit": "Hz"
+    },
+    {
+      "default": 1000000000000.0,
+      "kind": "scalar",
+      "label": "Djordjevic-Sarkar upper cutoff frequency",
+      "name": "f_high",
+      "needed_by": [],
+      "unit": "Hz"
+    },
+    {
+      "default": 0.0,
+      "kind": "scalar",
+      "label": "Single-pole Debye relaxation strength",
+      "name": "debye_delta_eps",
+      "needed_by": [],
+      "unit": ""
+    },
+    {
+      "default": 0.0,
+      "kind": "scalar",
+      "label": "Single-pole Debye relaxation time",
+      "name": "debye_tau",
+      "needed_by": [],
+      "unit": "s"
     },
     {
       "default": 0.0,
@@ -3506,6 +3817,51 @@
             },
             {
               "additionalProperties": false,
+              "description": "2D cylindrical asymptotic outer boundary condition (du/dn + (1/(2r)) u = 0) for waveguide 'modes' studies; replaces the default outer PEC wall so guided modes decay radially without artificial box reflections (unsupported on 3D studies).",
+              "properties": {
+                "kind": {
+                  "const": "open"
+                },
+                "on": {
+                  "description": "a region name or a boundary selector",
+                  "type": "string"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "eps_ext": {
+                      "default": 1.0,
+                      "description": "Exterior relative permittivity. Exterior relative permittivity used to characterize radiative cutoff (default 1.0)",
+                      "minimum": 2.2250738585072014e-308,
+                      "type": "number"
+                    },
+                    "origin": {
+                      "default": [
+                        0.0,
+                        0.0,
+                        0.0
+                      ],
+                      "description": "Reference center [m]. Optional reference origin [x, y, z] for radial distance r; defaults to mesh bounding-box centroid",
+                      "items": {
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    }
+                  },
+                  "required": [],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "on",
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "description": "Electromagnetic mirror symmetry on any boundary plane: 'even' imposes PMC (tangential E even, normal E odd; H_y = 0 in TE) and 'odd' imposes PEC (tangential E odd, tangential E = 0; E_y = 0 in TM).",
               "properties": {
                 "kind": {
@@ -3540,7 +3896,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 is given (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)). When `material` carries a [superconducting] block, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.",
+              "description": "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 or `copper_foil` is set (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)) with optional Hammerstad-Jensen or Huray surface-roughness resistance scaling. When `material` or inline BCS parameters (`tc`, `gap_0_eV`, `lambda_l`, `xi_0`, `mean_free_path`, `sigma_n`, `dynes_gamma_eV`, `r_res`, `x_qp_floor`) are supplied, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.",
               "properties": {
                 "kind": {
                   "const": "surface_impedance"
@@ -3564,9 +3920,20 @@
                       "minimum": 0.0,
                       "type": "number"
                     },
+                    "copper_foil": {
+                      "default": false,
+                      "description": "Copper foil preset. PCB copper foil preset (sigma = 5.8e7 S/m, mu_r = 1, defaulting to Hammerstad roughness R_q = 1 um when roughness_model is omitted)",
+                      "type": "boolean"
+                    },
+                    "dynes_gamma_eV": {
+                      "default": 0.0,
+                      "description": "Dynes broadening Gamma [eV]. inline Dynes pair-breaking broadening Gamma in eV",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
                     "f_ref": {
                       "default": 0.0,
-                      "description": "Reference frequency [Hz]. reference frequency for Z_s evaluation (0 or null uses the study/mode frequency)",
+                      "description": "Reference frequency [Hz]. reference frequency for Z_s evaluation (0 or null uses the study/mode/sweep frequency)",
                       "minimum": 0.0,
                       "type": "number"
                     },
@@ -3580,15 +3947,40 @@
                       ],
                       "type": "string"
                     },
+                    "gap_0_eV": {
+                      "default": 0.0,
+                      "description": "BCS zero-T gap Delta(0) [eV]. inline zero-temperature superconducting gap in eV (0 uses 1.7638 k_B T_c)",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "huray_radius": {
+                      "default": 0.0,
+                      "description": "Huray sphere radius a [m]. Huray snowball nodule sphere radius a",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "huray_ratio": {
+                      "default": 0.0,
+                      "description": "Huray snowball area ratio. Huray snowball surface area ratio N * 4 pi a^2 / A_flat",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
                     "ibc_mode": {
                       "default": "direct",
-                      "description": "IBC formulation mode. surface-impedance formulation: 'direct' adds Robin stiffness directly to the system matrix, 'perturbative' enforces strong PEC during eigensolve and computes Wheeler surface-current shifts in Stage 3, and 'auto' selects 'perturbative' for sub-grid P1 thin films",
+                      "description": "IBC formulation mode. surface-impedance formulation: 'direct' adds Robin stiffness directly to the system matrix, 'perturbative' enforces strong PEC during eigensolve and computes Wheeler surface-current shifts in Stage 3, 'perturbative_q' keeps reactive inductance in a real symmetric eigensolve and computes resistive Q in Stage 3, and 'auto' selects 'perturbative' for sub-grid P1 thin films",
                       "enum": [
                         "direct",
                         "perturbative",
-                        "auto"
+                        "auto",
+                        "perturbative_q"
                       ],
                       "type": "string"
+                    },
+                    "lambda_l": {
+                      "default": 0.0,
+                      "description": "London penetration depth lambda_L [m]. inline clean-limit London penetration depth",
+                      "minimum": 0.0,
+                      "type": "number"
                     },
                     "lossless": {
                       "default": false,
@@ -3600,10 +3992,38 @@
                       "description": "Conductor material. optional material from the library (or inline spec.materials) with [superconducting] or bulk electrical conductivity",
                       "type": "string"
                     },
+                    "mean_free_path": {
+                      "default": 0.0,
+                      "description": "Electron mean free path ell [m]. inline electron mean free path",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
                     "mu_r": {
                       "default": 1.0,
                       "description": "Relative permeability. relative permeability used with normal-metal bulk conductivity sigma",
                       "minimum": 2.2250738585072014e-308,
+                      "type": "number"
+                    },
+                    "r_res": {
+                      "default": 0.0,
+                      "description": "Residual surface resistance R_res [Ohm/sq]. inline non-BCS residual sheet resistance floor",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "roughness_model": {
+                      "default": "none",
+                      "description": "Surface roughness model. conductor surface roughness model scaling skin-effect R_s",
+                      "enum": [
+                        "none",
+                        "hammerstad",
+                        "huray"
+                      ],
+                      "type": "string"
+                    },
+                    "roughness_rq": {
+                      "default": 0.0,
+                      "description": "RMS surface roughness R_q [m]. Hammerstad-Jensen RMS roughness height R_q",
+                      "minimum": 0.0,
                       "type": "number"
                     },
                     "sigma": {
@@ -3612,15 +4032,39 @@
                       "minimum": 0.0,
                       "type": "number"
                     },
+                    "sigma_n": {
+                      "default": 0.0,
+                      "description": "Normal-state conductivity sigma_n [S/m]. inline normal-state conductivity just above T_c",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "tc": {
+                      "default": 0.0,
+                      "description": "BCS critical temperature T_c [K]. inline BCS superconductor critical temperature T_c (> 0 enables inline BCS surface impedance)",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
                     "temperature": {
                       "default": 0.01,
-                      "description": "Temperature [K]. operating temperature for material surface impedance",
+                      "description": "Temperature [K]. operating temperature for material surface impedance (defaults to global params.temp_k when present)",
                       "minimum": 0.0,
                       "type": "number"
                     },
                     "thickness": {
                       "default": 0.0,
                       "description": "Film thickness [m]. film thickness for BCS surface impedance",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "x_qp_floor": {
+                      "default": 0.0,
+                      "description": "Quasiparticle floor x_qp. inline normalized excess quasiparticle density floor",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "xi_0": {
+                      "default": 0.0,
+                      "description": "BCS coherence length xi_0 [m]. inline Pippard/BCS coherence length",
                       "minimum": 0.0,
                       "type": "number"
                     }
@@ -4075,6 +4519,16 @@
                       "minimum": 0.0,
                       "type": "number"
                     },
+                    "sigma_xy_im": {
+                      "default": 0.0,
+                      "description": "Antisymmetric Hall imag conductivity [S]. inline antisymmetric Hall imaginary part sigma_xy = -sigma_yx",
+                      "type": "number"
+                    },
+                    "sigma_xy_re": {
+                      "default": 0.0,
+                      "description": "Antisymmetric Hall real conductivity [S]. inline antisymmetric Hall real part sigma_xy = -sigma_yx",
+                      "type": "number"
+                    },
                     "tau_s": {
                       "default": 5e-13,
                       "description": "Relaxation time [s]. carrier momentum relaxation time tau in seconds",
@@ -4121,7 +4575,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Planar unit-cell face of a transversely Floquet-periodic driven study expanded in orthonormal TE/TM Rayleigh-Floquet harmonics; every propagating order is an S-matrix channel ('name:(m,n)TE|TM', |S|^2 = diffraction efficiency), evanescent orders enter the exact DtN operator.",
+              "description": "Planar unit-cell face of a transversely Floquet-periodic driven study expanded in orthonormal TE/TM Rayleigh-Floquet harmonics; every propagating order is an S-matrix channel ('name:(m,n)TE|TM', |S|^2 = diffraction efficiency, S[to][from]), evanescent orders enter the exact DtN operator. Polarisation basis: tm_hat = kt/|kt| for oblique modes or axes_t[0] (e1, +x on a z-normal face) at normal incidence kt=0; te_hat = a_n x tm_hat (+y on a z-normal face with a_n=+z).",
               "properties": {
                 "kind": {
                   "const": "diffraction_port"
@@ -4964,6 +5418,18 @@
                   "description": "d36 [m/V]",
                   "type": "number"
                 },
+                "debye_delta_eps": {
+                  "description": "Single-pole Debye relaxation strength []",
+                  "type": "number"
+                },
+                "debye_tau": {
+                  "description": "Single-pole Debye relaxation time [s]",
+                  "type": "number"
+                },
+                "djordjevic_sarkar": {
+                  "description": "Enable Djordjevic-Sarkar dispersion (0 or 1) []",
+                  "type": "number"
+                },
                 "eps_r": {
                   "description": "Relative permittivity []",
                   "oneOf": [
@@ -5038,8 +5504,20 @@
                     }
                   ]
                 },
+                "f_high": {
+                  "description": "Djordjevic-Sarkar upper cutoff frequency [Hz]",
+                  "type": "number"
+                },
+                "f_low": {
+                  "description": "Djordjevic-Sarkar lower cutoff frequency [Hz]",
+                  "type": "number"
+                },
                 "k_fcd": {
                   "description": "Free-carrier dispersion coefficient [m^3]",
+                  "type": "number"
+                },
+                "loss_ref_freq": {
+                  "description": "Dispersion loss reference frequency [Hz]",
                   "type": "number"
                 },
                 "loss_tangent": {
@@ -5150,7 +5628,17 @@
       },
       "params": {
         "additionalProperties": false,
-        "properties": {},
+        "properties": {
+          "eo_state": {
+            "default": "clamped",
+            "description": "Electro-optic strain state. selects high-frequency clamped linear electro-optic Pockels tensor r^S ('clamped') or low-frequency free tensor r^T = r^S + p d ('free')",
+            "enum": [
+              "clamped",
+              "free"
+            ],
+            "type": "string"
+          }
+        },
         "required": [],
         "type": "object"
       },
@@ -5370,6 +5858,11 @@
                     "description": "Number of modes",
                     "minimum": 1,
                     "type": "integer"
+                  },
+                  "perturbative_q": {
+                    "default": false,
+                    "description": "Perturbative Q (real eigensolve). solve the lossless reactive real symmetric eigenproblem (retaining reactive kinetic inductance and real permittivity) and compute quality factor Q perturbatively in Stage 3 without complex factorization",
+                    "type": "boolean"
                   },
                   "qnm_dipole": {
                     "default": [],
@@ -6903,6 +7396,17 @@
           "name": "f_min",
           "required": false,
           "unit": "Hz"
+        },
+        {
+          "doc": "solve the lossless reactive real symmetric eigenproblem (retaining reactive kinetic inductance and real permittivity) and compute quality factor Q perturbatively in Stage 3 without complex factorization",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Perturbative Q (real eigensolve)",
+          "name": "perturbative_q",
+          "required": false,
+          "unit": ""
         },
         {
           "doc": "solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization",

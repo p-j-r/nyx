@@ -1462,7 +1462,10 @@ pub fn solve_cavity(mesh: &Discretisation, problem: &Problem) -> Result<SolveRes
     let t0 = Instant::now();
     let mut asm = assemble_emw_eigen_at(mesh, problem, None)?;
     let mut solved = solve_emw_modes(&asm)?;
-    if let Some(f_mode) = problem.fixed_point_ibc_freq(asm.f0, solved.freqs.iter().map(|&(f, _)| f.re)) {
+    for _ in 0..3 {
+        let Some(f_mode) = problem.fixed_point_ibc_freq(asm.f0, solved.freqs.iter().map(|&(f, _)| f.re)) else {
+            break;
+        };
         asm = assemble_emw_eigen_at(mesh, problem, Some(f_mode))?;
         solved = solve_emw_modes(&asm)?;
     }
@@ -1634,6 +1637,66 @@ pub struct EmwAssembly {
     pub is_non_symmetric: bool,
     pub solver: String,
     pub exclude_static: bool,
+    pub perturbative_q: bool,
+}
+
+fn cavity_stage1_state(
+    problem: &Problem,
+    f0: f64,
+    cell_labels: &[i32],
+    eps_0: &CellProp<C3>,
+) -> (bool, Vec<crate::problem::SurfaceImpedanceBc>, Option<CellProp<C3>>) {
+    let pert_q = problem.perturbative_q || problem.surface_impedance.iter().any(|b| b.ibc_mode == "perturbative_q");
+    if !pert_q {
+        return (false, problem.surface_impedance.clone(), None);
+    }
+    let eff_ibcs = problem
+        .surface_impedance
+        .iter()
+        .map(|bc| {
+            let mut b = bc.clone();
+            if problem.perturbative_q || b.ibc_mode == "perturbative_q" {
+                let (_, lk) = b.eval_zs_at(f0);
+                if lk == 0.0 && !b.is_conductivity_driven() {
+                    b.ibc_mode = "perturbative".into();
+                } else {
+                    b.lossless = true;
+                    if b.ibc_mode == "perturbative_q" {
+                        b.ibc_mode = "direct".into();
+                    }
+                }
+            }
+            b
+        })
+        .collect();
+    let eps_real = (0..cell_labels.len())
+        .map(|ci| {
+            let mut t = *eps_0.get_cell(cell_labels, ci);
+            for a in 0..3 {
+                for b in 0..3 {
+                    let sym_im = 0.5 * (t[a][b].im + t[b][a].im);
+                    t[a][b].im -= sym_im;
+                }
+            }
+            t
+        })
+        .collect();
+    (true, eff_ibcs, Some(CellProp::from_cells(eps_real)))
+}
+
+fn complex_damping_port_loss(lumped_ports: &[AssembledLumpedPort], v_red: &[C], scale: C) -> f64 {
+    let mut p_w = 0.0_f64;
+    for lp in lumped_ports {
+        if !lp.bc.complex_damping || lp.bc.z0 <= 0.0 || lp.b_red.len() != v_red.len() {
+            continue;
+        }
+        let mut dot = c(0.0, 0.0);
+        for (&bi, &vi) in lp.b_red.iter().zip(v_red) {
+            dot += vi.scale(bi);
+        }
+        p_w += 0.5 * (dot * scale).norm_sqr() / lp.bc.z0;
+    }
+    p_w
 }
 
 /// Stage 2 output: complex frequencies (Hz) with the index of their reduced vector, sorted by real part.
@@ -1856,6 +1919,7 @@ fn assemble_emw_eigen_at(
     let (lo, hi) = mesh.bbox();
     let size = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max).max(1e-300);
     let f0 = f_eval_override.unwrap_or_else(|| if f_search > 0.0 { f_search } else { C0 / (2.0 * size) });
+    let (pert_q, eff_ibcs, eps_stage1) = cavity_stage1_state(problem, f0, &mesh.cell_labels, &mats.eps_0);
     let pml_table = EmPmlTable::from_simplex(mesh, &problem.materials, f0, true, false);
     if !pml_table.inactive_domains.is_empty() {
         return Err(format!(
@@ -1879,10 +1943,11 @@ fn assemble_emw_eigen_at(
     let vkey = vertex_keys(mesh, &matches);
     let ned = Ned3::new(mesh, order, vkey);
     let n = ned.n_dofs();
+    let eps_asm_ref = eps_stage1.as_ref().unwrap_or(&mats.eps_0).as_ref();
     let (k, m) = assemble_maxwell_with_pml_ref(
         mesh,
         &ned,
-        mats.eps_0.as_ref(),
+        eps_asm_ref,
         mats.mu_inv_0.as_ref(),
         pml_table.has_any().then_some(&pml_table),
     );
@@ -1890,20 +1955,13 @@ fn assemble_emw_eigen_at(
 
     let sigma = (2.0 * PI * f0 / C0).powi(2);
 
-    let has_cqed = !problem.surface_impedance.is_empty()
+    let has_cqed = !eff_ibcs.is_empty()
         || !problem.lumped_jj.is_empty()
         || !problem.lumped_ports.is_empty()
         || !problem.sheet_2d.is_empty();
     let has_sheets = has_cqed || !problem.pec.is_empty();
     let mut ibc_jj = if has_sheets {
-        let mut ij = assemble_ibc_and_jj_3d_cavity(
-            mesh,
-            &ned,
-            &problem.pec,
-            &problem.surface_impedance,
-            &problem.lumped_jj,
-            f0,
-        )?;
+        let mut ij = assemble_ibc_and_jj_3d_cavity(mesh, &ned, &problem.pec, &eff_ibcs, &problem.lumped_jj, f0)?;
         if !problem.sheet_2d.is_empty() {
             let has_non_sym_sheets = crate::ibc::assemble_sheet2d_3d_with_temp(
                 mesh,
@@ -2189,11 +2247,21 @@ fn assemble_emw_eigen_at(
             let mut k_tot_no_damp = k.clone();
             let mut k_tot = k.clone();
             let mut m_tot = m.clone();
-            if ij.k_ibc_full.nnz() > 0 {
-                k_tot_no_damp = k_tot_no_damp.add_scaled(&to_complex(&ij.k_ibc_full), c(1.0, 0.0));
-            }
-            if ij.kc_ibc_full.nnz() > 0 {
-                k_tot = k_tot.add_scaled(&ij.kc_ibc_full, c(1.0, 0.0));
+            if pert_q && !problem.sheet_2d.is_empty() && ij.kc_ibc_full.nnz() > 0 {
+                let re_sheet_and_ibc = to_complex(&to_real(&ij.kc_ibc_full));
+                k_tot_no_damp = k_tot_no_damp.add_scaled(&re_sheet_and_ibc, c(1.0, 0.0));
+                k_tot = k_tot.add_scaled(&re_sheet_and_ibc, c(1.0, 0.0));
+            } else {
+                if ij.k_ibc_full.nnz() > 0 {
+                    k_tot_no_damp = k_tot_no_damp.add_scaled(&to_complex(&ij.k_ibc_full), c(1.0, 0.0));
+                }
+                if pert_q {
+                    if ij.k_ibc_full.nnz() > 0 {
+                        k_tot = k_tot.add_scaled(&to_complex(&ij.k_ibc_full), c(1.0, 0.0));
+                    }
+                } else if ij.kc_ibc_full.nnz() > 0 {
+                    k_tot = k_tot.add_scaled(&ij.kc_ibc_full, c(1.0, 0.0));
+                }
             }
             if ij.k_jj_full.nnz() > 0 {
                 let kjj_c = to_complex(&ij.k_jj_full);
@@ -2205,7 +2273,7 @@ fn assemble_emw_eigen_at(
                 k_tot_no_damp = k_tot_no_damp.add_scaled(&kle_c, c(1.0, 0.0));
                 k_tot = k_tot.add_scaled(&kle_c, c(1.0, 0.0));
             }
-            if c_port_active_full.nnz() > 0 {
+            if !pert_q && c_port_active_full.nnz() > 0 {
                 k_tot = k_tot.add_scaled(&to_complex(&c_port_active_full), c(0.0, k0_f0));
             }
             if ij.m_jj_full.nnz() > 0 {
@@ -2252,7 +2320,7 @@ fn assemble_emw_eigen_at(
                 k_tot_no_damp = k_tot_no_damp.add_scaled(&kle_c, c(1.0, 0.0));
                 k_tot = k_tot.add_scaled(&kle_c, c(1.0, 0.0));
             }
-            if c_port_active_full.nnz() > 0 {
+            if !pert_q && c_port_active_full.nnz() > 0 {
                 k_tot = k_tot.add_scaled(&to_complex(&c_port_active_full), c(0.0, k0_f0));
             }
             if m_le_full.nnz() > 0 {
@@ -2260,7 +2328,11 @@ fn assemble_emw_eigen_at(
             }
             let kc_no_damp =
                 if has_extra_kcm { femcore::periodic::congruence(&pmat, &k_tot_no_damp) } else { k0_c_red.clone() };
-            let kc = if has_extra_kcm { femcore::periodic::congruence(&pmat, &k_tot) } else { k0_c_red };
+            let kc = if k_le_full.nnz() > 0 || m_le_full.nnz() > 0 || (!pert_q && c_port_active_full.nnz() > 0) {
+                femcore::periodic::congruence(&pmat, &k_tot)
+            } else {
+                k0_c_red
+            };
             let mc = if m_le_full.nnz() > 0 { femcore::periodic::congruence(&pmat, &m_tot) } else { m0_c_red };
             let c_damp_red = reduce_real_csr(&red, &pmat, &c_port_active_full);
             (
@@ -2371,6 +2443,7 @@ fn assemble_emw_eigen_at(
         is_non_symmetric,
         solver: problem.cavity_solver.clone(),
         exclude_static: problem.cavity_exclude_static,
+        perturbative_q: pert_q,
     })
 }
 
@@ -3062,6 +3135,7 @@ pub fn emw_eigen_fields(
         let (s_e, mut energy_row, mut equip_err) = compute_mode_energy_and_scale(f_raw, &vectors[i], rot, asm);
         let mut f = f_raw;
         let mut pert_inv_scale = 1.0_f64;
+        let mut u_mag_tot = energy_row.u_mag_vol_j + energy_row.u_kin_ibc_j + energy_row.u_ind_jj_j.iter().sum::<f64>();
         // FR-30: Perturbative Wheeler surface-current kinetic inductance and surface-resistance shifts
         if let Some(ref pe) = pert_eval {
             let scale_phys = rot * s_e;
@@ -3081,21 +3155,24 @@ pub fn emw_eigen_fields(
             for u in &mut energy_row.u_ind_jj_j {
                 *u *= inv_scale;
             }
-            let u_mag_tot = energy_row.u_mag_vol_j + energy_row.u_kin_ibc_j + energy_row.u_ind_jj_j.iter().sum::<f64>();
+            u_mag_tot = energy_row.u_mag_vol_j + energy_row.u_kin_ibc_j + energy_row.u_ind_jj_j.iter().sum::<f64>();
             equip_err = (energy_row.u_elec_j - u_mag_tot).abs() / energy_row.u_elec_j.max(1e-300);
-            let p_cond = (0.5 * inv_scale / (omega_0 * omega_0 * MU0 * MU0)) * sum_rs_ktilde2;
-            let u_tot = (energy_row.u_elec_j + u_mag_tot).max(1e-300);
-            let df_im = p_cond / (4.0 * PI * u_tot);
-            f = c(f_re_new, f_raw.im + df_im);
-            energy_row.freq_hz = f.re;
-            energy_row.q_factor = (f.im.abs() > 1e-12 * f.re.abs().max(1.0)).then(|| f.re / (2.0 * f.im.abs()));
+            if asm.perturbative_q {
+                f = c(f_re_new, f_raw.im);
+                energy_row.freq_hz = f.re;
+            } else {
+                let p_cond = (0.5 * inv_scale / (omega_0 * omega_0 * MU0 * MU0)) * sum_rs_ktilde2;
+                let u_tot = (energy_row.u_elec_j + u_mag_tot).max(1e-300);
+                let df_im = p_cond / (4.0 * PI * u_tot);
+                f = c(f_re_new, f_raw.im + df_im);
+                energy_row.freq_hz = f.re;
+                energy_row.q_factor = (f.im.abs() > 1e-12 * f.re.abs().max(1.0)).then(|| f.re / (2.0 * f.im.abs()));
+            }
         }
-        out_freqs.push((f, i));
-        max_equip_err = max_equip_err.max(equip_err);
         if asm.has_loss {
             let scale_phys = rot * s_e;
             let x_phys: Vec<C> = x.iter().map(|&z| z * scale_phys).collect();
-            let (q_opt, _) = crate::heat_source::compute_3d_heat_source_simplex_ext(
+            let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_simplex_pert_q(
                 mesh,
                 ned,
                 &x_phys,
@@ -3105,7 +3182,7 @@ pub fn emw_eigen_fields(
                 asm.mur_phys.as_ref(),
                 &problem.pec,
                 &problem.surface_impedance,
-                asm.f0,
+                if f.re > 0.0 { f.re } else { asm.f0 },
                 &asm.pert_ibc_tris,
                 pert_inv_scale,
                 &problem.sheet_2d,
@@ -3113,9 +3190,30 @@ pub fn emw_eigen_fields(
                 problem.sheet2d_temperature(),
                 None,
                 2,
+                asm.perturbative_q,
             )?;
             fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
+            if asm.perturbative_q {
+                let p_port_w = complex_damping_port_loss(&asm.lumped_ports, &vectors[i], scale_phys);
+                let p_tot = p_loss_w + p_port_w;
+                let u_tot = (energy_row.u_elec_j + u_mag_tot).max(1e-300);
+                let df_im = p_tot / (4.0 * PI * u_tot);
+                f = c(f.re, f_raw.im + df_im);
+                energy_row.freq_hz = f.re;
+                energy_row.q_factor = (f.im.abs() > 1e-12 * f.re.abs().max(1.0)).then(|| f.re / (2.0 * f.im.abs()));
+            }
+        } else if asm.perturbative_q {
+            let p_port_w = complex_damping_port_loss(&asm.lumped_ports, &vectors[i], rot * s_e);
+            if p_port_w > 0.0 {
+                let u_tot = (energy_row.u_elec_j + u_mag_tot).max(1e-300);
+                let df_im = p_port_w / (4.0 * PI * u_tot);
+                f = c(f.re, f_raw.im + df_im);
+                energy_row.freq_hz = f.re;
+                energy_row.q_factor = (f.im.abs() > 1e-12 * f.re.abs().max(1.0)).then(|| f.re / (2.0 * f.im.abs()));
+            }
         }
+        out_freqs.push((f, i));
+        max_equip_err = max_equip_err.max(equip_err);
         if let Some(o) = so {
             for f in &mut fields {
                 f.sample_order = Some(o);
@@ -3619,7 +3717,10 @@ pub fn solve_cavity_mixed(mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Pr
     let t0 = Instant::now();
     let (mut asm, mut ned_mixed, _) = assemble_emw_eigen_mixed_at(mixed, problem, false, None)?;
     let mut solved = solve_emw_modes(&asm)?;
-    if let Some(f_mode) = problem.fixed_point_ibc_freq(asm.f0, solved.freqs.iter().map(|&(f, _)| f.re)) {
+    for _ in 0..3 {
+        let Some(f_mode) = problem.fixed_point_ibc_freq(asm.f0, solved.freqs.iter().map(|&(f, _)| f.re)) else {
+            break;
+        };
         (asm, ned_mixed, _) = assemble_emw_eigen_mixed_at(mixed, problem, false, Some(f_mode))?;
         solved = solve_emw_modes(&asm)?;
     }
@@ -3714,7 +3815,10 @@ pub fn solve_cavity_mixed_ams(
 ) -> Result<SolveResult, String> {
     let t0 = Instant::now();
     let (mut asm, mut ned_mixed, mut solved) = run_cavity_mixed_ams_pass(mixed, problem, None)?;
-    if let Some(f_mode) = problem.fixed_point_ibc_freq(asm.f0, solved.freqs.iter().map(|&(f, _)| f.re)) {
+    for _ in 0..3 {
+        let Some(f_mode) = problem.fixed_point_ibc_freq(asm.f0, solved.freqs.iter().map(|&(f, _)| f.re)) else {
+            break;
+        };
         (asm, ned_mixed, solved) = run_cavity_mixed_ams_pass(mixed, problem, Some(f_mode))?;
     }
     let mut r = emw_eigen_fields_mixed(mesh, mixed, &ned_mixed, problem, &asm, &solved)?;
@@ -3750,6 +3854,7 @@ fn assemble_emw_eigen_mixed_at(
     let size = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max).max(1e-300);
     let f0 = f_eval_override.unwrap_or_else(|| if f_search > 0.0 { f_search } else { C0 / (2.0 * size) });
     let sigma = (2.0 * PI * f0 / C0).powi(2);
+    let (pert_q, eff_ibcs, eps_stage1) = cavity_stage1_state(problem, f0, &mesh.cell_labels, &mats.eps_0);
 
     let pml_table = EmPmlTable::from_mixed(mesh, &problem.materials, f0, true, is_iterative);
     if !pml_table.inactive_domains.is_empty() {
@@ -3774,30 +3879,25 @@ fn assemble_emw_eigen_mixed_at(
     let vkey = vertex_keys_mixed(mesh, &matches);
     let ned = NedMixed::with_vkey(mesh, order, vkey);
     let n = ned.n_dofs;
+    let eps_asm_ref = eps_stage1.as_ref().unwrap_or(&mats.eps_0).as_ref();
     let (k, m) = assemble_maxwell_mixed_ref(
         mesh,
         &ned,
-        mats.eps_0.as_ref(),
+        eps_asm_ref,
         mats.mu_inv_0.as_ref(),
         pml_table.has_any().then_some(&pml_table),
     );
     lap(&mut tl, "emw3d(mixed): numbering and assembly");
 
-    let has_cqed = !problem.surface_impedance.is_empty()
+    let has_cqed = !eff_ibcs.is_empty()
         || !problem.lumped_jj.is_empty()
         || !problem.lumped_ports.is_empty()
         || !problem.sheet_2d.is_empty();
     let has_sheets = has_cqed || !problem.pec.is_empty();
     let mut has_non_sym_sheets = false;
     let mut ibc_jj = if has_sheets {
-        let mut ij_tuple = assemble_ibc_and_jj_3d_mixed_cavity(
-            mesh,
-            &ned,
-            &problem.pec,
-            &problem.surface_impedance,
-            &problem.lumped_jj,
-            f0,
-        )?;
+        let mut ij_tuple =
+            assemble_ibc_and_jj_3d_mixed_cavity(mesh, &ned, &problem.pec, &eff_ibcs, &problem.lumped_jj, f0)?;
         if !problem.sheet_2d.is_empty() {
             has_non_sym_sheets = crate::mixed_ops::assemble_sheet2d_3d_mixed_with_temp(
                 mesh,
@@ -4119,11 +4219,21 @@ fn assemble_emw_eigen_mixed_at(
             let mut k_tot_no_damp = k.clone();
             let mut k_tot = k.clone();
             let mut m_tot = m.clone();
-            if ij.k_ibc_full.nnz() > 0 {
-                k_tot_no_damp = k_tot_no_damp.add_scaled(&to_complex(&ij.k_ibc_full), c(1.0, 0.0));
-            }
-            if ij.kc_ibc_full.nnz() > 0 {
-                k_tot = k_tot.add_scaled(&ij.kc_ibc_full, c(1.0, 0.0));
+            if pert_q && !problem.sheet_2d.is_empty() && ij.kc_ibc_full.nnz() > 0 {
+                let re_sheet_and_ibc = to_complex(&to_real(&ij.kc_ibc_full));
+                k_tot_no_damp = k_tot_no_damp.add_scaled(&re_sheet_and_ibc, c(1.0, 0.0));
+                k_tot = k_tot.add_scaled(&re_sheet_and_ibc, c(1.0, 0.0));
+            } else {
+                if ij.k_ibc_full.nnz() > 0 {
+                    k_tot_no_damp = k_tot_no_damp.add_scaled(&to_complex(&ij.k_ibc_full), c(1.0, 0.0));
+                }
+                if pert_q {
+                    if ij.k_ibc_full.nnz() > 0 {
+                        k_tot = k_tot.add_scaled(&to_complex(&ij.k_ibc_full), c(1.0, 0.0));
+                    }
+                } else if ij.kc_ibc_full.nnz() > 0 {
+                    k_tot = k_tot.add_scaled(&ij.kc_ibc_full, c(1.0, 0.0));
+                }
             }
             if ij.k_jj_full.nnz() > 0 {
                 let kjj_c = to_complex(&ij.k_jj_full);
@@ -4135,7 +4245,7 @@ fn assemble_emw_eigen_mixed_at(
                 k_tot_no_damp = k_tot_no_damp.add_scaled(&kle_c, c(1.0, 0.0));
                 k_tot = k_tot.add_scaled(&kle_c, c(1.0, 0.0));
             }
-            if c_port_active_full.nnz() > 0 {
+            if !pert_q && c_port_active_full.nnz() > 0 {
                 k_tot = k_tot.add_scaled(&to_complex(&c_port_active_full), c(0.0, k0_f0));
             }
             if ij.m_jj_full.nnz() > 0 {
@@ -4182,7 +4292,7 @@ fn assemble_emw_eigen_mixed_at(
                 k_tot_no_damp = k_tot_no_damp.add_scaled(&kle_c, c(1.0, 0.0));
                 k_tot = k_tot.add_scaled(&kle_c, c(1.0, 0.0));
             }
-            if c_port_active_full.nnz() > 0 {
+            if !pert_q && c_port_active_full.nnz() > 0 {
                 k_tot = k_tot.add_scaled(&to_complex(&c_port_active_full), c(0.0, k0_f0));
             }
             if m_le_full.nnz() > 0 {
@@ -4190,7 +4300,11 @@ fn assemble_emw_eigen_mixed_at(
             }
             let kc_no_damp =
                 if has_extra_kcm { femcore::periodic::congruence(&pmat, &k_tot_no_damp) } else { k0_c_red.clone() };
-            let kc = if has_extra_kcm { femcore::periodic::congruence(&pmat, &k_tot) } else { k0_c_red };
+            let kc = if k_le_full.nnz() > 0 || m_le_full.nnz() > 0 || (!pert_q && c_port_active_full.nnz() > 0) {
+                femcore::periodic::congruence(&pmat, &k_tot)
+            } else {
+                k0_c_red
+            };
             let mc = if m_le_full.nnz() > 0 { femcore::periodic::congruence(&pmat, &m_tot) } else { m0_c_red };
             let c_damp_red = reduce_real_csr(&red, &pmat, &c_port_active_full);
             (
@@ -4417,6 +4531,7 @@ fn assemble_emw_eigen_mixed_at(
             is_non_symmetric: mats.is_non_symmetric || has_non_sym_sheets,
             solver: problem.cavity_solver.clone(),
             exclude_static: problem.cavity_exclude_static,
+            perturbative_q: pert_q,
         },
         ned,
         masks,
@@ -4519,6 +4634,7 @@ pub fn emw_eigen_fields_mixed(
         let (s_e, mut energy_row, mut equip_err) = compute_mode_energy_and_scale(f_raw, &vectors[i], rot, asm);
         let mut f = f_raw;
         let mut pert_loss_w = 0.0_f64;
+        let mut u_mag_tot = energy_row.u_mag_vol_j + energy_row.u_kin_ibc_j + energy_row.u_ind_jj_j.iter().sum::<f64>();
         if let Some(ref pe) = pert_eval {
             let scale_phys = rot * s_e;
             let x_phys: Vec<C> = x.iter().map(|&z| z * scale_phys).collect();
@@ -4536,22 +4652,25 @@ pub fn emw_eigen_fields_mixed(
             for u in &mut energy_row.u_ind_jj_j {
                 *u *= inv_scale;
             }
-            let u_mag_tot = energy_row.u_mag_vol_j + energy_row.u_kin_ibc_j + energy_row.u_ind_jj_j.iter().sum::<f64>();
+            u_mag_tot = energy_row.u_mag_vol_j + energy_row.u_kin_ibc_j + energy_row.u_ind_jj_j.iter().sum::<f64>();
             equip_err = (energy_row.u_elec_j - u_mag_tot).abs() / energy_row.u_elec_j.max(1e-300);
             let p_cond = (0.5 * inv_scale / (omega_0 * omega_0 * MU0 * MU0)) * sum_rs_ktilde2;
             pert_loss_w = p_cond;
-            let u_tot = (energy_row.u_elec_j + u_mag_tot).max(1e-300);
-            let df_im = p_cond / (4.0 * PI * u_tot);
-            f = c(f_re_new, f_raw.im + df_im);
-            energy_row.freq_hz = f.re;
-            energy_row.q_factor = (f.im.abs() > 1e-12 * f.re.abs().max(1.0)).then(|| f.re / (2.0 * f.im.abs()));
+            if asm.perturbative_q {
+                f = c(f_re_new, f_raw.im);
+                energy_row.freq_hz = f.re;
+            } else {
+                let u_tot = (energy_row.u_elec_j + u_mag_tot).max(1e-300);
+                let df_im = p_cond / (4.0 * PI * u_tot);
+                f = c(f_re_new, f_raw.im + df_im);
+                energy_row.freq_hz = f.re;
+                energy_row.q_factor = (f.im.abs() > 1e-12 * f.re.abs().max(1.0)).then(|| f.re / (2.0 * f.im.abs()));
+            }
         }
-        out_freqs.push((f, i));
-        max_equip_err = max_equip_err.max(equip_err);
         if asm.has_loss {
             let scale_phys = rot * s_e;
             let x_phys: Vec<C> = x.iter().map(|&z| z * scale_phys).collect();
-            let (q_opt, _) = crate::heat_source::compute_3d_heat_source_mixed_ext(
+            let (q_opt, p_loss_w) = crate::heat_source::compute_3d_heat_source_mixed_pert_q(
                 mixed,
                 ned,
                 &x_phys,
@@ -4560,16 +4679,37 @@ pub fn emw_eigen_fields_mixed(
                 asm.eps_phys_im.as_ref(),
                 &problem.pec,
                 &problem.surface_impedance,
-                asm.f0,
+                if f.re > 0.0 { f.re } else { asm.f0 },
                 pert_loss_w,
                 &asm.pert_ibc_tris,
                 &problem.sheet_2d,
                 problem.imported_potential.as_deref(),
                 problem.sheet2d_temperature(),
                 2,
+                asm.perturbative_q,
             )?;
             fields.push(Field::scalar("Q_opt", "W/m^3", q_opt));
+            if asm.perturbative_q {
+                let p_port_w = complex_damping_port_loss(&asm.lumped_ports, &vectors[i], scale_phys);
+                let p_tot = p_loss_w + p_port_w;
+                let u_tot = (energy_row.u_elec_j + u_mag_tot).max(1e-300);
+                let df_im = p_tot / (4.0 * PI * u_tot);
+                f = c(f.re, f_raw.im + df_im);
+                energy_row.freq_hz = f.re;
+                energy_row.q_factor = (f.im.abs() > 1e-12 * f.re.abs().max(1.0)).then(|| f.re / (2.0 * f.im.abs()));
+            }
+        } else if asm.perturbative_q {
+            let p_port_w = complex_damping_port_loss(&asm.lumped_ports, &vectors[i], rot * s_e);
+            if p_port_w > 0.0 {
+                let u_tot = (energy_row.u_elec_j + u_mag_tot).max(1e-300);
+                let df_im = p_port_w / (4.0 * PI * u_tot);
+                f = c(f.re, f_raw.im + df_im);
+                energy_row.freq_hz = f.re;
+                energy_row.q_factor = (f.im.abs() > 1e-12 * f.re.abs().max(1.0)).then(|| f.re / (2.0 * f.im.abs()));
+            }
         }
+        out_freqs.push((f, i));
+        max_equip_err = max_equip_err.max(equip_err);
         if let Some(o) = so {
             for f in &mut fields {
                 f.sample_order = Some(o);
@@ -5183,5 +5323,41 @@ mod tests {
         assert!(m_pml_u.nnz() > 0);
         let sum_m = m_phys.add_scaled(&m_pml_u, c(1.0, 0.0));
         assert!(sum_m.nnz() >= m_phys.nnz());
+    }
+
+    #[test]
+    fn ux_k1_perturbative_q_real_eigensolve_matches_complex_direct_q() {
+        let mesh = femcore::testkit::block(22.86e-3, 25.0e-3, 10.16e-3, 4, 4, 2);
+        let te101_freq =
+            0.5 * C0 * ((1.0 / 22.86e-3_f64).powi(2) + (1.0 / 25.0e-3_f64).powi(2)).sqrt() / 2.2_f64.sqrt();
+        let make_prob = |pert_q: bool| {
+            let mut p = Problem::new(Study::Cavity { n_modes: 1, f_search: 0.9 * te101_freq }, 2);
+            p.materials.default.insert("eps_r".into(), 2.2);
+            p.materials.default.insert("loss_tangent".into(), 1.0e-3);
+            p.materials.default.insert("eps_r_im".into(), 2.2e-3);
+            p.surface_impedance.push(crate::problem::SurfaceImpedanceBc {
+                labels: vec![3, 4],
+                l_k_sq: 20.0e-12,
+                r_s: 5.0e-3,
+                f_ref: te101_freq,
+                ibc_mode: "direct".into(),
+                ..Default::default()
+            });
+            p.perturbative_q = pert_q;
+            p
+        };
+        let r_complex = solve_cavity(&mesh, &make_prob(false)).unwrap();
+        let r_pert = solve_cavity(&mesh, &make_prob(true)).unwrap();
+        let f_cx = r_complex.scalar("f re 1 (Hz)").or_else(|| r_complex.solutions[0].value).unwrap();
+        let f_pq = r_pert.scalar("f re 1 (Hz)").or_else(|| r_pert.solutions[0].value).unwrap();
+        let q_cx = r_complex.scalar("Q1").unwrap();
+        let q_pq = r_pert.scalar("Q1").unwrap();
+        assert!(((f_pq - f_cx) / f_cx).abs() < 1e-4, "f_pq={f_pq} vs f_cx={f_cx}");
+        assert!(((q_pq - q_cx) / q_cx).abs() < 5e-3, "Q_pq={q_pq} vs Q_cx={q_cx}");
+        let solver_kind = r_pert.diagnostics.as_ref().map(|d| d.solver_kind.as_str()).unwrap_or("");
+        assert!(
+            solver_kind.ends_with("_real"),
+            "expected real eigensolver backend for perturbative_q, got solver_kind={solver_kind:?}"
+        );
     }
 }

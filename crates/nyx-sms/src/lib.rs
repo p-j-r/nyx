@@ -951,6 +951,12 @@ pub fn run_prepared(
     }
     result.log.extend(progress.log().into_iter().skip(first_line));
     diag::finalize_sms_result(problem, &mut result);
+    nyx_physics::append_permittivity_provenance(
+        &problem.permittivity_provenance,
+        "sms",
+        problem.study.kind(),
+        &mut result,
+    );
     Ok(result)
 }
 

@@ -1978,6 +1978,11 @@ pub(crate) fn build_solve_ctx_with_project<'a>(
     ctx.library = Some(library.clone());
     ctx.wavelength = crate::materials::study_wavelength(p, spec);
     ctx.frequency = crate::materials::study_frequency(p, spec);
+    if let Some(proj) = project {
+        if proj.mesh_for(&spec.physics).sweep.is_none() {
+            ctx.geom_feature_list = Some(proj.geometry.clone());
+        }
+    }
     for imp in p.study_imports(&spec.study.kind) {
         let matches: Vec<_> = done
             .iter()

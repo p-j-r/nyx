@@ -11,7 +11,10 @@
 
 use crate::ibc::resolve_jj_l_and_ej;
 use crate::Ems;
-use femcore::material::{bcs_surface_impedance, FilmModel, TensorProp};
+use femcore::material::{
+    bcs_surface_impedance, normal_metal_surface_impedance, FilmModel, RoughnessModel, Superconducting, TensorProp,
+    EV_TO_J,
+};
 use femcore::props::{Materials, Periodic, Pml, PmlCoord, PmlDir, PmlProfile, TensorKind};
 use nyx_physics::decode::{
     domain_names_by_label, materials_by_label, resolve_conditions, tls_interfaces_from_spec, Params,
@@ -494,7 +497,7 @@ impl Study {
 }
 
 /// Allowed values for `surface_impedance` `ibc_mode`.
-pub const IBC_MODE_CHOICES: [&str; 3] = ["direct", "perturbative", "auto"];
+pub const IBC_MODE_CHOICES: [&str; 4] = ["direct", "perturbative", "auto", "perturbative_q"];
 
 /// Allowed values for `Study::Driven` `solver`.
 pub const DRIVEN_SOLVER_CHOICES: [&str; 6] = ["auto", "direct", "lblt", "blr", "mixed", "ams_fgmres"];
@@ -593,6 +596,20 @@ pub struct SurfaceImpedanceBc {
     pub sigma: Option<f64>,
     /// Relative permeability `mu_r > 0` paired with bulk `sigma` (defaults to `1.0`).
     pub mu_r: f64,
+    /// Surface roughness model name (`""` = infer, `"none"`, `"hammerstad"`, or `"huray"`).
+    pub roughness_model: String,
+    /// Hammerstad-Jensen RMS roughness height `R_q` (m).
+    pub roughness_rq: f64,
+    /// Huray snowball nodule sphere radius `a` (m).
+    pub huray_radius: f64,
+    /// Huray snowball area ratio `N * 4 pi a^2 / A_flat`.
+    pub huray_ratio: f64,
+    /// PCB copper foil preset flag.
+    pub copper_foil: bool,
+    /// Optional BCS superconducting model for self-consistent frequency/temperature evaluation.
+    pub bcs: Option<Superconducting>,
+    /// True when the caller explicitly fixed `f_ref > 0.0` (suppressing frequency tracking).
+    pub f_ref_fixed: bool,
 }
 
 impl Default for SurfaceImpedanceBc {
@@ -610,6 +627,13 @@ impl Default for SurfaceImpedanceBc {
             ibc_mode: "direct".into(),
             sigma: None,
             mu_r: 1.0,
+            roughness_model: String::new(),
+            roughness_rq: 0.0,
+            huray_radius: 0.0,
+            huray_ratio: 0.0,
+            copper_foil: false,
+            bcs: None,
+            f_ref_fixed: false,
         }
     }
 }
@@ -621,28 +645,70 @@ impl SurfaceImpedanceBc {
         self.sigma.is_some_and(|s| s > 0.0)
     }
 
-    /// True when surface resistance dissipates electromagnetic power (`!lossless` with `R_s > 0` or `sigma > 0`).
+    /// True when surface impedance is evaluated dynamically from bulk `sigma` or BCS `bcs` parameters.
+    #[inline]
+    pub fn is_dispersive_eval(&self) -> bool {
+        self.is_conductivity_driven() || self.bcs.is_some()
+    }
+
+    /// Returns the parsed conductor surface roughness model (honoring nonzero inline roughness fields
+    /// or `copper_foil` when `roughness_model` is empty, while `"none"` forces smooth `None`).
+    #[inline]
+    pub fn roughness(&self) -> RoughnessModel {
+        let model = self.roughness_model.trim().to_ascii_lowercase();
+        if model.is_empty() {
+            if self.roughness_rq > 0.0 {
+                return RoughnessModel::Hammerstad { rq_m: self.roughness_rq };
+            }
+            if self.huray_radius > 0.0 && self.huray_ratio > 0.0 {
+                return RoughnessModel::Huray { radius_m: self.huray_radius, ratio: self.huray_ratio };
+            }
+            if self.copper_foil {
+                return RoughnessModel::Hammerstad { rq_m: 1.0e-6 };
+            }
+            return RoughnessModel::None;
+        }
+        RoughnessModel::from_params(&model, self.roughness_rq, self.huray_radius, self.huray_ratio)
+            .unwrap_or(RoughnessModel::None)
+    }
+
+    /// True when surface resistance dissipates electromagnetic power (`!lossless` with `R_s > 0` or dispersive model).
     #[inline]
     pub fn is_lossy(&self) -> bool {
-        !self.lossless && (self.r_s > 0.0 || self.is_conductivity_driven())
+        !self.lossless && (self.r_s > 0.0 || self.is_dispersive_eval())
     }
 
     /// Evaluates `(R_s, L_k_sq)` at `study_freq_hz` (Hz), honoring `self.f_ref` when `self.f_ref > 0.0`
-    /// and computing normal-metal `Z_s(omega) = (1 + i) sqrt(omega * mu_0 * mu_r / (2 * sigma))` when `sigma > 0`.
+    /// and computing normal-metal `Z_s(omega) = (1 + i) sqrt(omega * mu_0 * mu_r / (2 * sigma))` with roughness
+    /// or arbitrary-purity BCS `Z_s(omega, T)` when active.
     #[inline]
     pub fn eval_zs_at(&self, study_freq_hz: f64) -> (f64, f64) {
+        let f_eval = if self.f_ref > 0.0 { self.f_ref } else { study_freq_hz };
         if let Some(sigma) = self.sigma.filter(|&s| s > 0.0) {
-            let f_eval = if self.f_ref > 0.0 { self.f_ref } else { study_freq_hz };
-            let omega = 2.0 * std::f64::consts::PI * f_eval;
-            if omega > 0.0 {
-                let mu0 = 4.0e-7 * std::f64::consts::PI;
-                let r_s = (omega * mu0 * self.mu_r.max(1e-300) / (2.0 * sigma)).sqrt();
-                let l_k_sq = r_s / omega;
+            if f_eval > 0.0 {
+                let (r_s, l_k_sq) =
+                    normal_metal_surface_impedance(sigma, self.mu_r.max(1e-300), f_eval, self.roughness());
                 return (if self.lossless { 0.0 } else { r_s }, l_k_sq);
+            }
+        }
+        if let Some(ref sc) = self.bcs {
+            if f_eval > 0.0 {
+                let fm = FilmModel::parse(&self.film_model).unwrap_or(FilmModel::TwoSided);
+                if let Ok(ev) = bcs_surface_impedance(sc, f_eval, self.temperature, self.thickness, fm) {
+                    return (if self.lossless { 0.0 } else { ev.r_s }, ev.l_k_sq);
+                }
             }
         }
         (if self.lossless { 0.0 } else { self.r_s }, self.l_k_sq)
     }
+}
+
+/// 2D cylindrical asymptotic outer boundary condition (`du/dn + (1/(2r)) u = 0`) for waveguide `modes` (`PCB-A-4`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenBc {
+    pub labels: Vec<i32>,
+    pub origin: Option<[f64; 3]>,
+    pub eps_ext: f64,
 }
 
 /// Lumped Josephson junction / nonlinear port boundary condition (`cavity` and `driven` studies).
@@ -932,6 +998,8 @@ pub struct Problem {
     pub pec: Vec<i32>,
     /// superconducting / resistive surface-impedance boundary conditions
     pub surface_impedance: Vec<SurfaceImpedanceBc>,
+    /// 2D cylindrical asymptotic open boundary conditions (waveguide `modes`)
+    pub open: Vec<OpenBc>,
     /// lumped Josephson junction boundary conditions (cavity / driven study)
     pub lumped_jj: Vec<LumpedJjBc>,
     /// lumped port boundary conditions (cavity / driven study)
@@ -999,8 +1067,12 @@ pub struct Problem {
     pub cavity_solver: String,
     /// whether 3D `cavity` excludes near-zero static modes (`f < 1e-6 * f_search`, `P3-2`)
     pub cavity_exclude_static: bool,
+    /// whether 3D `cavity` omits imaginary damping in Stage 1/2 to solve real symmetric and computes Q perturbatively in Stage 3 (`UX-K1`)
+    pub perturbative_q: bool,
     /// whether `axisymmetric_modes` returns an empty result with warning instead of an error when no mode converges (`P2-1`)
     pub axisym_allow_empty: bool,
+    /// active permittivity model provenance per library-backed region (`AX-8`)
+    pub permittivity_provenance: Vec<nyx_physics::PermittivityChoice>,
     /// optional cylindrical waveguide bend radius in metres along `+x` for conformal bent-mode solving (`Study::Modes`, `C1-1`)
     pub bend_radius: Option<f64>,
     /// optional domain labels filtering 2D waveguide modes by confinement fraction (`Study::Modes`, `UX-E2-1`)
@@ -1021,6 +1093,7 @@ impl Problem {
             pmc: vec![],
             pec: vec![],
             surface_impedance: vec![],
+            open: vec![],
             lumped_jj: vec![],
             lumped_ports: vec![],
             lumped_elements: vec![],
@@ -1054,7 +1127,9 @@ impl Problem {
             compute_cell_fields: true,
             cavity_solver: "auto".into(),
             cavity_exclude_static: false,
+            perturbative_q: false,
             axisym_allow_empty: false,
+            permittivity_provenance: vec![],
             bend_radius: None,
             guided_domains: vec![],
             min_fraction: 0.0,
@@ -1079,11 +1154,13 @@ impl Problem {
             || !self.radiation.is_empty()
     }
 
-    /// Returns a 1-step fixed-point modal frequency `f_mode` (Hz) when at least one dynamic
-    /// conductivity-driven (`sigma`, `f_ref <= 0`) `surface_impedance` BC is active and the physical
+    /// Returns a fixed-point modal frequency `f_mode` (Hz) when at least one dynamic dispersive
+    /// (`sigma` or BCS `[superconducting]` with `f_ref <= 0`) `surface_impedance` BC is active and the physical
     /// eigenmode nearest `f_eval` shifted by more than `1e-4` relative to `f_eval`.
     pub fn fixed_point_ibc_freq(&self, f_eval: f64, freqs_hz: impl IntoIterator<Item = f64>) -> Option<f64> {
-        if f_eval <= 0.0 || !self.surface_impedance.iter().any(|b| b.is_conductivity_driven() && b.f_ref <= 0.0) {
+        if f_eval <= 0.0
+            || !self.surface_impedance.iter().any(|b| b.is_dispersive_eval() && !b.f_ref_fixed && b.f_ref <= 0.0)
+        {
             return None;
         }
         let best = freqs_hz
@@ -1855,6 +1932,9 @@ impl Problem {
                 ("thickness", ibc.thickness),
                 ("temperature", ibc.temperature),
                 ("f_ref", ibc.f_ref),
+                ("roughness_rq", ibc.roughness_rq),
+                ("huray_radius", ibc.huray_radius),
+                ("huray_ratio", ibc.huray_ratio),
             ] {
                 if !v.is_finite() {
                     return Err(format!("surface_impedance parameter '{k}' is {v}: it must be a finite number"));
@@ -1864,6 +1944,37 @@ impl Problem {
                 if !s.is_finite() {
                     return Err(format!("surface_impedance parameter 'sigma' is {s}: it must be a finite number"));
                 }
+            }
+            if let Some(ref sc) = ibc.bcs {
+                for (k, v) in [
+                    ("tc", Some(sc.tc)),
+                    ("gap_0", sc.gap_0),
+                    ("lambda_l", sc.lambda_l),
+                    ("xi_0", sc.xi_0),
+                    ("mean_free_path", sc.mean_free_path),
+                    ("sigma_n", sc.sigma_n),
+                    ("dynes_gamma", sc.dynes_gamma),
+                    ("r_res", sc.r_res),
+                    ("x_qp_floor", sc.x_qp_floor),
+                ] {
+                    if let Some(x) = v {
+                        if !x.is_finite() {
+                            return Err(format!(
+                                "surface_impedance BCS parameter '{k}' is {x}: it must be a finite number"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for op in &self.open {
+            if let Some(o) = op.origin {
+                if o.iter().any(|x| !x.is_finite()) {
+                    return Err("open boundary 'origin' contains NaN or infinity".into());
+                }
+            }
+            if !op.eps_ext.is_finite() {
+                return Err(format!("open boundary parameter 'eps_ext' is {}: it must be a finite number", op.eps_ext));
             }
         }
         for jj in &self.lumped_jj {
@@ -1956,11 +2067,20 @@ impl Problem {
                         }
                     }
                 }
-                femcore::material::Sheet2dModel::Anisotropic { sigma_uu_0, sigma_vv_0, poles_u, poles_v, .. } => {
+                femcore::material::Sheet2dModel::Anisotropic {
+                    sigma_uu_0,
+                    sigma_vv_0,
+                    sigma_xy_0,
+                    poles_u,
+                    poles_v,
+                    ..
+                } => {
                     if !sigma_uu_0[0].is_finite()
                         || !sigma_uu_0[1].is_finite()
                         || !sigma_vv_0[0].is_finite()
                         || !sigma_vv_0[1].is_finite()
+                        || !sigma_xy_0[0].is_finite()
+                        || !sigma_xy_0[1].is_finite()
                     {
                         return Err("sheet_2d baseline conductivity contains NaN or infinity".into());
                     }
@@ -1976,6 +2096,8 @@ impl Problem {
                     sigma_uu_im,
                     sigma_vv_re,
                     sigma_vv_im,
+                    sigma_xy_re,
+                    sigma_xy_im,
                     ..
                 } => {
                     if omega.iter().any(|v| !v.is_finite())
@@ -1983,6 +2105,8 @@ impl Problem {
                         || sigma_uu_im.iter().any(|v| !v.is_finite())
                         || sigma_vv_re.iter().any(|v| !v.is_finite())
                         || sigma_vv_im.iter().any(|v| !v.is_finite())
+                        || sigma_xy_re.iter().any(|v| !v.is_finite())
+                        || sigma_xy_im.iter().any(|v| !v.is_finite())
                     {
                         return Err("sheet_2d tabulated data contains NaN or infinity".into());
                     }
@@ -2173,6 +2297,62 @@ fn normal_conductor_from_inline_spec<'a>(
         MaterialAssign::Override { material, overrides, .. } => {
             let (sig, mu) = read_tensor_props(overrides)?;
             Ok((sig, mu, Some(material.as_str())))
+        }
+    }
+}
+
+fn superconducting_from_inline_spec(
+    assign: Option<&MaterialAssign>,
+    mat_key: &str,
+) -> Result<Option<Superconducting>, Error> {
+    let Some(a) = assign else {
+        return Ok(None);
+    };
+    let read_from_scalars = |get: &dyn Fn(&str) -> Option<f64>| -> Result<Option<Superconducting>, Error> {
+        let tc_opt = get("tc");
+        let gap_ev = get("gap_0_eV");
+        let gap_j = get("gap_0");
+        let lambda_l = get("lambda_l").or_else(|| get("lambda_L"));
+        let xi_0 = get("xi_0");
+        let ell = get("mean_free_path");
+        let sigma_n = get("sigma_n");
+        let dynes_ev = get("dynes_gamma_eV");
+        let dynes_j = get("dynes_gamma");
+        let r_res = get("r_res");
+        let x_qp = get("x_qp_floor");
+        let any_sc = [tc_opt, gap_ev, gap_j, lambda_l, xi_0, ell, sigma_n, dynes_ev, dynes_j, r_res, x_qp]
+            .iter()
+            .any(Option::is_some);
+        if !any_sc {
+            return Ok(None);
+        }
+        let tc = tc_opt.ok_or_else(|| {
+            Error::invalid(format!("surface_impedance ('{mat_key}'): inline BCS material requires positive 'tc'"))
+        })?;
+        if !tc.is_finite() || tc <= 0.0 {
+            return Err(Error::invalid(format!("surface_impedance ('{mat_key}'): tc must be positive (got {tc})")));
+        }
+        Ok(Some(Superconducting {
+            tc,
+            gap_0: gap_ev.map(|v| v * EV_TO_J).or(gap_j),
+            lambda_l,
+            xi_0,
+            mean_free_path: ell,
+            sigma_n,
+            dynes_gamma: dynes_ev.map(|v| v * EV_TO_J).or(dynes_j),
+            r_res,
+            x_qp_floor: x_qp,
+            ..Default::default()
+        }))
+    };
+    match a {
+        MaterialAssign::Named(_) | MaterialAssign::Oriented { .. } => Ok(None),
+        MaterialAssign::Props(map) => read_from_scalars(&|k| map.get(k).copied()),
+        MaterialAssign::PropsTensor(map) | MaterialAssign::Override { overrides: map, .. } => {
+            read_from_scalars(&|k| match map.get(k) {
+                Some(&PropValue::Scalar(x)) => Some(x),
+                _ => None,
+            })
         }
     }
 }
@@ -2546,6 +2726,10 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     freqs_hz: fs,
                 });
             }
+            if cfg.geom_feature_list.is_none() && ctx.geom_feature_list.as_ref().is_some_and(|g| !g.features.is_empty())
+            {
+                cfg.geom_feature_list = ctx.geom_feature_list.clone();
+            }
             cfg.check_finite().map_err(Error::invalid)?;
             Study::Fdtd(Box::new(cfg))
         }
@@ -2580,6 +2764,12 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         "auto".into()
     };
     let cavity_exclude_static = if sd.kind == "cavity" { sp.boolean("exclude_static")? } else { false };
+    let perturbative_q = if sd.kind == "cavity" {
+        sp.boolean("perturbative_q")?
+            || spec.params.get("perturbative_q").and_then(serde_json::Value::as_bool).unwrap_or(false)
+    } else {
+        false
+    };
     let axisym_allow_empty = if sd.kind == "axisymmetric_modes" { sp.boolean("allow_empty")? } else { false };
 
     let cavity_f_min = if sd.kind == "cavity" {
@@ -2679,6 +2869,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     ctx_eff.progress = ctx.progress.clone();
 
     let mut materials = materials_by_label(spec, &ctx_eff, &ems.properties())?;
+    let permittivity_provenance = nyx_physics::describe_permittivity_choices(spec, &ctx_eff, &ems.properties());
     let domain_names = domain_names_by_label(spec, &ctx_eff)?;
     let temp_k = ctx_eff.temperature.or_else(|| {
         spec.params.get("temperature").and_then(serde_json::Value::as_f64).filter(|&t| t > 0.0 && t.is_finite())
@@ -2686,57 +2877,178 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     let mut d_omega_eps: BTreeMap<i32, [[f64; 3]; 3]> = BTreeMap::new();
     let mut thermo_optic_domains: BTreeMap<i32, ThermoOpticDomain> = BTreeMap::new();
     let mut domain_dispersions: BTreeMap<i32, crate::qnm::DomainDispersion> = BTreeMap::new();
-    if let Some(lib) = ctx_eff.library.as_ref() {
-        for (region, assign) in &spec.materials {
-            let Some((name, euler)) = assign.library_ref() else { continue };
-            let overrides = assign.inline_overrides();
-            let overrides_eps = overrides.is_some_and(|o| o.contains_key("eps_r"));
-            let overrides_loss = overrides.is_some_and(|o| {
-                o.contains_key("eps_r_im") || o.contains_key("loss_tangent") || o.contains_key("tan_delta")
-            });
-            let labels = ctx_eff.resolver.domains(region)?;
-            let mat = lib.require(name).map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
-            if !overrides_eps {
-                if let Some(opt) = mat.optical.as_ref() {
-                    if let Some(dd) = crate::qnm::DomainDispersion::from_optical(opt, euler) {
+    let prefer_free = matches!(
+        spec.params
+            .get("eo_state")
+            .or_else(|| spec.study.params.get("eo_state"))
+            .and_then(serde_json::Value::as_str),
+        Some(s) if s.eq_ignore_ascii_case("free")
+    );
+    let prop_val_to_tp = |pv: &PropValue| -> TensorProp {
+        let mut mat3 = [[0.0_f64; 3]; 3];
+        match pv {
+            &PropValue::Scalar(s) => {
+                mat3[0][0] = s;
+                mat3[1][1] = s;
+                mat3[2][2] = s;
+            }
+            &PropValue::Diag([x, y, z]) => {
+                mat3[0][0] = x;
+                mat3[1][1] = y;
+                mat3[2][2] = z;
+            }
+            &PropValue::Sym6([xx, yy, zz, xy, xz, yz]) => {
+                mat3 = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]];
+            }
+            &PropValue::Matrix(m) => mat3 = m,
+            PropValue::Matrix3x6(_) => {}
+        }
+        TensorProp::Symmetric([mat3[0][0], mat3[1][1], mat3[2][2], mat3[1][2], mat3[0][2], mat3[0][1]])
+    };
+    let build_inline_dielec = |base: Option<&femcore::material::Dielectric>,
+                               get: &dyn Fn(&str) -> Option<PropValue>|
+     -> Option<femcore::material::Dielectric> {
+        let scalar = |k: &str| match get(k) {
+            Some(PropValue::Scalar(x)) => Some(x),
+            _ => None,
+        };
+        let ds_opt = scalar("djordjevic_sarkar");
+        let tau_opt = scalar("debye_tau");
+        let de_opt = scalar("debye_delta_eps");
+        let touches_disp = ds_opt.is_some()
+            || tau_opt.is_some()
+            || scalar("loss_ref_freq").is_some()
+            || scalar("f_low").is_some()
+            || scalar("f_high").is_some();
+        let mut d = base.cloned().unwrap_or_default();
+        if !d.is_frequency_dependent() && !touches_disp {
+            return None;
+        }
+        if let Some(ev) = get("eps_r") {
+            let tp = prop_val_to_tp(&ev);
+            d.eps_r = Some(tp.clone());
+            d.eps_clamped = Some(tp.clone());
+            d.eps_free = Some(tp);
+        } else if d.eps_r.is_none() && d.eps_clamped.is_none() && d.eps_free.is_none() {
+            d.eps_r = Some(TensorProp::Scalar(1.0));
+        }
+        if let Some(tdv) = get("loss_tangent").or_else(|| get("tan_delta")) {
+            d.loss_tangent = Some(prop_val_to_tp(&tdv));
+        } else if let (None, Some(PropValue::Scalar(im_s))) = (&d.loss_tangent, get("eps_r_im")) {
+            let re0 = match get("eps_r") {
+                Some(PropValue::Scalar(s)) if s > 0.0 => s,
+                _ => 1.0,
+            };
+            d.loss_tangent = Some(TensorProp::Scalar((im_s / re0).max(0.0)));
+        }
+        if let Some(f) = scalar("loss_ref_freq") {
+            d.loss_ref_freq = Some(f);
+        }
+        if let Some(fl) = scalar("f_low") {
+            d.f_low = Some(fl);
+        }
+        if let Some(fh) = scalar("f_high") {
+            d.f_high = Some(fh);
+        }
+        if let Some(ds) = ds_opt {
+            d.model = Some(if ds > 0.0 { "djordjevic_sarkar" } else { "constant" }.to_string());
+        }
+        if let Some(tau) = tau_opt {
+            if tau > 0.0 {
+                d.model = Some("debye".to_string());
+                d.debye_poles = vec![[de_opt.unwrap_or(0.0), tau]];
+            }
+        }
+        d.is_frequency_dependent().then_some(d)
+    };
+    for (region, assign) in &spec.materials {
+        let labels = ctx_eff.resolver.domains(region)?;
+        match assign {
+            MaterialAssign::Props(map) => {
+                if let Some(d) = build_inline_dielec(None, &|k| map.get(k).copied().map(PropValue::Scalar)) {
+                    if let Some(dd) =
+                        crate::qnm::DomainDispersion::from_dielectric(&d, [0.0; 3], temp_k, None, prefer_free)
+                    {
                         for &l in &labels {
                             domain_dispersions.insert(l, dd.clone());
                         }
                     }
                 }
             }
-            if !overrides_eps && !overrides_loss && (mat.optical.is_some() || mat.dielectric.is_some()) {
-                let td = ThermoOpticDomain {
-                    spec: std::sync::Arc::new(mat.clone()),
-                    euler_deg: euler,
-                    wavelength_m: ctx_eff.wavelength,
-                    frequency_hz: ctx_eff.frequency,
-                };
-                for &l in &labels {
-                    thermo_optic_domains.insert(l, td.clone());
+            MaterialAssign::PropsTensor(map) => {
+                if let Some(d) = build_inline_dielec(None, &|k| map.get(k).copied()) {
+                    if let Some(dd) =
+                        crate::qnm::DomainDispersion::from_dielectric(&d, [0.0; 3], temp_k, None, prefer_free)
+                    {
+                        for &l in &labels {
+                            domain_dispersions.insert(l, dd.clone());
+                        }
+                    }
                 }
             }
-            let has_em_section = mat.dielectric.is_some()
-                || mat.electrical.permittivity.is_some()
-                || mat.electrical.conductivity.is_some();
-            if !overrides_eps {
-                if let (Some(opt), Some(lambda_m)) =
-                    (mat.optical.as_ref(), ctx_eff.wavelength.filter(|&lam| lam <= 3e-4 || !has_em_section))
-                {
-                    let mut diag = [0.0_f64; 3];
-                    for (axis, slot) in diag.iter_mut().enumerate() {
-                        let (n, k, dn_dlam, dk_dlam) = opt
-                            .nk(axis, lambda_m, temp_k)
-                            .map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
-                        let n_tilde = femcore::linalg::csr::c(n, -k);
-                        let dn_tilde = femcore::linalg::csr::c(dn_dlam, -dk_dlam);
-                        let d_om = n_tilde * n_tilde - n_tilde * dn_tilde * (2.0 * lambda_m);
-                        *slot = d_om.re;
+            MaterialAssign::Named(_) | MaterialAssign::Oriented { .. } | MaterialAssign::Override { .. } => {
+                let Some(lib) = ctx_eff.library.as_ref() else { continue };
+                let Some((name, euler)) = assign.library_ref() else { continue };
+                let overrides = assign.inline_overrides();
+                let overrides_eps = overrides.is_some_and(|o| o.contains_key("eps_r"));
+                let overrides_loss = overrides.is_some_and(|o| {
+                    o.contains_key("eps_r_im") || o.contains_key("loss_tangent") || o.contains_key("tan_delta")
+                });
+                let mat = lib.require(name).map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
+                if !overrides_eps {
+                    if let Some(opt) = mat.optical.as_ref() {
+                        if let Some(dd) = crate::qnm::DomainDispersion::from_optical(opt, euler) {
+                            for &l in &labels {
+                                domain_dispersions.insert(l, dd.clone());
+                            }
+                        }
                     }
-                    let cryst = [[diag[0], 0.0, 0.0], [0.0, diag[1], 0.0], [0.0, 0.0, diag[2]]];
-                    let glob = femcore::material::rotate_tensor(&cryst, &femcore::material::rotation(euler));
+                }
+                if let Some(d_eff) = match overrides {
+                    Some(ov) => build_inline_dielec(mat.dielectric.as_ref(), &|k| ov.get(k).copied()),
+                    None => mat.dielectric.as_ref().filter(|d| d.is_frequency_dependent()).cloned(),
+                } {
+                    if let Some(dd) =
+                        crate::qnm::DomainDispersion::from_dielectric(&d_eff, euler, temp_k, None, prefer_free)
+                    {
+                        for &l in &labels {
+                            domain_dispersions.insert(l, dd.clone());
+                        }
+                    }
+                }
+                if !overrides_eps && !overrides_loss && (mat.optical.is_some() || mat.dielectric.is_some()) {
+                    let td = ThermoOpticDomain {
+                        spec: std::sync::Arc::new(mat.clone()),
+                        euler_deg: euler,
+                        wavelength_m: ctx_eff.wavelength,
+                        frequency_hz: ctx_eff.frequency,
+                    };
                     for &l in &labels {
-                        d_omega_eps.insert(l, glob);
+                        thermo_optic_domains.insert(l, td.clone());
+                    }
+                }
+                let has_em_section = mat.dielectric.is_some()
+                    || mat.electrical.permittivity.is_some()
+                    || mat.electrical.conductivity.is_some();
+                if !overrides_eps {
+                    if let (Some(opt), Some(lambda_m)) =
+                        (mat.optical.as_ref(), ctx_eff.wavelength.filter(|&lam| lam <= 3e-4 || !has_em_section))
+                    {
+                        let mut diag = [0.0_f64; 3];
+                        for (axis, slot) in diag.iter_mut().enumerate() {
+                            let (n, k, dn_dlam, dk_dlam) = opt
+                                .nk(axis, lambda_m, temp_k)
+                                .map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
+                            let n_tilde = femcore::linalg::csr::c(n, -k);
+                            let dn_tilde = femcore::linalg::csr::c(dn_dlam, -dk_dlam);
+                            let d_om = n_tilde * n_tilde - n_tilde * dn_tilde * (2.0 * lambda_m);
+                            *slot = d_om.re;
+                        }
+                        let cryst = [[diag[0], 0.0, 0.0], [0.0, diag[1], 0.0], [0.0, 0.0, diag[2]]];
+                        let glob = femcore::material::rotate_tensor(&cryst, &femcore::material::rotation(euler));
+                        for &l in &labels {
+                            d_omega_eps.insert(l, glob);
+                        }
                     }
                 }
             }
@@ -2752,6 +3064,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     let mut pmc: Vec<i32> = vec![];
     let mut pec: Vec<i32> = vec![];
     let mut surface_impedance: Vec<SurfaceImpedanceBc> = vec![];
+    let mut open: Vec<OpenBc> = vec![];
     let mut lumped_jj: Vec<LumpedJjBc> = vec![];
     let mut lumped_ports: Vec<LumpedPortBc> = vec![];
     let mut lumped_elements: Vec<LumpedElementBc> = vec![];
@@ -2968,6 +3281,30 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             "pec" => {
                 pec.extend(r.labels);
             }
+            "open" => {
+                if !matches!(study, Study::Modes { .. }) {
+                    return Err(Error::Unsupported(format!(
+                        "open boundary condition in ems is supported for 2D 'modes' studies, not '{}'",
+                        study.kind()
+                    )));
+                }
+                let origin = if p.has("origin") {
+                    let v = p.vector("origin")?;
+                    if v.len() != 3 || v.iter().any(|x| !x.is_finite()) {
+                        return Err(Error::invalid("open boundary 'origin' must be 3 finite numbers [x, y, z]"));
+                    }
+                    Some([v[0], v[1], v[2]])
+                } else {
+                    None
+                };
+                let eps_ext = if p.has("eps_ext") { p.number("eps_ext")? } else { 1.0 };
+                if !eps_ext.is_finite() || eps_ext <= 0.0 {
+                    return Err(Error::invalid(format!(
+                        "open boundary parameter 'eps_ext' must be finite and > 0 (got {eps_ext})"
+                    )));
+                }
+                open.push(OpenBc { labels: r.labels, origin, eps_ext });
+            }
             "symmetry" => match p.text("parity")?.as_str() {
                 "even" | "" => pmc.extend(r.labels),
                 "odd" => pec.extend(r.labels),
@@ -2988,17 +3325,50 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                         ));
                     }
                 }
+                let copper_foil = p.boolean("copper_foil")?;
                 let mut sigma_eff = sigma_given.filter(|&s| s > 0.0);
+                if copper_foil && sigma_eff.is_none() {
+                    sigma_eff = Some(5.8e7);
+                }
                 let has_mu_r_param = p.has("mu_r");
                 let mut mu_r = p.optional_number("mu_r")?.unwrap_or(1.0);
                 if !mu_r.is_finite() || mu_r <= 0.0 {
                     return Err(Error::invalid("surface_impedance requires positive relative permeability 'mu_r'"));
                 }
+                let roughness_model_given = p.has("roughness_model");
+                let roughness_model_raw = p.text("roughness_model")?;
+                let mut roughness_rq = p.number("roughness_rq")?;
+                let huray_radius = p.number("huray_radius")?;
+                let huray_ratio = p.number("huray_ratio")?;
+                let roughness_model = if roughness_model_given {
+                    let norm = roughness_model_raw.trim().to_ascii_lowercase();
+                    RoughnessModel::from_params(&norm, roughness_rq, huray_radius, huray_ratio)
+                        .map_err(|e| Error::invalid(format!("surface_impedance: {e}")))?;
+                    if norm.is_empty() {
+                        "none".to_string()
+                    } else {
+                        norm
+                    }
+                } else if p.has("huray_radius") || p.has("huray_ratio") {
+                    RoughnessModel::from_params("huray", roughness_rq, huray_radius, huray_ratio)
+                        .map_err(|e| Error::invalid(format!("surface_impedance: {e}")))?;
+                    "huray".to_string()
+                } else if p.has("roughness_rq") && roughness_rq > 0.0 {
+                    RoughnessModel::from_params("hammerstad", roughness_rq, huray_radius, huray_ratio)
+                        .map_err(|e| Error::invalid(format!("surface_impedance: {e}")))?;
+                    "hammerstad".to_string()
+                } else if copper_foil {
+                    roughness_rq = 1.0e-6;
+                    "hammerstad".to_string()
+                } else {
+                    "none".to_string()
+                };
                 let material = p.text("material")?;
                 let mut thickness = p.number("thickness")?;
-                let temperature = p.number("temperature")?;
+                let temperature = if p.has("temperature") { p.number("temperature")? } else { temp_k.unwrap_or(0.01) };
                 let f_ref_given = p.optional_number("f_ref")?.unwrap_or(0.0);
-                let mut f_ref = if f_ref_given > 0.0 { f_ref_given } else { study.reference_freq() };
+                let f_ref = f_ref_given;
+                let f_ref_fixed = f_ref_given > 0.0;
                 let lossless = p.boolean("lossless")?;
                 let ibc_mode_raw = p.text("ibc_mode")?;
                 let ibc_mode = if ibc_mode_raw.is_empty() { "direct".to_string() } else { ibc_mode_raw };
@@ -3013,79 +3383,170 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                         "surface_impedance: unknown film_model '{film_model}' (expected 'two_sided', 'kerr' or 'thin_limit')"
                     ))
                 })?;
+                let inline_tc = p.number("tc")?;
+                let inline_gap_ev = p.number("gap_0_eV")?;
+                let inline_lambda_l = p.number("lambda_l")?;
+                let inline_xi_0 = p.number("xi_0")?;
+                let inline_ell = p.number("mean_free_path")?;
+                let inline_sigma_n = p.number("sigma_n")?;
+                let inline_dynes_ev = p.number("dynes_gamma_eV")?;
+                let inline_r_res = p.number("r_res")?;
+                let inline_x_qp = p.number("x_qp_floor")?;
+                let any_inline_bcs = p.has("tc")
+                    || p.has("gap_0_eV")
+                    || p.has("lambda_l")
+                    || p.has("xi_0")
+                    || p.has("mean_free_path")
+                    || p.has("sigma_n")
+                    || p.has("dynes_gamma_eV")
+                    || p.has("r_res")
+                    || p.has("x_qp_floor");
+
+                let mut bcs_model: Option<Superconducting> = None;
                 if !material.trim().is_empty() {
                     let mat_key = material.trim();
-                    let (inline_sigma, inline_mu_r, lib_alias) =
-                        normal_conductor_from_inline_spec(spec.materials.get(mat_key), mat_key)?;
-                    if !has_mu_r_param {
-                        if let Some(m) = inline_mu_r {
-                            mu_r = m;
-                        }
-                    }
-                    if let Some(s) = inline_sigma {
-                        if sigma_eff.is_none() {
-                            sigma_eff = Some(s);
-                        }
-                        f_ref = f_ref_given;
+                    let inline_sc = superconducting_from_inline_spec(spec.materials.get(mat_key), mat_key)?;
+                    if let Some(sc) = inline_sc {
+                        bcs_model = Some(sc);
                     } else {
-                        let lib_name = lib_alias.unwrap_or(mat_key);
-                        let lib = ctx.library.as_ref().ok_or_else(|| {
-                            Error::Unsupported(format!(
-                                "surface_impedance: material '{lib_name}' needs a material library, and this run has none"
-                            ))
-                        })?;
-                        let mat =
-                            lib.require(lib_name).map_err(|e| Error::invalid(format!("surface_impedance: {e}")))?;
-                        if let Some(sc) = mat.superconducting.as_ref() {
-                            if sigma_eff.is_some() {
-                                return Err(Error::invalid(
-                                    "surface_impedance: specify either a superconducting material or bulk conductivity 'sigma', not both",
-                                ));
+                        let (inline_sigma, inline_mu_r, lib_alias) =
+                            normal_conductor_from_inline_spec(spec.materials.get(mat_key), mat_key)?;
+                        if !has_mu_r_param {
+                            if let Some(m) = inline_mu_r {
+                                mu_r = m;
                             }
-                            if thickness <= 0.0 {
-                                thickness = sc.nominal_thickness.unwrap_or(0.0);
+                        }
+                        if let Some(s) = inline_sigma {
+                            if sigma_eff.is_none() {
+                                sigma_eff = Some(s);
                             }
-                            if !p.has("film_model") {
-                                fm = sc.film_model.unwrap_or(fm);
-                            }
-                            if f_ref <= 0.0 {
-                                return Err(Error::invalid(
-                                    "surface_impedance with a superconducting material requires a positive f_ref or study search frequency",
-                                ));
-                            }
-                            let eval = bcs_surface_impedance(sc, f_ref, temperature, thickness, fm)
-                                .map_err(|e| Error::invalid(format!("surface_impedance ('{lib_name}'): {e}")))?;
-                            l_k_sq = eval.l_k_sq;
-                            r_s = eval.r_s;
                         } else {
-                            let eff_temp = if p.has("temperature") { Some(temperature) } else { temp_k };
-                            let tp = mat.electrical_conductivity_at(eff_temp).ok_or_else(|| {
-                                Error::invalid(format!(
-                                    "surface_impedance: material '{lib_name}' has neither [superconducting] nor [electrical].conductivity"
+                            let lib_name = lib_alias.unwrap_or(mat_key);
+                            let lib = ctx.library.as_ref().ok_or_else(|| {
+                                Error::Unsupported(format!(
+                                    "surface_impedance: material '{lib_name}' needs a material library, and this run has none"
                                 ))
                             })?;
-                            let mat_sigma = scalar_tensor_prop(&tp)
-                                .map_err(|e| Error::invalid(format!("surface_impedance ('{lib_name}'): {e}")))?;
-                            if !mat_sigma.is_finite() || mat_sigma <= 0.0 {
-                                return Err(Error::invalid(format!(
-                                    "surface_impedance ('{lib_name}'): bulk conductivity sigma must be positive (got {mat_sigma})"
-                                )));
-                            }
-                            if sigma_eff.is_none() {
-                                sigma_eff = Some(mat_sigma);
-                            }
-                            if !has_mu_r_param && inline_mu_r.is_none() {
-                                if let Some(m) = mat.electrical.permeability {
-                                    mu_r = m;
+                            let mat =
+                                lib.require(lib_name).map_err(|e| Error::invalid(format!("surface_impedance: {e}")))?;
+                            if let Some(sc) = mat.superconducting.as_ref() {
+                                bcs_model = Some(sc.clone());
+                            } else {
+                                let eff_temp = if p.has("temperature") { Some(temperature) } else { temp_k };
+                                let tp = mat.electrical_conductivity_at(eff_temp).ok_or_else(|| {
+                                    Error::invalid(format!(
+                                        "surface_impedance: material '{lib_name}' has neither [superconducting] nor [electrical].conductivity"
+                                    ))
+                                })?;
+                                let mat_sigma = scalar_tensor_prop(&tp)
+                                    .map_err(|e| Error::invalid(format!("surface_impedance ('{lib_name}'): {e}")))?;
+                                if !mat_sigma.is_finite() || mat_sigma <= 0.0 {
+                                    return Err(Error::invalid(format!(
+                                        "surface_impedance ('{lib_name}'): bulk conductivity sigma must be positive (got {mat_sigma})"
+                                    )));
+                                }
+                                if sigma_eff.is_none() {
+                                    sigma_eff = Some(mat_sigma);
+                                }
+                                if !has_mu_r_param && inline_mu_r.is_none() {
+                                    if let Some(m) = mat.electrical.permeability {
+                                        mu_r = m;
+                                    }
                                 }
                             }
-                            f_ref = f_ref_given;
                         }
                     }
-                } else if sigma_eff.is_some() {
-                    f_ref = f_ref_given;
                 }
-                if sigma_eff.is_some() {
+
+                if any_inline_bcs {
+                    let sc = if let Some(mut existing) = bcs_model {
+                        if p.has("tc") {
+                            if !inline_tc.is_finite() || inline_tc <= 0.0 {
+                                return Err(Error::invalid("surface_impedance: 'tc' must be positive"));
+                            }
+                            existing.tc = inline_tc;
+                        }
+                        if p.has("gap_0_eV") && inline_gap_ev > 0.0 {
+                            existing.gap_0 = Some(inline_gap_ev * EV_TO_J);
+                        }
+                        if p.has("lambda_l") && inline_lambda_l > 0.0 {
+                            existing.lambda_l = Some(inline_lambda_l);
+                        }
+                        if p.has("xi_0") && inline_xi_0 > 0.0 {
+                            existing.xi_0 = Some(inline_xi_0);
+                        }
+                        if p.has("mean_free_path") && inline_ell > 0.0 {
+                            existing.mean_free_path = Some(inline_ell);
+                        }
+                        if p.has("sigma_n") && inline_sigma_n > 0.0 {
+                            existing.sigma_n = Some(inline_sigma_n);
+                        }
+                        if p.has("dynes_gamma_eV") {
+                            existing.dynes_gamma = Some(inline_dynes_ev * EV_TO_J);
+                        }
+                        if p.has("r_res") {
+                            existing.r_res = Some(inline_r_res);
+                        }
+                        if p.has("x_qp_floor") {
+                            existing.x_qp_floor = Some(inline_x_qp);
+                        }
+                        existing
+                    } else {
+                        if !inline_tc.is_finite() || inline_tc <= 0.0 {
+                            return Err(Error::invalid(
+                                "surface_impedance inline BCS parameters require positive critical temperature 'tc'",
+                            ));
+                        }
+                        Superconducting {
+                            tc: inline_tc,
+                            gap_0: (p.has("gap_0_eV") && inline_gap_ev > 0.0).then_some(inline_gap_ev * EV_TO_J),
+                            lambda_l: (p.has("lambda_l") && inline_lambda_l > 0.0).then_some(inline_lambda_l),
+                            xi_0: (p.has("xi_0") && inline_xi_0 > 0.0).then_some(inline_xi_0),
+                            mean_free_path: (p.has("mean_free_path") && inline_ell > 0.0).then_some(inline_ell),
+                            sigma_n: (p.has("sigma_n") && inline_sigma_n > 0.0).then_some(inline_sigma_n),
+                            dynes_gamma: p.has("dynes_gamma_eV").then_some(inline_dynes_ev * EV_TO_J),
+                            r_res: p.has("r_res").then_some(inline_r_res),
+                            x_qp_floor: p.has("x_qp_floor").then_some(inline_x_qp),
+                            ..Default::default()
+                        }
+                    };
+                    bcs_model = Some(sc);
+                }
+
+                if let Some(ref sc) = bcs_model {
+                    if sigma_eff.is_some() {
+                        return Err(Error::invalid(
+                            "surface_impedance: specify either superconducting BCS parameters or bulk conductivity 'sigma'/'copper_foil', not both",
+                        ));
+                    }
+                    if l_k_sq > 0.0 || r_s > 0.0 {
+                        return Err(Error::invalid(
+                            "surface_impedance: specify either superconducting BCS parameters or explicit (R_s, L_k_sq), not both",
+                        ));
+                    }
+                    if roughness_model != "none" {
+                        return Err(Error::invalid(
+                            "surface_impedance: roughness correction requires bulk conductivity 'sigma', a normal-conductor material, or copper_foil = true",
+                        ));
+                    }
+                    if thickness <= 0.0 {
+                        thickness = sc.nominal_thickness.unwrap_or(0.0);
+                    }
+                    if !p.has("film_model") {
+                        fm = sc.film_model.unwrap_or(fm);
+                    }
+                    let f_init = if f_ref > 0.0 { f_ref } else { study.reference_freq() };
+                    if f_init <= 0.0 {
+                        return Err(Error::invalid(
+                            "surface_impedance with a superconducting material requires a positive f_ref or study search frequency",
+                        ));
+                    }
+                    let mat_label = if material.trim().is_empty() { "inline_bcs" } else { material.trim() };
+                    let eval = bcs_surface_impedance(sc, f_init, temperature, thickness, fm)
+                        .map_err(|e| Error::invalid(format!("surface_impedance ('{mat_label}'): {e}")))?;
+                    l_k_sq = eval.l_k_sq;
+                    r_s = eval.r_s;
+                } else if sigma_eff.is_some() {
                     if l_k_sq > 0.0 || r_s > 0.0 {
                         return Err(Error::invalid(
                             "surface_impedance: specify either bulk conductivity 'sigma' (or a normal-conductor material) or explicit (R_s, L_k_sq), not both",
@@ -3094,23 +3555,27 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     let f_init = if f_ref > 0.0 { f_ref } else { study.reference_freq() };
                     if f_init > 0.0 {
                         let tmp = SurfaceImpedanceBc {
-                            labels: Vec::new(),
-                            l_k_sq: 0.0,
-                            r_s: 0.0,
-                            material: String::new(),
-                            thickness: 0.0,
-                            temperature: 0.0,
+                            sigma: sigma_eff,
+                            mu_r,
                             f_ref,
                             film_model: fm.as_str().to_string(),
                             lossless,
                             ibc_mode: ibc_mode.clone(),
-                            sigma: sigma_eff,
-                            mu_r,
+                            roughness_model: roughness_model.clone(),
+                            roughness_rq,
+                            huray_radius,
+                            huray_ratio,
+                            copper_foil,
+                            ..Default::default()
                         };
                         let (rs0, lk0) = tmp.eval_zs_at(f_init);
                         r_s = rs0;
                         l_k_sq = lk0;
                     }
+                } else if roughness_model != "none" {
+                    return Err(Error::invalid(
+                        "surface_impedance: roughness correction requires bulk conductivity 'sigma', a normal-conductor material, or copper_foil = true",
+                    ));
                 }
                 if lossless {
                     r_s = 0.0;
@@ -3131,6 +3596,13 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     ibc_mode,
                     sigma: sigma_eff,
                     mu_r,
+                    roughness_model,
+                    roughness_rq,
+                    huray_radius,
+                    huray_ratio,
+                    copper_foil,
+                    bcs: bcs_model,
+                    f_ref_fixed,
                 });
             }
             "lumped_jj" => {
@@ -3472,16 +3944,21 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                             let su_im = p.number("sigma_uu_im")?;
                             let sv_re = if p.has("sigma_vv_re") { p.number("sigma_vv_re")? } else { su_re };
                             let sv_im = if p.has("sigma_vv_im") { p.number("sigma_vv_im")? } else { su_im };
+                            let sxy_re = p.number("sigma_xy_re")?;
+                            let sxy_im = p.number("sigma_xy_im")?;
                             if su_re < 0.0 || sv_re < 0.0 {
                                 return Err(Error::invalid(format!(
                                     "sheet_2d requires non-negative real sheet conductivity (got sigma_uu_re={su_re}, sigma_vv_re={sv_re})"
                                 )));
                             }
-                            inline_sigma_uv = Some([[su_re, su_im], [sv_re, sv_im]]);
+                            if sxy_re == 0.0 && sxy_im == 0.0 {
+                                inline_sigma_uv = Some([[su_re, su_im], [sv_re, sv_im]]);
+                            }
                             femcore::material::Sheet2d {
                                 model: femcore::material::Sheet2dModel::Anisotropic {
                                     sigma_uu_0: [su_re, su_im],
                                     sigma_vv_0: [sv_re, sv_im],
+                                    sigma_xy_0: [sxy_re, sxy_im],
                                     poles_u: Vec::new(),
                                     poles_v: Vec::new(),
                                     frequency_unit: "rad/s".to_string(),
@@ -3554,17 +4031,37 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                         ));
                     }
                 }
-                if p.has("sigma_uu_re") || p.has("sigma_uu_im") || p.has("sigma_vv_re") || p.has("sigma_vv_im") {
+                if p.has("sigma_uu_re")
+                    || p.has("sigma_uu_im")
+                    || p.has("sigma_vv_re")
+                    || p.has("sigma_vv_im")
+                    || p.has("sigma_xy_re")
+                    || p.has("sigma_xy_im")
+                {
                     let su_re = p.number("sigma_uu_re")?;
                     let su_im = p.number("sigma_uu_im")?;
                     let sv_re = if p.has("sigma_vv_re") { p.number("sigma_vv_re")? } else { su_re };
                     let sv_im = if p.has("sigma_vv_im") { p.number("sigma_vv_im")? } else { su_im };
+                    let sxy_re = p.number("sigma_xy_re")?;
+                    let sxy_im = p.number("sigma_xy_im")?;
                     if su_re < 0.0 || sv_re < 0.0 {
                         return Err(Error::invalid(format!(
                             "sheet_2d requires non-negative real sheet conductivity (got sigma_uu_re={su_re}, sigma_vv_re={sv_re})"
                         )));
                     }
-                    inline_sigma_uv = Some([[su_re, su_im], [sv_re, sv_im]]);
+                    if sxy_re == 0.0 && sxy_im == 0.0 {
+                        inline_sigma_uv = Some([[su_re, su_im], [sv_re, sv_im]]);
+                    } else {
+                        inline_sigma_uv = None;
+                        sheet.model = femcore::material::Sheet2dModel::Anisotropic {
+                            sigma_uu_0: [su_re, su_im],
+                            sigma_vv_0: [sv_re, sv_im],
+                            sigma_xy_0: [sxy_re, sxy_im],
+                            poles_u: Vec::new(),
+                            poles_v: Vec::new(),
+                            frequency_unit: "rad/s".to_string(),
+                        };
+                    }
                 }
 
                 let mut c_ox = p.number("c_ox")?;
@@ -3664,6 +4161,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         pmc,
         pec,
         surface_impedance,
+        open,
         lumped_jj,
         lumped_ports,
         lumped_elements,
@@ -3697,7 +4195,9 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         compute_cell_fields: ctx.compute_cell_fields,
         cavity_solver,
         cavity_exclude_static,
+        perturbative_q,
         axisym_allow_empty,
+        permittivity_provenance,
         bend_radius,
         guided_domains,
         min_fraction,
@@ -3831,4 +4331,97 @@ fn decode_excitation(kind: &str, p: &Params, labels: Vec<i32>) -> Result<crate::
         mu_bg,
         keep_scattered: p.boolean("keep_scattered")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use femcore::material::normal_metal_surface_impedance;
+    use nyx_physics::{BcSpec, Ctx, Error, LabelResolver, MaterialAssign, ProblemSpec};
+
+    struct TestResolver;
+    impl LabelResolver for TestResolver {
+        fn domains(&self, r: &str) -> Result<Vec<i32>, Error> {
+            match r {
+                "vac" => Ok(vec![1]),
+                _ => Err(Error::invalid(format!("unknown region {r}"))),
+            }
+        }
+        fn boundaries(&self, s: &str) -> Result<Vec<i32>, Error> {
+            match s {
+                "cond" => Ok(vec![1]),
+                _ => Err(Error::invalid(format!("unknown selector {s}"))),
+            }
+        }
+    }
+
+    #[test]
+    fn pcbf12_roughness_and_fr_k5_inline_bcs_decode_and_eval() {
+        // PCBF-12: copper_foil preset defaults to Hammerstad R_q = 1 um and increases R_s vs smooth copper.
+        let mut spec = ProblemSpec::new("ems", 2, "cavity");
+        spec.study.params = serde_json::json!({ "f_search": 10.0e9, "n_modes": 1 });
+        spec.materials.insert("vac".into(), MaterialAssign::Named("vacuum".into()));
+        let lib = femcore::material::Library::load_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials"),
+        )
+        .expect("material library");
+        spec.bcs.push(BcSpec {
+            on: "cond".into(),
+            kind: "surface_impedance".into(),
+            params: serde_json::json!({ "copper_foil": true }),
+        });
+        let mut ctx = Ctx::new(&TestResolver);
+        ctx.library = Some(std::sync::Arc::new(lib));
+        let prob_foil = decode(&spec, &ctx).unwrap();
+        let bc_foil = &prob_foil.surface_impedance[0];
+        assert!(bc_foil.copper_foil);
+        assert_eq!(bc_foil.roughness_model, "hammerstad");
+        assert!((bc_foil.roughness_rq - 1.0e-6).abs() < 1e-18);
+        let (r_foil, l_foil) = bc_foil.eval_zs_at(10.0e9);
+        let (r_smooth, l_smooth) = normal_metal_surface_impedance(5.8e7, 1.0, 10.0e9, RoughnessModel::None);
+        assert!(r_foil > 1.3 * r_smooth && (l_foil - l_smooth).abs() < 1e-24);
+
+        // Explicit roughness_model = "none" overrides copper_foil default roughness.
+        spec.bcs[0].params = serde_json::json!({ "copper_foil": true, "roughness_model": "none" });
+        let prob_smooth = decode(&spec, &ctx).unwrap();
+        let (r_cu_smooth, _) = prob_smooth.surface_impedance[0].eval_zs_at(10.0e9);
+        assert!((r_cu_smooth - r_smooth).abs() < 1e-12);
+
+        // Huray model increases resistance monotonically above smooth copper.
+        spec.bcs[0].params = serde_json::json!({
+            "sigma": 5.8e7,
+            "roughness_model": "huray",
+            "huray_radius": 0.5e-6,
+            "huray_ratio": 1.5
+        });
+        let prob_hu = decode(&spec, &ctx).unwrap();
+        let (r_hu, _) = prob_hu.surface_impedance[0].eval_zs_at(10.0e9);
+        assert!(r_hu > r_smooth);
+
+        // FR-K5: inline BCS superconductor without library material + temp_k inheritance + fixed-point f_ref.
+        let mut spec_bcs = ProblemSpec::new("ems", 2, "cavity");
+        spec_bcs.study.params = serde_json::json!({ "f_search": 5.0e9, "n_modes": 1 });
+        spec_bcs.params = serde_json::json!({ "temperature": 1.2 });
+        spec_bcs.materials.insert("vac".into(), MaterialAssign::Props([("eps_r".into(), 1.0)].into()));
+        spec_bcs.bcs.push(BcSpec {
+            on: "cond".into(),
+            kind: "surface_impedance".into(),
+            params: serde_json::json!({
+                "tc": 9.2,
+                "lambda_l": 40.0e-9,
+                "thickness": 100.0e-9,
+                "film_model": "kerr",
+                "r_res": 10.0e-9,
+            }),
+        });
+        let ctx_nolib = Ctx::new(&TestResolver);
+        let prob_bcs = decode(&spec_bcs, &ctx_nolib).unwrap();
+        let bc_sc = &prob_bcs.surface_impedance[0];
+        assert!(bc_sc.bcs.is_some());
+        assert!((bc_sc.temperature - 1.2).abs() < 1e-12);
+        assert!(!bc_sc.f_ref_fixed && bc_sc.f_ref == 0.0);
+        assert!(bc_sc.l_k_sq > 0.0 && bc_sc.r_s >= 10.0e-9);
+        let fp = prob_bcs.fixed_point_ibc_freq(5.0e9, [5.15e9]);
+        assert_eq!(fp, Some(5.15e9));
+    }
 }

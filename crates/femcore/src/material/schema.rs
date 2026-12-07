@@ -283,6 +283,10 @@ fn dielectric_schema() -> Value {
     let mut p = serde_json::Map::new();
     p.insert("source".into(), source_ref());
     p.insert(
+        "model".into(),
+        json!({ "enum": ["constant", "djordjevic_sarkar", "debye"], "default": "constant" }),
+    );
+    p.insert(
         "eps_r".into(),
         tensor("static/microwave relative permittivity alias"),
     );
@@ -308,9 +312,27 @@ fn dielectric_schema() -> Value {
     );
     p.insert(
         "loss_ref_freq".into(),
-        quantity("reference frequency for bulk loss tangent, Hz"),
+        quantity("reference frequency for bulk loss tangent / Djordjevic-Sarkar dispersion, Hz"),
     );
     p.insert("loss_ref_freq_unit".into(), json!({ "type": "string" }));
+    p.insert(
+        "f_low".into(),
+        quantity("lower pole cutoff frequency for Djordjevic-Sarkar dispersion, Hz"),
+    );
+    p.insert("f_low_unit".into(), json!({ "type": "string" }));
+    p.insert(
+        "f_high".into(),
+        quantity("upper pole cutoff frequency for Djordjevic-Sarkar dispersion, Hz"),
+    );
+    p.insert("f_high_unit".into(), json!({ "type": "string" }));
+    p.insert(
+        "debye_poles".into(),
+        json!({
+            "type": "array",
+            "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } },
+            "description": "Debye relaxation poles [delta_eps, tau_s]"
+        }),
+    );
     p.insert(
         "tls_tan_delta_0".into(),
         json!({ "type": "number", "minimum": 0 }),
@@ -423,6 +445,8 @@ fn sheet2d_schema() -> Value {
     p.insert("sigma_uu_im".into(), json!({ "description": "principal-axis u sheet conductivity imaginary part, S or array for tabulated" }));
     p.insert("sigma_vv_re".into(), json!({ "description": "principal-axis v sheet conductivity real part, S or array for tabulated" }));
     p.insert("sigma_vv_im".into(), json!({ "description": "principal-axis v sheet conductivity imaginary part, S or array for tabulated" }));
+    p.insert("sigma_xy_re".into(), json!({ "description": "antisymmetric Hall sheet conductivity sigma_xy = -sigma_yx real part, S or array for tabulated" }));
+    p.insert("sigma_xy_im".into(), json!({ "description": "antisymmetric Hall sheet conductivity sigma_xy = -sigma_yx imaginary part, S or array for tabulated" }));
     p.insert(
         "sigma_unit".into(),
         json!({ "type": "string", "default": "S" }),
@@ -445,6 +469,10 @@ fn sheet2d_schema() -> Value {
     p.insert(
         "data_vv".into(),
         json!({ "type": "array", "items": { "type": "array", "items": { "type": "number" } } }),
+    );
+    p.insert(
+        "data_xy".into(),
+        json!({ "type": "array", "items": { "type": "array", "items": { "type": "number" } }, "description": "rows [freq, sigma_xy_re, sigma_xy_im] for antisymmetric Hall sigma_xy = -sigma_yx" }),
     );
     json!({ "type": "object", "additionalProperties": false, "properties": p })
 }

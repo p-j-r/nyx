@@ -470,6 +470,8 @@ pub struct Problem {
     pub min_freq_hz: f64,
     /// Eigensolver backend for eigenfrequency / mode studies (`"auto"`, `"direct"`, `"iterative"`, `"amg_lobpcg"`, `"mixed_fp32"`).
     pub eigen_solver: String,
+    /// Active permittivity model provenance per library-backed region (`AX-8`).
+    pub permittivity_provenance: Vec<nyx_physics::PermittivityChoice>,
 }
 
 impl Problem {
@@ -500,6 +502,7 @@ impl Problem {
             damping: DampingMode::Auto,
             min_freq_hz: 0.0,
             eigen_solver: "auto".into(),
+            permittivity_provenance: Vec::new(),
         }
     }
 
@@ -1414,6 +1417,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     ctx_eff.inputs = ctx.inputs.clone();
     ctx_eff.progress = ctx.progress.clone();
     let mut materials = materials_by_label(spec, &ctx_eff, &sms.properties())?;
+    let permittivity_provenance = nyx_physics::describe_permittivity_choices(spec, &ctx_eff, &sms.properties());
     let mut domain_names = BTreeMap::new();
     let mut stiffness_curves = BTreeMap::new();
     let mut viscosity_curves = BTreeMap::new();
@@ -1655,6 +1659,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         damping,
         min_freq_hz,
         eigen_solver,
+        permittivity_provenance,
     };
     problem.check_study_open_domains()?;
     problem.check_electrical()?;

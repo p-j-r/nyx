@@ -976,6 +976,109 @@ pub fn bcs_surface_impedance(
     )
 }
 
+/// Conductor surface roughness correction model for normal-metal skin-effect resistance `R_s`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub enum RoughnessModel {
+    /// Smooth conductor (`K_R = 1`).
+    #[default]
+    None,
+    /// Hammerstad-Jensen RMS roughness (`K_R = 1 + (2/pi) * atan(1.4 * (R_q / delta)^2)`).
+    Hammerstad { rq_m: f64 },
+    /// Huray Snowball model (`K_R = 1 + 1.5 * ratio / (1 + delta/a + (delta/a)^2 / 2)`).
+    Huray { radius_m: f64, ratio: f64 },
+}
+
+impl RoughnessModel {
+    /// Parses a named roughness model and parameters (`"none"`, `"hammerstad"`, `"huray"`).
+    pub fn from_params(model: &str, rq_m: f64, radius_m: f64, ratio: f64) -> Result<Self, String> {
+        match model.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "smooth" => Ok(Self::None),
+            "hammerstad" | "hammerstad_jensen" | "hammerstad-jensen" => {
+                if !rq_m.is_finite() || rq_m < 0.0 {
+                    return Err(format!(
+                        "Hammerstad roughness requires finite non-negative roughness_rq (got {rq_m})"
+                    ));
+                }
+                Ok(Self::Hammerstad { rq_m })
+            }
+            "huray" | "snowball" | "huray_snowball" => {
+                if !radius_m.is_finite() || radius_m <= 0.0 {
+                    return Err(format!(
+                        "Huray roughness requires positive finite huray_radius (got {radius_m})"
+                    ));
+                }
+                if !ratio.is_finite() || ratio < 0.0 {
+                    return Err(format!(
+                        "Huray roughness requires finite non-negative huray_ratio (got {ratio})"
+                    ));
+                }
+                Ok(Self::Huray { radius_m, ratio })
+            }
+            other => Err(format!(
+                "unknown roughness_model {other:?}; expected 'none', 'hammerstad', or 'huray'"
+            )),
+        }
+    }
+
+    /// Evaluates the surface resistance enhancement factor `K_R >= 1` at `freq_hz`.
+    pub fn resistance_factor(self, sigma_s_m: f64, mu_r: f64, freq_hz: f64) -> f64 {
+        if !freq_hz.is_finite()
+            || freq_hz <= 0.0
+            || !sigma_s_m.is_finite()
+            || sigma_s_m <= 0.0
+            || !mu_r.is_finite()
+            || mu_r <= 0.0
+        {
+            return 1.0;
+        }
+        let skin_depth = (1.0 / (PI * freq_hz * MU0 * mu_r * sigma_s_m)).sqrt();
+        match self {
+            Self::None => 1.0,
+            Self::Hammerstad { rq_m } => {
+                if !rq_m.is_finite() || rq_m <= 0.0 {
+                    1.0
+                } else {
+                    let ratio = rq_m / skin_depth;
+                    1.0 + (2.0 / PI) * (1.4 * ratio * ratio).atan()
+                }
+            }
+            Self::Huray { radius_m, ratio } => {
+                if !radius_m.is_finite() || radius_m <= 0.0 || !ratio.is_finite() || ratio <= 0.0 {
+                    1.0
+                } else {
+                    let delta_over_a = skin_depth / radius_m;
+                    1.0 + 1.5 * ratio / (1.0 + delta_over_a + 0.5 * delta_over_a * delta_over_a)
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates normal-metal skin-effect surface impedance `(R_s, L_s)` at `freq_hz`:
+/// smooth `Z_{s,0} = (1 + i) * sqrt(omega mu_0 mu_r / (2 sigma))` with roughness factor
+/// `R_s = K_R * R_{s,0}` and internal inductance `L_s = R_{s,0} / omega`.
+pub fn normal_metal_surface_impedance(
+    sigma_s_m: f64,
+    mu_r: f64,
+    freq_hz: f64,
+    roughness: RoughnessModel,
+) -> (f64, f64) {
+    if !freq_hz.is_finite()
+        || freq_hz <= 0.0
+        || !sigma_s_m.is_finite()
+        || sigma_s_m <= 0.0
+        || !mu_r.is_finite()
+        || mu_r <= 0.0
+    {
+        return (0.0, 0.0);
+    }
+    let omega = 2.0 * PI * freq_hz;
+    let r_s0 = (omega * MU0 * mu_r / (2.0 * sigma_s_m)).sqrt();
+    let l_s = r_s0 / omega;
+    let k_r = roughness.resistance_factor(sigma_s_m, mu_r, freq_hz);
+    (r_s0 * k_r, l_s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,5 +1195,36 @@ mod tests {
         };
         let ev_x = bcs_surface_impedance(&with_xqp, 5.0e9, 0.01, 100e-9, FilmModel::Kerr).unwrap();
         assert!(ev_x.sigma.re > ev0.sigma.re && ev_x.r_s > ev0.r_s);
+    }
+
+    #[test]
+    fn hammerstad_and_huray_roughness_models_match_limits() {
+        let sigma_cu = 5.8e7;
+        // At ~4.4 GHz, copper skin depth delta ~ 1.0 um; with rq = delta, Hammerstad = 1 + (2/pi)*atan(1.4)
+        let f_1um = 2.0 / (2.0 * PI * MU0 * sigma_cu * 1.0e-12);
+        let kh =
+            RoughnessModel::Hammerstad { rq_m: 1.0e-6 }.resistance_factor(sigma_cu, 1.0, f_1um);
+        let want_kh = 1.0 + (2.0 / PI) * 1.4_f64.atan();
+        assert!((kh - want_kh).abs() < 1e-12);
+
+        // Huray factor approaches 1 at very low frequency and 1 + 1.5*ratio at high frequency
+        let hu = RoughnessModel::Huray {
+            radius_m: 0.5e-6,
+            ratio: 1.2,
+        };
+        let k_low = hu.resistance_factor(sigma_cu, 1.0, 1.0);
+        let k_high = hu.resistance_factor(sigma_cu, 1.0, 1.0e16);
+        assert!((k_low - 1.0).abs() < 1e-4);
+        assert!((k_high - (1.0 + 1.5 * 1.2)).abs() < 1e-2);
+
+        let (r_smooth, l_smooth) =
+            normal_metal_surface_impedance(sigma_cu, 1.0, 10.0e9, RoughnessModel::None);
+        let (r_rough, l_rough) = normal_metal_surface_impedance(
+            sigma_cu,
+            1.0,
+            10.0e9,
+            RoughnessModel::Hammerstad { rq_m: 1.0e-6 },
+        );
+        assert!(r_rough > 1.3 * r_smooth && (l_rough - l_smooth).abs() < 1e-24);
     }
 }

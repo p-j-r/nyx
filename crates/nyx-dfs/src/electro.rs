@@ -8,10 +8,10 @@ use crate::common::{
     assemble_farfield_robin_mixed_weighted, assemble_ie_outer_robin_mixed, assemble_ie_outer_robin_mixed_weighted,
     assemble_laplace_ie_mixed, assemble_laplace_ie_mixed_weighted, assemble_source_field,
     assemble_source_mixed_weighted, cell_gradient, cell_tensor_mixed, cell_values_at_nodes_mixed, cell_values_mixed,
-    check_boundary_labels_mixed, classify_ie_outer_facets_mixed, components, dirichlet_constraints_field,
-    farfield_centroid_mixed_weighted, farfield_positive_measure_mixed_weighted, mesh_has_curved_edges, minmax, norm_of,
-    plane_tensors, plane_tensors_mixed, resolve_ie_domains_mixed, sample_mixed_gradients_at_nodes,
-    validate_axisymmetric_mixed,
+    check_bcs_active_mixed, check_bcs_active_simplex, classify_ie_outer_facets_mixed, components,
+    dirichlet_constraints_field, farfield_centroid_mixed_weighted, farfield_positive_measure_mixed_weighted,
+    mesh_has_curved_edges, minmax, norm_of, plane_tensors, plane_tensors_mixed, resolve_ie_domains_mixed,
+    sample_mixed_gradients_at_nodes, validate_axisymmetric_mixed,
 };
 use crate::diag::{solve_spd_checked, solve_spd_mixed_checked, DfsDiag};
 use crate::problem::{BcKind, Problem};
@@ -344,9 +344,8 @@ fn append_terminal_charge_scalars(
     scalars.push(("Q total (C)".to_string(), Scalar::Num(q_total)));
 }
 
-/// Assembles the 3D spherical `1/r` asymptotic Robin surface stiffness matrix on boundary triangles
-/// matching `open_origins` (`label -> origin r0`):
-/// `K_open,ab = int_{Gamma_open} eps0 (n^T eps_r n) * max((x - r0) . n, 0) / |x - r0|^2 * phi_a(x) phi_b(x) dS`.
+/// Assembles the 3D spherical (`1/r`) or 2D cylindrical asymptotic Robin surface stiffness matrix on boundary
+/// facets matching `open_origins` (`label -> origin r0`).
 fn assemble_open_robin(
     mesh: &Discretisation,
     order: usize,
@@ -354,8 +353,56 @@ fn assemble_open_robin(
     tensor_perm: Option<&[M3]>,
     scalar_perm: &[f64],
 ) -> Result<Csr, String> {
+    if mesh.dim == 2 {
+        let mut by_origin: BTreeMap<[u64; 3], ([f64; 3], Vec<i32>)> = BTreeMap::new();
+        for f in 0..mesh.n_facets() {
+            let lab = mesh.facet_labels[f];
+            let Some(&r0) = open_origins.get(&lab) else {
+                continue;
+            };
+            let fv = mesh.facet(f);
+            if fv.len() >= 2 {
+                let p0 = mesh.point(fv[0] as usize);
+                let p1 = mesh.point(fv[1] as usize);
+                let abx = p1[0] - p0[0];
+                let aby = p1[1] - p0[1];
+                let len2 = abx * abx + aby * aby;
+                if len2 > 1e-30 {
+                    let t = (((r0[0] - p0[0]) * abx + (r0[1] - p0[1]) * aby) / len2).clamp(0.0, 1.0);
+                    let dx = r0[0] - (p0[0] + t * abx);
+                    let dy = r0[1] - (p0[1] + t * aby);
+                    if dx * dx + dy * dy <= 1e-24 * len2 {
+                        return Err("open boundary origin coincides with an open boundary facet".into());
+                    }
+                }
+            }
+            let key = [r0[0].to_bits(), r0[1].to_bits(), r0[2].to_bits()];
+            let entry = by_origin.entry(key).or_insert_with(|| (r0, Vec::new()));
+            if !entry.1.contains(&lab) {
+                entry.1.push(lab);
+            }
+        }
+        let n = mesh.n_dofs(order);
+        let perm = match tensor_perm {
+            Some(t) => FarFieldPermittivity::Tensor(t),
+            None => FarFieldPermittivity::Scalar(scalar_perm),
+        };
+        let mut k_tot = Csr::zeros(n, n);
+        let mut positive_groups = 0usize;
+        for (r0, labs) in by_origin.into_values() {
+            if farfield_positive_measure(mesh, &labs, r0) > 0.0 {
+                positive_groups += 1;
+            }
+            let k_part = assemble_farfield_robin(mesh, &labs, order, 1, 1.0, r0, 1.0, perm);
+            k_tot = k_tot.add_scaled(&k_part, 1.0);
+        }
+        if !open_origins.is_empty() && positive_groups == 0 {
+            return Err("open boundary origin produced zero outward Robin weight on all open boundary facets".into());
+        }
+        return Ok(k_tot);
+    }
     if mesh.dim != 3 {
-        return Err("open boundary condition (spherical 1/r asymptotic Robin) requires a 3D mesh".into());
+        return Err("open boundary condition requires a 2D or 3D mesh".into());
     }
     let nv = mesh.n_points();
     let mut on_open_v = vec![false; nv];
@@ -506,14 +553,8 @@ fn assemble_electrostatics_on_work_mesh_with_source<const D: usize, S: SourceFie
         return Err(format!("SourceField<{D}> called on {}D mesh", m_work.dim));
     }
     let order = spec.order;
-    check_boundary_labels(
-        m_work,
-        spec.bcs
-            .iter()
-            .filter(|b| !matches!(b.kind, BcKind::InfiniteElement(_)))
-            .flat_map(|b| b.labels.iter().copied())
-            .chain(robin_bcs.iter().flat_map(|(labs, _)| labs.iter().copied())),
-    )?;
+    let extra_robin: Vec<&[i32]> = robin_bcs.iter().map(|(labs, _)| labs.as_slice()).collect();
+    check_bcs_active_simplex(m_work, &spec.bcs, &extra_robin)?;
     let eps = spec.materials.cell_values(m_work, "eps_r", Some(1.0))?;
     let rho = spec.materials.cell_values(m_work, "rho_v", Some(0.0))?;
     let coeff: Vec<f64> = eps.iter().map(|e| EPS0 * e).collect();
@@ -604,12 +645,13 @@ fn assemble_electrostatics_on_work_mesh_with_source<const D: usize, S: SourceFie
                     dirichlet_labels.insert(lab);
                 }
                 BcKind::Open { origin } => {
-                    if m_work.dim != 3 {
-                        return Err(
-                            "open boundary condition (spherical 1/r asymptotic Robin) requires a 3D mesh".into()
-                        );
+                    if m_work.dim != 2 && m_work.dim != 3 {
+                        return Err("open boundary condition requires a 2D or 3D mesh".into());
                     }
-                    let r0 = origin.unwrap_or(default_origin);
+                    let mut r0 = origin.unwrap_or(default_origin);
+                    if m_work.dim == 2 {
+                        r0[2] = 0.0;
+                    }
                     if r0.iter().any(|x| !x.is_finite()) {
                         return Err("open boundary 'origin' must be finite".into());
                     }
@@ -924,8 +966,11 @@ fn build_facet_farfield_specs(
                     }
                 }
             }
-            BcKind::Open { origin } if mesh.dim == 3 => {
-                let c = origin.unwrap_or(default_origin);
+            BcKind::Open { origin } if mesh.dim == 2 || mesh.dim == 3 => {
+                let mut c = origin.unwrap_or(default_origin);
+                if mesh.dim == 2 {
+                    c[2] = 0.0;
+                }
                 for &l in &bc.labels {
                     if !volt.contains_key(&l) {
                         label_ff.insert(l, (1.0, c));
@@ -1958,13 +2003,7 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(&mixed, space);
 
-    check_boundary_labels_mixed(
-        &mixed,
-        spec.bcs
-            .iter()
-            .filter(|b| !matches!(b.kind, BcKind::InfiniteElement(_)))
-            .flat_map(|b| b.labels.iter().copied()),
-    )?;
+    check_bcs_active_mixed(&mixed, &spec.bcs, &[])?;
     let ie_map = resolve_ie_domains_mixed(&mixed, spec)?;
     let eps = cell_values_mixed(&spec.materials, &mixed, "eps_r", Some(1.0))?;
     let rho = cell_values_mixed(&spec.materials, &mixed, "rho_v", Some(0.0))?;
@@ -2046,15 +2085,14 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
                     volt.entry(lab).or_insert(0.0);
                 }
                 BcKind::Open { origin } => {
-                    if mixed.dim != 3 && !axisymmetric {
-                        return Err(
-                            "open boundary condition (spherical 1/r asymptotic Robin) requires a 3D or axisymmetric mesh"
-                                .into(),
-                        );
+                    if mixed.dim != 2 && mixed.dim != 3 && !axisymmetric {
+                        return Err("open boundary condition requires a 2D, 3D, or axisymmetric mesh".into());
                     }
                     let mut r0 = origin.unwrap_or(default_origin);
                     if axisymmetric {
                         r0[0] = 0.0;
+                    } else if mixed.dim == 2 {
+                        r0[2] = 0.0;
                     }
                     if r0.iter().any(|x| !x.is_finite()) {
                         return Err("open boundary 'origin' must be finite".into());

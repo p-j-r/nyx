@@ -7,6 +7,7 @@
 //! `c_per_m`, `c0_per_m`, `eps_eff`, `l_per_m`, `z0_ohm`, `v_phase_m_s`, and optional `f_halfwave_hz`.
 
 use crate::epr::C0;
+use crate::kinetic_inductance::{fit_length_sweep_param, parse_harmonic, parse_pos_f64, LengthSweepFit};
 use crate::Analysis;
 use nyx_physics::{CapacitanceMatrixData, Error, Mesh, Scalar, SolveResult};
 use serde::{Deserialize, Serialize};
@@ -27,12 +28,36 @@ pub struct TransmissionLineReport {
     pub z0_ohm: f64,
     /// Quasi-TEM phase velocity `c0 / sqrt(eps_eff)` (m/s).
     pub v_phase_m_s: f64,
-    /// Half-wavelength resonance frequency `v_phase / (2 * length_m)` (Hz), when `length_m` is given.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Half-wavelength resonance frequency `harmonic * v_phase / (2 * length_m)` (Hz), when `length_m` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub f_halfwave_hz: Option<f64>,
     /// Optional line physical length used to evaluate `f_halfwave_hz` (m).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length_m: Option<f64>,
+    /// Companion or halfwave PEC reference frequency (Hz), when kinetic extraction is active or `f_pec_hz` is passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f_pec_hz: Option<f64>,
+    /// Kinetic-inductance-loaded phase velocity (m/s), when `f_ki_hz` or `length_sweep` is provided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v_phase_ki_m_s: Option<f64>,
+    /// Extracted distributed kinetic inductance per unit length `L_k' = L_tot' - L_geom'` (H/m).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l_k_per_m: Option<f64>,
+    /// Extracted total inductance per unit length `L_tot' = 1 / (v_phase_ki^2 * C')` (H/m).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l_tot_per_m: Option<f64>,
+    /// Kinetic-loaded characteristic impedance `sqrt(L_tot' / C')` (Ohm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z0_ki_ohm: Option<f64>,
+    /// Kinetic inductance fraction `alpha_k = L_k' / L_tot' = 1 - (f / f_pec)^2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha_k: Option<f64>,
+    /// Extrapolated reactive / fringing end-length extension `delta_L` (m) from `length_sweep`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_length_m: Option<f64>,
+    /// Multi-length halfwave `1 / L -> 0` regression fit summary (`length_sweep`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_sweep_fit: Option<LengthSweepFit>,
     /// Scalar source used to extract `c_per_m` (`"capacitance_matrix"`, `"scalar"`, `"energy"`, etc.).
     pub source: String,
 }
@@ -220,6 +245,10 @@ pub fn transmission_line_with_vacuum_and_params(
                     | "eps_eff"
                     | "eps_r"
                     | "length_m"
+                    | "harmonic"
+                    | "f_ki_hz"
+                    | "f_pec_hz"
+                    | "length_sweep"
                     | "terminal"
                     | "terminal_index"
                     | "terminal_a"
@@ -265,11 +294,58 @@ pub fn transmission_line_with_vacuum_and_params(
         _ => None,
     };
 
+    let harmonic = match params.get("harmonic").filter(|v| !v.is_null()) {
+        Some(v) => parse_harmonic(v, "harmonic")?,
+        None => 1,
+    };
+    let f_ki_param = match params.get("f_ki_hz").filter(|v| !v.is_null()) {
+        Some(v) => Some(parse_pos_f64(v, "f_ki_hz")?),
+        None => None,
+    };
+    let f_pec_param = match params.get("f_pec_hz").filter(|v| !v.is_null()) {
+        Some(v) => Some(parse_pos_f64(v, "f_pec_hz")?),
+        None => None,
+    };
+    let length_sweep_fit = fit_length_sweep_param(params.get("length_sweep"))?;
+
     let eps_eff = c_per_m / c0_per_m;
     let l_per_m = 1.0 / (C0 * C0 * c0_per_m);
     let z0_ohm = (l_per_m / c_per_m).sqrt();
     let v_phase_m_s = C0 / eps_eff.sqrt();
-    let f_halfwave_hz = length_m.map(|len| v_phase_m_s / (2.0 * len));
+    let f_halfwave_hz = length_m.map(|len| (harmonic as f64) * v_phase_m_s / (2.0 * len));
+
+    let v_phase_ki_m_s = if let Some(ref fit) = length_sweep_fit {
+        Some(fit.v_phase_ki_m_s)
+    } else if let Some(f_ki) = f_ki_param {
+        if let Some(len) = length_m {
+            Some(2.0 * len * f_ki / (harmonic as f64))
+        } else if let Some(f_pec) = f_pec_param {
+            Some(v_phase_m_s * (f_ki / f_pec))
+        } else {
+            return Err(Error::invalid("transmission_line parameter 'f_ki_hz' requires 'length_m' or 'f_pec_hz'"));
+        }
+    } else {
+        None
+    };
+
+    let l_tot_per_m = v_phase_ki_m_s.map(|v_ki| 1.0 / (v_ki * v_ki * c_per_m));
+    let l_k_per_m = l_tot_per_m.map(|lt| lt - l_per_m);
+    let z0_ki_ohm = l_tot_per_m.map(|lt| (lt / c_per_m).sqrt());
+    let alpha_k = if v_phase_ki_m_s.is_some() {
+        if let (Some(f_ki), Some(f_pec)) = (f_ki_param, f_pec_param) {
+            Some(1.0 - (f_ki / f_pec) * (f_ki / f_pec))
+        } else if let Some(ak) = length_sweep_fit.as_ref().and_then(|s| s.alpha_k_from_ratio) {
+            Some(ak)
+        } else if let (Some(lk), Some(lt)) = (l_k_per_m, l_tot_per_m) {
+            Some(lk / lt)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let delta_length_m = length_sweep_fit.as_ref().map(|s| s.delta_length_m);
+    let f_pec_hz = f_pec_param.or_else(|| f_halfwave_hz.filter(|_| v_phase_ki_m_s.is_some()));
 
     Ok(TransmissionLineReport {
         c_per_m,
@@ -280,6 +356,14 @@ pub fn transmission_line_with_vacuum_and_params(
         v_phase_m_s,
         f_halfwave_hz,
         length_m,
+        f_pec_hz,
+        v_phase_ki_m_s,
+        l_k_per_m,
+        l_tot_per_m,
+        z0_ki_ohm,
+        alpha_k,
+        delta_length_m,
+        length_sweep_fit,
         source,
     })
 }
@@ -396,5 +480,60 @@ mod tests {
         assert!(transmission_line_with_params(&mesh, &res2, &json!({ "length_m": -1.0 })).is_err());
         assert!(transmission_line_with_params(&mesh, &res2, &json!({ "c0_per_m": 0.0 })).is_err());
         assert!(transmission_line_with_params(&mesh, &res2, &json!({ "unknown": 1 })).is_err());
+    }
+
+    #[test]
+    fn length_sweep_and_f_pec_extract_kinetic_inductance_and_velocity() {
+        let eps_eff = 6.25_f64;
+        let c_per_m = 150.0e-12_f64;
+        let c0_per_m = c_per_m / eps_eff;
+        let l_geom = 1.0 / (C0 * C0 * c0_per_m);
+        let alpha_true = 0.28_f64;
+        let l_tot_true = l_geom / (1.0 - alpha_true);
+        let l_k_true = l_tot_true - l_geom;
+        let v_geom = C0 / eps_eff.sqrt();
+        let v_ki_true = v_geom * (1.0 - alpha_true).sqrt();
+        let z0_ki_true = (l_tot_true / c_per_m).sqrt();
+        let dl_true = 85.0e-6_f64;
+
+        let mesh = Mesh::new(2, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let res = dummy_2d_electro_result(vec![("C (F/m)".into(), Scalar::Num(c_per_m))]);
+
+        let sweep: Vec<Value> =
+            [3.0e-3_f64, 6.0e-3, 12.0e-3].iter().map(|&l| json!([l, v_ki_true / (2.0 * (l + dl_true))])).collect();
+
+        let rep = transmission_line_with_params(
+            &mesh,
+            &res,
+            &json!({
+                "c0_per_m": c0_per_m,
+                "length_m": 6.0e-3,
+                "length_sweep": sweep,
+            }),
+        )
+        .unwrap();
+
+        assert!((rep.v_phase_ki_m_s.unwrap() - v_ki_true).abs() / v_ki_true < 1.0e-12);
+        assert!((rep.delta_length_m.unwrap() - dl_true).abs() / dl_true < 1.0e-12);
+        assert!((rep.l_tot_per_m.unwrap() - l_tot_true).abs() / l_tot_true < 1.0e-12);
+        assert!((rep.l_k_per_m.unwrap() - l_k_true).abs() / l_k_true < 1.0e-12);
+        assert!((rep.z0_ki_ohm.unwrap() - z0_ki_true).abs() / z0_ki_true < 1.0e-12);
+        assert!((rep.alpha_k.unwrap() - alpha_true).abs() < 1.0e-12);
+
+        // Single-length frequency shift path (`f_ki_hz` + `f_pec_hz`)
+        let f_pec = v_geom / (2.0 * 6.0e-3);
+        let f_ki = v_ki_true / (2.0 * 6.0e-3);
+        let rep_f = transmission_line_with_params(
+            &mesh,
+            &res,
+            &json!({
+                "c0_per_m": c0_per_m,
+                "f_pec_hz": f_pec,
+                "f_ki_hz": f_ki,
+            }),
+        )
+        .unwrap();
+        assert!((rep_f.alpha_k.unwrap() - alpha_true).abs() < 1.0e-12);
+        assert!((rep_f.l_k_per_m.unwrap() - l_k_true).abs() / l_k_true < 1.0e-12);
     }
 }

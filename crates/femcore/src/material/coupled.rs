@@ -234,10 +234,23 @@ pub struct Dielectric {
     /// Optional imaginary part $\mathbf{g}_{\mu,\text{im}}$ of the magnetic gyrotropy axial vector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mu_gyrotropy_im: Option<[f64; 3]>,
+    /// Optional causal dispersion model (`"constant"`, `"djordjevic_sarkar"`, or `"debye"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Lower cutoff frequency $f_1$ (Hz) for wideband Djordjevic-Sarkar dispersion (default `1e3 Hz`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f_low: Option<f64>,
+    /// Upper cutoff frequency $f_2$ (Hz) for wideband Djordjevic-Sarkar dispersion (default `1e12 Hz`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f_high: Option<f64>,
+    /// Debye relaxation poles `[delta_eps, tau_s]` ($\varepsilon(\omega) = \varepsilon_\infty + \sum \frac{\Delta\varepsilon_k}{1 + i\omega\tau_k}$).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub debye_poles: Vec<[f64; 2]>,
 }
 
 pub const DIELECTRIC_KEYS: &[&str] = &[
     "source",
+    "model",
     "eps_r",
     "eps_clamped",
     "eps_free",
@@ -246,6 +259,11 @@ pub const DIELECTRIC_KEYS: &[&str] = &[
     "loss_tangent",
     "loss_ref_freq",
     "loss_ref_freq_unit",
+    "f_low",
+    "f_low_unit",
+    "f_high",
+    "f_high_unit",
+    "debye_poles",
     "tls_tan_delta_0",
     "tls_e_crit",
     "tls_e_crit_unit",
@@ -253,6 +271,7 @@ pub const DIELECTRIC_KEYS: &[&str] = &[
 
 const DIELECTRIC_PARSE_KEYS: &[&str] = &[
     "source",
+    "model",
     "eps_r",
     "eps_clamped",
     "eps_free",
@@ -261,6 +280,11 @@ const DIELECTRIC_PARSE_KEYS: &[&str] = &[
     "loss_tangent",
     "loss_ref_freq",
     "loss_ref_freq_unit",
+    "f_low",
+    "f_low_unit",
+    "f_high",
+    "f_high_unit",
+    "debye_poles",
     "tls_tan_delta_0",
     "tls_e_crit",
     "tls_e_crit_unit",
@@ -339,6 +363,68 @@ impl Dielectric {
         )?;
         let mu_gyrotropy = super::tensor::read_axial_vec3(s, "mu_gyrotropy")?;
         let mu_gyrotropy_im = super::tensor::read_axial_vec3(s, "mu_gyrotropy_im")?;
+        let model = s.string("model")?;
+        if let Some(ref m) = model {
+            if !matches!(m.as_str(), "constant" | "djordjevic_sarkar" | "debye") {
+                return Err(s.err(
+                    "model",
+                    format!("unknown dielectric model '{m}' (expected 'constant', 'djordjevic_sarkar', or 'debye')"),
+                ));
+            }
+        }
+        let f_low = s.quantity("f_low", Dim::FrequencyHz, None)?;
+        if let Some(fl) = f_low {
+            if !fl.is_finite() || fl <= 0.0 {
+                return Err(s.err("f_low", "f_low must be positive and finite"));
+            }
+        }
+        let f_high = s.quantity("f_high", Dim::FrequencyHz, None)?;
+        if let Some(fh) = f_high {
+            if !fh.is_finite() || fh <= 0.0 {
+                return Err(s.err("f_high", "f_high must be positive and finite"));
+            }
+        }
+        if f_high.unwrap_or(1.0e12) <= f_low.unwrap_or(1.0e3) {
+            return Err(s.err("f_high", "f_high must be strictly greater than f_low"));
+        }
+        let mut debye_poles = Vec::new();
+        if let Some(val) = s.value("debye_poles").cloned() {
+            let toml::Value::Array(rows) = val else {
+                return Err(s.err(
+                    "debye_poles",
+                    "must be an array of [delta_eps, tau_s] pairs",
+                ));
+            };
+            for (idx, r) in rows.iter().enumerate() {
+                let toml::Value::Array(cols) = r else {
+                    return Err(s.err(
+                        "debye_poles",
+                        format!("row {idx} must be [delta_eps, tau_s]"),
+                    ));
+                };
+                if cols.len() != 2 {
+                    return Err(s.err(
+                        "debye_poles",
+                        format!("row {idx} must have 2 entries [delta_eps, tau_s]"),
+                    ));
+                }
+                let de = s.number_of("debye_poles", &cols[0])?;
+                let tau = s.number_of("debye_poles", &cols[1])?;
+                if !de.is_finite() || de < 0.0 || !tau.is_finite() || tau <= 0.0 {
+                    return Err(s.err(
+                        "debye_poles",
+                        format!("row {idx}: delta_eps >= 0 and tau_s > 0 required"),
+                    ));
+                }
+                debye_poles.push([de, tau]);
+            }
+        }
+        if model.as_deref() == Some("debye") && debye_poles.is_empty() {
+            return Err(s.err(
+                "debye_poles",
+                "dielectric model = 'debye' requires at least one [delta_eps, tau_s] pole",
+            ));
+        }
         s.finish(DIELECTRIC_PARSE_KEYS)?;
         Ok(Self {
             source,
@@ -356,12 +442,19 @@ impl Dielectric {
             mu_r,
             mu_gyrotropy,
             mu_gyrotropy_im,
+            model,
+            f_low,
+            f_high,
+            debye_poles,
         })
     }
 
     pub fn write(&self, tbl: &mut toml::Table) {
         if let Some(v) = write_sources(&self.source) {
             tbl.insert("source".into(), v);
+        }
+        if let Some(m) = &self.model {
+            tbl.insert("model".into(), toml::Value::String(m.clone()));
         }
         if let Some(t) = &self.eps_r {
             tbl.insert("eps_r".into(), t.write(1.0));
@@ -417,6 +510,28 @@ impl Dielectric {
                 toml::Value::Array(g.into_iter().map(toml::Value::Float).collect()),
             );
         }
+        if let Some(fl) = self.f_low {
+            tbl.insert("f_low".into(), format!("{fl} Hz").into());
+        }
+        if let Some(fh) = self.f_high {
+            tbl.insert("f_high".into(), format!("{fh} Hz").into());
+        }
+        if !self.debye_poles.is_empty() {
+            let rows = self
+                .debye_poles
+                .iter()
+                .map(|&[de, tau]| {
+                    toml::Value::Array(vec![toml::Value::Float(de), toml::Value::Float(tau)])
+                })
+                .collect();
+            tbl.insert("debye_poles".into(), toml::Value::Array(rows));
+        }
+    }
+
+    /// True when this dielectric carries a causal frequency-dependent dispersion model (`djordjevic_sarkar` or `debye`).
+    pub fn is_frequency_dependent(&self) -> bool {
+        matches!(self.model.as_deref(), Some("djordjevic_sarkar" | "debye"))
+            || !self.debye_poles.is_empty()
     }
 
     /// Evaluates `(eps_re, eps_im_loss)` together with any `eps_T` clamping events in the crystal frame.
@@ -464,8 +579,80 @@ impl Dielectric {
                 row[i] += td_tls;
             }
         }
-        let loss = symmetrize3(&mul_mat3(&base_re, &tan_d));
-        Some(((base_re, loss), clamps))
+        let loss_ref = symmetrize3(&mul_mat3(&base_re, &tan_d));
+
+        let model = self
+            .model
+            .as_deref()
+            .unwrap_or(if !self.debye_poles.is_empty() {
+                "debye"
+            } else {
+                "constant"
+            });
+        match model {
+            "djordjevic_sarkar" => {
+                let f_ref = self.loss_ref_freq.unwrap_or(1.0e9).max(1.0);
+                let f_eval = freq_hz
+                    .filter(|&f| f > 0.0 && f.is_finite())
+                    .unwrap_or(f_ref);
+                let f_lo = self.f_low.unwrap_or(1.0e3).max(1e-6);
+                let f_hi = self.f_high.unwrap_or(1.0e12).max(f_lo * 1.01);
+                let w = 2.0 * PI * f_eval;
+                let w_ref = 2.0 * PI * f_ref;
+                let w1 = 2.0 * PI * f_lo;
+                let w2 = 2.0 * PI * f_hi;
+                let den = ((w_ref / w1).atan() - (w_ref / w2).atan()).max(1e-18);
+                let log_term_eval = 0.5 * ((w2 * w2 + w * w) / (w1 * w1 + w * w)).ln();
+                let log_term_ref =
+                    0.5 * ((w2 * w2 + w_ref * w_ref) / (w1 * w1 + w_ref * w_ref)).ln();
+                let atan_term_eval = (w / w1).atan() - (w / w2).atan();
+                let mut re_out = base_re;
+                let mut im_out = [[0.0; 3]; 3];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        let k_ij = loss_ref[i][j] / den;
+                        re_out[i][j] = base_re[i][j] + k_ij * (log_term_eval - log_term_ref);
+                        im_out[i][j] = k_ij * atan_term_eval;
+                    }
+                }
+                Some(((re_out, im_out), clamps))
+            }
+            "debye" => {
+                let w = freq_hz
+                    .filter(|&f| f > 0.0 && f.is_finite())
+                    .map(|f| 2.0 * PI * f)
+                    .unwrap_or(0.0);
+                let mut d_sum = 0.0;
+                let mut d_re = 0.0;
+                let mut d_im = 0.0;
+                for &[de, tau] in &self.debye_poles {
+                    d_sum += de;
+                    let wt = w * tau;
+                    let denom = 1.0 + wt * wt;
+                    d_re += de / denom;
+                    d_im += de * wt / denom;
+                }
+                let base_inf = self
+                    .eps_inf
+                    .as_ref()
+                    .map(TensorProp::matrix)
+                    .unwrap_or_else(|| {
+                        let mut m = base_re;
+                        for (i, row) in m.iter_mut().enumerate() {
+                            row[i] = (row[i] - d_sum).max(1.0);
+                        }
+                        m
+                    });
+                let mut re_out = base_inf;
+                let mut im_out = loss_ref;
+                for i in 0..3 {
+                    re_out[i][i] += d_re;
+                    im_out[i][i] += d_im;
+                }
+                Some(((re_out, im_out), clamps))
+            }
+            _ => Some(((base_re, loss_ref), clamps)),
+        }
     }
 
     /// Evaluates `(eps_re, eps_im_loss)` in the crystal frame where passive loss corresponds to
@@ -2355,5 +2542,45 @@ mod tests {
             .complex_permittivity(Some(0.0), Some(0.01), None, false)
             .unwrap();
         assert_eq!(loss_dc, [[0.0; 3]; 3]);
+    }
+
+    #[test]
+    fn djordjevic_sarkar_and_debye_causal_dispersion_match_theory() {
+        let fr4 = Dielectric {
+            model: Some("djordjevic_sarkar".into()),
+            eps_r: Some(TensorProp::Scalar(4.4)),
+            loss_tangent: Some(TensorProp::Scalar(0.02)),
+            loss_ref_freq: Some(1.0e9),
+            f_low: Some(1.0e3),
+            f_high: Some(1.0e12),
+            ..Default::default()
+        };
+        assert!(fr4.is_frequency_dependent());
+        // Exact match at loss_ref_freq = 1 GHz
+        let (re_1g, im_1g) = fr4
+            .complex_permittivity(Some(1.0e9), None, None, false)
+            .unwrap();
+        assert!((re_1g[0][0] - 4.4).abs() < 1e-12);
+        assert!((im_1g[0][0] / re_1g[0][0] - 0.02).abs() < 1e-12);
+        // Causal negative slope d(eps')/d(omega) < 0 at 10 GHz
+        let (re_10g, im_10g) = fr4
+            .complex_permittivity(Some(10.0e9), None, None, false)
+            .unwrap();
+        assert!(re_10g[0][0] < 4.4 && re_10g[0][0] > 4.0);
+        assert!(im_10g[0][0] > 0.0);
+
+        let debye = Dielectric {
+            model: Some("debye".into()),
+            eps_r: Some(TensorProp::Scalar(4.5)),
+            eps_inf: Some(TensorProp::Scalar(3.5)),
+            debye_poles: vec![[1.0, 1.0e-11]],
+            ..Default::default()
+        };
+        let w = 1.0 / 1.0e-11;
+        let (re_p, im_p) = debye
+            .complex_permittivity(Some(w / (2.0 * PI)), None, None, false)
+            .unwrap();
+        assert!((re_p[0][0] - 4.0).abs() < 1e-12);
+        assert!((im_p[0][0] - 0.5).abs() < 1e-12);
     }
 }

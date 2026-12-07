@@ -998,12 +998,32 @@ pub fn mesh_geom_2d_with_skip(
         }
     }
     let labels = ev.label_map().map_err(|e| e.to_string())?;
-    let max_dev = opts.max_dev.unwrap_or(opts.h / 50.0);
+    let mut eff_h = opts.h;
+    let mut period_warnings: Vec<String> = Vec::new();
+    for pp in ev.periodic_pairs() {
+        if pp.a.kind == EntityKind::Edges && pp.b.kind == EntityKind::Edges {
+            let period = pp.translation[0].hypot(pp.translation[2]);
+            if period > 0.0 && eff_h > 0.5 * period * (1.0 + 1e-12) {
+                let capped = 0.49 * period;
+                let fname = ev
+                    .list
+                    .features
+                    .iter()
+                    .find(|f| f.id == pp.feature)
+                    .map_or("<periodic>", |f| f.name.as_str());
+                period_warnings.push(format!(
+                    "periodic pair '{fname}' has period {period:.3e} m < 2 * h ({eff_h:.3e} m); capping effective h to {capped:.3e} m (h <= period / 2)"
+                ));
+                eff_h = capped;
+            }
+        }
+    }
+    let max_dev = opts.max_dev.unwrap_or(eff_h / 50.0);
 
     let SizeMap {
         region_h,
         edge_rule,
-    } = size_map_with_skip(&ev, opts.h, skip);
+    } = size_map_with_skip(&ev, eff_h, skip);
     let skipped = |r: usize| skip.get(r).copied().unwrap_or(false);
     let meshable: Vec<bool> = labels
         .domains
@@ -1032,7 +1052,7 @@ pub fn mesh_geom_2d_with_skip(
             .flatten()
             .filter(|&&r| meshable.get(r as usize).copied().unwrap_or(false))
             .map(|&r| region_h[r as usize])
-            .fold(opts.h, f64::min);
+            .fold(eff_h, f64::min);
         if let Some(x) = edge_rule[i] {
             h = h.min(x);
         }
@@ -1063,6 +1083,86 @@ pub fn mesh_geom_2d_with_skip(
         let iv = cx.iv([q[0], 0.0, q[1]]);
         [iv[0], iv[1]]
     };
+    // PCB-A-3: Detect narrow 2D gaps between non-adjacent `Op::Sheet` edges; refine under `opts.gap_cells`
+    // or warn when ungraded gap separation `< 0.5 * h`.
+    {
+        let sheet_pts: Vec<(usize, u32, u32, Vec<[f64; 2]>)> = ev
+            .edges()
+            .iter()
+            .enumerate()
+            .filter(|&(i, ed)| ed.is_sheet() && edge_h[i].is_some())
+            .map(|(i, ed)| {
+                let pts: Vec<[f64; 2]> = ev
+                    .complex()
+                    .discretize_edge(
+                        i as u32,
+                        DiscretizeOpts {
+                            max_dev,
+                            max_len: edge_h[i].unwrap_or(eff_h),
+                        },
+                    )
+                    .into_iter()
+                    .map(|(_, p)| to2_world(ev.complex(), p))
+                    .collect();
+                (i, ed.v0, ed.v1, pts)
+            })
+            .collect();
+        let seg_dist = |a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]| -> f64 {
+            let pt_seg = |p: [f64; 2], s0: [f64; 2], s1: [f64; 2]| -> f64 {
+                let (dx, dy) = (s1[0] - s0[0], s1[1] - s0[1]);
+                let l2 = dx * dx + dy * dy;
+                let t = if l2 > 0.0 {
+                    (((p[0] - s0[0]) * dx + (p[1] - s0[1]) * dy) / l2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (p[0] - (s0[0] + t * dx)).hypot(p[1] - (s0[1] + t * dy))
+            };
+            pt_seg(a0, b0, b1)
+                .min(pt_seg(a1, b0, b1))
+                .min(pt_seg(b0, a0, a1))
+                .min(pt_seg(b1, a0, a1))
+        };
+        let mut min_sheet_gap_2d: Option<f64> = None;
+        for ai in 0..sheet_pts.len() {
+            let (ea, va0, va1, ref pa) = sheet_pts[ai];
+            for &(eb, vb0, vb1, ref pb) in &sheet_pts[(ai + 1)..] {
+                if va0 == vb0 || va0 == vb1 || va1 == vb0 || va1 == vb1 {
+                    continue;
+                }
+                let mut d_pair = f64::INFINITY;
+                for sa in pa.windows(2) {
+                    for sb in pb.windows(2) {
+                        d_pair = d_pair.min(seg_dist(sa[0], sa[1], sb[0], sb[1]));
+                    }
+                }
+                if !(d_pair > 1e-12 * b_extent && d_pair < 0.5 * eff_h * (1.0 - 1e-9)) {
+                    continue;
+                }
+                if let Some(gc) = opts.gap_cells.filter(|&g| g > 0.0 && g.is_finite()) {
+                    let h_gap = d_pair / gc;
+                    if let Some(slot) = edge_h[ea].as_mut() {
+                        *slot = slot.min(h_gap);
+                    }
+                    if let Some(slot) = edge_h[eb].as_mut() {
+                        *slot = slot.min(h_gap);
+                    }
+                } else {
+                    let h_pair = edge_h[ea].unwrap_or(eff_h).min(edge_h[eb].unwrap_or(eff_h));
+                    if d_pair < 0.5 * h_pair * (1.0 - 1e-9) {
+                        min_sheet_gap_2d =
+                            Some(min_sheet_gap_2d.map_or(d_pair, |prev| prev.min(d_pair)));
+                    }
+                }
+            }
+        }
+        if let Some(dg) = min_sheet_gap_2d {
+            period_warnings.push(format!(
+                "narrow 2D gap ({dg:.3e} m < 0.5 * h = {:.3e} m) between Op::Sheet edges; add Size rules on sheet edges or set gap_cells for accurate capacitance/coupling",
+                0.5 * eff_h
+            ));
+        }
+    }
     let crate::meshing::geomdrive::SynchronizedPeriodicChains2d {
         chains: mut chain_pts_by_edge,
         periodic_copy,
@@ -1205,7 +1305,7 @@ pub fn mesh_geom_2d_with_skip(
 
     // finer regions get a lattice of interior points
     let mut fills: Vec<Fill> = (0..ev.regions().len())
-        .filter(|&r| domain_of[r].is_some() && region_h[r] < opts.h * 0.999)
+        .filter(|&r| domain_of[r].is_some() && region_h[r] < eff_h * 0.999)
         .map(|r| {
             let bb = ev.regions()[r].bbox;
             let ev = &ev;
@@ -1220,9 +1320,9 @@ pub fn mesh_geom_2d_with_skip(
     let mut h_fine_min = (0..ev.regions().len())
         .filter(|&r| domain_of[r].is_some())
         .map(|r| region_h[r])
-        .fold(opts.h, f64::min);
+        .fold(eff_h, f64::min);
     for (lo2, hi2, rf, _ef, rh) in &box_rules {
-        if *rh >= opts.h * 0.999 {
+        if *rh >= eff_h * 0.999 {
             continue;
         }
         for r in 0..ev.regions().len() {
@@ -1276,11 +1376,11 @@ pub fn mesh_geom_2d_with_skip(
         ev.classify([c[0], 0.0, c[1]])
             .and_then(|r| domain_of[r as usize])
     };
-    let (mesh, mc_rep) = mesh_chains(
+    let (mesh, mut mc_rep) = mesh_chains(
         &chains,
         &fills,
         &MeshParams {
-            h: opts.h,
+            h: eff_h,
             h_fine_min,
             min_angle_deg: opts.min_angle_deg,
             lo,
@@ -1303,12 +1403,14 @@ pub fn mesh_geom_2d_with_skip(
         }
     }
     let cells = Mesh::from_solver_mesh(&mesh)?;
+    let mut all_warnings = period_warnings;
+    all_warnings.append(&mut mc_rep.warnings);
     Ok(MeshedGeom {
         mesh,
         cells: Some(cells),
         labels,
         eval: std::sync::Arc::new(ev),
-        warnings: mc_rep.warnings,
+        warnings: all_warnings,
     })
 }
 

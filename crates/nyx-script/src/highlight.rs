@@ -65,11 +65,12 @@ pub struct HighlightResult {
     pub diagnostics: Vec<DiagnosticSpan>,
 }
 
-/// Returns the set of valid attribute names on `nyx`: every engine catalog command name plus `"call"` and `"aio"`.
+/// Returns the set of valid attribute names on `nyx`: every engine catalog command name plus `"call"`, `"aio"`, and `"special"`.
 pub fn command_names(engine: &Engine) -> HashSet<String> {
     let mut names: HashSet<String> = engine.catalog().into_iter().map(|c| c.name).collect();
     names.insert("call".to_string());
     names.insert("aio".to_string());
+    names.insert("special".to_string());
     names
 }
 
@@ -794,7 +795,7 @@ impl<'a> SemanticOverlay<'a> {
 
     fn classify_nyx_cmd_call(&mut self, attr_range: TextRange, cmd: &str, is_aio: bool) {
         if let Some(cmds) = self.nyx_commands {
-            if cmds.contains(cmd) && cmd != "aio" {
+            if cmds.contains(cmd) && !matches!(cmd, "aio" | "special") {
                 self.upgrade_token(attr_range, TokenClass::NyxCommand);
             } else {
                 self.upgrade_token(attr_range, TokenClass::Error);
@@ -808,6 +809,20 @@ impl<'a> SemanticOverlay<'a> {
             }
         } else {
             self.upgrade_token(attr_range, TokenClass::NyxCommand);
+        }
+    }
+
+    fn classify_nyx_special_call(&mut self, attr_range: TextRange, fn_name: &str) {
+        if crate::special::FUNCTIONS.contains(&fn_name) {
+            self.upgrade_token(attr_range, TokenClass::NyxCommand);
+        } else {
+            self.upgrade_token(attr_range, TokenClass::Error);
+            let r = self.to_src_range(attr_range);
+            let range = clamp_diagnostic_range(self.src, r.start, r.end);
+            self.diagnostics.push(DiagnosticSpan {
+                range,
+                message: format!("unknown nyx function `nyx.special.{fn_name}`"),
+            });
         }
     }
 
@@ -959,6 +974,21 @@ impl<'a> Visitor<'a> for SemanticOverlay<'a> {
                                         return;
                                     }
                                 }
+                            } else if inner.attr.as_str() == "special" {
+                                if let Expr::Name(n) = &*inner.value {
+                                    if n.id.as_str() == "nyx" && !self.is_shadowed("nyx") {
+                                        self.upgrade_token(n.range(), TokenClass::NyxNamespace);
+                                        self.upgrade_token(
+                                            inner.attr.range(),
+                                            TokenClass::NyxNamespace,
+                                        );
+                                        self.classify_nyx_special_call(
+                                            outer.attr.range(),
+                                            outer.attr.as_str(),
+                                        );
+                                        return;
+                                    }
+                                }
                             }
                         }
                         self.visit_expr(&outer.value);
@@ -987,7 +1017,7 @@ impl<'a> Visitor<'a> for SemanticOverlay<'a> {
                     if n.id.as_str() == "nyx" && !self.is_shadowed("nyx") {
                         self.upgrade_token(n.range(), TokenClass::NyxNamespace);
                         let name = attr.attr.as_str();
-                        let class = if name == "aio" {
+                        let class = if matches!(name, "aio" | "special") {
                             TokenClass::NyxNamespace
                         } else if self.nyx_commands.is_some_and(|cmds| cmds.contains(name))
                             || (self.nyx_commands.is_none() && name == "call")
@@ -1006,10 +1036,24 @@ impl<'a> Visitor<'a> for SemanticOverlay<'a> {
                                 self.upgrade_token(n.range(), TokenClass::NyxNamespace);
                                 self.upgrade_token(inner.attr.range(), TokenClass::NyxNamespace);
                                 let name = attr.attr.as_str();
-                                let class = if self
-                                    .nyx_commands
-                                    .is_some_and(|cmds| cmds.contains(name) && name != "aio")
-                                {
+                                let class = if self.nyx_commands.is_some_and(|cmds| {
+                                    cmds.contains(name) && !matches!(name, "aio" | "special")
+                                }) {
+                                    TokenClass::NyxCommand
+                                } else {
+                                    TokenClass::Property
+                                };
+                                self.upgrade_token(attr.attr.range(), class);
+                                return;
+                            }
+                        }
+                    } else if inner.attr.as_str() == "special" {
+                        if let Expr::Name(n) = &*inner.value {
+                            if n.id.as_str() == "nyx" && !self.is_shadowed("nyx") {
+                                self.upgrade_token(n.range(), TokenClass::NyxNamespace);
+                                self.upgrade_token(inner.attr.range(), TokenClass::NyxNamespace);
+                                let name = attr.attr.as_str();
+                                let class = if crate::special::FUNCTIONS.contains(&name) {
                                     TokenClass::NyxCommand
                                 } else {
                                     TokenClass::Property

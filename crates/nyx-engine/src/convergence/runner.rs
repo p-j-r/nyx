@@ -148,12 +148,26 @@ pub(super) fn check(
                 if let Some((p_cells, p_dim)) = present_cells_and_dim.filter(|&(c, d)| c > 0 && d > 0) {
                     let est_cells = ((p_cells as f64) / scale.powi(p_dim as i32)).ceil().max(1.0) as u64;
                     if let Some(est) = this.history.estimate(&chain_key, p_dim, est_cells) {
-                        crate::estimate::admit(
+                        crate::estimate::admit_with_ceiling(
                             &est,
                             this.limits.force,
                             &this.memory_probe,
                             progress,
                             this.memory_wait_timeout,
+                            this.memory_ceiling,
+                        )?;
+                    } else if let Some(cold) = crate::estimate::analytical_cold_start_estimate_for_cells(
+                        &other_project,
+                        &targets,
+                        p_dim,
+                        est_cells,
+                    ) {
+                        crate::estimate::admit_cold_start(
+                            &cold,
+                            this.limits.force,
+                            &this.memory_probe,
+                            progress,
+                            this.memory_ceiling,
                         )?;
                     }
                 }

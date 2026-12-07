@@ -64,14 +64,28 @@ fn add_farfield_loss_boundary(
         }
     }
     let ref_labels: Vec<i32> = volt_labels.keys().copied().collect();
+    let (lo, hi) = mesh.bbox();
+    let default_origin = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.5 * (lo[2] + hi[2])];
     for bc in &spec.bcs {
-        if let BcKind::FarField { order: ff_order, decay_power, center } = &bc.kind {
-            let ff_labs: Vec<i32> = bc.labels.iter().copied().filter(|l| !volt_labels.contains_key(l)).collect();
-            if !ff_labs.is_empty() {
-                let c = center.unwrap_or_else(|| farfield_centroid(mesh, &ref_labels));
-                let k_far = assemble_farfield_robin(mesh, &ff_labs, order, *ff_order, *decay_power, c, 1.0, loss_perm);
-                k_cond = k_cond.add_scaled(&k_far, 1.0);
+        match &bc.kind {
+            BcKind::Open { origin } if mesh.dim == 2 || mesh.dim == 3 => {
+                let open_labs: Vec<i32> = bc.labels.iter().copied().filter(|l| !volt_labels.contains_key(l)).collect();
+                if !open_labs.is_empty() {
+                    let r0 = origin.unwrap_or(default_origin);
+                    let k_open = assemble_farfield_robin(mesh, &open_labs, order, 1, 1.0, r0, 1.0, loss_perm);
+                    k_cond = k_cond.add_scaled(&k_open, 1.0);
+                }
             }
+            BcKind::FarField { order: ff_order, decay_power, center } => {
+                let ff_labs: Vec<i32> = bc.labels.iter().copied().filter(|l| !volt_labels.contains_key(l)).collect();
+                if !ff_labs.is_empty() {
+                    let c = center.unwrap_or_else(|| farfield_centroid(mesh, &ref_labels));
+                    let k_far =
+                        assemble_farfield_robin(mesh, &ff_labs, order, *ff_order, *decay_power, c, 1.0, loss_perm);
+                    k_cond = k_cond.add_scaled(&k_far, 1.0);
+                }
+            }
+            _ => {}
         }
     }
     k_cond
@@ -233,7 +247,7 @@ fn add_farfield_loss_boundary_mixed(
     };
     for bc in &spec.bcs {
         match &bc.kind {
-            BcKind::Open { origin } if mixed.dim == 3 || axisymmetric => {
+            BcKind::Open { origin } if mixed.dim == 2 || mixed.dim == 3 || axisymmetric => {
                 let r0 = origin.unwrap_or(default_origin);
                 let k_open = assemble_farfield_robin_mixed_weighted(
                     mixed,

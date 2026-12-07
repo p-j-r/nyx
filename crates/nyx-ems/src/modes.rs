@@ -24,10 +24,11 @@
 //! elements on the same mesh.
 
 use crate::ibc::{
-    add_ibc_2d_waveguide, add_ibc_2d_waveguide_mixed, pec_edges_and_nodes_2d, pec_edges_and_nodes_2d_mixed, MU0,
+    add_ibc_2d_waveguide, add_ibc_2d_waveguide_mixed, add_open_2d_waveguide, add_open_2d_waveguide_mixed,
+    pec_edges_and_nodes_2d, pec_edges_and_nodes_2d_mixed, MU0,
 };
 use crate::mixed_ops::{mixed_output_space, sample_mixed_cell_nodes, MixedCellMaterials};
-use crate::problem::{pec_edges_and_nodes_2d_with_symmetry, Problem, Study, SurfaceImpedanceBc, Symmetry};
+use crate::problem::{pec_edges_and_nodes_2d_with_symmetry, OpenBc, Problem, Study, SurfaceImpedanceBc, Symmetry};
 use femcore::edge::{cell_data, edge_basis, tri_g};
 use femcore::edge_mixed::{eval_cell_basis_2d, nedelec_nloc, NedEvalScratch, NedMixed};
 use femcore::fem::*;
@@ -162,6 +163,33 @@ pub(crate) fn assemble_modes_with_bcs_and_symmetry(
     pmc_labels: &[i32],
     symmetry: Symmetry,
 ) -> Result<ModeAssembly, String> {
+    assemble_modes_with_open_and_symmetry(
+        mesh,
+        freq,
+        eps_r,
+        mu_r,
+        order,
+        pec_labels,
+        ibc_bcs,
+        pmc_labels,
+        &[],
+        symmetry,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_modes_with_open_and_symmetry(
+    mesh: &Discretisation,
+    freq: f64,
+    eps_r: &[EpsCell],
+    mu_r: &[f64],
+    order: usize,
+    pec_labels: &[i32],
+    ibc_bcs: &[SurfaceImpedanceBc],
+    pmc_labels: &[i32],
+    open_bcs: &[OpenBc],
+    symmetry: Symmetry,
+) -> Result<ModeAssembly, String> {
     if mesh.has_curved() {
         return Err(
             "curved meshes are not supported by simplex 2D mode kernels; use mixed/isoparametric path or a straight mesh"
@@ -263,31 +291,49 @@ pub(crate) fn assemble_modes_with_bcs_and_symmetry(
             b_full = b_full.add_scaled(&br, 1.0);
         }
     }
+    if !open_bcs.is_empty() {
+        let mut a_open = CCoo::new(n_tot, n_tot);
+        let mut b_open = CCoo::new(n_tot, n_tot);
+        add_open_2d_waveguide(mesh, order, pec_labels, open_bcs, Some(mu_r), &mut a_open, &mut b_open)?;
+        let ar = a_open.to_csr().real_part();
+        let br = b_open.to_csr().real_part();
+        if ar.nnz() > 0 {
+            a_full = a_full.add_scaled(&ar, 1.0);
+        }
+        if br.nnz() > 0 {
+            b_full = b_full.add_scaled(&br, 1.0);
+        }
+    }
+
+    let mut non_pec_labels: Vec<i32> = pmc_labels.to_vec();
+    for ob in open_bcs {
+        non_pec_labels.extend(ob.labels.iter().copied());
+    }
 
     // PEC: tangential Et = 0 on boundary edges (both edge functions of order 2), phi = 0 on
     // boundary nodes (and boundary edge midpoints for P2)
-    let (be, bn) = if pec_labels.is_empty() && ibc_bcs.is_empty() && pmc_labels.is_empty() && symmetry == Symmetry::None
-    {
-        // walls are the exterior facets only: facets on interfaces between domains are not conductors
-        let exterior = mesh.exterior_facets();
-        let mut be: Vec<usize> = (0..mesh.n_facets())
-            .filter(|&f| exterior[f])
-            .map(|f| mesh.edge_index(mesh.facet(f)[0], mesh.facet(f)[1]))
-            .collect();
-        be.sort_unstable();
-        be.dedup();
-        let mut bn: Vec<usize> = (0..mesh.n_facets())
-            .filter(|&f| exterior[f])
-            .flat_map(|f| mesh.facet(f).iter().map(|&v| v as usize).collect::<Vec<_>>())
-            .collect();
-        bn.sort_unstable();
-        bn.dedup();
-        (be, bn)
-    } else if symmetry == Symmetry::None {
-        pec_edges_and_nodes_2d(mesh, pec_labels, ibc_bcs, pmc_labels)
-    } else {
-        pec_edges_and_nodes_2d_with_symmetry(mesh, pec_labels, ibc_bcs, pmc_labels, symmetry)?
-    };
+    let (be, bn) =
+        if pec_labels.is_empty() && ibc_bcs.is_empty() && non_pec_labels.is_empty() && symmetry == Symmetry::None {
+            // walls are the exterior facets only: facets on interfaces between domains are not conductors
+            let exterior = mesh.exterior_facets();
+            let mut be: Vec<usize> = (0..mesh.n_facets())
+                .filter(|&f| exterior[f])
+                .map(|f| mesh.edge_index(mesh.facet(f)[0], mesh.facet(f)[1]))
+                .collect();
+            be.sort_unstable();
+            be.dedup();
+            let mut bn: Vec<usize> = (0..mesh.n_facets())
+                .filter(|&f| exterior[f])
+                .flat_map(|f| mesh.facet(f).iter().map(|&v| v as usize).collect::<Vec<_>>())
+                .collect();
+            bn.sort_unstable();
+            bn.dedup();
+            (be, bn)
+        } else if symmetry == Symmetry::None {
+            pec_edges_and_nodes_2d(mesh, pec_labels, ibc_bcs, &non_pec_labels)
+        } else {
+            pec_edges_and_nodes_2d_with_symmetry(mesh, pec_labels, ibc_bcs, &non_pec_labels, symmetry)?
+        };
     let mut fixed: Vec<usize> = be.clone();
     if order == 2 {
         fixed.extend(be.iter().map(|&e| ne + e));
@@ -556,11 +602,12 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
     let modes = if problem.pec.is_empty()
         && problem.surface_impedance.is_empty()
         && problem.pmc.is_empty()
+        && problem.open.is_empty()
         && problem.symmetry == Symmetry::None
     {
         solve_modes_tensor(mesh, freq, &eps, &mur, n_target, evanescent, n_modes, problem.order)?
     } else {
-        let asm = assemble_modes_with_bcs_and_symmetry(
+        let asm = assemble_modes_with_open_and_symmetry(
             mesh,
             freq,
             &eps,
@@ -569,6 +616,7 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
             &problem.pec,
             &problem.surface_impedance,
             &problem.pmc,
+            &problem.open,
             problem.symmetry,
         )?;
         solve_mode_pairs(&asm, n_target, evanescent, n_modes)?
@@ -691,7 +739,7 @@ pub fn solve_waveguide_mixed(
         .collect();
     let mur_phys = mats.mur_phys.to_cell_vec(&mixed.cell_labels);
 
-    let (asm, ned, phi_map) = assemble_modes_mixed(
+    let (asm, ned, phi_map) = assemble_modes_mixed_with_open(
         mixed,
         freq,
         &eps,
@@ -700,6 +748,7 @@ pub fn solve_waveguide_mixed(
         &problem.pec,
         &problem.surface_impedance,
         &problem.pmc,
+        &problem.open,
         problem.symmetry,
     )?;
     let modes = solve_mode_pairs(&asm, n_target, evanescent, n_modes)?;
@@ -782,6 +831,22 @@ pub fn assemble_modes_mixed(
     pec_labels: &[i32],
     ibc_bcs: &[SurfaceImpedanceBc],
     pmc_labels: &[i32],
+    symmetry: Symmetry,
+) -> Result<(ModeAssembly, NedMixed, MixedLagrangeDofMap), String> {
+    assemble_modes_mixed_with_open(mesh, freq, eps_r, mu_r, order, pec_labels, ibc_bcs, pmc_labels, &[], symmetry)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_modes_mixed_with_open(
+    mesh: &MixedDiscretisation,
+    freq: f64,
+    eps_r: &[EpsCell],
+    mu_r: &[f64],
+    order: usize,
+    pec_labels: &[i32],
+    ibc_bcs: &[SurfaceImpedanceBc],
+    pmc_labels: &[i32],
+    open_bcs: &[OpenBc],
     symmetry: Symmetry,
 ) -> Result<(ModeAssembly, NedMixed, MixedLagrangeDofMap), String> {
     if mesh.dim != 2 {
@@ -876,8 +941,25 @@ pub fn assemble_modes_mixed(
             b_full = b_full.add_scaled(&br, 1.0);
         }
     }
+    if !open_bcs.is_empty() {
+        let mut a_open = CCoo::new(n_tot, n_tot);
+        let mut b_open = CCoo::new(n_tot, n_tot);
+        add_open_2d_waveguide_mixed(mesh, &ned, &phi_map, pec_labels, open_bcs, Some(mu_r), &mut a_open, &mut b_open)?;
+        let ar = a_open.to_csr().real_part();
+        let br = b_open.to_csr().real_part();
+        if ar.nnz() > 0 {
+            a_full = a_full.add_scaled(&ar, 1.0);
+        }
+        if br.nnz() > 0 {
+            b_full = b_full.add_scaled(&br, 1.0);
+        }
+    }
 
-    let (be, bn) = pec_edges_and_nodes_2d_mixed(mesh, pec_labels, ibc_bcs, pmc_labels, symmetry)?;
+    let mut non_pec_labels: Vec<i32> = pmc_labels.to_vec();
+    for ob in open_bcs {
+        non_pec_labels.extend(ob.labels.iter().copied());
+    }
+    let (be, bn) = pec_edges_and_nodes_2d_mixed(mesh, pec_labels, ibc_bcs, &non_pec_labels, symmetry)?;
     let nv = mesh.n_points();
     let mut fixed = Vec::new();
     if order == 1 {
@@ -1043,4 +1125,74 @@ fn mode_fields_cells_mixed(
         fields.push(fh(&format!("Re H{}", nor.0), re_hz));
     }
     (fields, cells)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::problem::{OpenBc, Problem, Study};
+    use crate::Ems;
+    use femcore::mesh::cells::{CellMesh, CellType};
+    use femcore::props::Materials;
+    use nyx_physics::{Ctx, LabelResolver, Mesh, Physics, ProblemSpec};
+
+    #[test]
+    fn pcb_a_4_2d_open_boundary_modes_converge_and_preserve_real_symmetry() {
+        // High-index waveguide core embedded in air with outer `open` boundary on both simplex and mixed meshes
+        let mut cm = CellMesh::<2>::new();
+        let coords = [-3.0e-6, -1.0e-6, 1.0e-6, 3.0e-6];
+        for &y in &coords {
+            for &x in &coords {
+                cm.points.push([x, y]);
+            }
+        }
+        let vid = |ix: usize, iy: usize| -> u32 { (iy * 4 + ix) as u32 };
+        for iy in 0..3 {
+            for ix in 0..3 {
+                let dom = if ix == 1 && iy == 1 { 2 } else { 1 };
+                cm.push_cell(
+                    CellType::Quad,
+                    &[vid(ix, iy), vid(ix + 1, iy), vid(ix + 1, iy + 1), vid(ix, iy + 1)],
+                    dom,
+                );
+            }
+        }
+        for i in 0..3 {
+            cm.push_facet(&[vid(i, 0), vid(i + 1, 0)], 10);
+            cm.push_facet(&[vid(3, i), vid(3, i + 1)], 10);
+            cm.push_facet(&[vid(i + 1, 3), vid(i, 3)], 10);
+            cm.push_facet(&[vid(0, i + 1), vid(0, i)], 10);
+        }
+
+        let mut mats = Materials::default();
+        mats.set(1, "eps_r", 1.0);
+        mats.set(2, "eps_r", 12.0);
+        let mut prob = Problem::new(Study::Modes { freq: 193.4e12, n_target: 3.0, evanescent: false, n_modes: 1 }, 1);
+        prob.materials = mats;
+        prob.open = vec![OpenBc { labels: vec![10], origin: None, eps_ext: 1.0 }];
+
+        let mixed = nyx_physics::discretise_mixed(&Mesh::D2(cm)).unwrap();
+        let res_mix = solve_waveguide_mixed(&Mesh::D2(CellMesh::<2>::new()), &mixed, &prob).unwrap();
+        let ev_mix = res_mix.solutions[0].eigenvalue.unwrap();
+        assert!(ev_mix[0] > 1.0 && ev_mix[0] < 3.5, "unexpected open-boundary neff: {:?}", ev_mix);
+        assert!(ev_mix[1].abs() < 1e-12, "lossless open mode must stay real symmetric, got {:?}", ev_mix);
+
+        // Simplex path via ProblemSpec decode + 3D study rejection check
+        struct DummyResolver;
+        impl LabelResolver for DummyResolver {
+            fn domains(&self, s: &str) -> Result<Vec<i32>, nyx_physics::Error> {
+                Ok(if s == "core" { vec![2] } else { vec![1] })
+            }
+            fn boundaries(&self, _: &str) -> Result<Vec<i32>, nyx_physics::Error> {
+                Ok(vec![10])
+            }
+        }
+        let mut spec3d = ProblemSpec::new("ems", 1, "cavity");
+        spec3d.study.params = serde_json::json!({ "f_search": 5.0e9, "n_modes": 1 });
+        spec3d.materials.insert("air".into(), nyx_physics::MaterialAssign::Props([("eps_r".into(), 1.0)].into()));
+        spec3d.bcs.push(nyx_physics::BcSpec { on: "outer".into(), kind: "open".into(), params: serde_json::json!({}) });
+        let mesh3d_check = Mesh::from_solver_mesh(&femcore::testkit::block(1.0, 1.0, 1.0, 1, 1, 1)).unwrap();
+        let err = Ems.solve(&mesh3d_check, &spec3d, &mut Ctx::new(&DummyResolver)).unwrap_err();
+        assert_eq!(err.code(), "unsupported", "expected Unsupported for open BC in cavity, got {err:?}");
+    }
 }

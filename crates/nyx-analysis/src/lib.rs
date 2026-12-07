@@ -26,6 +26,8 @@ pub mod farfield;
 pub mod figure;
 pub mod hamiltonian;
 pub mod ieee370;
+pub mod jones;
+pub mod kinetic_inductance;
 pub mod macromodel;
 pub mod mode_volume;
 pub mod modes;
@@ -83,6 +85,12 @@ pub use hamiltonian::{
     HamiltonianReport,
 };
 pub use ieee370::{compute_p370_quality, P370QualityReport};
+pub use jones::{jones, jones_applies, jones_with_params, JonesAnalysis, JonesFreqRow, JonesReport};
+pub use kinetic_inductance::{
+    kinetic_inductance, kinetic_inductance_applies, kinetic_inductance_with_params,
+    kinetic_inductance_with_pec_and_params, KineticInductanceAnalysis, KineticInductanceReport, KineticModeRow,
+    LengthSweepFit,
+};
 pub use macromodel::{
     emit_spice_subcircuit, emit_verilog_a, eval_macromodel_s, fit_s_macromodel, verify_spice_subcircuit_s_matrix,
     MacromodelOptions, MacromodelReport, PassivityReport, PoleResidue,

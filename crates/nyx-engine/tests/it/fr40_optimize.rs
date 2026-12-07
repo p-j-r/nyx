@@ -392,3 +392,137 @@ fn sensitivity_and_optimize_are_bit_deterministic_across_thread_counts() {
     let d8 = run_nt("8");
     assert_eq!(d1, d8, "optimize_run trajectory must be bit-identical under NYX_THREADS=1 vs 8");
 }
+
+#[test]
+fn g1_3_compliance_topology_exposes_densities_greyness_and_result_field() {
+    let mut e = Engine::new();
+    e.call("project_new", &json!({ "title": "G1-3 MBB", "dim": 2, "h": 0.2 })).unwrap();
+    e.call("add_rect", &json!({ "name": "design", "min": [0.0, 0.0], "max": [2.0, 1.0] })).unwrap();
+    e.call("add_overlay", &json!({ "regions": [{ "name": "design", "input": "design" }] })).unwrap();
+    e.call("add_physics", &json!({ "physics": "sms", "study": "static", "order": 1 })).unwrap();
+    e.call(
+        "set_material",
+        &json!({ "physics": "sms", "region": "design", "material": { "E": 200e9, "nu": 0.3, "rho": 7800.0 } }),
+    )
+    .unwrap();
+    e.call(
+        "add_condition",
+        &json!({ "physics": "sms", "on": "plane(x = 0.0)", "kind": "fixed", "params": { "ux": 0.0, "uz": 0.0 } }),
+    )
+    .unwrap();
+    e.call(
+        "add_condition",
+        &json!({
+            "physics": "sms",
+            "on": "plane(x = 2.0)",
+            "kind": "load",
+            "params": { "traction": [0.0, 0.0, -1.0e5] }
+        }),
+    )
+    .unwrap();
+
+    let out = e
+        .call(
+            "optimize_run",
+            &json!({
+                "physics": "sms",
+                "algorithm": "mma",
+                "sense": "minimize",
+                "max_iters": 4,
+                "objective": { "kind": "compliance" },
+                "params": [{
+                    "kind": "topology_density",
+                    "domain": "design",
+                    "filter_radius": 0.25,
+                    "simp_penalty": 3.0,
+                    "beta": 2.0,
+                    "eta": 0.5,
+                    "val_min": 1e-3,
+                    "val_max": 1.0,
+                    "initial_density": 0.5
+                }],
+                "constraints": [{ "kind": "volume_fraction", "param_index": 0, "max_fraction": 0.5 }]
+            }),
+        )
+        .unwrap();
+
+    let flat_densities = out["densities"].as_array().expect("flat top-level densities vector");
+    let proj0 = out["projected_densities"]["0"].as_array().expect("projected_densities[0]");
+    assert_eq!(flat_densities.len(), proj0.len());
+    assert!(out["aux_scalars"]["raw_greyness"].as_f64().is_some());
+    assert!(out["aux_scalars"]["physical_greyness"].as_f64().is_some());
+    assert!(out["aux_scalars"]["vf_normalized_greyness"].as_f64().is_some());
+    assert!(out["aux_scalars"]["compliance_vf_normalized"].as_f64().is_some());
+    let topo_param = &out["final_params"]["topology:design"];
+    assert!(topo_param["raw_greyness"].as_f64().is_some());
+    assert!(topo_param["physical_greyness"].as_f64().is_some());
+    assert!(topo_param["vf_normalized_greyness"].as_f64().is_some());
+    assert!(topo_param["compliance_vf_normalized"].as_f64().is_some());
+
+    let rf = e
+        .call("result_field", &json!({ "physics": "sms", "field": "topology_density" }))
+        .expect("result_field must read cell_field topology_density");
+    assert_eq!(rf["name"], "topology_density");
+    assert_eq!(rf["location"], "cell");
+    assert_eq!(rf["n"].as_u64().unwrap() as usize, flat_densities.len());
+
+    let info = e.call("result_info", &json!({ "physics": "sms" })).unwrap();
+    let scalars = info[0]["scalars"].as_array().unwrap();
+    assert!(scalars.iter().any(|s| s[0] == "opt_physical_greyness"));
+    assert!(scalars.iter().any(|s| s[0] == "opt_compliance_vf_normalized"));
+}
+
+#[test]
+fn g1_4_mma_stage_exits_early_via_convergence_tolerance() {
+    let mut e = Engine::new();
+    e.call("project_new", &json!({ "title": "G1-4 MMA Exit", "dim": 2, "h": 0.25 })).unwrap();
+    e.call("add_rect", &json!({ "name": "design", "min": [0.0, -0.5], "max": [1.0, 0.5] })).unwrap();
+    e.call("add_overlay", &json!({ "regions": [{ "name": "design", "input": "design" }] })).unwrap();
+    e.call("add_physics", &json!({ "physics": "dfs", "study": "heat_stationary", "order": 1 })).unwrap();
+    e.call("set_material", &json!({ "physics": "dfs", "region": "design", "material": { "k": 1.0, "Q": 1.0e4 } }))
+        .unwrap();
+    e.call(
+        "add_condition",
+        &json!({ "physics": "dfs", "on": "plane(x = 1.0)", "kind": "temperature", "params": { "value": 300.0 } }),
+    )
+    .unwrap();
+
+    let out = e
+        .call(
+            "optimize_run",
+            &json!({
+                "physics": "dfs",
+                "algorithm": "mma",
+                "sense": "minimize",
+                "max_iters": 40,
+                "ftol": 1e-2,
+                "xtol": 1e-4,
+                "objective": { "kind": "compliance" },
+                "params": [{
+                    "kind": "topology_density",
+                    "domain": "design",
+                    "filter_radius": 0.2,
+                    "simp_penalty": 3.0,
+                    "beta": 1.0,
+                    "eta": 0.5,
+                    "val_min": 0.05,
+                    "val_max": 20.0,
+                    "property": "k"
+                }],
+                "constraints": [{ "kind": "volume_fraction", "param_index": 0, "max_fraction": 0.5 }]
+            }),
+        )
+        .unwrap();
+
+    let iters = out["iterations"].as_u64().unwrap();
+    let reason = out["stop_reason"].as_str().unwrap();
+    assert!(iters < 40, "MMA must stop early before max_iters=40 (ran {iters}, reason={reason})");
+    assert!(
+        matches!(reason, "function_tolerance" | "step_tolerance"),
+        "expected function_tolerance or step_tolerance, got {reason}"
+    );
+    assert_eq!(out["converged"], true);
+    let stage0 = &out["stages"][0];
+    assert!(stage0["max_step"].as_f64().is_some());
+    assert!(stage0["rel_obj_change"].as_f64().is_some());
+}

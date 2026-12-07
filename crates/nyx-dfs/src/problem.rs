@@ -1121,9 +1121,12 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             ));
         }
         if formulation == "planar_bem" {
-            if bcs.iter().any(|bc| matches!(bc.kind, BcKind::FarField { .. } | BcKind::InfiniteElement(_))) {
+            if bcs
+                .iter()
+                .any(|bc| matches!(bc.kind, BcKind::Open { .. } | BcKind::FarField { .. } | BcKind::InfiniteElement(_)))
+            {
                 return Err(Error::Unsupported(
-                    "planar_bem models open half-spaces via its layered Green's function and does not support volumetric 'far_field' or 'infinite_element' conditions".into(),
+                    "planar_bem models open half-spaces via its layered Green's function and does not support volumetric 'open', 'far_field', or 'infinite_element' conditions".into(),
                 ));
             }
             if flux_bounds != "none" {

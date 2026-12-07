@@ -10,7 +10,7 @@ use crate::common::{
     assemble_farfield_robin_mixed_weighted, assemble_ie_outer_robin_mixed, assemble_ie_outer_robin_mixed_weighted,
     assemble_laplace_ie_mixed, assemble_laplace_ie_mixed_weighted, assemble_mass_mixed_weighted, assemble_source_field,
     assemble_source_mixed_weighted, axi_weight, cell_tensor_gradient, cell_tensor_mixed, cell_values_at_nodes_mixed,
-    cell_values_mixed, check_boundary_labels_mixed, classify_ie_outer_facets_mixed, components,
+    cell_values_mixed, check_bcs_active_mixed, check_bcs_active_simplex, classify_ie_outer_facets_mixed, components,
     dirichlet_constraints_field, farfield_centroid_mixed_weighted, integrate_boundary_scalar_mixed,
     mesh_has_curved_edges, minmax, plane_tensors, plane_tensors_mixed, resolve_ie_domains_mixed,
     sample_mixed_gradients_at_nodes, validate_axisymmetric_mixed,
@@ -682,13 +682,7 @@ pub fn assemble_heat_with_source<const D: usize, S: SourceField<D>>(
         return Err(format!("SourceField<{D}> called on {}D mesh", mesh.dim));
     }
     let order = spec.order;
-    check_boundary_labels(
-        mesh,
-        spec.bcs
-            .iter()
-            .filter(|b| !matches!(b.kind, BcKind::InfiniteElement(_)))
-            .flat_map(|b| b.labels.iter().copied()),
-    )?;
+    check_bcs_active_simplex(mesh, &spec.bcs, &[])?;
     let ktensor = plane_tensors(mesh, spec.materials.cell_tensor(mesh, TensorKind::Conductivity, None)?);
     for (c, kt) in ktensor.iter().enumerate() {
         if (0..mesh.dim).any(|i| !kt[i][i].is_finite() || kt[i][i] <= 0.0) {
@@ -3217,13 +3211,7 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(&mixed, space);
 
-    check_boundary_labels_mixed(
-        &mixed,
-        spec.bcs
-            .iter()
-            .filter(|b| !matches!(b.kind, BcKind::InfiniteElement(_)))
-            .flat_map(|b| b.labels.iter().copied()),
-    )?;
+    check_bcs_active_mixed(&mixed, &spec.bcs, &[])?;
     let ie_map = resolve_ie_domains_mixed(&mixed, spec)?;
     let ktensor =
         plane_tensors_mixed(&mixed, cell_tensor_mixed(&spec.materials, &mixed, TensorKind::Conductivity, None)?);

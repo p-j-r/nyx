@@ -112,12 +112,12 @@
     },
     {
       "applies": "boundary",
-      "doc": "Spherical 1/r asymptotic Robin open boundary (3D electrostatics).",
+      "doc": "Asymptotic open-boundary Robin condition (3D spherical 1/r or 2D / axisymmetric cylindrical decay in electrostatics).",
       "kind": "open",
       "name": "Open boundary",
       "params": [
         {
-          "doc": "Origin r0 for spherical 1/r open-boundary Robin condition; defaults to mesh bounding-box centroid",
+          "doc": "Origin r0 for spherical / cylindrical open-boundary Robin condition; defaults to mesh bounding-box centroid",
           "kind": {
             "default": [
               0.0,
@@ -1257,7 +1257,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Spherical 1/r asymptotic Robin open boundary (3D electrostatics).",
+              "description": "Asymptotic open-boundary Robin condition (3D spherical 1/r or 2D / axisymmetric cylindrical decay in electrostatics).",
               "properties": {
                 "kind": {
                   "const": "open"
@@ -1275,7 +1275,7 @@
                         0.0,
                         0.0
                       ],
-                      "description": "Far-field origin [m]. Origin r0 for spherical 1/r open-boundary Robin condition; defaults to mesh bounding-box centroid",
+                      "description": "Far-field origin [m]. Origin r0 for spherical / cylindrical open-boundary Robin condition; defaults to mesh bounding-box centroid",
                       "items": {
                         "type": "number"
                       },

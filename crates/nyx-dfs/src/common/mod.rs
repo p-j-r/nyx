@@ -129,17 +129,49 @@ pub(crate) fn minmax(v: &[f64]) -> (f64, f64) {
 
 // ------------------------------------------------------------------ mixed-mesh material & label helpers
 
-pub(crate) fn check_boundary_labels_mixed(
-    mesh: &MixedDiscretisation,
-    labels: impl IntoIterator<Item = i32>,
+pub(crate) fn check_bcs_active_simplex(
+    mesh: &Discretisation,
+    bcs: &[crate::problem::Bc],
+    extra: &[&[i32]],
 ) -> Result<(), String> {
-    let known: BTreeSet<i32> = mesh.facet_labels.iter().copied().collect();
-    for l in labels {
-        if !known.contains(&l) {
-            return Err(format!("the mesh has no boundary with number {l}"));
+    let known = mesh.boundary_labels();
+    check_active_boundary_labels_groups(&known, bcs, extra)
+}
+
+pub(crate) fn check_bcs_active_mixed(
+    mesh: &MixedDiscretisation,
+    bcs: &[crate::problem::Bc],
+    extra: &[&[i32]],
+) -> Result<(), String> {
+    let known_set: BTreeSet<i32> = mesh.facet_labels.iter().copied().collect();
+    let known: Vec<i32> = known_set.into_iter().collect();
+    check_active_boundary_labels_groups(&known, bcs, extra)
+}
+
+fn check_active_boundary_labels_groups(
+    known_vec: &[i32],
+    bcs: &[crate::problem::Bc],
+    extra: &[&[i32]],
+) -> Result<(), String> {
+    let known: BTreeSet<i32> = known_vec.iter().copied().collect();
+    let mut bad = Vec::new();
+    for grp in bcs
+        .iter()
+        .filter(|b| !matches!(b.kind, crate::problem::BcKind::InfiniteElement(_)))
+        .map(|b| b.labels.as_slice())
+        .chain(extra.iter().copied())
+    {
+        if !grp.is_empty() && !grp.iter().any(|l| known.contains(l)) {
+            bad.extend_from_slice(grp);
         }
     }
-    Ok(())
+    bad.sort();
+    bad.dedup();
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("boundary number(s) {bad:?} do not exist in this mesh (it has {known_vec:?})"))
+    }
 }
 
 pub(crate) fn check_domain_labels_mixed(

@@ -703,6 +703,25 @@ impl Ctx<'_> {
                     }
                     _ => {}
                 }
+            } else if self.ev.list.dim == 2 {
+                match atom {
+                    Selector::Plane(Axis::Y, ..) => {
+                        msg.push_str(
+                            " (hint: a 2D model lies in the (x, z) plane with y = 0; did you mean 'plane(x = ...)' or 'plane(z = ...)'?)",
+                        );
+                    }
+                    Selector::Normal(NormalSpec::Axis { axis: Axis::Y, .. }, _) => {
+                        msg.push_str(
+                            " (hint: a 2D model lies in the (x, z) plane with y = 0, so boundaries only have x and z normals; did you mean 'normal(+x)'/'normal(-x)' or 'normal(+z)'/'normal(-z)'?)",
+                        );
+                    }
+                    Selector::Extreme(Axis::Y, _) => {
+                        msg.push_str(
+                            " (hint: a 2D model lies in the (x, z) plane with y = 0; did you mean an x or z extremum such as 'min(x)'/'max(x)'/'min(z)'/'max(z)'?)",
+                        );
+                    }
+                    _ => {}
+                }
             }
             self.warnings.push(msg);
         }
@@ -944,6 +963,23 @@ impl Ctx<'_> {
                     if !es.is_empty() {
                         return Ok(EntitySet::new(EntityKind::Edges, es));
                     }
+                    if let Some((owner, role)) = n.split_once('.') {
+                        let list = &self.ev.list;
+                        let prov_ids: Vec<u32> = self
+                            .all_facets()
+                            .into_iter()
+                            .filter(|&i| {
+                                cx.facet_prov(i).iter().any(|p| {
+                                    p.role == role
+                                        && (p.instance == owner
+                                            || list.feature(p.feature).is_some_and(|ff| ff.name == owner))
+                                })
+                            })
+                            .collect();
+                        if !prov_ids.is_empty() {
+                            return Ok(EntitySet::new(facets, prov_ids));
+                        }
+                    }
                     let vs: Vec<u32> =
                         (0..cx.vertices.len() as u32).filter(|&v| cx.vertices[v as usize].name == *n).collect();
                     self.empty_warn(s, EntitySet::new(if vs.is_empty() { facets } else { EntityKind::Vertices }, vs))
@@ -1082,6 +1118,9 @@ impl Ctx<'_> {
                         None => self.gtol(),
                     },
                 );
+                if self.ev.list.dim == 2 && *ax == Axis::Y {
+                    return Ok(self.empty_warn(s, EntitySet::new(facets, Vec::new())));
+                }
                 let k = ax.index();
                 let ids = self.filter(universe, |i| {
                     let b = cx.facet_bbox(i);
@@ -1142,6 +1181,9 @@ impl Ctx<'_> {
                 self.empty_warn(s, EntitySet::new(facets, ids))
             }
             Selector::Extreme(ax, pos) => {
+                if self.ev.list.dim == 2 && *ax == Axis::Y {
+                    return Ok(self.empty_warn(s, EntitySet::new(facets, Vec::new())));
+                }
                 let mut dir = [0.0; 3];
                 dir[ax.index()] = if *pos { 1.0 } else { -1.0 };
                 let t = self.gtol();

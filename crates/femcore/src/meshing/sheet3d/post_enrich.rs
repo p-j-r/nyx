@@ -27,8 +27,15 @@ pub(super) fn apply_quarter_point_on_meshed_geom(
     plan: &MeshPlan,
     waves: Option<(&Sizing, &PhysicsSizing)>,
 ) {
-    let want_qp = plan.opts.singular_edges.as_deref() == Some("quarter_point")
-        && waves.is_none_or(|(sz, _)| sz.order >= 2);
+    if plan.opts.singular_edges.as_deref() == Some("quarter_point")
+        && waves.is_some_and(|(sz, _)| sz.order < 2)
+    {
+        g.warnings.push(
+            "singular_edges='quarter_point' skipped because order < 2 (P1 elements have no edge midpoint nodes); use order >= 2 for quarter-point edge singularity enrichment".into(),
+        );
+        return;
+    }
+    let want_qp = plan.opts.singular_edges.as_deref() == Some("quarter_point");
     if !want_qp {
         return;
     }

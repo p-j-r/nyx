@@ -6,7 +6,7 @@
 
 use crate::cavity::{basis3_keyed, safe_curved_jacobian, Ned3, CURVED_QUAD_DEGREE};
 use crate::modes::C0;
-use crate::problem::{symmetry_facet_flags_mixed, LumpedJjBc, Sheet2dBc, SurfaceImpedanceBc, Symmetry};
+use crate::problem::{symmetry_facet_flags_mixed, LumpedJjBc, OpenBc, Sheet2dBc, SurfaceImpedanceBc, Symmetry};
 use femcore::edge::{cell_data, edge_basis, tri_g};
 use femcore::edge_mixed::{eval_cell_basis_2d, eval_cell_basis_3d, nedelec_nloc, NedEvalScratch, NedMixed};
 use femcore::fem::{facet_rule, geometry, quad_rule, shape, CurvedTet};
@@ -210,6 +210,9 @@ pub struct IbcJjAssembly3D {
     pub cell_sheet: Vec<Option<SheetCellKind>>,
     /// Diagnostic warnings generated during IBC assembly (e.g. coarse P1 direct IBC resolution).
     pub warnings: Vec<String>,
+    /// Frequency-independent tangential Gramians `(bc_idx, G_b)` split out for dispersive
+    /// frequency sweeps (`bc.f_ref <= 0 && bc.is_dispersive_eval()`).
+    pub dispersive_ibc_grams: Vec<(usize, RCsr)>,
 }
 
 pub use femcore::fem::{build_face_to_cell_3d, build_face_to_cells_3d};
@@ -726,7 +729,20 @@ pub fn assemble_ibc_and_jj_3d(
     jj_bcs: &[LumpedJjBc],
     f0: f64,
 ) -> Result<IbcJjAssembly3D, String> {
-    assemble_ibc_and_jj_3d_with_mode(mesh, ned, pec_labels, ibc_bcs, jj_bcs, f0, false)
+    assemble_ibc_and_jj_3d_with_mode(mesh, ned, pec_labels, ibc_bcs, jj_bcs, f0, false, false)
+}
+
+/// Like [`assemble_ibc_and_jj_3d`], splitting dispersive (`f_ref <= 0`) normal-conductor and BCS
+/// surface-impedance Gramians into `dispersive_ibc_grams` for exact multi-frequency driven evaluation.
+pub fn assemble_ibc_and_jj_3d_driven(
+    mesh: &Discretisation,
+    ned: &Ned3,
+    pec_labels: &[i32],
+    ibc_bcs: &[SurfaceImpedanceBc],
+    jj_bcs: &[LumpedJjBc],
+    f0: f64,
+) -> Result<IbcJjAssembly3D, String> {
+    assemble_ibc_and_jj_3d_with_mode(mesh, ned, pec_labels, ibc_bcs, jj_bcs, f0, false, true)
 }
 
 /// Deduplicates and assembles all 3D `pec`, `surface_impedance`, and `lumped_jj` boundary conditions
@@ -739,9 +755,10 @@ pub fn assemble_ibc_and_jj_3d_cavity(
     jj_bcs: &[LumpedJjBc],
     f0: f64,
 ) -> Result<IbcJjAssembly3D, String> {
-    assemble_ibc_and_jj_3d_with_mode(mesh, ned, pec_labels, ibc_bcs, jj_bcs, f0, true)
+    assemble_ibc_and_jj_3d_with_mode(mesh, ned, pec_labels, ibc_bcs, jj_bcs, f0, true, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_ibc_and_jj_3d_with_mode(
     mesh: &Discretisation,
     ned: &Ned3,
@@ -750,6 +767,7 @@ fn assemble_ibc_and_jj_3d_with_mode(
     jj_bcs: &[LumpedJjBc],
     f0: f64,
     allow_perturbative: bool,
+    split_dispersive: bool,
 ) -> Result<IbcJjAssembly3D, String> {
     let n = ned.n_dofs();
     let geo = geometry(mesh);
@@ -782,6 +800,7 @@ fn assemble_ibc_and_jj_3d_with_mode(
     let mut k_ibc_coo = Coo::new(n, n);
     let mut c_ibc_coo = Coo::new(n, n);
     let mut kc_ibc_coo = CCoo::new(n, n);
+    let mut dispersive_ibc_grams: Vec<(usize, RCsr)> = Vec::new();
     let mut face_sheet_map: HashMap<[u32; 3], SheetCellKind> = HashMap::new();
 
     for &tri in &pec_tris {
@@ -790,7 +809,7 @@ fn assemble_ibc_and_jj_3d_with_mode(
         }
     }
 
-    for bc in ibc_bcs {
+    for (bc_idx, bc) in ibc_bcs.iter().enumerate() {
         let f_ref = if bc.f_ref > 0.0 { bc.f_ref } else { f0 };
         let omega_ref = 2.0 * PI * f_ref;
         let k0_ref = omega_ref / C0;
@@ -873,6 +892,8 @@ fn assemble_ibc_and_jj_3d_with_mode(
             ));
         }
 
+        let is_dispersive_split = split_dispersive && bc.f_ref <= 0.0 && bc.is_dispersive_eval();
+        let mut g_disp_coo = is_dispersive_split.then(|| Coo::new(n, n));
         for key in bc_tris {
             ibc_tris.push(key);
             let (_, n_hat, bnd_dofs, weights, psi_q) =
@@ -889,17 +910,27 @@ fn assemble_ibc_and_jj_3d_with_mode(
                     }
                 }
             }
-            if alpha_k > 0.0 {
-                let ke: Vec<f64> = loc_g.iter().map(|&g| alpha_k * g).collect();
-                k_ibc_coo.push_block(&bnd_dofs, &bnd_dofs, &ke);
+            if let Some(ref mut g_coo) = g_disp_coo {
+                g_coo.push_block(&bnd_dofs, &bnd_dofs, &loc_g);
+            } else {
+                if alpha_k > 0.0 {
+                    let ke: Vec<f64> = loc_g.iter().map(|&g| alpha_k * g).collect();
+                    k_ibc_coo.push_block(&bnd_dofs, &bnd_dofs, &ke);
+                }
+                if alpha_c > 0.0 {
+                    let ce: Vec<f64> = loc_g.iter().map(|&g| alpha_c * g).collect();
+                    c_ibc_coo.push_block(&bnd_dofs, &bnd_dofs, &ce);
+                }
+                if alpha_k > 0.0 || alpha_c > 0.0 {
+                    let kce: Vec<C> = loc_g.iter().map(|&g| c(alpha_k * g, k0_ref * alpha_c * g)).collect();
+                    kc_ibc_coo.push_block(&bnd_dofs, &bnd_dofs, &kce);
+                }
             }
-            if alpha_c > 0.0 {
-                let ce: Vec<f64> = loc_g.iter().map(|&g| alpha_c * g).collect();
-                c_ibc_coo.push_block(&bnd_dofs, &bnd_dofs, &ce);
-            }
-            if alpha_k > 0.0 || alpha_c > 0.0 {
-                let kce: Vec<C> = loc_g.iter().map(|&g| c(alpha_k * g, k0_ref * alpha_c * g)).collect();
-                kc_ibc_coo.push_block(&bnd_dofs, &bnd_dofs, &kce);
+        }
+        if let Some(g_coo) = g_disp_coo {
+            let g_csr = g_coo.to_csr();
+            if g_csr.nnz() > 0 {
+                dispersive_ibc_grams.push((bc_idx, g_csr));
             }
         }
     }
@@ -1098,6 +1129,7 @@ fn assemble_ibc_and_jj_3d_with_mode(
         jj_ports,
         cell_sheet,
         warnings,
+        dispersive_ibc_grams,
     })
 }
 
@@ -1888,6 +1920,130 @@ pub fn add_ibc_2d_waveguide(
     Ok(())
 }
 
+/// Assembles 2D cylindrical asymptotic outer Robin boundary terms (`du/dn + (r . n / (2 r^2)) u = 0`)
+/// into `(a_coo, b_coo)` for `modes` / `modes_complex` (`PCB-A-4`).
+pub fn add_open_2d_waveguide(
+    mesh: &Discretisation,
+    order: usize,
+    pec_labels: &[i32],
+    open_bcs: &[OpenBc],
+    mu_r: Option<&[f64]>,
+    a_coo: &mut CCoo,
+    b_coo: &mut CCoo,
+) -> Result<(), String> {
+    if open_bcs.is_empty() {
+        return Ok(());
+    }
+    let geo = geometry(mesh);
+    let cd = cell_data(mesh, order);
+    let net = cd.net;
+    let nl = mesh.nloc(order);
+    let nloc_e = if order == 1 { 3 } else { 8 };
+    let rule = facet_rule(1);
+    let edge_to_cell = build_edge_to_cell_2d(mesh);
+    let (lo, hi) = mesh.bbox();
+    let default_origin = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.0];
+
+    let mut seen_pec = BTreeSet::new();
+    for f in 0..mesh.n_facets() {
+        if pec_labels.contains(&mesh.facet_labels[f]) {
+            let fv = mesh.facet(f);
+            seen_pec.insert((fv[0].min(fv[1]), fv[0].max(fv[1])));
+        }
+    }
+
+    let mut seen_open = BTreeSet::new();
+    let mut matched_facets = 0usize;
+    let mut positive_facets = 0usize;
+    let mut w = vec![[0.0; 2]; nloc_e];
+    let mut curl = vec![0.0; nloc_e];
+    let mut pd = Vec::new();
+
+    for bc in open_bcs {
+        let r0 = bc.origin.unwrap_or(default_origin);
+        for f in 0..mesh.n_facets() {
+            if !bc.labels.contains(&mesh.facet_labels[f]) {
+                continue;
+            }
+            let fv = mesh.facet(f);
+            let key = (fv[0].min(fv[1]), fv[0].max(fv[1]));
+            if seen_pec.contains(&key) || !seen_open.insert(key) {
+                continue;
+            }
+            matched_facets += 1;
+            let &(ci, [la, lb]) = edge_to_cell
+                .get(&key)
+                .ok_or_else(|| format!("1D facet {:?} is not an edge of any 2D triangle", key))?;
+            let (p0, p1) = (mesh.point(fv[0] as usize), mesh.point(fv[1] as usize));
+            let dx = p1[0] - p0[0];
+            let dy = p1[1] - p0[1];
+            let len = dx.hypot(dy);
+            if len <= 0.0 {
+                continue;
+            }
+            let tau = [dx / len, dy / len];
+            let lc = 3 - la - lb;
+            let p_opp = mesh.point(mesh.cell(ci)[lc] as usize);
+            let p_mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
+            let mut n_hat = [-tau[1], tau[0]];
+            if (p_mid[0] - p_opp[0]) * n_hat[0] + (p_mid[1] - p_opp[1]) * n_hat[1] < 0.0 {
+                n_hat = [-n_hat[0], -n_hat[1]];
+            }
+            let inv_mu = mu_r.map_or(1.0, |m| 1.0 / m[ci]);
+            let g = tri_g(&geo, ci);
+            mesh.cell_dofs(ci, order, &mut pd);
+            let rows_e = &cd.gdofs[ci];
+            let cols_p: Vec<usize> = pd.iter().map(|&p| net + p).collect();
+
+            let mut ke_e = vec![c(0.0, 0.0); nloc_e * nloc_e];
+            let mut ke_p = vec![c(0.0, 0.0); nl * nl];
+            let mut facet_pos = false;
+            for (q, l1) in rule.lam.iter().enumerate() {
+                let xq = [l1[0] * p0[0] + l1[1] * p1[0], l1[0] * p0[1] + l1[1] * p1[1]];
+                let rx = xq[0] - r0[0];
+                let ry = xq[1] - r0[1];
+                let r2 = rx * rx + ry * ry;
+                if r2 <= 1e-24 * len * len {
+                    return Err("open boundary origin coincides with an open boundary facet".into());
+                }
+                let r_dot_n = (rx * n_hat[0] + ry * n_hat[1]).max(0.0);
+                let alpha = inv_mu * 0.5 * (r_dot_n / r2);
+                if alpha <= 0.0 {
+                    continue;
+                }
+                facet_pos = true;
+                let mut l2 = [0.0; 3];
+                l2[la] = l1[0];
+                l2[lb] = l1[1];
+                edge_basis(&l2, &g, &cd.sign[ci], order, &mut w, &mut curl);
+                let (nv, _) = shape(&l2, order);
+                let w_alpha = c(alpha * rule.w[q] * len, 0.0);
+                for s in 0..nloc_e {
+                    let ws_t = w[s][0] * tau[0] + w[s][1] * tau[1];
+                    for t in 0..nloc_e {
+                        let wt_t = w[t][0] * tau[0] + w[t][1] * tau[1];
+                        ke_e[s * nloc_e + t] += w_alpha * (ws_t * wt_t);
+                    }
+                }
+                for a in 0..nl {
+                    for b in 0..nl {
+                        ke_p[a * nl + b] += w_alpha * (nv[a] * nv[b]);
+                    }
+                }
+            }
+            if facet_pos {
+                positive_facets += 1;
+                a_coo.push_block(rows_e, rows_e, &ke_e);
+                b_coo.push_block(&cols_p, &cols_p, &ke_p);
+            }
+        }
+    }
+    if matched_facets > 0 && positive_facets == 0 {
+        return Err("open boundary origin produced zero outward Robin weight on all open boundary facets".into());
+    }
+    Ok(())
+}
+
 /// Assembles 2D `surface_impedance` contributions into `a_coo` for `axisymmetric_modes` (`(r, z)` half-plane).
 pub fn add_ibc_2d_axisym(
     mesh: &Discretisation,
@@ -2538,6 +2694,138 @@ pub fn add_ibc_2d_waveguide_mixed(
             a_coo.push_block(rows_e, rows_e, &ke_e);
             b_coo.push_block(&cols_p, &cols_p, &ke_p);
         }
+    }
+    Ok(())
+}
+
+/// Native mixed-mesh (`Tri + Quad`) 2D cylindrical asymptotic outer Robin assembly for `modes` / `modes_complex`.
+#[allow(clippy::too_many_arguments)]
+pub fn add_open_2d_waveguide_mixed(
+    mesh: &MixedDiscretisation,
+    ned: &NedMixed,
+    phi_map: &MixedLagrangeDofMap,
+    pec_labels: &[i32],
+    open_bcs: &[OpenBc],
+    mu_r: Option<&[f64]>,
+    a_coo: &mut CCoo,
+    b_coo: &mut CCoo,
+) -> Result<(), String> {
+    if open_bcs.is_empty() {
+        return Ok(());
+    }
+    let net = ned.n_dofs;
+    let edge_to_cell = build_edge_to_cell_2d_mixed(mesh);
+    let (lo, hi) = mesh.bbox();
+    let default_origin = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]), 0.0];
+
+    let mut seen_pec = BTreeSet::new();
+    for f in 0..mesh.n_facets() {
+        if pec_labels.contains(&mesh.facet_labels[f]) {
+            let fv = mesh.facet(f);
+            seen_pec.insert((fv[0].min(fv[1]), fv[0].max(fv[1])));
+        }
+    }
+    let mut seen_open = BTreeSet::new();
+    let mut matched_facets = 0usize;
+    let mut positive_facets = 0usize;
+    let mut scratch = NedEvalScratch::new();
+    let mut w = Vec::new();
+    let mut curl = Vec::new();
+    let mut nv = Vec::new();
+    let mut dxi = Vec::new();
+
+    for bc in open_bcs {
+        let r0 = bc.origin.unwrap_or(default_origin);
+        for f in 0..mesh.n_facets() {
+            if !bc.labels.contains(&mesh.facet_labels[f]) {
+                continue;
+            }
+            let fv = mesh.facet(f);
+            let key = (fv[0].min(fv[1]), fv[0].max(fv[1]));
+            if seen_pec.contains(&key) || !seen_open.insert(key) {
+                continue;
+            }
+            matched_facets += 1;
+            let &ci =
+                edge_to_cell.get(&key).ok_or_else(|| format!("1D facet {:?} is not an edge of any 2D cell", key))?;
+            let iso = IsoparametricCell::from_mesh(mesh, ci);
+            let cv = mesh.cell(ci);
+            let corners_ref = cell_corner_ref_coords(iso.cell_type);
+            let la = cv.iter().position(|&v| v == fv[0]).unwrap();
+            let lb = cv.iter().position(|&v| v == fv[1]).unwrap();
+            let p0 = mesh.point(fv[0] as usize);
+            let p1 = mesh.point(fv[1] as usize);
+            let len2 = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2)).max(1e-30);
+            let mut c_mid = [0.0; 2];
+            for &vi in cv {
+                let pt = mesh.point(vi as usize);
+                c_mid[0] += pt[0];
+                c_mid[1] += pt[1];
+            }
+            c_mid[0] /= cv.len() as f64;
+            c_mid[1] /= cv.len() as f64;
+            let inv_mu = mu_r.map_or(1.0, |m| 1.0 / m[ci]);
+
+            let deg = if iso.curved { 6 } else { 4 };
+            let frule = facet_rule_mixed(FacetType::Edge2, deg);
+            let rows_e = ned.cell_dofs(ci);
+            let pd = phi_map.cell_dofs(ci);
+            let cols_p: Vec<usize> = pd.iter().map(|&p| net + p).collect();
+            let nloc_e = rows_e.len();
+            let nl = cols_p.len();
+            let mut ke_e = vec![c(0.0, 0.0); nloc_e * nloc_e];
+            let mut ke_p = vec![c(0.0, 0.0); nl * nl];
+            let mut facet_pos = false;
+
+            for (xi_f, &wf) in frule.pts.iter().zip(&frule.w) {
+                let (fn1, _) = facet_lagrange_shape(FacetType::Edge2, LagrangeSpace::Order1, xi_f);
+                let xi_cell = [
+                    fn1[0] * corners_ref[la][0] + fn1[1] * corners_ref[lb][0],
+                    fn1[0] * corners_ref[la][1] + fn1[1] * corners_ref[lb][1],
+                ];
+                let (xq, ds, n_raw) = eval_facet_jacobian(mesh, f, xi_f);
+                let mut n_hat = [n_raw[0], n_raw[1]];
+                if (xq[0] - c_mid[0]) * n_hat[0] + (xq[1] - c_mid[1]) * n_hat[1] < 0.0 {
+                    n_hat = [-n_hat[0], -n_hat[1]];
+                }
+                let rx = xq[0] - r0[0];
+                let ry = xq[1] - r0[1];
+                let r2 = rx * rx + ry * ry;
+                if r2 <= 1e-24 * len2 {
+                    return Err("open boundary origin coincides with an open boundary facet".into());
+                }
+                let r_dot_n = (rx * n_hat[0] + ry * n_hat[1]).max(0.0);
+                let alpha = inv_mu * 0.5 * (r_dot_n / r2);
+                if alpha <= 0.0 {
+                    continue;
+                }
+                facet_pos = true;
+                let tau = [-n_hat[1], n_hat[0]];
+                eval_cell_basis_2d(mesh, ned, ci, &iso, &xi_cell, &mut scratch, &mut w, &mut curl);
+                lagrange_shape_into(iso.cell_type, phi_map.space, &xi_cell, &mut nv, &mut dxi);
+                let w_alpha = c(alpha * wf * ds, 0.0);
+                for s in 0..nloc_e {
+                    let ws_t = w[s][0] * tau[0] + w[s][1] * tau[1];
+                    for t in 0..nloc_e {
+                        let wt_t = w[t][0] * tau[0] + w[t][1] * tau[1];
+                        ke_e[s * nloc_e + t] += w_alpha * (ws_t * wt_t);
+                    }
+                }
+                for a in 0..nl {
+                    for b in 0..nl {
+                        ke_p[a * nl + b] += w_alpha * (nv[a] * nv[b]);
+                    }
+                }
+            }
+            if facet_pos {
+                positive_facets += 1;
+                a_coo.push_block(rows_e, rows_e, &ke_e);
+                b_coo.push_block(&cols_p, &cols_p, &ke_p);
+            }
+        }
+    }
+    if matched_facets > 0 && positive_facets == 0 {
+        return Err("open boundary origin produced zero outward Robin weight on all open boundary facets".into());
     }
     Ok(())
 }

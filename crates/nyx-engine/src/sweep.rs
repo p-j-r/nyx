@@ -770,6 +770,7 @@ impl Engine {
         let offline = self.offline;
         let history = Arc::clone(&self.history);
         let memory_probe = Arc::clone(&self.memory_probe);
+        let memory_ceiling = self.memory_ceiling;
         let wait_timeout =
             crate::estimate::resolve_memory_wait_timeout(opts.memory_wait_timeout_s, self.memory_wait_timeout)?;
         let force = opts.force && !isolate_locked;
@@ -794,6 +795,7 @@ impl Engine {
                 offline,
                 history,
                 memory_probe,
+                memory_ceiling,
                 wait_timeout,
                 force,
                 worker_exe,
@@ -1157,6 +1159,7 @@ fn run_streaming_qmc_job(
     offline: bool,
     history: Arc<crate::estimate::History>,
     memory_probe: crate::estimate::MemoryProbe,
+    memory_ceiling: Option<u64>,
     wait_timeout: Option<f64>,
     force: bool,
     worker_exe: Option<std::path::PathBuf>,
@@ -1287,7 +1290,11 @@ fn run_streaming_qmc_job(
             model.mesh().n_cells() as u64,
         );
         if let Some(est) = &est {
-            crate::estimate::admit(est, force, &memory_probe, &progress, wait_timeout)?;
+            crate::estimate::admit_with_ceiling(est, force, &memory_probe, &progress, wait_timeout, memory_ceiling)?;
+        } else if let Some(cold) =
+            crate::estimate::analytical_cold_start_estimate(&sample_eng.project, &chain, model.mesh())
+        {
+            crate::estimate::admit_cold_start(&cold, force, &memory_probe, &progress, memory_ceiling)?;
         }
 
         let use_worker = worker_exe.as_ref().filter(|_| {

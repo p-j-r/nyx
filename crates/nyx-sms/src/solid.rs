@@ -18,7 +18,6 @@
 //! material is the (1 + nu) alpha dT in-plane free expansion that plane strain gives.
 
 use crate::problem::*;
-use femcore::fem::check_boundary_labels;
 use femcore::fem::*;
 use femcore::fem_mixed::{
     assemble_mass_mixed, eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, lagrange_ref_nodes,
@@ -49,11 +48,26 @@ use nyx_physics::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
+pub(crate) fn check_active_boundary_labels_groups(known_vec: &[i32], bcs: &[Bc]) -> Result<(), String> {
+    let mut known: Vec<i32> = known_vec.to_vec();
+    known.sort_unstable();
+    known.dedup();
+    let mut bad = Vec::new();
+    for b in bcs.iter().filter(|b| !b.kind.is_domain_condition()) {
+        if !b.labels.is_empty() && !b.labels.iter().any(|l| known.binary_search(l).is_ok()) {
+            bad.extend_from_slice(&b.labels);
+        }
+    }
+    bad.sort_unstable();
+    bad.dedup();
+    if !bad.is_empty() {
+        return Err(format!("boundary number(s) {bad:?} do not exist in this mesh (it has {known:?})"));
+    }
+    Ok(())
+}
+
 fn check_labels(mesh: &Discretisation, bcs: &[Bc]) -> Result<(), String> {
-    check_boundary_labels(
-        mesh,
-        bcs.iter().filter(|b| !b.kind.is_domain_condition()).flat_map(|b| b.labels.iter().copied()),
-    )?;
+    check_active_boundary_labels_groups(&mesh.boundary_labels(), bcs)?;
     let doms = mesh.domain_labels();
     let bad_dom: Vec<i32> = bcs
         .iter()
@@ -256,20 +270,7 @@ pub(crate) fn maybe_resolve_symmetry_mixed<'a>(
 }
 
 pub(crate) fn mixed_check_boundary_labels(mixed: &MixedDiscretisation, bcs: &[Bc]) -> Result<(), String> {
-    let mut known: Vec<i32> = mixed.facet_labels.clone();
-    known.sort_unstable();
-    known.dedup();
-    let mut bad: Vec<i32> = bcs
-        .iter()
-        .filter(|b| !b.kind.is_domain_condition())
-        .flat_map(|b| b.labels.iter().copied())
-        .filter(|l| known.binary_search(l).is_err())
-        .collect();
-    bad.sort_unstable();
-    bad.dedup();
-    if !bad.is_empty() {
-        return Err(format!("boundary number(s) {bad:?} do not exist in this mesh (it has {known:?})"));
-    }
+    check_active_boundary_labels_groups(&mixed.facet_labels, bcs)?;
     let doms = mixed_domain_labels(mixed);
     let mut bad_dom: Vec<i32> = bcs
         .iter()
