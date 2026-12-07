@@ -37,20 +37,26 @@ use crate::driven::{assemble_emw_driven, DrivenAssembly};
 use crate::ibc::{EPS0, MU0};
 use crate::modes::C0;
 use crate::modes_complex::{
-    assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp, mode_fields_complex_cells,
-    solve_mode_pairs_complex, ModeAssemblyC, ModesC,
+    assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp, cell_field_lagrange_space, classify_mode_class,
+    eval_cvec3_at_quad, find_complex_e_cell_fields, find_complex_h_cell_fields, mode_fields_complex_cells,
+    read_mode_freq_hz, solution_neff_c, solve_mode_pairs_complex, ModeAssemblyC, ModesC, WaveguideModeClass,
 };
 use crate::problem::{Problem, Study};
 use femcore::edge::{cell_data, edge_basis, tri_g};
 use femcore::fem::{geometry, quad_rule, shape, CurvedTet};
+use femcore::fem_mixed::{lagrange_nloc, lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace};
 use femcore::fields::{local_bary, node_average, CellFields};
 use femcore::linalg::csr::{c, RCsr, C};
 use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
 use femcore::linalg::linop::Preconditioner;
 use femcore::linalg::snes::{jfnk, newton, JfnkOptions, LineSearch, NewtonOptions};
-use femcore::material::{Chi3, QpmSpec, HBAR};
+use femcore::material::{Chi3, Library, QpmSpec, HBAR};
 use femcore::optical::{cell_materials, EpsC, MuC};
-use nyx_physics::{cell_fields_of, Discretisation, DrivenPortData, Field, Scalar, Solution, SolveResult};
+use nyx_physics::{
+    cell_fields_of, discretise_mixed, Ctx, Discretisation, DrivenPortData, Field, LabelResolver, Mesh, Physics,
+    ProblemSpec, Scalar, Solution, SolveResult,
+};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 use std::time::Instant;
@@ -2508,7 +2514,7 @@ fn solve_multi_harmonic_coupled(
         }
 
         let rhs_tot_norm: f64 = rhs_hats.iter().flat_map(|v| v.iter()).map(|z| z.norm_sqr()).sum::<f64>().sqrt();
-        let atol = (1e-14 * rhs_tot_norm).max(1e-30);
+        let atol = (spec.rtol * rhs_tot_norm).max(1e-30);
 
         let nl_res = match spec.nl_solver {
             NonlinearSolverKind::Newton => {
@@ -3877,4 +3883,974 @@ pub fn solve_nonlinear_modes(mesh: &Discretisation, problem: &Problem) -> Result
     let asm = assemble_nonlinear_modes(mesh, problem)?;
     let solved = solve_nonlinear_modes_continuation(mesh, &asm)?;
     nonlinear_modes_fields(mesh, &asm, &solved)
+}
+
+// =============================================================================================
+// Wafer Crystal-Cut Euler Recipes (UX-E1-1), 2D->1D chi2 Recipe (FR-E1-5), & EO V_pi*L (FR-E2-5)
+// =============================================================================================
+
+/// Canonical crystal-cut orientations in nyx wafer coordinates (`x` lateral/in-plane, `y` waveguide
+/// propagation, `z` wafer surface normal) using Bunge Z-X-Z Euler angles `[phi1, Phi, phi2]` in degrees
+/// (`R = Rz(phi1) * Rx(Phi) * Rz(phi2)`, mapping crystal column vectors `v_global = R * v_crystal`, `UX-E1-1`).
+///
+/// Note for trigonal `3m` crystals such as $\text{LiNbO}_3$ (`lithium_niobate`, `lithium_niobate_mgo`):
+/// linear permittivity is uniaxial ($n_x = n_y = n_o, n_z = n_e$), so any `phi2` rotation about crystal $+Z$
+/// preserves $\boldsymbol{\varepsilon}$ (`diag(eps_e, eps_o, eps_o)`), whereas `r22 = -r12`, `r42 = r51`, and
+/// `d22 = -d12` break azimuthal symmetry:
+/// - `[90, 90, 90]` puts crystal $+X$ along wafer normal $+z$ and $+Z$ along lateral $+x$ (**X-cut, Y-prop**).
+/// - `[90, 90, 0]` puts crystal $+Y$ along wafer normal $+z$ and $+Z$ along lateral $+x$ (**Y-cut, X-prop**).
+/// - `[0, 0, 0]` puts crystal $+Z$ along wafer normal $+z$ (**Z-cut, Y-prop**).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaferCutOrientation {
+    /// X-cut, Y-propagating (`euler_deg = [90, 90, 90]`: crystal `+X -> +z` normal, `-Y -> +y` prop, `+Z -> +x` TE).
+    XCutYProp,
+    /// X-cut, Z-propagating (`euler_deg = [180, 90, 90]`: crystal `+X -> +z` normal, `+Z -> +y` prop, `+Y -> +x` TE).
+    XCutZProp,
+    /// Y-cut, X-propagating (`euler_deg = [90, 90, 0]`: crystal `+Y -> +z` normal, `+X -> +y` prop, `+Z -> +x` TE).
+    YCutXProp,
+    /// Y-cut, Z-propagating (`euler_deg = [180, 90, 0]`: crystal `+Y -> +z` normal, `+Z -> +y` prop, `-X -> +x` TE).
+    YCutZProp,
+    /// Z-cut, Y-propagating (`euler_deg = [0, 0, 0]`: crystal `+Z -> +z` normal TM, `+Y -> +y` prop, `+X -> +x` TE).
+    ZCutYProp,
+    /// Z-cut, X-propagating (`euler_deg = [90, 0, 0]`: crystal `+Z -> +z` normal TM, `+X -> +y` prop, `+Y -> -x` TE).
+    ZCutXProp,
+}
+
+impl WaferCutOrientation {
+    /// Returns the Bunge Z-X-Z Euler angles `[phi1, Phi, phi2]` in degrees.
+    pub fn euler_deg(self) -> [f64; 3] {
+        match self {
+            Self::XCutYProp => [90.0, 90.0, 90.0],
+            Self::XCutZProp => [180.0, 90.0, 90.0],
+            Self::YCutXProp => [90.0, 90.0, 0.0],
+            Self::YCutZProp => [180.0, 90.0, 0.0],
+            Self::ZCutYProp => [0.0, 0.0, 0.0],
+            Self::ZCutXProp => [90.0, 0.0, 0.0],
+        }
+    }
+
+    /// Returns the global wafer axes `[ex_crystal, ey_crystal, ez_crystal]` aligned with the crystal axes `(X_c, Y_c, Z_c)`.
+    pub fn crystal_axes_in_wafer(self) -> [[f64; 3]; 3] {
+        let r = femcore::material::rotation(self.euler_deg());
+        [[r[0][0], r[1][0], r[2][0]], [r[0][1], r[1][1], r[2][1]], [r[0][2], r[1][2], r[2][2]]]
+    }
+}
+
+/// Computes Bunge Z-X-Z Euler angles `[phi1, Phi, phi2]` (degrees) mapping crystal axes `(X_c, Y_c, Z_c)`
+/// into global wafer coordinates `(x, y, z)` from desired directions `x_c_in_wafer` and `y_c_in_wafer` (`UX-E1-1`).
+pub fn euler_from_crystal_axes(x_c_in_wafer: [f64; 3], y_c_in_wafer: [f64; 3]) -> Result<[f64; 3], String> {
+    let norm = |v: [f64; 3]| -> f64 { (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() };
+    let nx = norm(x_c_in_wafer);
+    if !nx.is_finite() || nx <= 1e-12 {
+        return Err("crystal X axis vector in wafer frame must be non-zero".into());
+    }
+    let ex = [x_c_in_wafer[0] / nx, x_c_in_wafer[1] / nx, x_c_in_wafer[2] / nx];
+    let dot_xy = ex[0] * y_c_in_wafer[0] + ex[1] * y_c_in_wafer[1] + ex[2] * y_c_in_wafer[2];
+    let y_orth = [y_c_in_wafer[0] - dot_xy * ex[0], y_c_in_wafer[1] - dot_xy * ex[1], y_c_in_wafer[2] - dot_xy * ex[2]];
+    let ny = norm(y_orth);
+    if !ny.is_finite() || ny <= 1e-12 {
+        return Err("crystal X and Y axis vectors in wafer frame must not be collinear".into());
+    }
+    let ey = [y_orth[0] / ny, y_orth[1] / ny, y_orth[2] / ny];
+    let ez = [ex[1] * ey[2] - ex[2] * ey[1], ex[2] * ey[0] - ex[0] * ey[2], ex[0] * ey[1] - ex[1] * ey[0]];
+    let rot = [[ex[0], ey[0], ez[0]], [ex[1], ey[1], ez[1]], [ex[2], ey[2], ez[2]]];
+    Ok(femcore::material::euler_from_rotation(&rot))
+}
+
+fn eval_cell_poynting_and_energy(
+    mixed: &femcore::mesh::mixed::MixedDiscretisation,
+    sol: &Solution,
+    neff_re: f64,
+    eps_by_dom: &BTreeMap<i32, [[f64; 3]; 3]>,
+    order: u8,
+) -> Result<(f64, f64, f64), String> {
+    let ef = find_complex_e_cell_fields(sol)?;
+    let hf_opt = find_complex_h_cell_fields(sol);
+    let space_e = cell_field_lagrange_space(ef.x.sample_order.unwrap_or(order), ef.x.nloc);
+    let nc = mixed.n_cells();
+    if ef.x.re.len() < nc * ef.x.nloc {
+        return Err("optical cell_fields length does not match 2D mesh cell count".into());
+    }
+    let space_h = hf_opt.as_ref().map(|h| cell_field_lagrange_space(h.x.sample_order.unwrap_or(order), h.x.nloc));
+    let mut nv_e = Vec::new();
+    let mut nv_h = Vec::new();
+    let mut dxi = Vec::new();
+    let mut jac_n = Vec::new();
+    let mut jac_dn = Vec::new();
+    let mut poynting_y = 0.0_f64;
+    let mut int_e_sq = 0.0_f64;
+    let mut int_e_eps_e = 0.0_f64;
+
+    for ci in 0..nc {
+        let dom = mixed.cell_labels[ci];
+        let er = eps_by_dom.get(&dom).copied().unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let iso = IsoparametricCell::from_mesh(mixed, ci);
+        let rule = quad_rule_mixed(iso.cell_type, 6);
+        let le = lagrange_nloc(iso.cell_type, space_e);
+        let base_e = ci * ef.x.nloc;
+        for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
+            let jac = iso.eval_into(xi, &mut jac_n, &mut jac_dn);
+            let wq = w_ref * jac.det.abs();
+            lagrange_shape_into(iso.cell_type, space_e, xi, &mut nv_e, &mut dxi);
+            let e = eval_cvec3_at_quad(&ef, base_e, &nv_e[..le]);
+            let e2 = e[0].norm_sqr() + e[1].norm_sqr() + e[2].norm_sqr();
+            int_e_sq += e2 * wq;
+            for a in 0..3 {
+                for b in 0..3 {
+                    int_e_eps_e += er[a][b] * (e[a].conj() * e[b]).re * wq;
+                }
+            }
+            if let (Some(hf), Some(sh)) = (&hf_opt, space_h) {
+                let lh = lagrange_nloc(iso.cell_type, sh);
+                lagrange_shape_into(iso.cell_type, sh, xi, &mut nv_h, &mut dxi);
+                let h = eval_cvec3_at_quad(hf, ci * hf.x.nloc, &nv_h[..lh]);
+                poynting_y += 0.5 * (e[2].conj() * h[0] - e[0].conj() * h[2]).re * wq;
+            }
+        }
+    }
+    if hf_opt.is_none() || poynting_y.abs() <= 1e-300 {
+        let eta0 = (MU0 / EPS0).sqrt();
+        poynting_y = 0.5 * (neff_re.abs().max(1.0) / eta0) * int_e_sq;
+    }
+    Ok((poynting_y.abs(), int_e_sq, int_e_eps_e))
+}
+
+/// Per-domain optical and $\chi^{(2)}$ parameters for [`compute_chi2_overlap`] (`FR-E1-5`).
+#[derive(Clone, Debug)]
+pub struct Chi2OverlapDomainMaterial {
+    /// Linear relative permittivity tensor at $\omega_1$ in global wafer coordinates.
+    pub eps_r_1: [[f64; 3]; 3],
+    /// Linear relative permittivity tensor at $\omega_2 = 2\omega_1$ in global wafer coordinates.
+    pub eps_r_2: [[f64; 3]; 3],
+    /// Rotated second-order nonlinear susceptibility tensor $d_{ijk}$ ($\text{m/V}$) in global wafer coordinates.
+    pub d_global_rank3: [[[f64; 3]; 3]; 3],
+    /// Periodic QPM order $m \ge 1$ (default `1`).
+    pub qpm_order: usize,
+    /// Periodic QPM duty cycle $D \in (0, 1)$ (default `0.5`).
+    pub qpm_duty_cycle: f64,
+    /// Optional periodic QPM poling period $\Lambda$ (m) when specified on the domain material.
+    pub qpm_period_m: Option<f64>,
+}
+
+/// Configuration options for [`compute_chi2_overlap`] (`FR-E1-5`).
+#[derive(Clone, Debug)]
+pub struct Chi2OverlapOptions {
+    /// 0-based solution index in the fundamental ($\omega_1$) result (default `0`).
+    pub fundamental_solution: usize,
+    /// 0-based solution index in the harmonic ($\omega_2$) result (default `0`).
+    pub harmonic_solution: usize,
+    /// Optional fundamental frequency $f_1$ (Hz) if not exported on the `SolveResult`.
+    pub freq_1_hz: Option<f64>,
+    /// Optional harmonic frequency $f_2$ (Hz); defaults to `"freq (Hz)"` on harmonic result or `2 * f_1`.
+    pub freq_2_hz: Option<f64>,
+    /// Optional QPM period $\Lambda$ (m) overriding domain material QPM period (`None` uses ideal $2 L_c$).
+    pub qpm_period_m: Option<f64>,
+    /// Optional QPM order $m \ge 1$ (`None` uses domain material QPM order or `1`).
+    pub qpm_order: Option<usize>,
+    /// Optional QPM duty cycle $D \in (0, 1)$ (`None` uses domain material duty cycle or `0.5`).
+    pub qpm_duty_cycle: Option<f64>,
+    /// Device interaction length $L$ (m) for $\text{sinc}^2$ acceptance bandwidth and conversion estimate (default `4.0e-3`).
+    pub length_m: f64,
+    /// Reference input pump power $P_1$ (W) for conversion efficiency estimates (default `1.0`).
+    pub pump_power_w: f64,
+}
+
+impl Default for Chi2OverlapOptions {
+    fn default() -> Self {
+        Self {
+            fundamental_solution: 0,
+            harmonic_solution: 0,
+            freq_1_hz: None,
+            freq_2_hz: None,
+            qpm_period_m: None,
+            qpm_order: None,
+            qpm_duty_cycle: None,
+            length_m: 4.0e-3,
+            pump_power_w: 1.0,
+        }
+    }
+}
+
+/// Reduced 1D $\chi^{(2)}$ SHG coupling parameters, QPM matching period, group-velocity mismatch,
+/// and $\text{sinc}^2$ acceptance bandwidth from two 2D `ems::modes` solves (`FR-E1-5`).
+#[derive(Clone, Debug, Serialize)]
+pub struct Chi2OverlapReport {
+    pub freq_1_hz: f64,
+    pub freq_2_hz: f64,
+    pub wavelength_1_m: f64,
+    pub wavelength_2_m: f64,
+    pub fundamental_mode: usize,
+    pub harmonic_mode: usize,
+    pub fundamental_class: WaveguideModeClass,
+    pub harmonic_class: WaveguideModeClass,
+    pub neff_1_re: f64,
+    pub neff_2_re: f64,
+    pub n_g_1: Option<f64>,
+    pub n_g_2: Option<f64>,
+    pub d_eff_m_per_v: f64,
+    pub d_eff_pm_per_v: f64,
+    pub d_eff_qpm_m_per_v: f64,
+    pub d_eff_qpm_pm_per_v: f64,
+    pub a_eff_m2: f64,
+    pub a_eff_um2: f64,
+    pub eta_unpoled_per_w_m2: f64,
+    pub eta_unpoled_pct_per_w_cm2: f64,
+    pub eta_qpm_per_w_m2: f64,
+    pub eta_qpm_pct_per_w_cm2: f64,
+    pub delta_beta_rad_per_m: f64,
+    pub delta_k_effective_rad_per_m: f64,
+    pub coherence_length_m: f64,
+    pub qpm_period_ideal_m: f64,
+    pub qpm_period_used_m: f64,
+    pub qpm_order: usize,
+    pub qpm_duty_cycle: f64,
+    pub qpm_fourier_factor: f64,
+    pub gvm_s_per_m: Option<f64>,
+    pub gvm_fs_per_mm: Option<f64>,
+    pub length_m: f64,
+    pub pump_power_w: f64,
+    pub sinc2_acceptance: f64,
+    pub bandwidth_delta_k_fwhm_rad_per_m: f64,
+    pub bandwidth_fwhm_hz: Option<f64>,
+    pub bandwidth_fwhm_nm: Option<f64>,
+    pub shg_conversion_small_signal: f64,
+    pub shg_conversion_depleted: f64,
+}
+
+fn materials_eps_tensor(mats: &femcore::props::Materials, dom: i32) -> [[f64; 3]; 3] {
+    mats.aniso
+        .get(&dom)
+        .and_then(|a| a.permittivity.as_ref().map(|t| femcore::material::tensor_global(t, a.euler_deg)))
+        .unwrap_or_else(|| {
+            let e = mats.get(dom, "eps_r").unwrap_or(1.0);
+            [[e, 0.0, 0.0], [0.0, e, 0.0], [0.0, 0.0, e]]
+        })
+}
+
+/// Extracts per-domain [`Chi2OverlapDomainMaterial`] definitions from two assembled 2D [`Problem`] objects.
+pub fn chi2_domains_from_problems(
+    mesh: &Mesh,
+    problem_1: &Problem,
+    problem_2: &Problem,
+) -> Result<BTreeMap<i32, Chi2OverlapDomainMaterial>, String> {
+    let mut doms = BTreeSet::new();
+    match mesh {
+        Mesh::D2(s) => {
+            for &l in &s.label {
+                doms.insert(l);
+            }
+        }
+        Mesh::D3(_) => return Err("chi2_overlap requires a 2D waveguide cross-section mesh".into()),
+    }
+    let mut out = BTreeMap::new();
+    for dom in doms {
+        let eps_r_1 = materials_eps_tensor(&problem_1.materials, dom);
+        let eps_r_2 = materials_eps_tensor(&problem_2.materials, dom);
+        let mut d_global_rank3 = [[[0.0_f64; 3]; 3]; 3];
+        let mut qpm_order = 1usize;
+        let mut qpm_duty_cycle = 0.5_f64;
+        let mut qpm_period_m = None;
+        if let Some(an) = problem_1.materials.aniso.get(&dom).or_else(|| problem_2.materials.aniso.get(&dom)) {
+            if let Some(ref nl) = an.nonlinear {
+                if let Some(ref c2) = nl.chi2 {
+                    let d_glob = c2.d_global(an.euler_deg);
+                    d_global_rank3 = femcore::material::d_voigt_to_rank3(&d_glob);
+                }
+                if let Some(ref qpm) = nl.qpm {
+                    qpm.validate()?;
+                    qpm_order = 1;
+                    qpm_duty_cycle = qpm.duty_cycle;
+                    qpm_period_m = qpm.period.filter(|&p| p > 0.0 && p.is_finite());
+                }
+            }
+        }
+        out.insert(
+            dom,
+            Chi2OverlapDomainMaterial { eps_r_1, eps_r_2, d_global_rank3, qpm_order, qpm_duty_cycle, qpm_period_m },
+        );
+    }
+    Ok(out)
+}
+
+/// Extracts per-domain [`Chi2OverlapDomainMaterial`] definitions from two engine [`ProblemSpec`] definitions.
+pub fn chi2_domains_from_problem_specs(
+    mesh: &Mesh,
+    spec_1: &ProblemSpec,
+    spec_2: &ProblemSpec,
+    library: Option<&std::sync::Arc<Library>>,
+    resolver: &dyn LabelResolver,
+    freq_1_hz: f64,
+    freq_2_hz: f64,
+) -> Result<BTreeMap<i32, Chi2OverlapDomainMaterial>, String> {
+    let props = crate::Ems.properties();
+    let mut ctx1 = Ctx::new(resolver);
+    ctx1.library = library.cloned();
+    ctx1.frequency = Some(freq_1_hz);
+    ctx1.wavelength = Some(C0 / freq_1_hz);
+    let mats1 = nyx_physics::decode::materials_by_label(spec_1, &ctx1, &props).map_err(|e| e.to_string())?;
+
+    let mut ctx2 = Ctx::new(resolver);
+    ctx2.library = library.cloned();
+    ctx2.frequency = Some(freq_2_hz);
+    ctx2.wavelength = Some(C0 / freq_2_hz);
+    let mats2 = nyx_physics::decode::materials_by_label(spec_2, &ctx2, &props).map_err(|e| e.to_string())?;
+
+    let mut p1 = Problem::new(Study::Modes { freq: freq_1_hz, n_target: 1.0, evanescent: false, n_modes: 1 }, 1);
+    p1.materials = mats1;
+    let mut p2 = Problem::new(Study::Modes { freq: freq_2_hz, n_target: 1.0, evanescent: false, n_modes: 1 }, 1);
+    p2.materials = mats2;
+    chi2_domains_from_problems(mesh, &p1, &p2)
+}
+
+fn exact_scalar_num(res: &SolveResult, name: &str) -> Option<f64> {
+    res.scalars.iter().find(|(k, _)| k == name).and_then(|(_, v)| match v {
+        Scalar::Num(x) if x.is_finite() => Some(*x),
+        _ => None,
+    })
+}
+
+fn read_group_index(res: &SolveResult, idx: usize) -> Option<f64> {
+    let m_num = idx + 1;
+    if let Some(ng) = exact_scalar_num(res, &format!("n_g {m_num}")).filter(|v| v.abs() > 1e-6) {
+        return Some(ng);
+    }
+    exact_scalar_num(res, &format!("v_g {m_num} (m/s)")).filter(|v| v.abs() > 1e-9 * C0).map(|vg| C0 / vg)
+}
+
+fn read_mode_class(res: &SolveResult, idx: usize) -> WaveguideModeClass {
+    let m_num = idx + 1;
+    let ex = exact_scalar_num(res, &format!("Ex share {m_num}")).unwrap_or(0.0);
+    let ey = exact_scalar_num(res, &format!("Ey share {m_num}")).unwrap_or(0.0);
+    let ez = exact_scalar_num(res, &format!("Ez share {m_num}")).unwrap_or(0.0);
+    classify_mode_class([ex, ey, ez])
+}
+
+/// Computes the 2D-to-1D $\chi^{(2)}$ SHG coupling recipe (`chi2_overlap`, `FR-E1-5`):
+/// effective $d_{\text{eff}}$ (including QPM duty-cycle Fourier factor $\frac{2\sin(\pi m D)}{\pi m}$),
+/// effective area $A_{\text{eff}}$, normalized efficiency $\eta$ ($\text{W}^{-1}\text{m}^{-2}$ and $\%\,\text{W}^{-1}\text{cm}^{-2}$),
+/// ideal QPM period $\Lambda_{\text{QPM}}$, group-velocity mismatch $\text{GVM}$, and $\text{sinc}^2$ acceptance bandwidth.
+pub fn compute_chi2_overlap(
+    mesh: &Mesh,
+    res_1: &SolveResult,
+    res_2: &SolveResult,
+    domain_mats: &BTreeMap<i32, Chi2OverlapDomainMaterial>,
+    opts: &Chi2OverlapOptions,
+) -> Result<Chi2OverlapReport, String> {
+    if opts.length_m <= 0.0 || !opts.length_m.is_finite() {
+        return Err(format!("chi2_overlap length_m must be positive and finite (got {})", opts.length_m));
+    }
+    if opts.pump_power_w < 0.0 || !opts.pump_power_w.is_finite() {
+        return Err(format!("chi2_overlap pump_power_w must be finite and >= 0 (got {})", opts.pump_power_w));
+    }
+    let mixed = discretise_mixed(mesh).map_err(|e| e.to_string())?;
+    let sol_1 = res_1.solutions.get(opts.fundamental_solution).ok_or_else(|| {
+        format!(
+            "fundamental solution index {} out of bounds ({} mode(s))",
+            opts.fundamental_solution,
+            res_1.solutions.len()
+        )
+    })?;
+    let sol_2 = res_2.solutions.get(opts.harmonic_solution).ok_or_else(|| {
+        format!("harmonic solution index {} out of bounds ({} mode(s))", opts.harmonic_solution, res_2.solutions.len())
+    })?;
+
+    let freq_1_hz = opts
+        .freq_1_hz
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .or_else(|| read_mode_freq_hz(res_1))
+        .ok_or("chi2_overlap could not determine fundamental frequency f_1 (pass params.freq_1_hz)")?;
+    let freq_2_hz = opts
+        .freq_2_hz
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .or_else(|| read_mode_freq_hz(res_2))
+        .unwrap_or(2.0 * freq_1_hz);
+    let omega_2 = 2.0 * PI * freq_2_hz;
+    let wavelength_1_m = C0 / freq_1_hz;
+    let wavelength_2_m = C0 / freq_2_hz;
+    let k0_1 = 2.0 * PI / wavelength_1_m;
+    let k0_2 = 2.0 * PI / wavelength_2_m;
+
+    let neff_1 = solution_neff_c(res_1, opts.fundamental_solution)?;
+    let neff_2 = solution_neff_c(res_2, opts.harmonic_solution)?;
+
+    let eps1_map: BTreeMap<i32, [[f64; 3]; 3]> = domain_mats.iter().map(|(&d, m)| (d, m.eps_r_1)).collect();
+    let eps2_map: BTreeMap<i32, [[f64; 3]; 3]> = domain_mats.iter().map(|(&d, m)| (d, m.eps_r_2)).collect();
+    let (p1, int_e1_sq, _) = eval_cell_poynting_and_energy(&mixed, sol_1, neff_1.re, &eps1_map, res_1.order)?;
+    let (p2, int_e2_sq, _) = eval_cell_poynting_and_energy(&mixed, sol_2, neff_2.re, &eps2_map, res_2.order)?;
+
+    let e1_cf = find_complex_e_cell_fields(sol_1)?;
+    let e2_cf = find_complex_e_cell_fields(sol_2)?;
+    let s1 = cell_field_lagrange_space(e1_cf.x.sample_order.unwrap_or(res_1.order), e1_cf.x.nloc);
+    let s2 = cell_field_lagrange_space(e2_cf.x.sample_order.unwrap_or(res_2.order), e2_cf.x.nloc);
+
+    let mut nv_1 = Vec::new();
+    let mut nv_2 = Vec::new();
+    let mut dxi = Vec::new();
+    let mut jac_n = Vec::new();
+    let mut jac_dn = Vec::new();
+    let mut int_nl_vec = c(0.0, 0.0);
+    let mut int_nl_qpm_vec = c(0.0, 0.0);
+    let mut int_scalar_overlap = 0.0_f64;
+    let mut domain_qpm_order = None;
+    let mut domain_qpm_duty = None;
+    let mut domain_qpm_period = None;
+
+    for ci in 0..mixed.n_cells() {
+        let dom = mixed.cell_labels[ci];
+        let Some(dm) = domain_mats.get(&dom) else { continue };
+        let max_d = dm.d_global_rank3.iter().flatten().flatten().fold(0.0_f64, |a, &v| a.max(v.abs()));
+        if max_d <= 0.0 {
+            continue;
+        }
+        let m_ord = opts.qpm_order.unwrap_or(dm.qpm_order).max(1);
+        let duty = opts.qpm_duty_cycle.unwrap_or(dm.qpm_duty_cycle).clamp(1e-6, 1.0 - 1e-6);
+        let fourier_dom = (2.0 * (PI * (m_ord as f64) * duty).sin()) / (PI * (m_ord as f64));
+        if domain_qpm_order.is_none() {
+            domain_qpm_order = Some(m_ord);
+            domain_qpm_duty = Some(duty);
+            domain_qpm_period = dm.qpm_period_m;
+        }
+
+        let iso = IsoparametricCell::from_mesh(&mixed, ci);
+        let rule = quad_rule_mixed(iso.cell_type, 6);
+        let l1 = lagrange_nloc(iso.cell_type, s1);
+        let l2 = lagrange_nloc(iso.cell_type, s2);
+        let b1 = ci * e1_cf.x.nloc;
+        let b2 = ci * e2_cf.x.nloc;
+        for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
+            let jac = iso.eval_into(xi, &mut jac_n, &mut jac_dn);
+            let wq = w_ref * jac.det.abs();
+            lagrange_shape_into(iso.cell_type, s1, xi, &mut nv_1, &mut dxi);
+            lagrange_shape_into(iso.cell_type, s2, xi, &mut nv_2, &mut dxi);
+            let ev1 = eval_cvec3_at_quad(&e1_cf, b1, &nv_1[..l1]);
+            let ev2 = eval_cvec3_at_quad(&e2_cf, b2, &nv_2[..l2]);
+            let e1_mag2 = ev1[0].norm_sqr() + ev1[1].norm_sqr() + ev1[2].norm_sqr();
+            let e2_mag = (ev2[0].norm_sqr() + ev2[1].norm_sqr() + ev2[2].norm_sqr()).sqrt();
+            int_scalar_overlap += e2_mag * e1_mag2 * wq;
+
+            let mut loc_contr = c(0.0, 0.0);
+            for i in 0..3 {
+                let mut pol_i = c(0.0, 0.0);
+                for j in 0..3 {
+                    for k in 0..3 {
+                        pol_i += ev1[j] * ev1[k] * dm.d_global_rank3[i][j][k];
+                    }
+                }
+                loc_contr += ev2[i].conj() * pol_i;
+            }
+            int_nl_vec += loc_contr * wq;
+            int_nl_qpm_vec += loc_contr * (fourier_dom * wq);
+        }
+    }
+
+    let qpm_order = opts.qpm_order.or(domain_qpm_order).unwrap_or(1).max(1);
+    let qpm_duty_cycle = opts.qpm_duty_cycle.or(domain_qpm_duty).unwrap_or(0.5).clamp(1e-6, 1.0 - 1e-6);
+    let qpm_fourier_factor = (2.0 * (PI * (qpm_order as f64) * qpm_duty_cycle).sin()) / (PI * (qpm_order as f64));
+
+    let norm_denom = (p2.sqrt() * p1).max(1e-300);
+    // Coupled-mode SHG coupling coefficient: dA2/dy = -j kappa A1^2 exp(j Delta_beta y), kappa = (omega_2 * eps0 / 4) * int E2* . (d : E1 E1) / (sqrt(P2) * P1)
+    let kappa_unpoled = (0.25 * omega_2 * EPS0) * (int_nl_vec.norm() / norm_denom);
+    let kappa_qpm = (0.25 * omega_2 * EPS0) * (int_nl_qpm_vec.norm() / norm_denom);
+    let eta_unpoled_per_w_m2 = kappa_unpoled * kappa_unpoled;
+    let eta_qpm_per_w_m2 = kappa_qpm * kappa_qpm;
+
+    let d_eff_m_per_v = if int_scalar_overlap > 1e-300 { int_nl_vec.norm() / int_scalar_overlap } else { 0.0 };
+    let d_eff_qpm_m_per_v = if int_scalar_overlap > 1e-300 { int_nl_qpm_vec.norm() / int_scalar_overlap } else { 0.0 };
+    let a_eff_m2 = if int_scalar_overlap > 1e-300 {
+        (int_e1_sq * int_e1_sq * int_e2_sq) / (int_scalar_overlap * int_scalar_overlap)
+    } else {
+        f64::INFINITY
+    };
+
+    let delta_beta = 2.0 * (neff_1.re * k0_1) - (neff_2.re * k0_2);
+    let coherence_length_m = if delta_beta.abs() > 1e-30 { PI / delta_beta.abs() } else { f64::INFINITY };
+    let qpm_period_ideal_m = 2.0 * coherence_length_m;
+    let qpm_period_used_m = opts.qpm_period_m.or(domain_qpm_period).unwrap_or(qpm_period_ideal_m);
+    let delta_k_effective = if qpm_period_used_m.is_finite() && qpm_period_used_m > 0.0 {
+        let sign = if delta_beta >= 0.0 { 1.0 } else { -1.0 };
+        delta_beta - sign * 2.0 * PI * (qpm_order as f64) / qpm_period_used_m
+    } else {
+        delta_beta
+    };
+
+    let arg = 0.5 * delta_k_effective * opts.length_m;
+    let sinc = if arg.abs() < 1e-12 { 1.0 - arg * arg / 6.0 } else { arg.sin() / arg };
+    let sinc2_acceptance = sinc * sinc;
+    let bandwidth_delta_k_fwhm_rad_per_m = (4.0 * 1.391_557_378_251_500_3) / opts.length_m;
+
+    let n_g_1 = read_group_index(res_1, opts.fundamental_solution);
+    let n_g_2 = read_group_index(res_2, opts.harmonic_solution);
+    let gvm_s_per_m = match (n_g_1, n_g_2) {
+        (Some(ng1), Some(ng2)) => Some((ng2 - ng1) / C0),
+        _ => None,
+    };
+    let (bandwidth_fwhm_hz, bandwidth_fwhm_nm) = match gvm_s_per_m {
+        Some(gvm) if gvm.abs() > 1e-30 => {
+            // sinc^2(GVM * delta_omega_1 * L) = 0.5 at |GVM * delta_omega_1 * L| = 1.391557378 -> FWHM in omega_1 is 2*1.391557378/(|GVM|*L)
+            let dw1_fwhm = (2.0 * 1.391_557_378_251_500_3) / (gvm.abs() * opts.length_m);
+            let df1_fwhm = dw1_fwhm / (2.0 * PI);
+            let dlam1_m = df1_fwhm * (wavelength_1_m * wavelength_1_m) / C0;
+            (Some(df1_fwhm), Some(dlam1_m * 1e9))
+        }
+        _ => (None, None),
+    };
+
+    let gl_ideal = (eta_qpm_per_w_m2 * opts.pump_power_w).sqrt() * opts.length_m;
+    let shg_conversion_small_signal =
+        eta_qpm_per_w_m2 * opts.pump_power_w * (opts.length_m * opts.length_m) * sinc2_acceptance;
+    let shg_conversion_depleted = if delta_k_effective.abs() <= 1e-3 * (2.0 * PI / opts.length_m) {
+        gl_ideal.tanh().powi(2)
+    } else {
+        shg_conversion_small_signal.min(1.0)
+    };
+
+    Ok(Chi2OverlapReport {
+        freq_1_hz,
+        freq_2_hz,
+        wavelength_1_m,
+        wavelength_2_m,
+        fundamental_mode: opts.fundamental_solution + 1,
+        harmonic_mode: opts.harmonic_solution + 1,
+        fundamental_class: read_mode_class(res_1, opts.fundamental_solution),
+        harmonic_class: read_mode_class(res_2, opts.harmonic_solution),
+        neff_1_re: neff_1.re,
+        neff_2_re: neff_2.re,
+        n_g_1,
+        n_g_2,
+        d_eff_m_per_v,
+        d_eff_pm_per_v: d_eff_m_per_v * 1e12,
+        d_eff_qpm_m_per_v,
+        d_eff_qpm_pm_per_v: d_eff_qpm_m_per_v * 1e12,
+        a_eff_m2,
+        a_eff_um2: a_eff_m2 * 1e12,
+        eta_unpoled_per_w_m2,
+        eta_unpoled_pct_per_w_cm2: eta_unpoled_per_w_m2 * 1e-2,
+        eta_qpm_per_w_m2,
+        eta_qpm_pct_per_w_cm2: eta_qpm_per_w_m2 * 1e-2,
+        delta_beta_rad_per_m: delta_beta,
+        delta_k_effective_rad_per_m: delta_k_effective,
+        coherence_length_m,
+        qpm_period_ideal_m,
+        qpm_period_used_m,
+        qpm_order,
+        qpm_duty_cycle,
+        qpm_fourier_factor,
+        gvm_s_per_m,
+        gvm_fs_per_mm: gvm_s_per_m.map(|g| g * 1e12),
+        length_m: opts.length_m,
+        pump_power_w: opts.pump_power_w,
+        sinc2_acceptance,
+        bandwidth_delta_k_fwhm_rad_per_m,
+        bandwidth_fwhm_hz,
+        bandwidth_fwhm_nm,
+        shg_conversion_small_signal,
+        shg_conversion_depleted,
+    })
+}
+
+/// Per-domain optical permittivity and rotated Pockels EO tensor for [`compute_eo_vpi`] (`FR-E2-5`).
+#[derive(Clone, Debug)]
+pub struct EoVpiDomainMaterial {
+    /// Linear relative permittivity tensor at optical frequency in global wafer coordinates.
+    pub eps_r: [[f64; 3]; 3],
+    /// Optional rotated $6 \times 3$ textbook-Voigt linear electro-optic Pockels tensor ($\text{m/V}$) in wafer coordinates.
+    pub r_global_tb: Option<[[f64; 3]; 6]>,
+}
+
+/// Configuration options for [`compute_eo_vpi`] (`FR-E2-5`).
+#[derive(Clone, Debug, Default)]
+pub struct EoVpiOptions {
+    /// 0-based mode index in the `ems::modes` `SolveResult` (default `0`).
+    pub mode_solution: usize,
+    /// 0-based solution index in the `dfs::electrostatic` `SolveResult` (default `0`).
+    pub dc_solution: usize,
+    /// Optional optical frequency (Hz) if not stored on the optical `SolveResult`.
+    pub freq_hz: Option<f64>,
+    /// Applied DC bias voltage across the active electrodes (V). If `None`, inferred as `max(V) - min(V)` from `dc_result` (fallback `1.0`).
+    pub voltage_v: Option<f64>,
+    /// Optional electrode gap $g$ (m) to also report gap-normalized textbook EO overlap $\Gamma_{\text{gap}}$.
+    pub gap_m: Option<f64>,
+    /// Optional active modulator length $L$ (m) to report absolute $V_\pi$ (V).
+    pub length_m: Option<f64>,
+}
+
+/// Electro-optic phase-modulator report (`analyse(analysis="eo_vpi")`, `FR-E2-5`).
+#[derive(Clone, Debug, Serialize)]
+pub struct EoVpiReport {
+    pub freq_hz: f64,
+    pub wavelength_m: f64,
+    pub mode: usize,
+    pub mode_class: WaveguideModeClass,
+    pub neff_re: f64,
+    pub neff_im: f64,
+    pub v_bias_v: f64,
+    pub delta_neff: f64,
+    pub dn_eff_d_v_per_v: f64,
+    pub v_pi_l_single_v_m: f64,
+    pub v_pi_l_single_v_cm: f64,
+    pub v_pi_l_push_pull_v_m: f64,
+    pub v_pi_l_push_pull_v_cm: f64,
+    pub v_pi_single_v: Option<f64>,
+    pub v_pi_push_pull_v: Option<f64>,
+    pub eo_overlap_gamma: f64,
+    pub confinement_eo_domains: f64,
+    pub eo_gap_overlap_gamma: Option<f64>,
+}
+
+/// Extracts per-domain [`EoVpiDomainMaterial`] definitions from an assembled optical [`Problem`].
+pub fn eo_domains_from_problem(mesh: &Mesh, problem: &Problem) -> Result<BTreeMap<i32, EoVpiDomainMaterial>, String> {
+    let mut doms = BTreeSet::new();
+    match mesh {
+        Mesh::D2(s) => {
+            for &l in &s.label {
+                doms.insert(l);
+            }
+        }
+        Mesh::D3(_) => return Err("eo_vpi requires a 2D waveguide cross-section mesh".into()),
+    }
+    let eo_pe = problem.domain_eo_pe_global();
+    let mut out = BTreeMap::new();
+    for dom in doms {
+        let eps_r = materials_eps_tensor(&problem.materials, dom);
+        let r_global_tb = eo_pe.get(&dom).and_then(|(r, _)| *r);
+        out.insert(dom, EoVpiDomainMaterial { eps_r, r_global_tb });
+    }
+    Ok(out)
+}
+
+/// Extracts per-domain [`EoVpiDomainMaterial`] definitions from an engine optical [`ProblemSpec`].
+pub fn eo_domains_from_problem_spec(
+    mesh: &Mesh,
+    spec: &ProblemSpec,
+    library: Option<&std::sync::Arc<Library>>,
+    resolver: &dyn LabelResolver,
+    freq_hz: f64,
+) -> Result<BTreeMap<i32, EoVpiDomainMaterial>, String> {
+    let props = crate::Ems.properties();
+    let mut ctx = Ctx::new(resolver);
+    ctx.library = library.cloned();
+    ctx.frequency = Some(freq_hz);
+    ctx.wavelength = Some(C0 / freq_hz);
+    let mats = nyx_physics::decode::materials_by_label(spec, &ctx, &props).map_err(|e| e.to_string())?;
+    let mut p = Problem::new(Study::Modes { freq: freq_hz, n_target: 1.0, evanescent: false, n_modes: 1 }, 1);
+    p.materials = mats;
+    eo_domains_from_problem(mesh, &p)
+}
+
+enum DcFieldReader<'a> {
+    CellVec {
+        ex: &'a nyx_physics::CellField,
+        ez: &'a nyx_physics::CellField,
+        ey: Option<&'a nyx_physics::CellField>,
+        space: LagrangeSpace,
+    },
+    CellPotential {
+        v: &'a nyx_physics::CellField,
+        space: LagrangeSpace,
+    },
+    NodalVec {
+        ex: Vec<f64>,
+        ez: Vec<f64>,
+        ey: Option<Vec<f64>>,
+    },
+    NodalPotential {
+        v: &'a [f64],
+    },
+}
+
+fn infer_v_bias(dc_sol: &Solution) -> f64 {
+    if let Some(vf) = dc_sol.field("V") {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &v in &vf.values {
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        if lo.is_finite() && hi.is_finite() && (hi - lo) > 1e-12 {
+            return hi - lo;
+        }
+    }
+    if let Some(vc) = dc_sol.cell_fields.iter().find(|f| f.name == "V") {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &v in &vc.re {
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+        if lo.is_finite() && hi.is_finite() && (hi - lo) > 1e-12 {
+            return hi - lo;
+        }
+    }
+    1.0
+}
+
+fn build_dc_field_reader<'a>(
+    mixed: &femcore::mesh::mixed::MixedDiscretisation,
+    dc_sol: &'a Solution,
+    dc_order: u8,
+) -> Result<DcFieldReader<'a>, String> {
+    let nc = mixed.n_cells();
+    if let (Some(ex), Some(ez)) =
+        (dc_sol.cell_fields.iter().find(|f| f.name == "Ex"), dc_sol.cell_fields.iter().find(|f| f.name == "Ez"))
+    {
+        if ex.re.len() >= nc * ex.nloc && ez.re.len() >= nc * ez.nloc {
+            let space = cell_field_lagrange_space(ex.sample_order.unwrap_or(dc_order), ex.nloc);
+            let ey = dc_sol.cell_fields.iter().find(|f| f.name == "Ey").filter(|f| f.re.len() >= nc * ex.nloc);
+            return Ok(DcFieldReader::CellVec { ex, ez, ey, space });
+        }
+    }
+    if let Some(vc) = dc_sol.cell_fields.iter().find(|f| f.name == "V") {
+        if vc.re.len() >= nc * vc.nloc {
+            let space = cell_field_lagrange_space(vc.sample_order.unwrap_or(dc_order), vc.nloc);
+            return Ok(DcFieldReader::CellPotential { v: vc, space });
+        }
+    }
+    let np = mixed.n_points();
+    if let (Some(ex), Some(ez)) = (dc_sol.flat("Ex"), dc_sol.flat("Ez")) {
+        if ex.len() >= np && ez.len() >= np {
+            let ey = dc_sol.flat("Ey").filter(|f| f.len() >= np);
+            return Ok(DcFieldReader::NodalVec { ex, ez, ey });
+        }
+    }
+    if let Some(vf) = dc_sol.field("V") {
+        if vf.values.len() >= np {
+            return Ok(DcFieldReader::NodalPotential { v: &vf.values });
+        }
+    }
+    Err("eo_vpi requires `dfs` electrostatic `cell_fields` ('V' or 'Ex'/'Ez') or nodal `fields` ('E' or 'V')".into())
+}
+
+/// Computes electro-optic half-wave voltage-length product $V_\pi L$, differential modulation slope
+/// $\mathrm{d}n_{\text{eff}}/\mathrm{d}V$, and dimensionless optical-RF overlap factor $\Gamma$
+/// from a 2D `dfs::electrostatic` solution and an `ems::modes` eigenmode (`FR-E2-5`).
+pub fn compute_eo_vpi(
+    mesh: &Mesh,
+    dc_result: &SolveResult,
+    opt_result: &SolveResult,
+    domain_eo: &BTreeMap<i32, EoVpiDomainMaterial>,
+    opts: &EoVpiOptions,
+) -> Result<EoVpiReport, String> {
+    let mixed = discretise_mixed(mesh).map_err(|e| e.to_string())?;
+    let dc_sol = dc_result.solutions.get(opts.dc_solution).ok_or_else(|| {
+        format!(
+            "DC electrostatic solution {} out of bounds ({} solution(s))",
+            opts.dc_solution,
+            dc_result.solutions.len()
+        )
+    })?;
+    let opt_sol = opt_result.solutions.get(opts.mode_solution).ok_or_else(|| {
+        format!("optical mode solution {} out of bounds ({} mode(s))", opts.mode_solution, opt_result.solutions.len())
+    })?;
+    if let Some(g) = opts.gap_m {
+        if g <= 0.0 || !g.is_finite() {
+            return Err(format!("eo_vpi gap_m must be positive and finite (got {g})"));
+        }
+    }
+    if let Some(l) = opts.length_m {
+        if l <= 0.0 || !l.is_finite() {
+            return Err(format!("eo_vpi length_m must be positive and finite (got {l})"));
+        }
+    }
+    let freq_hz = opts
+        .freq_hz
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .or_else(|| read_mode_freq_hz(opt_result))
+        .ok_or("eo_vpi could not determine optical frequency (pass params.freq_hz or solve with `freq (Hz)`)")?;
+    let wavelength_m = C0 / freq_hz;
+    let neff = solution_neff_c(opt_result, opts.mode_solution)?;
+    let v_bias_v = opts.voltage_v.filter(|v| v.is_finite() && v.abs() > 1e-15).unwrap_or_else(|| infer_v_bias(dc_sol));
+
+    let dc_reader = build_dc_field_reader(&mixed, dc_sol, dc_result.order)?;
+    let opt_ef = find_complex_e_cell_fields(opt_sol)?;
+    let opt_hf = find_complex_h_cell_fields(opt_sol);
+    let space_opt = cell_field_lagrange_space(opt_ef.x.sample_order.unwrap_or(opt_result.order), opt_ef.x.nloc);
+    let space_h =
+        opt_hf.as_ref().map(|h| cell_field_lagrange_space(h.x.sample_order.unwrap_or(opt_result.order), h.x.nloc));
+    if opt_ef.x.re.len() < mixed.n_cells() * opt_ef.x.nloc {
+        return Err("optical cell_fields length does not match 2D mesh cell count".into());
+    }
+
+    let mut nv_opt = Vec::new();
+    let mut nv_h = Vec::new();
+    let mut nv_dc = Vec::new();
+    let mut dxi_dc = Vec::new();
+    let mut jac_n = Vec::new();
+    let mut jac_dn = Vec::new();
+
+    let mut num_delta_eps = 0.0_f64;
+    let mut eo_dom_energy = 0.0_f64;
+    let mut tot_e_eps_e = 0.0_f64;
+    let mut poynting_y = 0.0_f64;
+    let mut peak_rel_d_eps = 0.0_f64;
+
+    for ci in 0..mixed.n_cells() {
+        let dom = mixed.cell_labels[ci];
+        let dm = domain_eo.get(&dom);
+        let er = dm.map_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], |m| m.eps_r);
+        let r_tb = dm.and_then(|m| m.r_global_tb.as_ref());
+        let eps_avg = ((er[0][0] + er[1][1] + er[2][2]) / 3.0).abs().max(1.0);
+
+        let iso = IsoparametricCell::from_mesh(&mixed, ci);
+        let rule = quad_rule_mixed(iso.cell_type, 6);
+        let le = lagrange_nloc(iso.cell_type, space_opt);
+        let base_e = ci * opt_ef.x.nloc;
+
+        for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
+            let jac = iso.eval_into(xi, &mut jac_n, &mut jac_dn);
+            let wq = w_ref * jac.det.abs();
+            lagrange_shape_into(iso.cell_type, space_opt, xi, &mut nv_opt, &mut dxi_dc);
+            let e_opt = eval_cvec3_at_quad(&opt_ef, base_e, &nv_opt[..le]);
+
+            let mut e_eps_e = 0.0_f64;
+            for a in 0..3 {
+                for b in 0..3 {
+                    e_eps_e += er[a][b] * (e_opt[a].conj() * e_opt[b]).re;
+                }
+            }
+            tot_e_eps_e += e_eps_e * wq;
+
+            if let (Some(hf), Some(sh)) = (&opt_hf, space_h) {
+                let lh = lagrange_nloc(iso.cell_type, sh);
+                lagrange_shape_into(iso.cell_type, sh, xi, &mut nv_h, &mut dxi_dc);
+                let h = eval_cvec3_at_quad(hf, ci * hf.x.nloc, &nv_h[..lh]);
+                poynting_y += 0.5 * (e_opt[2].conj() * h[0] - e_opt[0].conj() * h[2]).re * wq;
+            }
+
+            let Some(r_glob) = r_tb else { continue };
+            eo_dom_energy += e_eps_e * wq;
+
+            let e_dc = match &dc_reader {
+                DcFieldReader::CellVec { ex, ez, ey, space } => {
+                    let ldc = lagrange_nloc(iso.cell_type, *space);
+                    lagrange_shape_into(iso.cell_type, *space, xi, &mut nv_dc, &mut dxi_dc);
+                    let base = ci * ex.nloc;
+                    let (mut dx, mut dy, mut dz) = (0.0_f64, 0.0_f64, 0.0_f64);
+                    for a in 0..ldc {
+                        let na = nv_dc[a];
+                        dx += na * ex.re[base + a];
+                        dz += na * ez.re[base + a];
+                        if let Some(eyf) = ey {
+                            dy += na * eyf.re[base + a];
+                        }
+                    }
+                    [dx, dy, dz]
+                }
+                DcFieldReader::CellPotential { v, space } => {
+                    let ldc = lagrange_nloc(iso.cell_type, *space);
+                    lagrange_shape_into(iso.cell_type, *space, xi, &mut nv_dc, &mut dxi_dc);
+                    let base = ci * v.nloc;
+                    let (mut gx, mut gz) = (0.0_f64, 0.0_f64);
+                    for a in 0..ldc {
+                        let va = v.re[base + a];
+                        let g3 = jac.map_grad(dxi_dc[a]);
+                        gx += va * g3[0];
+                        gz += va * g3[1];
+                    }
+                    [-gx, 0.0, -gz]
+                }
+                DcFieldReader::NodalVec { ex, ez, ey } => {
+                    let ldc = lagrange_nloc(iso.cell_type, LagrangeSpace::Order1);
+                    lagrange_shape_into(iso.cell_type, LagrangeSpace::Order1, xi, &mut nv_dc, &mut dxi_dc);
+                    let cvs = mixed.cell(ci);
+                    let (mut dx, mut dy, mut dz) = (0.0_f64, 0.0_f64, 0.0_f64);
+                    for a in 0..ldc.min(cvs.len()) {
+                        let vi = cvs[a] as usize;
+                        let na = nv_dc[a];
+                        dx += na * ex[vi];
+                        dz += na * ez[vi];
+                        if let Some(eyv) = ey {
+                            dy += na * eyv[vi];
+                        }
+                    }
+                    [dx, dy, dz]
+                }
+                DcFieldReader::NodalPotential { v } => {
+                    let ldc = lagrange_nloc(iso.cell_type, LagrangeSpace::Order1);
+                    lagrange_shape_into(iso.cell_type, LagrangeSpace::Order1, xi, &mut nv_dc, &mut dxi_dc);
+                    let cvs = mixed.cell(ci);
+                    let (mut gx, mut gz) = (0.0_f64, 0.0_f64);
+                    for a in 0..ldc.min(cvs.len()) {
+                        let va = v[cvs[a] as usize];
+                        let g3 = jac.map_grad(dxi_dc[a]);
+                        gx += va * g3[0];
+                        gz += va * g3[1];
+                    }
+                    [-gx, 0.0, -gz]
+                }
+            };
+
+            let d_eps = femcore::material::coupled::delta_eps_eo_pe(&er, Some(r_glob), None, Some(&e_dc), None);
+            let mut d_eps_spec = 0.0_f64;
+            for a in 0..3 {
+                for b in 0..3 {
+                    num_delta_eps += d_eps[a][b] * (e_opt[a].conj() * e_opt[b]).re * wq;
+                    d_eps_spec = d_eps_spec.max(d_eps[a][b].abs() / eps_avg);
+                }
+            }
+            peak_rel_d_eps = peak_rel_d_eps.max(d_eps_spec);
+        }
+    }
+
+    // Variational fixed-omega perturbation: delta_neff = c0 * eps0 * (int E* . d_eps . E dA) / (4 * P_y)
+    let delta_neff = if opt_hf.is_some() && poynting_y.abs() > 1e-300 {
+        (C0 * EPS0 * num_delta_eps) / (4.0 * poynting_y.abs())
+    } else if tot_e_eps_e > 1e-300 {
+        let ng_eff = read_group_index(opt_result, opts.mode_solution).unwrap_or(neff.re.abs().max(1.0));
+        0.5 * ng_eff * (num_delta_eps / tot_e_eps_e)
+    } else {
+        0.0
+    };
+
+    let dn_eff_d_v_per_v = delta_neff / v_bias_v;
+    let abs_slope = dn_eff_d_v_per_v.abs();
+    let v_pi_l_single_v_m = if abs_slope > 1e-30 { wavelength_m / (2.0 * abs_slope) } else { f64::INFINITY };
+    let v_pi_l_push_pull_v_m = 0.5 * v_pi_l_single_v_m;
+    let confinement_eo_domains = if tot_e_eps_e > 0.0 { (eo_dom_energy / tot_e_eps_e).clamp(0.0, 1.0) } else { 0.0 };
+    let eo_overlap_gamma = if tot_e_eps_e > 0.0 && peak_rel_d_eps > 1e-30 {
+        (num_delta_eps.abs() / (peak_rel_d_eps * tot_e_eps_e)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let eo_gap_overlap_gamma = opts.gap_m.map(|gap| {
+        let r_max = domain_eo
+            .values()
+            .filter_map(|m| m.r_global_tb.as_ref())
+            .flat_map(|r| r.iter().flatten())
+            .fold(0.0_f64, |a, &v| a.max(v.abs()));
+        let n_dom_max = domain_eo
+            .values()
+            .filter(|m| m.r_global_tb.is_some())
+            .flat_map(|m| [m.eps_r[0][0], m.eps_r[1][1], m.eps_r[2][2]])
+            .fold(1.0_f64, |a, v| a.max(v.abs()))
+            .sqrt();
+        if r_max > 0.0 && n_dom_max > 0.0 {
+            ((2.0 * abs_slope * gap) / (n_dom_max.powi(3) * r_max)).clamp(0.0, 2.0)
+        } else {
+            0.0
+        }
+    });
+
+    Ok(EoVpiReport {
+        freq_hz,
+        wavelength_m,
+        mode: opts.mode_solution + 1,
+        mode_class: read_mode_class(opt_result, opts.mode_solution),
+        neff_re: neff.re,
+        neff_im: neff.im,
+        v_bias_v,
+        delta_neff,
+        dn_eff_d_v_per_v,
+        v_pi_l_single_v_m,
+        v_pi_l_single_v_cm: v_pi_l_single_v_m * 100.0,
+        v_pi_l_push_pull_v_m,
+        v_pi_l_push_pull_v_cm: v_pi_l_push_pull_v_m * 100.0,
+        v_pi_single_v: opts.length_m.map(|l| v_pi_l_single_v_m / l),
+        v_pi_push_pull_v: opts.length_m.map(|l| v_pi_l_push_pull_v_m / l),
+        eo_overlap_gamma,
+        confinement_eo_domains,
+        eo_gap_overlap_gamma,
+    })
 }

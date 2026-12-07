@@ -44,9 +44,11 @@ pub mod rom;
 pub mod sensitivity;
 
 pub use axisym::{
-    assemble_axisym, assemble_axisym_mixed, assemble_axisym_with_bcs, axisym_fields_cells, power_along_theta,
-    solve_axisym_modes, solve_axisym_pairs, solve_axisymmetric, solve_axisymmetric_mixed, AxiAssembly, AxiMaterial,
-    AxiModes,
+    assemble_axisym, assemble_axisym_dispersive_qnm, assemble_axisym_mixed, assemble_axisym_with_bcs,
+    axisym_fields_cells, axisym_gradient_matrix, axisym_magnetic_flux_b, axisym_mixed_magnetic_flux_b,
+    power_along_theta, solve_axisym_dispersive_qnm, solve_axisym_dispersive_qnm_modes, solve_axisym_modes,
+    solve_axisym_pairs, solve_axisymmetric, solve_axisymmetric_mixed, AxiAssembly, AxiMaterial, AxiModes,
+    AxiQnmAssembly, AxisymModeSummary,
 };
 pub use bloch::{
     assemble_bloch, assemble_bloch_mixed, bloch_fields_cells, solve_bloch, solve_bloch_eigen, solve_bloch_mixed,
@@ -69,10 +71,14 @@ pub use driven::{
     solve_driven_with_options, DrivenAssembly, DrivenOptions,
 };
 pub use eme::{
-    assemble_eme, conformal_bend_coord, eme_fields, eme_length_sweep, eme_mode_sweep, eme_nominal_segment_lengths,
-    eme_periodicity_sweep, eme_set_spec_segment_lengths, evaluate_eme_length_sensitivity_from_data, solve_eme,
-    solve_eme_cascade, EmeAssembly, EmeCascade, EmeCascadeNode, EmeData, EmeGridSpec, EmeInterfaceOverlap,
-    EmeSweepPoint, EmeSweepReport, EmeUniqueSliceSummary, EME_DATA_KEY, EME_GRID_KIND_CHOICES,
+    assemble_eme, compute_eme_sweep_peaks, conformal_bend_coord, eme_fields, eme_grating_coupling,
+    eme_interface_couplings, eme_length_sweep, eme_length_sweep_with_options, eme_mode_sweep,
+    eme_mode_sweep_with_options, eme_nominal_segment_lengths, eme_periodicity_sweep,
+    eme_periodicity_sweep_with_options, eme_set_spec_segment_lengths, eme_slice_classifications,
+    evaluate_eme_length_sensitivity_from_data, solve_eme, solve_eme_cascade, EmeAssembly, EmeCascade, EmeCascadeNode,
+    EmeData, EmeGratingCoupling, EmeGridSpec, EmeInterfaceCoupling, EmeInterfaceOverlap, EmeModeClassification,
+    EmeSweepExtremum, EmeSweepPoint, EmeSweepPortPeaks, EmeSweepReport, EmeUniqueSliceSummary, EME_DATA_KEY,
+    EME_GRID_KIND_CHOICES,
 };
 pub use excitation::{BeamModel, Excitation, ExcitationSpec, PreparedExcitation};
 pub use fdm::find_resonances_fdm;
@@ -91,17 +97,22 @@ pub use modes::{
 };
 pub use modes_complex::{
     assemble_modes_complex, assemble_modes_complex_mixed, assemble_modes_complex_with_bcs,
-    biorthogonal_poynting_overlap, mode_fields_complex, mode_fields_complex_cells, solve_mode_pairs_complex,
-    solve_modes_complex, solve_waveguide_complex, solve_waveguide_complex_mixed, ModeAssemblyC, ModesC,
+    biorthogonal_poynting_overlap, classify_mode_class, compute_nrps_report, filter_and_sort_guided_modes,
+    mode_fields_complex, mode_fields_complex_cells, read_mode_freq_hz, solve_mode_pairs_complex, solve_modes_complex,
+    solve_waveguide_complex, solve_waveguide_complex_mixed, GuidedModeFilter, ModeAssemblyC, ModesC, NrpsModePair,
+    NrpsOptions, NrpsReport, WaveguideModeClass,
 };
 pub use nonlinear::{
-    assemble_nonlinear_driven, assemble_nonlinear_modes, eval_chi2_residual_and_jacobian,
-    eval_chi3_residual_and_jacobian, nonlinear_driven_fields, nonlinear_modes_fields, solve_nonlinear_driven,
-    solve_nonlinear_driven_system, solve_nonlinear_modes, solve_nonlinear_modes_continuation, Chi2CouplingMode,
-    NonlinearContinuation, NonlinearDrivenAssembly, NonlinearDrivenSolve, NonlinearDrivenSpec, NonlinearDrivenStep,
-    NonlinearModeStep, NonlinearModesAssembly, NonlinearModesSolve, NonlinearModesSpec, NonlinearProcess,
-    NonlinearSolverKind, StaticRealPattern, CHI2_COUPLING_CHOICES, NONLINEAR_CONTINUATION_CHOICES,
-    NONLINEAR_PROCESS_CHOICES, NONLINEAR_SOLVER_CHOICES,
+    assemble_nonlinear_driven, assemble_nonlinear_modes, chi2_domains_from_problem_specs, chi2_domains_from_problems,
+    compute_chi2_overlap, compute_eo_vpi, eo_domains_from_problem, eo_domains_from_problem_spec,
+    euler_from_crystal_axes, eval_chi2_residual_and_jacobian, eval_chi3_residual_and_jacobian, nonlinear_driven_fields,
+    nonlinear_modes_fields, solve_nonlinear_driven, solve_nonlinear_driven_system, solve_nonlinear_modes,
+    solve_nonlinear_modes_continuation, Chi2CouplingMode, Chi2OverlapDomainMaterial, Chi2OverlapOptions,
+    Chi2OverlapReport, EoVpiDomainMaterial, EoVpiOptions, EoVpiReport, NonlinearContinuation, NonlinearDrivenAssembly,
+    NonlinearDrivenSolve, NonlinearDrivenSpec, NonlinearDrivenStep, NonlinearModeStep, NonlinearModesAssembly,
+    NonlinearModesSolve, NonlinearModesSpec, NonlinearProcess, NonlinearSolverKind, StaticRealPattern,
+    WaferCutOrientation, CHI2_COUPLING_CHOICES, NONLINEAR_CONTINUATION_CHOICES, NONLINEAR_PROCESS_CHOICES,
+    NONLINEAR_SOLVER_CHOICES,
 };
 pub use optical::{solve_optical, solve_optical_wafer};
 pub use ports::{
@@ -222,20 +233,47 @@ impl Physics for Ems {
             StudyDesc {
                 kind: "modes".into(),
                 name: "Waveguide modes".into(),
-                doc: "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k).".into(),
+                doc: "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k). Supports cylindrical conformal bending (`bend_radius`) and region-confined mode filtering/sorting (`guided_in`, `min_fraction`, `sort_by_neff`).".into(),
                 dims: Dims::Two,
                 params: vec![
                     ParamDesc::number("freq", "Frequency", "Hz", 1.934e14, "").required().range(Some(f64::MIN_POSITIVE), None),
                     ParamDesc::number("n_target", "Effective index near", "", 1.0, "the modes are searched around this index"),
                     ParamDesc::boolean("evanescent", "Evanescent target", false, "search an imaginary effective index"),
                     ParamDesc::integer("n_modes", "Number of modes", 4, 1, ""),
+                    ParamDesc::number(
+                        "bend_radius",
+                        "Cylindrical bend radius",
+                        "m",
+                        0.0,
+                        "optional in-plane bend radius R_bend in metres along x (0 disables bending)",
+                    ),
+                    ParamDesc::text(
+                        "guided_in",
+                        "Guided region(s)",
+                        "",
+                        "optional region name or comma-separated region list to filter guided modes by power fraction",
+                    ),
+                    ParamDesc::number(
+                        "min_fraction",
+                        "Minimum guided fraction",
+                        "",
+                        0.0,
+                        "minimum electric-energy fraction in `guided_in` region(s) required to retain a mode (defaults to 0.2 when `guided_in` is set)",
+                    )
+                    .range(Some(0.0), Some(1.0)),
+                    ParamDesc::boolean(
+                        "sort_by_neff",
+                        "Sort modes by Re(n_eff)",
+                        false,
+                        "sort kept modes by descending Re(n_eff) and annotate `mode class N`",
+                    ),
                     sym_param(),
                 ],
             },
             StudyDesc {
                 kind: "axisymmetric_modes".into(),
                 name: "Axisymmetric modes".into(),
-                doc: "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r. Each mode exports electric-energy shares per non-PML region as 'share in <region> N' alongside frequency, Q (when lossy), and group velocity 'v_g N (m/s)' / 'n_g N' (for m != 0).".into(),
+                doc: "Whispering-gallery and other modes of a body of revolution; the mesh is the (r, z) half plane with x = r. Each mode exports electric-energy shares per non-PML region as 'share in <region> N' alongside frequency, Q (when lossy), and group velocity 'v_g N (m/s)' / 'n_g N' (for m != 0). Set dispersive = true for split-term Drude/Lorentz/Sellmeier + rational-PML TOAR-NLEIGS quasinormal modes and Sauvan/Lalanne V_eff / Purcell F_P.".into(),
                 dims: Dims::Two,
                 params: vec![
                     ParamDesc::number("f_search", "Search around", "Hz", 1.934e14, "the modes nearest this frequency are returned")
@@ -245,6 +283,10 @@ impl Physics for Ems {
                         .range(Some(-100000.0), Some(100000.0)),
                     ParamDesc::integer("n_modes", "Number of modes", 4, 1, ""),
                     ParamDesc::boolean("allow_empty", "Allow empty result", false, "return an empty solutions list with a warning instead of an error when no modes converge near f_search"),
+                    ParamDesc::boolean("dispersive", "Dispersive QNM solver", false, "solve split-term frequency-dependent Drude/Lorentz/Sellmeier and rational-PML Maxwell nonlinear eigenproblem via TOAR-NLEIGS with unconjugated Sauvan/Lalanne QNM normalization"),
+                    ParamDesc::number("qnm_radius_frac", "QNM search radius fraction", "", 0.25, "fractional search radius Delta_omega / omega_0 in (0, 0.95) for TOAR-NLEIGS when dispersive = true").range(Some(0.01), Some(0.94)),
+                    ParamDesc::numbers("qnm_probe", "QNM probe position", "m", "optional [r, z, 0] or [x, y, z] probe location in m for complex mode volume V_eff and Purcell factor F_P"),
+                    ParamDesc::numbers("qnm_dipole", "QNM dipole orientation", "", "optional dipole orientation [ux, uy, uz] at qnm_probe"),
                 ],
             },
             StudyDesc {
@@ -1768,7 +1810,14 @@ pub fn run_prepared(
                 }
                 let (res, is_native_mixed) = match problem.study {
                     Study::Modes { .. } => (solve_waveguide_mixed(mesh, &mixed, problem), true),
-                    Study::AxisymmetricModes { .. } => (solve_axisymmetric_mixed(mesh, &mixed, problem), true),
+                    Study::AxisymmetricModes { .. } => {
+                        if problem.dispersive_qnm.is_some() {
+                            let d = discretise(mesh)?;
+                            (solve_axisym_dispersive_qnm(&d, problem), false)
+                        } else {
+                            (solve_axisymmetric_mixed(mesh, &mixed, problem), true)
+                        }
+                    }
                     Study::Cavity { .. } => {
                         if problem.dispersive_qnm.is_some() {
                             let d = discretise(mesh)?;
@@ -1821,6 +1870,21 @@ pub fn run_prepared(
                 (res, None)
             }
         };
+    if matches!(problem.study, Study::Modes { .. })
+        && (!problem.guided_domains.is_empty() || problem.min_fraction > 0.0 || problem.sort_by_neff)
+    {
+        filter_and_sort_guided_modes(
+            &mut result,
+            &GuidedModeFilter {
+                guided_domains: problem.guided_domains.clone(),
+                min_fraction: problem.min_fraction,
+                max_layer_fraction: None,
+                sort_by_neff: problem.sort_by_neff,
+                max_modes: None,
+            },
+        )
+        .map_err(Error::from_kernel)?;
+    }
     if let Some(ref mixed) = check_mixed {
         nyx_physics::check_result_finite_mixed(&result, mixed)?;
     } else {

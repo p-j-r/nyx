@@ -54,27 +54,19 @@ impl Namer<'_> {
         let Some(physics) = physics else {
             let e = Error::invalid(format!(
                 "the name '{name}' needs a physics: give `physics` (the results are: {})",
-                self.engine.results.keys().cloned().collect::<Vec<_>>().join(", ")
+                self.engine.available_result_keys().join(", ")
             ));
             let m = e.to_string();
             self.missing = Some(e);
             return Err(m);
         };
-        let Some(stored) = self.engine.results.get(&physics) else {
-            let e = Error::invalid(format!(
-                "there is no result for '{physics}' yet; solve first{}",
-                if self.engine.results.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " (the results are: {})",
-                        self.engine.results.keys().cloned().collect::<Vec<_>>().join(", ")
-                    )
-                }
-            ));
-            let m = e.to_string();
-            self.missing = Some(e);
-            return Err(m);
+        let stored = match self.engine.require_stored_result(&physics) {
+            Ok(s) => s,
+            Err(e) => {
+                let m = e.to_string();
+                self.missing = Some(e);
+                return Err(m);
+            }
         };
         if stored.result.solutions.get(solution).is_none() {
             let e = Error::invalid(format!(
@@ -89,7 +81,8 @@ impl Namer<'_> {
     }
 
     pub(super) fn props_of(&self, physics: &str) -> Vec<String> {
-        crate::physics_for(&self.engine.registry, physics)
+        let phys = self.engine.stored_result(physics).map_or(physics, |s| s.result.physics.as_str());
+        crate::physics_for(&self.engine.registry, phys)
             .map(|p| p.properties().into_iter().map(|d| d.name).collect())
             .unwrap_or_default()
     }
@@ -120,7 +113,7 @@ pub(super) fn tensor_component(name: &str) -> Option<(&str, usize, usize)> {
 impl Names for Namer<'_> {
     fn name(&mut self, text: &str) -> Result<Option<Named>, String> {
         let (physics, solution, name) = self.target(text)?;
-        let sol = &self.engine.results[&physics].result.solutions[solution];
+        let sol = &self.engine.stored_result(&physics).expect("checked in target").result.solutions[solution];
         if let Some(axis) = ["x", "y", "z"].iter().position(|a| *a == name) {
             return Ok(Some(Named::Scalar(self.slot(&physics, solution, &name, What::Coord(axis)))));
         }
@@ -181,7 +174,7 @@ impl Names for Namer<'_> {
             .d
             .physics
             .as_deref()
-            .and_then(|p| self.engine.results.get(p))
+            .and_then(|p| self.engine.stored_result(p))
             .and_then(|s| s.result.solutions.get(self.d.solution))
         {
             v.extend(Engine::field_names(sol));

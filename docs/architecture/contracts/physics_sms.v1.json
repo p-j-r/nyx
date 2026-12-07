@@ -1143,7 +1143,7 @@
   "name": "Solid mechanics",
   "params": [
     {
-      "doc": "strain: plane strain (eps_zz = 0); stress: plane stress (sigma_zz = 0); generalized: uniform out-of-plane eps_z with int sigma_zz dA = 0 (static)",
+      "doc": "strain: plane strain (eps_zz = 0); stress: plane stress (sigma_zz = 0); generalized: uniform out-of-plane eps_z (static) or 3-displacement (ux, uz, uy) with d/dy = 0 (eigenfrequency)",
       "kind": {
         "default": "strain",
         "options": [
@@ -2355,7 +2355,7 @@
           },
           "plane": {
             "default": "strain",
-            "description": "Plane assumption (2D). strain: plane strain (eps_zz = 0); stress: plane stress (sigma_zz = 0); generalized: uniform out-of-plane eps_z with int sigma_zz dA = 0 (static)",
+            "description": "Plane assumption (2D). strain: plane strain (eps_zz = 0); stress: plane stress (sigma_zz = 0); generalized: uniform out-of-plane eps_z (static) or 3-displacement (ux, uz, uy) with d/dy = 0 (eigenfrequency)",
             "enum": [
               "strain",
               "stress",

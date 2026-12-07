@@ -269,7 +269,63 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
     );
     assert!(best_p_cross > 0.92, "expected peak crossover power > 0.92 at L_pi, got {best_p_cross:.5}");
 
-    // 3. Full-wave 3D `ems::driven` reference on the exact same 3D coupler mesh at L = L_3db!
+    // 3. Full-wave 3D `ems::driven` reference vs EME on the exact same 3D coupler mesh at L = L_3db!
+    // Using full-face even + odd supermode waveports (`[101, 102]` at y=0, `[103, 104]` at y=L) eliminates
+    // the un-PEC'd half-port seam at x=0 and checks exact lossless unitarity plus 3 dB bar/cross splitting.
+    let super_wps = vec![
+        WavePortBc {
+            labels: vec![101, 102],
+            name: "in_e".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+        },
+        WavePortBc {
+            labels: vec![101, 102],
+            name: "in_o".into(),
+            mode: 2,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+        },
+        WavePortBc {
+            labels: vec![103, 104],
+            name: "out_e".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+        },
+        WavePortBc {
+            labels: vec![103, 104],
+            name: "out_o".into(),
+            mode: 2,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+        },
+    ];
+    let mut p_eme_super = Problem::new(
+        Study::Eme {
+            freq,
+            n_target: 2.35,
+            evanescent: false,
+            n_modes: 2,
+            grid: EmeGridSpec::Uniform { n_cells: 1, n_modes: None, bend_radius: None },
+            y_range: None,
+            port_modes: 0,
+            port_z0_ohm: 50.0,
+            reconstruct_fields: false,
+        },
+        2,
+    );
+    p_eme_super.materials.set(1, "eps_r", 2.89);
+    p_eme_super.materials.set(2, "eps_r", 6.25);
+    p_eme_super.waveports = super_wps.clone();
+    let res_eme_super = run(&ex3_3db, &p_eme_super, &progress).expect("EME supermode coupler solve");
+    let dp_eme_super = DrivenPortData::of(&res_eme_super).expect("EME supermode DrivenPortData");
+
     let mut p_driven = Problem::new(
         Study::Driven {
             f_min: freq,
@@ -287,19 +343,30 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
     );
     p_driven.materials.set(1, "eps_r", 2.89);
     p_driven.materials.set(2, "eps_r", 6.25);
-    p_driven.waveports = waveports;
+    p_driven.waveports = super_wps;
 
     let res_driven = run(&ex3_3db, &p_driven, &progress).expect("3D driven coupler solve");
     let dp_drv = DrivenPortData::of(&res_driven).expect("DrivenPortData");
 
-    let p_bar_eme = c(dp_5single.s_matrix[0][2][0][0], dp_5single.s_matrix[0][2][0][1]).norm_sqr();
-    let p_crs_eme = c(dp_5single.s_matrix[0][3][0][0], dp_5single.s_matrix[0][3][0][1]).norm_sqr();
-    let p_bar_drv = c(dp_drv.s_matrix[0][2][0][0], dp_drv.s_matrix[0][2][0][1]).norm_sqr();
-    let p_crs_drv = c(dp_drv.s_matrix[0][3][0][0], dp_drv.s_matrix[0][3][0][1]).norm_sqr();
+    let recombine = |dp: &DrivenPortData| -> (f64, f64) {
+        let s_ee = c(dp.s_matrix[0][2][0][0], dp.s_matrix[0][2][0][1]);
+        let s_oo = c(dp.s_matrix[0][3][1][0], dp.s_matrix[0][3][1][1]);
+        let p_bar = ((s_ee + s_oo) * 0.5).norm_sqr();
+        let p_crs = ((s_ee - s_oo) * 0.5).norm_sqr();
+        (p_bar, p_crs)
+    };
+    let (p_bar_eme, p_crs_eme) = recombine(&dp_eme_super);
+    let (p_bar_drv, p_crs_drv) = recombine(&dp_drv);
 
+    let p_tot_drv: f64 = (0..4).map(|r| c(dp_drv.s_matrix[0][r][0][0], dp_drv.s_matrix[0][r][0][1]).norm_sqr()).sum();
+    assert!((p_tot_drv - 1.0).abs() < 1e-5, "3D driven even-supermode lossy/non-unitary: {p_tot_drv}");
     assert!(
         (p_bar_eme - p_bar_drv).abs() < 0.01 && (p_crs_eme - p_crs_drv).abs() < 0.01,
         "EME vs 3D driven coupler power mismatch >= 1%: EME (bar={p_bar_eme:.4}, cross={p_crs_eme:.4}) vs Driven (bar={p_bar_drv:.4}, cross={p_crs_drv:.4})"
+    );
+    assert!(
+        (p_bar_drv - 0.5).abs() < 0.02 && (p_crs_drv - 0.5).abs() < 0.02,
+        "expected 3 dB split at L_3db, got bar={p_bar_drv:.4}, cross={p_crs_drv:.4}"
     );
 }
 
@@ -868,4 +935,360 @@ fn repro_d1_1_eme_core_add_size_mmi() {
             "D1-1 adaptive neff diverged from Simple: simple={s25:?} adaptive={a25:?}"
         );
     }
+}
+
+#[test]
+fn repro_d1_2_unstructured_mmi_deduplicates_access_waveguides() {
+    use femcore::meshing::request::{mesh_request_native, MeshRequest, MesherRequest};
+    use geom::expr::Expr;
+    use geom::model::{Axis, Model};
+    use geom::select::Selector;
+
+    let mut m = Model::new_3d();
+    let clad = m.box_("clad", (-4.0e-6, 0.0, -1.5e-6), (4.0e-6, 3.1e-6, 1.5e-6));
+    let poly = m.polygon(
+        "mmi_core",
+        &[
+            (-0.5e-6, 0.0),
+            (0.5e-6, 0.0),
+            (0.5e-6, 0.8e-6),
+            (1.5e-6, 0.8e-6),
+            (1.5e-6, 2.0e-6),
+            (0.5e-6, 2.0e-6),
+            (0.5e-6, 3.1e-6),
+            (-0.5e-6, 3.1e-6),
+            (-0.5e-6, 2.0e-6),
+            (-1.5e-6, 2.0e-6),
+            (-1.5e-6, 0.8e-6),
+            (-0.5e-6, 0.8e-6),
+        ],
+    );
+    let core = m.extrude_along("core", Axis::Z, poly, -0.15e-6, 0.15e-6);
+    m.overlay(&[("Clad", clad), ("Core", core)]);
+    m.size("core_h", Selector::Region("Core".into()), Some(Expr::Num(0.45e-6)), None, None);
+    let req = MeshRequest { h: 1.1e-6, mesher: MesherRequest::Simple, ..MeshRequest::default() };
+    let (ex_mesh, ..) = mesh_request_native(&m.list, &req).expect("D1-2 MMI mesh");
+
+    let mut p = Problem::new(
+        Study::Eme {
+            freq: C0 / 1.55e-6,
+            n_target: 2.0,
+            evanescent: false,
+            n_modes: 2,
+            grid: EmeGridSpec::Explicit {
+                lengths: vec![0.8e-6, 1.2e-6, 1.1e-6],
+                n_modes: None,
+                bend_radius: None,
+                mesh_lengths: None,
+            },
+            y_range: None,
+            port_modes: 1,
+            port_z0_ohm: 50.0,
+            reconstruct_fields: false,
+        },
+        1,
+    );
+    p.materials.set(1, "eps_r", 2.1);
+    p.materials.set(2, "eps_r", 4.0);
+
+    let res = run(&ex_mesh, &p, &femcore::progress::Progress::new()).expect("D1-2 MMI EME solve");
+    let data = EmeData::of(&res).expect("EmeData");
+    assert_eq!(data.total_segments, 3);
+    assert_eq!(
+        data.unique_slices.len(),
+        2,
+        "input and output access guides on unstructured 3D tet mesh must deduplicate to 2 unique slices, got {}",
+        data.unique_slices.len()
+    );
+    assert_eq!(data.unique_slices[0].blake3_hash.len(), 64);
+    let sigma = res
+        .scalars
+        .iter()
+        .find_map(|(k, v)| match (k.as_str(), v) {
+            ("passivity_max_sigma", Scalar::Num(s)) => Some(*s),
+            _ => None,
+        })
+        .unwrap();
+    assert!(sigma <= 1.0 + 1e-8, "D1-2 MMI must remain passive, sigma={sigma}");
+}
+
+#[test]
+fn d1_3_slice_mode_polarization_and_confinement_classification() {
+    let sec = build_structured_2d_section(
+        &[-2.0e-6, -1.0e-6, -0.25e-6, 0.0, 0.25e-6, 1.0e-6, 2.0e-6],
+        &[-1.5e-6, -0.75e-6, -0.11e-6, 0.0, 0.11e-6, 0.75e-6, 1.5e-6],
+        |xc, zc| if xc.abs() < 0.25e-6 && zc.abs() < 0.11e-6 { 2 } else { 1 },
+    );
+    let layers = vec![(Layer { thickness: 1.0e-6, n: 1, domain_offset: 0, fill: None }, BTreeMap::new())];
+    let mesh3 = extrude_y_with_remap(&sec, &layers, 0.0).expect("extrude waveguide");
+    let ex3 = Mesh::from_solver_mesh(&mesh3).unwrap();
+
+    let freq = C0 / 1.55e-6;
+    let mut p = Problem::new(
+        Study::Eme {
+            freq,
+            n_target: 2.8,
+            evanescent: false,
+            n_modes: 6,
+            grid: EmeGridSpec::Uniform { n_cells: 1, n_modes: None, bend_radius: None },
+            y_range: None,
+            port_modes: 2,
+            port_z0_ohm: 50.0,
+            reconstruct_fields: false,
+        },
+        2,
+    );
+    let n_clad = 1.444_f64;
+    p.materials.set(1, "eps_r", n_clad * n_clad);
+    p.materials.set(2, "eps_r", 3.476 * 3.476);
+
+    let asm = nyx_ems::eme::assemble_eme(&ex3, &p).expect("assemble");
+    let cascade = nyx_ems::eme::solve_eme_cascade(&asm).expect("cascade");
+    let res = nyx_ems::eme::eme_fields(&ex3, &asm, &cascade).expect("fields");
+
+    let cls = nyx_ems::eme::eme_slice_classifications(&cascade);
+    assert_eq!(cls.len(), 1);
+    let m0 = &cls[0][0];
+    assert_eq!(m0.polarization, "quasi-TE (x)");
+    assert_eq!(m0.confinement, "guided");
+    assert!(m0.te_fraction > 0.85 && m0.core_fraction > 0.65);
+
+    assert!(cls[0].iter().any(|m| m.polarization == "quasi-TM (z)"), "expected a TM mode in top 6 modes: {:?}", cls[0]);
+    for m in &cls[0] {
+        if m.neff_re < n_clad - 1e-4 {
+            assert_eq!(
+                m.confinement, "cladding_box",
+                "mode with neff={} < n_clad={n_clad} must classify as cladding_box",
+                m.neff_re
+            );
+        }
+    }
+    assert!(
+        res.log.iter().any(|l| l.contains("quasi-TE (x)") && l.contains("guided")),
+        "SolveResult::log missing polarization/confinement info: {:?}",
+        res.log
+    );
+
+    let msweep =
+        nyx_ems::eme::eme_mode_sweep_with_options(&cascade.data, &[1, 2, 4, 6], true, false).expect("mode sweep");
+    assert_eq!(msweep.points.len(), 4);
+    assert!(msweep.points.iter().all(|pt| pt.s_matrix.is_empty()));
+}
+
+#[test]
+fn d1_4_eme_length_sweep_peaks_and_omit_s_matrix() {
+    let x_grid = [
+        -1.85e-6, -1.50e-6, -1.18e-6, -0.90e-6, -0.66e-6, -0.51e-6, -0.36e-6, -0.21e-6, 0.0, 0.21e-6, 0.36e-6, 0.51e-6,
+        0.66e-6, 0.90e-6, 1.18e-6, 1.50e-6, 1.85e-6,
+    ];
+    let z_grid = [0.0, 0.08e-6, 0.16e-6, 0.24e-6];
+    let sec = build_structured_2d_section(&x_grid, &z_grid, |xc, _zc| {
+        if (xc > -0.66e-6 && xc < -0.21e-6) || (xc > 0.21e-6 && xc < 0.66e-6) {
+            2
+        } else {
+            1
+        }
+    });
+    let layers = vec![(Layer { thickness: 5.0e-6, n: 1, domain_offset: 0, fill: None }, BTreeMap::new())];
+    let mut mesh3 = extrude_y_with_remap(&sec, &layers, 0.0).expect("extrude coupler");
+    tag_split_coupler_end_ports(&mut mesh3, 0.0, 5.0e-6, 0.0);
+    let ex3 = Mesh::from_solver_mesh(&mesh3).unwrap();
+
+    let lam = 1.55e-6;
+    let freq = C0 / lam;
+    let mut p = Problem::new(
+        Study::Eme {
+            freq,
+            n_target: 2.35,
+            evanescent: false,
+            n_modes: 2,
+            grid: EmeGridSpec::Uniform { n_cells: 1, n_modes: None, bend_radius: None },
+            y_range: None,
+            port_modes: 1,
+            port_z0_ohm: 50.0,
+            reconstruct_fields: false,
+        },
+        2,
+    );
+    p.materials.set(1, "eps_r", 2.89);
+    p.materials.set(2, "eps_r", 6.25);
+    p.waveports = vec![
+        WavePortBc { labels: vec![101], name: "p1".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc { labels: vec![102], name: "p2".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc { labels: vec![103], name: "p3".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc { labels: vec![104], name: "p4".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+    ];
+
+    let res = run(&ex3, &p, &femcore::progress::Progress::new()).expect("coupler EME");
+    let data = EmeData::of(&res).unwrap();
+    let n_even = data.unique_slices[0].neff_fwd[0][0];
+    let n_odd = data.unique_slices[0].neff_fwd[1][0];
+    let l_pi_exact = lam / (2.0 * (n_even - n_odd).abs());
+
+    let lengths: Vec<f64> = (1..=31).map(|i| (i as f64) * 1.5 * l_pi_exact / 31.0).collect();
+    let rep = nyx_ems::eme::eme_length_sweep_with_options(&data, 0, &lengths, true, false).expect("length sweep");
+    assert!(rep.points.iter().all(|pt| pt.s_matrix.is_empty()), "include_s_matrix=false must omit S-matrix bloat");
+    let peaks = rep.peaks.as_ref().expect("peaks populated");
+    assert_eq!(peaks.len(), 4);
+    let cross_max = peaks[3].global_max.as_ref().expect("cross port (p4) peak");
+    let rel_err = (cross_max.refined_parameter - l_pi_exact).abs() / l_pi_exact;
+    assert!(
+        rel_err < 2e-3 && cross_max.refined_value > 0.95,
+        "refined L_pi = {:.6e} vs exact {:.6e} (rel_err={rel_err:.2e}), val={:.4}",
+        cross_max.refined_parameter,
+        l_pi_exact,
+        cross_max.refined_value
+    );
+}
+
+#[test]
+fn d2_1_eme_grating_coupled_mode_kappa_diagnostics() {
+    // Part A: 1D-exact TEM quarter-wave DBR verifies kappa_EME == ln(n_H/n_L)/Lambda == kappa_eff_index
+    let lam = 1.55e-6;
+    let (n_h, n_l) = (2.20_f64, 1.50_f64);
+    let (l_h, l_l) = (lam / (4.0 * n_h), lam / (4.0 * n_l));
+    let sec_tem = build_structured_2d_section(&[0.0, 0.2e-6, 0.4e-6], &[0.0, 0.15e-6, 0.3e-6], |_, _| 1);
+    let layers_tem = vec![
+        (Layer { thickness: l_h, n: 1, domain_offset: 0, fill: Some(1) }, BTreeMap::new()),
+        (Layer { thickness: l_l, n: 1, domain_offset: 0, fill: Some(2) }, BTreeMap::new()),
+    ];
+    let ex_tem = Mesh::from_solver_mesh(&extrude_y_with_remap(&sec_tem, &layers_tem, 0.0).unwrap()).unwrap();
+    let mut p_tem = Problem::new(
+        Study::Eme {
+            freq: C0 / lam,
+            n_target: 2.0,
+            evanescent: false,
+            n_modes: 1,
+            grid: EmeGridSpec::PeriodicSubgrid {
+                unit_cell: Box::new(EmeGridSpec::Explicit {
+                    lengths: vec![l_h, l_l],
+                    n_modes: None,
+                    bend_radius: None,
+                    mesh_lengths: None,
+                }),
+                num_reps: 25,
+                unit_length: None,
+            },
+            y_range: None,
+            port_modes: 1,
+            port_z0_ohm: 50.0,
+            reconstruct_fields: false,
+        },
+        1,
+    );
+    p_tem.materials.set(1, "eps_r", n_h * n_h);
+    p_tem.materials.set(2, "eps_r", n_l * n_l);
+    p_tem.pmc = vec![1, 2];
+
+    let progress = femcore::progress::Progress::new();
+    let res_tem = run(&ex_tem, &p_tem, &progress).expect("TEM DBR solve");
+    let data_tem = EmeData::of(&res_tem).unwrap();
+    let gc_tem = nyx_ems::eme::eme_grating_coupling(&data_tem).unwrap().expect("DBR grating coupling");
+    let kappa_exact = (n_h / n_l).ln() / (l_h + l_l);
+    assert!(gc_tem.in_stopband);
+    assert!((gc_tem.kappa_eme_m_inv - kappa_exact).abs() / kappa_exact < 1e-4);
+    assert!((gc_tem.kappa_ratio - 1.0).abs() < 1e-4);
+    assert!(res_tem.scalars.iter().any(|(k, _)| k == "grating_kappa_m_inv"));
+
+    // Part B: 3D width-step dielectric sidewall grating (`w = 2.0 um -> 2.3 um`, D2-1 physics)
+    let x_grid = [-3.0e-6, -2.0e-6, -1.15e-6, -1.0e-6, -0.5e-6, 0.0, 0.5e-6, 1.0e-6, 1.15e-6, 2.0e-6, 3.0e-6];
+    let z_grid = [-1.5e-6, -0.75e-6, -0.15e-6, 0.0, 0.15e-6, 0.75e-6, 1.5e-6];
+    let sec_narrow =
+        build_structured_2d_section(
+            &x_grid,
+            &z_grid,
+            |xc, zc| {
+                if zc.abs() < 0.15e-6 && xc.abs() < 1.0e-6 {
+                    2
+                } else {
+                    1
+                }
+            },
+        );
+    let sec_wide =
+        build_structured_2d_section(
+            &x_grid,
+            &z_grid,
+            |xc, zc| {
+                if zc.abs() < 0.15e-6 && xc.abs() < 1.15e-6 {
+                    2
+                } else {
+                    1
+                }
+            },
+        );
+    let mut pm = Problem::new(Study::Modes { freq: C0 / lam, n_target: 1.9, evanescent: false, n_modes: 1 }, 2);
+    pm.materials.set(1, "eps_r", 1.444 * 1.444);
+    pm.materials.set(2, "eps_r", 2.10 * 2.10);
+    let n_narrow = solve_waveguide(&sec_narrow, &pm).unwrap().solutions[0].eigenvalue.unwrap()[0];
+    let n_wide = solve_waveguide(&sec_wide, &pm).unwrap().solutions[0].eigenvalue.unwrap()[0];
+    let n_avg = 0.5 * (n_narrow + n_wide);
+    let half_p = lam / (4.0 * n_avg);
+
+    let sec_grating = build_structured_2d_section(&x_grid, &z_grid, |xc, zc| {
+        if zc.abs() > 0.15e-6 {
+            1
+        } else if xc.abs() < 1.0e-6 {
+            2
+        } else if xc.abs() < 1.15e-6 {
+            3
+        } else {
+            1
+        }
+    });
+    let mut r1 = BTreeMap::new();
+    r1.insert(1, 1);
+    r1.insert(2, 2);
+    r1.insert(3, 1);
+    let mut r2 = BTreeMap::new();
+    r2.insert(1, 1);
+    r2.insert(2, 2);
+    r2.insert(3, 2);
+    let layers_g = vec![
+        (Layer { thickness: half_p, n: 1, domain_offset: 0, fill: None }, r1),
+        (Layer { thickness: half_p, n: 1, domain_offset: 0, fill: None }, r2),
+    ];
+    let ex_g = Mesh::from_solver_mesh(&extrude_y_with_remap(&sec_grating, &layers_g, 0.0).unwrap()).unwrap();
+    let mut p_g = Problem::new(
+        Study::Eme {
+            freq: C0 / lam,
+            n_target: 1.9,
+            evanescent: false,
+            n_modes: 2,
+            grid: EmeGridSpec::PeriodicSubgrid {
+                unit_cell: Box::new(EmeGridSpec::Explicit {
+                    lengths: vec![half_p, half_p],
+                    n_modes: None,
+                    bend_radius: None,
+                    mesh_lengths: None,
+                }),
+                num_reps: 250,
+                unit_length: None,
+            },
+            y_range: None,
+            port_modes: 1,
+            port_z0_ohm: 50.0,
+            reconstruct_fields: false,
+        },
+        2,
+    );
+    p_g.materials.set(1, "eps_r", 1.444 * 1.444);
+    p_g.materials.set(2, "eps_r", 2.10 * 2.10);
+
+    let res_g = run(&ex_g, &p_g, &progress).expect("3D width-step grating solve");
+    let data_g = EmeData::of(&res_g).unwrap();
+    let gc_g = nyx_ems::eme::eme_grating_coupling(&data_g).unwrap().expect("grating coupling");
+    assert!(gc_g.in_stopband && gc_g.kappa_eme_m_inv > 0.0 && gc_g.kappa_eff_index_m_inv > 0.0);
+    // Vectorial TE overlap on vertical sidewalls has opposite longitudinal E_y sign vs Delta beta -> kappa_EME < kappa_1D
+    assert!(
+        gc_g.kappa_ratio < 0.85,
+        "expected vectorial kappa < scalar 1D eff-index kappa for width step, got ratio={:.4}",
+        gc_g.kappa_ratio
+    );
+    assert!(
+        (gc_g.bragg_r_cmt - gc_g.eme_reflection_nominal).abs() < 0.05 && gc_g.eme_reflection_nominal > 0.1,
+        "CMT kappa*L reflectance should explain EME stopband reflectance: {:?}",
+        gc_g
+    );
+    assert!(!nyx_ems::eme::eme_interface_couplings(&data_g).is_empty());
 }

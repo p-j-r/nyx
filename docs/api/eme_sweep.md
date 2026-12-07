@@ -2,12 +2,14 @@
 
 **Run an analytical EME sweep** · access `read`: reads the project or the results
 
-Evaluates an analytical post-solve Eigenmode Expansion sweep (`length`, `periodicity`, or `modes`) on the cached `EmeData` of a solved `eme` study without re-solving 2D cross-section eigenmodes. `length` sweeps the propagation length of segment `segment`, `periodicity` sweeps `PeriodicSubgrid` `subgrid` repetitions in O(log N) Redheffer star products, and `modes` sweeps modal truncation counts across cached interface overlaps. The reply carries `stale`, `age_s`, and `validated` of the result it was run on.
+Evaluates an analytical post-solve Eigenmode Expansion sweep (`length`, `periodicity`, or `modes`) on the cached `EmeData` of a solved `eme` study without re-solving 2D cross-section eigenmodes. `length` sweeps the propagation length of segment `segment`, `periodicity` sweeps `PeriodicSubgrid` `subgrid` repetitions in O(log N) Redheffer star products, and `modes` sweeps modal truncation counts across cached interface overlaps. Set `compute_peaks` (default `true`) to locate resonance extrema/peaks via quadratic Lagrange refinement, and `include_s_matrix: false` for compact power-only output. The reply carries `stale`, `age_s`, and `validated` of the result it was run on.
 
 ## Arguments
 
 | Argument | Type | Required | Default | What it is |
 |---|---|---|---|---|
+| `compute_peaks` | true or false | no |  | detect resonance peaks/dips via quadratic Lagrange refinement, default true |
+| `include_s_matrix` | true or false | no |  | include full complex S-matrices at each sweep point (set false for compact output), default true |
 | `lengths` | list of number | no |  | segment lengths in metres (>= 0) for mode = 'length' |
 | `mode` | text: `length`, `periodicity`, `modes` | yes |  | post-solve EME sweep kind: 'length', 'periodicity', or 'modes' |
 | `mode_counts` | list of integer | no |  | modal truncation counts (>= 1) per slice for mode = 'modes' |

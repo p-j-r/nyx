@@ -108,14 +108,29 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
     };
     let is_aux_em_tensor = |name: &str| {
         has_eps_r
-            && (matches!(name, "loss_tangent" | "tan_delta" | "sigma" | "eps_r_im" | "mu_r_im")
-                || is_gyro_key(name)
+            && (matches!(
+                name,
+                "loss_tangent" | "tan_delta" | "sigma" | "eps_r_im" | "mu_r_im" | "faraday_rotation_deg_per_cm"
+            ) || is_gyro_key(name)
                 || is_eo_pe_key(name)
                 || (p.id() == "ems" && name == "mu_r"))
+    };
+    let check_faraday_gyro_conflict = |region: &str, has_faraday: bool, has_gyro: bool| -> Result<(), Error> {
+        if has_faraday && has_gyro {
+            return Err(Error::invalid(format!(
+                "region '{region}': cannot specify both 'faraday_rotation_deg_per_cm' and 'gyrotropy'/'gyro_e'"
+            )));
+        }
+        Ok(())
     };
     let validate_tensor_map = |region: &str,
                                map: &std::collections::BTreeMap<String, crate::spec::PropValue>|
      -> Result<(), Error> {
+        check_faraday_gyro_conflict(
+            region,
+            map.contains_key("faraday_rotation_deg_per_cm"),
+            map.contains_key("gyrotropy") || map.contains_key("gyro_e"),
+        )?;
         for (name, v) in map {
             let desc_kind = if is_aux_em_tensor(name) {
                 PropKind::Tensor
@@ -167,6 +182,11 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
                     }
                 }
                 PropValue::Sym6(s6) => {
+                    if name == "faraday_rotation_deg_per_cm" {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property 'faraday_rotation_deg_per_cm' must be a scalar number or 3-component vector [tx, ty, tz]"
+                        )));
+                    }
                     if desc_kind != PropKind::Tensor {
                         return Err(Error::invalid(format!(
                             "region '{region}': property '{name}' must be a scalar number, not a tensor"
@@ -184,6 +204,11 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
                     }
                 }
                 PropValue::Matrix(mat) => {
+                    if name == "faraday_rotation_deg_per_cm" {
+                        return Err(Error::invalid(format!(
+                            "region '{region}': property 'faraday_rotation_deg_per_cm' must be a scalar number or 3-component vector [tx, ty, tz]"
+                        )));
+                    }
                     if desc_kind != PropKind::Tensor {
                         return Err(Error::invalid(format!(
                             "region '{region}': property '{name}' must be a scalar number, not a tensor"
@@ -237,6 +262,11 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
     for (region, m) in &spec.materials {
         match m {
             MaterialAssign::Props(map) => {
+                check_faraday_gyro_conflict(
+                    region,
+                    map.contains_key("faraday_rotation_deg_per_cm"),
+                    map.contains_key("gyrotropy") || map.contains_key("gyro_e"),
+                )?;
                 for (name, v) in map {
                     let desc = props.iter().find(|d| &d.name == name);
                     let allowed = desc.is_some() || is_aux_em_tensor(name);

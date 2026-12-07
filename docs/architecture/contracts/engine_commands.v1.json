@@ -3917,6 +3917,12 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "compute_peaks": {
+          "type": "boolean"
+        },
+        "include_s_matrix": {
+          "type": "boolean"
+        },
         "lengths": {
           "items": {
             "minimum": 0.0,

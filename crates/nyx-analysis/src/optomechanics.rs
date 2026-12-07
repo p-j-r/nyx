@@ -1084,6 +1084,26 @@ impl OptomechanicsOptions {
                 opts.domain_materials.insert(k.clone(), mat);
             }
         }
+        let parse_domain_names = |key: &str, target: &mut BTreeMap<i32, String>| -> Result<(), Error> {
+            let Some(val) = obj.get(key).filter(|v| !v.is_null()) else {
+                return Ok(());
+            };
+            let map_obj =
+                val.as_object().ok_or_else(|| Error::invalid(format!("parameter '{key}' must be an object")))?;
+            for (id_str, name_val) in map_obj {
+                let id = id_str
+                    .parse::<i32>()
+                    .map_err(|_| Error::invalid(format!("{key}['{id_str}']: key must be an integer domain id")))?;
+                let name = name_val
+                    .as_str()
+                    .ok_or_else(|| Error::invalid(format!("{key}['{id_str}']: region name must be a string")))?;
+                target.insert(id, name.to_string());
+            }
+            Ok(())
+        };
+        parse_domain_names("opt_domain_names", &mut opts.opt_domain_names)?;
+        parse_domain_names("stokes_domain_names", &mut opts.stokes_domain_names)?;
+        parse_domain_names("mech_domain_names", &mut opts.mech_domain_names)?;
         Ok(opts)
     }
 
@@ -4112,6 +4132,467 @@ pub fn optomechanics_scan_modes(
     }))
 }
 
+/// Configuration for multi-mode / multi-azimuthal-order triple-resonance scanning
+/// ([`optomechanics_scan_triple_resonances`] and [`optomechanics_scan_pairs`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TripleResonanceOptions {
+    /// Optional cap on normalized detuning $|\,|f_p - f_s| - f_m| / (\Delta\nu_m + \Delta\nu_p + \Delta\nu_s)$
+    /// before full FEM overlap integration is evaluated (`None` = evaluate all phase-matched triples).
+    pub max_detuning_over_linewidth: Option<f64>,
+    /// Optional relative frequency mismatch cutoff $|\,|f_p - f_s| - f_m| / f_m$ (`None` = disabled).
+    pub max_rel_detuning: Option<f64>,
+    /// Skip anti-Stokes pairs ($f_p < f_s$) when pump and Stokes come from distinct modes/results (default `true`).
+    pub require_stokes_downshift: bool,
+    /// Skip evaluating mechanical rigid-body modes ($f_m \le$ [`RIGID_BODY_FREQ_THRESHOLD_HZ`], default `true`).
+    pub skip_rigid_body: bool,
+    /// Skip triples that violate momentum/azimuthal phase matching before full overlap integration (default `true`).
+    pub only_phase_matched: bool,
+    /// Allow degenerate self-scattering `(pump == stokes)` alongside distinct mode pairs (default `true`).
+    pub allow_same_mode: bool,
+    /// Maximum number of ranked candidates to return (`None` = return all evaluated).
+    pub max_candidates: Option<usize>,
+}
+
+impl Default for TripleResonanceOptions {
+    fn default() -> Self {
+        Self {
+            max_detuning_over_linewidth: None,
+            max_rel_detuning: None,
+            require_stokes_downshift: true,
+            skip_rigid_body: true,
+            only_phase_matched: true,
+            allow_same_mode: true,
+            max_candidates: None,
+        }
+    }
+}
+
+impl TripleResonanceOptions {
+    /// Parses [`TripleResonanceOptions`] from a JSON parameter object.
+    pub fn from_params(params: &Value) -> Result<Self, Error> {
+        let mut out = Self::default();
+        let Some(obj) = params.as_object() else {
+            return Ok(out);
+        };
+        if let Some(v) = obj.get("max_detuning_over_linewidth").filter(|v| !v.is_null()) {
+            let x = v
+                .as_f64()
+                .filter(|&x| x >= 0.0 && x.is_finite())
+                .ok_or_else(|| Error::invalid("parameter 'max_detuning_over_linewidth' must be finite and >= 0"))?;
+            out.max_detuning_over_linewidth = Some(x);
+        }
+        if let Some(v) = obj.get("max_rel_detuning").filter(|v| !v.is_null()) {
+            let x = v
+                .as_f64()
+                .filter(|&x| x >= 0.0 && x.is_finite())
+                .ok_or_else(|| Error::invalid("parameter 'max_rel_detuning' must be finite and >= 0"))?;
+            out.max_rel_detuning = Some(x);
+        }
+        if let Some(v) = obj.get("require_stokes_downshift").filter(|v| !v.is_null()) {
+            out.require_stokes_downshift =
+                v.as_bool().ok_or_else(|| Error::invalid("parameter 'require_stokes_downshift' must be a boolean"))?;
+        }
+        if let Some(v) = obj.get("skip_rigid_body").filter(|v| !v.is_null()) {
+            out.skip_rigid_body =
+                v.as_bool().ok_or_else(|| Error::invalid("parameter 'skip_rigid_body' must be a boolean"))?;
+        }
+        if let Some(v) = obj.get("only_phase_matched").filter(|v| !v.is_null()) {
+            out.only_phase_matched =
+                v.as_bool().ok_or_else(|| Error::invalid("parameter 'only_phase_matched' must be a boolean"))?;
+        }
+        if let Some(v) = obj.get("allow_same_mode").filter(|v| !v.is_null()) {
+            out.allow_same_mode =
+                v.as_bool().ok_or_else(|| Error::invalid("parameter 'allow_same_mode' must be a boolean"))?;
+        }
+        if let Some(v) = obj.get("max_candidates").filter(|v| !v.is_null()) {
+            let n = v
+                .as_u64()
+                .filter(|&x| x >= 1)
+                .ok_or_else(|| Error::invalid("parameter 'max_candidates' must be a positive integer"))?;
+            out.max_candidates = Some(n as usize);
+        }
+        Ok(out)
+    }
+}
+
+/// One ranked `(pump, stokes, mechanical)` triple returned by [`optomechanics_scan_triple_resonances`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct OptomechanicsTripleCandidate {
+    /// 0-based index into the `optical` input slice for the pump solve.
+    pub optical_result_index: usize,
+    /// 0-based index into the `optical` input slice for the Stokes solve.
+    pub stokes_result_index: usize,
+    /// 0-based index into the `mechanical` input slice for the mechanical solve.
+    pub mechanical_result_index: usize,
+    /// Full evaluated optomechanical & Brillouin coupling report for this triple.
+    pub report: OptomechanicsReport,
+}
+
+impl OptomechanicsTripleCandidate {
+    /// Serializes this candidate into a compact summary JSON object including the full `"report"`.
+    pub fn to_json(&self) -> Value {
+        let r = &self.report;
+        json!({
+            "optical_result_index": self.optical_result_index,
+            "stokes_result_index": self.stokes_result_index,
+            "mechanical_result_index": self.mechanical_result_index,
+            "optical_mode": r.optical_mode,
+            "optical_mode_index": r.optical_mode_index,
+            "stokes_mode": r.stokes_mode,
+            "stokes_mode_index": r.stokes_mode_index,
+            "mechanical_mode": r.mechanical_mode,
+            "mechanical_mode_index": r.mechanical_mode_index,
+            "optical_freq_hz": r.optical_freq_hz,
+            "stokes_freq_hz": r.stokes_freq_hz,
+            "mechanical_freq_hz": r.mechanical_freq_hz,
+            "optical_azimuthal_order": r.optical_azimuthal_order,
+            "stokes_azimuthal_order": r.stokes_azimuthal_order,
+            "mechanical_azimuthal_order": r.mechanical_azimuthal_order,
+            "phase_matched": r.phase_matched,
+            "frequency_matched": r.frequency_matched,
+            "freq_detuning_hz": r.freq_detuning_hz,
+            "freq_detuning_over_linewidth": r.freq_detuning_over_linewidth,
+            "is_rigid_body": r.is_rigid_body,
+            "g_pe_hz": r.g_pe_hz,
+            "g_mb_hz": r.g_mb_hz,
+            "g_0_hz": r.g_0_hz,
+            "g_0_abs_hz": r.g_0_abs_hz,
+            "sbs_gain_w_inv_m_inv": r.sbs_gain_w_inv_m_inv,
+            "cooperativity_c0": r.cooperativity_c0,
+            "report": r.to_json(),
+        })
+    }
+}
+
+/// Ranked multi-pair / multi-`$m$` triple-resonance scan output (`AX-12`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TripleResonanceScanReport {
+    pub pairs_checked: usize,
+    pub rigid_body_modes_skipped: usize,
+    pub phase_mismatched_skipped: usize,
+    pub detuning_filtered_skipped: usize,
+    pub best_candidate: Option<OptomechanicsTripleCandidate>,
+    pub candidates: Vec<OptomechanicsTripleCandidate>,
+}
+
+impl TripleResonanceScanReport {
+    /// Serializes the scan summary to JSON.
+    pub fn to_json(&self) -> Value {
+        let rows: Vec<Value> = self.candidates.iter().map(OptomechanicsTripleCandidate::to_json).collect();
+        json!({
+            "analysis": "optomechanics",
+            "scan_triple": true,
+            "pairs_checked": self.pairs_checked,
+            "rigid_body_modes_skipped": self.rigid_body_modes_skipped,
+            "phase_mismatched_skipped": self.phase_mismatched_skipped,
+            "detuning_filtered_skipped": self.detuning_filtered_skipped,
+            "n_candidates": rows.len(),
+            "best_triple": self.best_candidate.as_ref().map_or(Value::Null, OptomechanicsTripleCandidate::to_json),
+            "triple_resonances": rows,
+        })
+    }
+}
+
+struct OptModePre {
+    src_idx: usize,
+    mode_idx: usize,
+    f_hz: f64,
+    lw_hz: f64,
+    m_order: Option<i64>,
+    is_axisym: bool,
+    neff: Option<f64>,
+    is_wg_modes: bool,
+}
+
+struct MechModePre {
+    src_idx: usize,
+    mode_idx: usize,
+    f_hz: f64,
+    df_hz: f64,
+    m_order: Option<i64>,
+    is_rigid: bool,
+    is_axisym: bool,
+    q_ac: f64,
+}
+
+#[inline]
+fn candidate_rank_cmp(a: &OptomechanicsTripleCandidate, b: &OptomechanicsTripleCandidate) -> std::cmp::Ordering {
+    let ra = &a.report;
+    let rb = &b.report;
+    let tier = |r: &OptomechanicsReport| -> u8 {
+        if r.phase_matched && r.frequency_matched && !r.is_rigid_body {
+            0
+        } else if r.phase_matched && !r.is_rigid_body {
+            1
+        } else if !r.is_rigid_body {
+            2
+        } else {
+            3
+        }
+    };
+    let ta = tier(ra);
+    let tb = tier(rb);
+    if ta != tb {
+        return ta.cmp(&tb);
+    }
+    if ta == 0 {
+        let ga = ra.sbs_gain_w_inv_m_inv.unwrap_or(0.0);
+        let gb = rb.sbs_gain_w_inv_m_inv.unwrap_or(0.0);
+        if (ga - gb).abs() > 0.0 {
+            return gb.total_cmp(&ga);
+        }
+        if (ra.g_0_abs_hz - rb.g_0_abs_hz).abs() > 0.0 {
+            return rb.g_0_abs_hz.total_cmp(&ra.g_0_abs_hz);
+        }
+        return ra.freq_detuning_hz.total_cmp(&rb.freq_detuning_hz);
+    }
+    let da = ra.freq_detuning_over_linewidth.unwrap_or(f64::INFINITY);
+    let db = rb.freq_detuning_over_linewidth.unwrap_or(f64::INFINITY);
+    match da.total_cmp(&db) {
+        std::cmp::Ordering::Equal => match ra.freq_detuning_hz.total_cmp(&rb.freq_detuning_hz) {
+            std::cmp::Ordering::Equal => rb.g_0_abs_hz.total_cmp(&ra.g_0_abs_hz),
+            ord => ord,
+        },
+        ord => ord,
+    }
+}
+
+/// Scans across arbitrary collections of optical solves (e.g. multiple `$m$` azimuthal sweeps on a spheroid)
+/// and mechanical solves (`M` acoustic spectra) to find phase-matched and frequency-matched optomechanical
+/// / Brillouin triple resonances (`AX-12`).
+///
+/// Pre-filters candidates by rigid-body threshold, azimuthal/momentum phase matching (`m_p - m_s = M` in
+/// axisymmetric cavities), Stokes downshift direction, and optional detuning bounds before running full
+/// FEM overlap evaluation via [`optomechanics_with_stokes_meshes`].
+pub fn optomechanics_scan_triple_resonances(
+    optical: &[(&Mesh, &SolveResult)],
+    mechanical: &[(&Mesh, &SolveResult)],
+    opts: &OptomechanicsOptions,
+    triple_opts: &TripleResonanceOptions,
+) -> Result<TripleResonanceScanReport, Error> {
+    if optical.is_empty() {
+        return Err(Error::invalid("optomechanics_scan_triple_resonances requires at least one optical SolveResult"));
+    }
+    if mechanical.is_empty() {
+        return Err(Error::invalid(
+            "optomechanics_scan_triple_resonances requires at least one mechanical SolveResult",
+        ));
+    }
+
+    let lw_override = opts.kappa_opt_hz.filter(|&k| k > 0.0 && k.is_finite()).unwrap_or(0.0);
+    let mut opt_modes = Vec::new();
+    for (src_idx, (_, res)) in optical.iter().enumerate() {
+        let is_ax = opts.axisymmetric.unwrap_or(res.study == "axisymmetric_modes");
+        let explicit_m = if optical.len() == 1 { opts.optical_azimuthal_order } else { None };
+        let m_order = if is_ax { infer_azimuthal_order(res, explicit_m) } else { None };
+        let lw_fn = |sol: &Solution| -> f64 {
+            let intrinsic = if matches!(res.study.as_str(), "axisymmetric_modes" | "cavity") {
+                sol.eigenvalue.map_or(0.0, |e| 2.0 * e[1].abs())
+            } else {
+                0.0
+            };
+            intrinsic.max(lw_override)
+        };
+        for (mode_idx, sol) in res.solutions.iter().enumerate() {
+            let f_hz = infer_optical_freq_hz(res, sol, opts.optical_freq_hz)?;
+            opt_modes.push(OptModePre {
+                src_idx,
+                mode_idx,
+                f_hz,
+                lw_hz: lw_fn(sol),
+                m_order,
+                is_axisym: is_ax,
+                neff: sol.eigenvalue.map(|e| e[0]),
+                is_wg_modes: res.study == "modes",
+            });
+        }
+    }
+    if opt_modes.is_empty() {
+        return Err(Error::invalid("optical results contain no solutions to scan"));
+    }
+
+    let mut mech_modes = Vec::new();
+    for (src_idx, (_, res)) in mechanical.iter().enumerate() {
+        let is_ax = opts.axisymmetric.unwrap_or(res.study == "axisymmetric_eigenfrequency");
+        let explicit_m = if mechanical.len() == 1 { opts.mechanical_azimuthal_order } else { None };
+        let m_order = if is_ax { infer_azimuthal_order(res, explicit_m) } else { None };
+        let q_ac =
+            if !is_ax { opts.acoustic_wavevector.or_else(|| res.scalar("wavevector")).unwrap_or(0.0) } else { 0.0 };
+        for (mode_idx, sol) in res.solutions.iter().enumerate() {
+            let f_hz = infer_mechanical_freq_hz(res, sol, mode_idx)?;
+            let is_rigid = f_hz <= RIGID_BODY_FREQ_THRESHOLD_HZ;
+            let (q_mech, _, _) = infer_q_mech_with_source(res, mode_idx, opts);
+            let df_hz = if !is_rigid && f_hz > 0.0 { f_hz / q_mech } else { 0.0 };
+            mech_modes.push(MechModePre { src_idx, mode_idx, f_hz, df_hz, m_order, is_rigid, is_axisym: is_ax, q_ac });
+        }
+    }
+    if mech_modes.is_empty() {
+        return Err(Error::invalid("mechanical results contain no solutions to scan"));
+    }
+
+    let mut pairs_checked = 0usize;
+    let mut rigid_body_modes_skipped = 0usize;
+    let mut phase_mismatched_skipped = 0usize;
+    let mut detuning_filtered_skipped = 0usize;
+    let mut candidates = Vec::new();
+    let multi_opt_srcs = optical.len() > 1;
+    let multi_mech_srcs = mechanical.len() > 1;
+
+    for m in &mech_modes {
+        if m.is_rigid && triple_opts.skip_rigid_body {
+            rigid_body_modes_skipped += 1;
+            continue;
+        }
+        for p in &opt_modes {
+            if opts.axisymmetric.is_none() && p.is_axisym != m.is_axisym {
+                continue;
+            }
+            for s in &opt_modes {
+                if opts.axisymmetric.is_none() && s.is_axisym != p.is_axisym {
+                    continue;
+                }
+                let same_mode = p.src_idx == s.src_idx && p.mode_idx == s.mode_idx;
+                if same_mode && !triple_opts.allow_same_mode {
+                    continue;
+                }
+                if !same_mode && triple_opts.require_stokes_downshift && p.f_hz < s.f_hz * (1.0 - 1.0e-12) {
+                    continue;
+                }
+
+                let is_axisym = p.is_axisym;
+                let use_distinct_stokes = !same_mode;
+                let m_stokes_eff = if is_axisym {
+                    if use_distinct_stokes {
+                        s.m_order
+                    } else if let Some(ms) = opts.stokes_azimuthal_order {
+                        Some(ms)
+                    } else {
+                        p.m_order.map(|mp| match opts.scattering {
+                            ScatteringDirection::Forward => mp,
+                            ScatteringDirection::Backward => -mp,
+                        })
+                    }
+                } else {
+                    None
+                };
+
+                let pre_phase_ok = if is_axisym {
+                    match (p.m_order, m_stokes_eff, m.m_order) {
+                        (Some(mp), Some(ms), Some(mm)) => mp - ms == mm,
+                        _ => true,
+                    }
+                } else if p.is_wg_modes {
+                    match (p.neff, s.neff) {
+                        (Some(np), Some(ns)) if np.is_finite() && np.abs() > 0.0 && ns.is_finite() => {
+                            let beta_p = (2.0 * PI * p.f_hz * np) / C0;
+                            let beta_s = if use_distinct_stokes && s.is_wg_modes {
+                                (2.0 * PI * s.f_hz * ns) / C0
+                            } else {
+                                match opts.scattering {
+                                    ScatteringDirection::Forward => beta_p,
+                                    ScatteringDirection::Backward => -beta_p,
+                                }
+                            };
+                            let q_exp = (beta_p - beta_s).abs();
+                            let tol = (0.01 * beta_p.abs()).max(1.0e-3 * q_exp).max(1.0);
+                            (m.q_ac - q_exp).abs() <= tol
+                        }
+                        _ => true,
+                    }
+                } else {
+                    true
+                };
+
+                if !pre_phase_ok && (triple_opts.only_phase_matched || opts.check_phase_matching) {
+                    phase_mismatched_skipped += 1;
+                    continue;
+                }
+
+                let detuning_hz = ((p.f_hz - s.f_hz).abs() - m.f_hz).abs();
+                if let Some(max_rel) = triple_opts.max_rel_detuning {
+                    if m.f_hz > 0.0 && detuning_hz / m.f_hz > max_rel {
+                        detuning_filtered_skipped += 1;
+                        continue;
+                    }
+                }
+                if let Some(max_dlw) = triple_opts.max_detuning_over_linewidth {
+                    let comb_lw = m.df_hz + p.lw_hz + s.lw_hz;
+                    let exceeds = if comb_lw > 0.0 && comb_lw.is_finite() {
+                        detuning_hz / comb_lw > max_dlw
+                    } else {
+                        detuning_hz > 0.0
+                    };
+                    if exceeds {
+                        detuning_filtered_skipped += 1;
+                        continue;
+                    }
+                }
+
+                pairs_checked += 1;
+                let mut o = opts.clone();
+                o.scan_modes = false;
+                o.optical_mode_index = p.mode_idx;
+                o.stokes_mode_index = Some(s.mode_idx);
+                o.mechanical_mode_index = m.mode_idx;
+                if multi_opt_srcs {
+                    o.optical_azimuthal_order = None;
+                    o.stokes_azimuthal_order = None;
+                }
+                if multi_mech_srcs {
+                    o.mechanical_azimuthal_order = None;
+                }
+                let stokes_pair = use_distinct_stokes.then_some(optical[s.src_idx]);
+                let rep = optomechanics_with_stokes_meshes(
+                    optical[p.src_idx].0,
+                    optical[p.src_idx].1,
+                    stokes_pair,
+                    mechanical[m.src_idx].0,
+                    mechanical[m.src_idx].1,
+                    &o,
+                )?;
+                candidates.push(OptomechanicsTripleCandidate {
+                    optical_result_index: p.src_idx,
+                    stokes_result_index: s.src_idx,
+                    mechanical_result_index: m.src_idx,
+                    report: rep,
+                });
+            }
+        }
+    }
+
+    candidates.sort_by(candidate_rank_cmp);
+    if let Some(limit) = triple_opts.max_candidates {
+        candidates.truncate(limit);
+    }
+    let best_candidate = candidates.first().cloned();
+    Ok(TripleResonanceScanReport {
+        pairs_checked,
+        rigid_body_modes_skipped,
+        phase_mismatched_skipped,
+        detuning_filtered_skipped,
+        best_candidate,
+        candidates,
+    })
+}
+
+/// Scans all `(pump, stokes, mechanical)` mode triples across a pump result, optional distinct Stokes result,
+/// and mechanical spectrum, ranking phase-matched and frequency-matched candidates (`AX-12`).
+pub fn optomechanics_scan_pairs(
+    opt_mesh: &Mesh,
+    opt_result: &SolveResult,
+    stokes: Option<(&Mesh, &SolveResult)>,
+    mech_mesh: &Mesh,
+    mech_result: &SolveResult,
+    opts: &OptomechanicsOptions,
+    triple_opts: &TripleResonanceOptions,
+) -> Result<TripleResonanceScanReport, Error> {
+    let mut opt_list = vec![(opt_mesh, opt_result)];
+    if let Some(s) = stokes {
+        opt_list.push(s);
+    }
+    optomechanics_scan_triple_resonances(&opt_list, &[(mech_mesh, mech_result)], opts, triple_opts)
+}
+
 /// The cross-mesh cavity optomechanics and Brillouin coupling analysis behind [`Analysis`].
 pub struct OptomechanicsAnalysis;
 
@@ -4141,6 +4622,48 @@ impl Analysis for OptomechanicsAnalysis {
             ),
             None => None,
         };
+        let has_opt_list = params.get("optical_results").is_some_and(|v| !v.is_null());
+        let has_mech_list = params.get("mechanical_results").is_some_and(|v| !v.is_null());
+        let scan_triple =
+            params.get("scan_triple").and_then(Value::as_bool).unwrap_or(false) || has_opt_list || has_mech_list;
+
+        if scan_triple {
+            let triple_opts = TripleResonanceOptions::from_params(params)?;
+            let mut opt_owned: Vec<SolveResult> = Vec::new();
+            let mut mech_owned: Vec<SolveResult> = Vec::new();
+            if result.physics == "ems" {
+                opt_owned.push(result.clone());
+            } else if result.physics == "sms" {
+                mech_owned.push(result.clone());
+            }
+            if let Some(v) = params.get("optical_result").filter(|v| !v.is_null()) {
+                let r: SolveResult = serde_json::from_value(v.clone())
+                    .map_err(|e| Error::invalid(format!("invalid 'optical_result' in params: {e}")))?;
+                opt_owned.push(r);
+            }
+            if let Some(sr) = stokes_res {
+                opt_owned.push(sr);
+            }
+            if let Some(v) = params.get("optical_results").filter(|v| !v.is_null()) {
+                let extra: Vec<SolveResult> = serde_json::from_value(v.clone())
+                    .map_err(|e| Error::invalid(format!("invalid 'optical_results' array in params: {e}")))?;
+                opt_owned.extend(extra);
+            }
+            if let Some(v) = params.get("mechanical_result").filter(|v| !v.is_null()) {
+                let r: SolveResult = serde_json::from_value(v.clone())
+                    .map_err(|e| Error::invalid(format!("invalid 'mechanical_result' in params: {e}")))?;
+                mech_owned.push(r);
+            }
+            if let Some(v) = params.get("mechanical_results").filter(|v| !v.is_null()) {
+                let extra: Vec<SolveResult> = serde_json::from_value(v.clone())
+                    .map_err(|e| Error::invalid(format!("invalid 'mechanical_results' array in params: {e}")))?;
+                mech_owned.extend(extra);
+            }
+            let opt_refs: Vec<(&Mesh, &SolveResult)> = opt_owned.iter().map(|r| (mesh, r)).collect();
+            let mech_refs: Vec<(&Mesh, &SolveResult)> = mech_owned.iter().map(|r| (mesh, r)).collect();
+            return Ok(optomechanics_scan_triple_resonances(&opt_refs, &mech_refs, &opts, &triple_opts)?.to_json());
+        }
+
         if let Some(mech_res_val) = params.get("mechanical_result").filter(|v| !v.is_null()) {
             let mech_res: SolveResult = serde_json::from_value(mech_res_val.clone())
                 .map_err(|e| Error::invalid(format!("invalid 'mechanical_result' in params: {e}")))?;
@@ -4593,5 +5116,197 @@ mod tests {
         assert_eq!(scan["best_mode"]["mechanical_mode_index"].as_u64(), Some(1));
         assert_eq!(scan["best_mode"]["mechanical_mode"].as_u64(), Some(2));
         assert!(scan["best_mode"]["sbs_gain_w_inv_m_inv"].as_f64().is_some_and(|g| g > 0.0 && g.is_finite()));
+    }
+
+    #[test]
+    fn ax_12_spheroid_multi_m_triple_resonance_scan_finds_phase_and_freq_matched_triple() {
+        use nyx_physics::Scalar;
+
+        let mut p11 = [[0.0_f64; 6]; 6];
+        p11[0][0] = 0.121;
+        p11[0][1] = 0.270;
+        p11[1][0] = 0.270;
+        p11[1][1] = 0.121;
+        p11[2][2] = 0.121;
+
+        let r0 = 9.0e-6;
+        let r1 = 10.0e-6;
+        let r2 = 11.0e-6;
+        let h = 1.0e-6;
+        let mut cm = CellMesh::<2>::new();
+        cm.points = vec![[r0, 0.0], [r1, 0.0], [r2, 0.0], [r0, h], [r1, h], [r2, h]];
+        cm.push_cell(CellType::Quad, &[0, 1, 4, 3], 1); // core silica
+        cm.push_cell(CellType::Quad, &[1, 2, 5, 4], 2); // air cladding
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let stride = md.max_lagrange_nloc(LagrangeSpace::Order1);
+        let nc = md.n_cells();
+
+        let make_opt = |f_hz: f64, m: i64, gamma_hz: f64| -> SolveResult {
+            let mut er = vec![0.0; nc * stride];
+            let mut ez = vec![0.0; nc * stride];
+            for ci in 0..nc {
+                let amp = if md.cell_labels[ci] == 1 { 1.0e5 } else { 1.0e3 };
+                for a in 0..stride {
+                    er[ci * stride + a] = amp;
+                    ez[ci * stride + a] = 0.2 * amp;
+                }
+            }
+            let z = vec![0.0; nc * stride];
+            SolveResult {
+                physics: "ems".into(),
+                study: "axisymmetric_modes".into(),
+                dim: 2,
+                order: 1,
+                scalars: vec![("azimuthal_order".into(), Scalar::Num(m as f64))],
+                solutions: vec![Solution {
+                    value: Some(f_hz),
+                    eigenvalue: Some([f_hz, gamma_hz]),
+                    cell_fields: vec![
+                        CellField {
+                            name: "Ex".into(),
+                            unit: "V/m".into(),
+                            nloc: stride,
+                            re: er,
+                            im: vec![],
+                            sample_order: Some(1),
+                        },
+                        CellField {
+                            name: "Ey".into(),
+                            unit: "V/m".into(),
+                            nloc: stride,
+                            re: z.clone(),
+                            im: vec![],
+                            sample_order: Some(1),
+                        },
+                        CellField {
+                            name: "Ez".into(),
+                            unit: "V/m".into(),
+                            nloc: stride,
+                            re: ez,
+                            im: vec![],
+                            sample_order: Some(1),
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        };
+
+        let mut ur = vec![0.0; nc * stride];
+        for ci in 0..nc {
+            if md.cell_labels[ci] == 1 {
+                for (a, &vi) in md.cell(ci).iter().enumerate() {
+                    ur[ci * stride + a] = 1.0e-3 * (md.point(vi as usize)[0] - r0);
+                }
+            }
+        }
+        let z = vec![0.0; nc * stride];
+        let make_mech_mode = |f_hz: f64| Solution {
+            value: Some(f_hz),
+            eigenvalue: Some([f_hz, f_hz / 200.0]),
+            cell_fields: vec![
+                CellField {
+                    name: "ux".into(),
+                    unit: "m".into(),
+                    nloc: stride,
+                    re: ur.clone(),
+                    im: vec![],
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "uy".into(),
+                    unit: "m".into(),
+                    nloc: stride,
+                    re: z.clone(),
+                    im: vec![],
+                    sample_order: Some(1),
+                },
+                CellField {
+                    name: "uz".into(),
+                    unit: "m".into(),
+                    nloc: stride,
+                    re: z.clone(),
+                    im: vec![],
+                    sample_order: Some(1),
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Oblate spheroid WGMs: m=10 at f_p, m=8 at f_p - 5 GHz (matched to M=2 @ 5 GHz), m=7 off-matched.
+        let f_p = 193.0e12;
+        let opt_m10 = make_opt(f_p, 10, 5.0e6);
+        let opt_m8 = make_opt(f_p - 5.0e9, 8, 5.0e6);
+        let opt_m7 = make_opt(f_p - 7.4e9, 7, 5.0e6);
+
+        // M=2 phonon spectrum includes a rigid-body mode (10 Hz), an off-resonant mode (2.2 GHz), and the resonant 5.0 GHz mode.
+        let mech_m2 = SolveResult {
+            physics: "sms".into(),
+            study: "axisymmetric_eigenfrequency".into(),
+            dim: 2,
+            order: 1,
+            scalars: vec![("azimuthal_order".into(), Scalar::Num(2.0))],
+            solutions: vec![make_mech_mode(10.0), make_mech_mode(2.2e9), make_mech_mode(5.0e9)],
+            ..Default::default()
+        };
+
+        let mut opts = OptomechanicsOptions {
+            opt_domain_names: [(1, "Core".into()), (2, "Air".into())].into_iter().collect(),
+            mech_domain_names: [(1, "Core".into()), (2, "Air".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        opts.domain_materials.insert(
+            "Core".into(),
+            OptomechanicsDomainMat {
+                eps_r: iso_tensor(2.10),
+                photoelastic: Some(p11),
+                rho: 2203.0,
+                ..Default::default()
+            },
+        );
+        opts.domain_materials
+            .insert("Air".into(), OptomechanicsDomainMat { eps_r: iso_tensor(1.0), rho: 0.0, ..Default::default() });
+
+        let mesh = Mesh::D2(cm);
+        let opt_slice = vec![(&mesh, &opt_m10), (&mesh, &opt_m8), (&mesh, &opt_m7)];
+        let mech_slice = vec![(&mesh, &mech_m2)];
+
+        let scan =
+            optomechanics_scan_triple_resonances(&opt_slice, &mech_slice, &opts, &TripleResonanceOptions::default())
+                .unwrap();
+
+        assert_eq!(scan.rigid_body_modes_skipped, 1);
+        assert!(scan.phase_mismatched_skipped >= 1);
+        let best = scan.best_candidate.as_ref().expect("best candidate exists");
+        assert_eq!(best.optical_result_index, 0); // m = 10
+        assert_eq!(best.stokes_result_index, 1); // m = 8
+        assert_eq!(best.report.mechanical_mode_index, 2); // 5.0 GHz M = 2
+        assert!(best.report.phase_matched);
+        assert!(best.report.frequency_matched);
+        assert!(best.report.g_0_abs_hz > 0.0);
+
+        // Verify OptomechanicsAnalysis::run_with_params JSON interface accepts scan_triple + optical_results
+        let json_rep = OptomechanicsAnalysis
+            .run_with_params(
+                &mesh,
+                &mech_m2,
+                &json!({
+                    "scan_triple": true,
+                    "optical_results": [opt_m10, opt_m8, opt_m7],
+                    "opt_domain_names": { "1": "Core", "2": "Air" },
+                    "mech_domain_names": { "1": "Core", "2": "Air" },
+                    "domain_materials": {
+                        "Core": { "eps_r": 2.10, "rho": 2203.0, "p11": 0.121, "p12": 0.270 },
+                        "Air": { "eps_r": 1.0, "rho": 0.0 }
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(json_rep["scan_triple"].as_bool(), Some(true));
+        assert_eq!(json_rep["best_triple"]["optical_result_index"].as_u64(), Some(0));
+        assert_eq!(json_rep["best_triple"]["stokes_result_index"].as_u64(), Some(1));
+        assert_eq!(json_rep["best_triple"]["mechanical_mode_index"].as_u64(), Some(2));
+        assert_eq!(json_rep["best_triple"]["frequency_matched"].as_bool(), Some(true));
     }
 }

@@ -2092,3 +2092,46 @@ fn mixed_3d_hex_prism_tet_nan_padded_quad4_boundary_and_cross_mesh_transfer() {
     assert_eq!(xex["cross_mesh_transfer"], json!(true));
     assert!(num(&xex["value"]) > 19.8, "cross-mesh bump peak = {}", xex["value"]);
 }
+
+#[test]
+fn stashed_slots_reduce_across_overwritten_solves() {
+    let mut e = Engine::new();
+    call(&mut e, "project_new", json!({ "title": "Stash Reduce", "dim": 2, "h": 0.25e-3, "ephemeral": true }));
+    call(&mut e, "add_rect", json!({ "name": "box", "min": [0.0, 0.0], "max": [1.0e-3, 1.0e-3] }));
+    call(&mut e, "add_overlay", json!({ "regions": [{ "name": "diel", "input": "box" }] }));
+    call(&mut e, "add_physics", json!({ "physics": "dfs", "study": "electrostatic", "order": 2 }));
+    call(&mut e, "set_material", json!({ "physics": "dfs", "region": "diel", "material": { "eps_r": 2.0 } }));
+    call(&mut e, "add_condition", json!({ "physics": "dfs", "on": "extreme(-x)", "kind": "ground", "params": {} }));
+    call(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "dfs", "on": "extreme(+x)", "kind": "potential", "params": { "value": 1.0 } }),
+    );
+    call(&mut e, "solve_run", json!({}));
+    call(&mut e, "stash_result", json!({ "physics": "dfs", "name": "low_eps" }));
+
+    // Overwrite active `dfs` with eps_r = 6.0 and V = 3.0 V.
+    call(&mut e, "set_material", json!({ "physics": "dfs", "region": "diel", "material": { "eps_r": 6.0 } }));
+    call(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "dfs", "on": "extreme(+x)", "kind": "potential", "params": { "value": 3.0 } }),
+    );
+    call(&mut e, "solve_run", json!({}));
+
+    let i_stash = call(&mut e, "integrate", json!({ "expr": "material(\"low_eps:eps_r\") * `low_eps:V`" }));
+    // Over 1mm x 1mm square with linear V(x) = x / 1e-3 -> int V dA = 0.5 * 1e-6, times eps_r = 2.0 -> 1e-6.
+    close(num(&i_stash["value"]), 1.0e-6, 1e-12);
+
+    let i_cross = call(&mut e, "integrate", json!({ "expr": "`dfs:V` + `low_eps:0:V`" }));
+    // 3 * 0.5e-6 + 1 * 0.5e-6 = 2.0e-6.
+    close(num(&i_cross["value"]), 2.0e-6, 1e-12);
+
+    let fld = call(&mut e, "field", json!({ "physics": "low_eps", "name": "V" }));
+    assert_eq!(fld["handle"]["physics"], json!("low_eps"));
+    let fop = call(&mut e, "field_op", json!({ "op": "mul", "args": [fld["handle"].clone(), 2.0] }));
+    let i_fop = call(&mut e, "integrate", json!({ "expr": fop["handle"].clone() }));
+    close(num(&i_fop["value"]), 1.0e-6, 1e-12);
+    let mean_v = call(&mut e, "probe", json!({ "expr": "`low_eps:V`", "points": [[0.5e-3, 0.5e-3]] }));
+    close(num(&mean_v["values"][0]), 0.5, 1e-9);
+}

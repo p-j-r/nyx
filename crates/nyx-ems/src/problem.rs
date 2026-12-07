@@ -1001,6 +1001,14 @@ pub struct Problem {
     pub cavity_exclude_static: bool,
     /// whether `axisymmetric_modes` returns an empty result with warning instead of an error when no mode converges (`P2-1`)
     pub axisym_allow_empty: bool,
+    /// optional cylindrical waveguide bend radius in metres along `+x` for conformal bent-mode solving (`Study::Modes`, `C1-1`)
+    pub bend_radius: Option<f64>,
+    /// optional domain labels filtering 2D waveguide modes by confinement fraction (`Study::Modes`, `UX-E2-1`)
+    pub guided_domains: Vec<i32>,
+    /// minimum electric-energy fraction in `guided_domains` when filtering 2D waveguide modes (`Study::Modes`, `UX-E2-1`)
+    pub min_fraction: f64,
+    /// sort 2D waveguide modes by descending `Re(n_eff)` and annotate `mode class N` (`Study::Modes`, `UX-E2-1`)
+    pub sort_by_neff: bool,
 }
 
 impl Problem {
@@ -1047,6 +1055,10 @@ impl Problem {
             cavity_solver: "auto".into(),
             cavity_exclude_static: false,
             axisym_allow_empty: false,
+            bend_radius: None,
+            guided_domains: vec![],
+            min_fraction: 0.0,
+            sort_by_neff: false,
         }
     }
 
@@ -1827,6 +1839,14 @@ impl Problem {
                 return Err("the study's minimum frequency is NaN or infinite".into());
             }
         }
+        if let Some(br) = self.bend_radius {
+            if !br.is_finite() || br == 0.0 {
+                return Err("modes: bend_radius must be a non-zero finite number".into());
+            }
+        }
+        if !self.min_fraction.is_finite() {
+            return Err("modes: min_fraction must be finite".into());
+        }
         for ibc in &self.surface_impedance {
             for (k, v) in [
                 ("L_k_sq", ibc.l_k_sq),
@@ -2574,17 +2594,20 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         None
     };
 
-    let dispersive_qnm = if sd.kind == "cavity" && sp.boolean("dispersive")? {
+    let dispersive_qnm = if matches!(sd.kind.as_str(), "cavity" | "axisymmetric_modes") && sp.boolean("dispersive")? {
+        let sk = &sd.kind;
         let radius_frac = sp.number("qnm_radius_frac")?;
         if !(radius_frac > 0.0 && radius_frac < 0.95 && radius_frac.is_finite()) {
             return Err(Error::invalid(format!(
-                "cavity study requires qnm_radius_frac in (0, 0.95) (got {radius_frac})"
+                "{sk} study requires qnm_radius_frac in (0, 0.95) (got {radius_frac})"
             )));
         }
         let probe = match sp.optional_numbers("qnm_probe")? {
             Some(v) => {
                 if v.len() != 3 || v.iter().any(|x| !x.is_finite()) {
-                    return Err(Error::invalid("cavity study 'qnm_probe' must have 3 finite coordinates (x, y, z)"));
+                    return Err(Error::invalid(format!(
+                        "{sk} study 'qnm_probe' must have 3 finite coordinates (x, y, z)"
+                    )));
                 }
                 Some([v[0], v[1], v[2]])
             }
@@ -2593,11 +2616,13 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         let dipole = match sp.optional_numbers("qnm_dipole")? {
             Some(v) => {
                 if v.len() != 3 || v.iter().any(|x| !x.is_finite()) {
-                    return Err(Error::invalid("cavity study 'qnm_dipole' must have 3 finite components (ux, uy, uz)"));
+                    return Err(Error::invalid(format!(
+                        "{sk} study 'qnm_dipole' must have 3 finite components (ux, uy, uz)"
+                    )));
                 }
                 let n2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
                 if n2 <= 1e-30 {
-                    return Err(Error::invalid("cavity study 'qnm_dipole' vector must be non-zero"));
+                    return Err(Error::invalid(format!("{sk} study 'qnm_dipole' vector must be non-zero")));
                 }
                 Some([v[0], v[1], v[2]])
             }
@@ -2611,6 +2636,36 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         })
     } else {
         None
+    };
+
+    let (bend_radius, guided_domains, min_fraction, sort_by_neff) = if sd.kind == "modes" {
+        let br = sp.number("bend_radius")?;
+        if !br.is_finite() {
+            return Err(Error::invalid(format!("modes: 'bend_radius' must be finite (got {br})")));
+        }
+        let bend_radius = (br != 0.0).then_some(br);
+        let g_sel = sp.text("guided_in")?;
+        let mut g_doms = Vec::new();
+        for part in g_sel.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            for l in ctx.resolver.domains(part)? {
+                if !g_doms.contains(&l) {
+                    g_doms.push(l);
+                }
+            }
+        }
+        let mut mf = sp.number("min_fraction")?;
+        if !mf.is_finite() || !(0.0..=1.0).contains(&mf) {
+            return Err(Error::invalid(format!("modes: 'min_fraction' must lie in [0, 1] (got {mf})")));
+        }
+        if !g_doms.is_empty() && !sp.has("min_fraction") {
+            mf = 0.2;
+        }
+        if g_doms.is_empty() && mf > 0.0 {
+            return Err(Error::invalid("modes: 'min_fraction' > 0 requires specifying 'guided_in' region(s)"));
+        }
+        (bend_radius, g_doms, mf, sp.boolean("sort_by_neff")?)
+    } else {
+        (None, Vec::new(), 0.0, false)
     };
 
     let f_ref = study.reference_freq();
@@ -3643,6 +3698,10 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         cavity_solver,
         cavity_exclude_static,
         axisym_allow_empty,
+        bend_radius,
+        guided_domains,
+        min_fraction,
+        sort_by_neff,
     })
 }
 
