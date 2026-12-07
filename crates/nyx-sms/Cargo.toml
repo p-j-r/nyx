@@ -11,7 +11,7 @@ description = "The sms physics of nyx: typed problem, kernels (moved in from fem
 [dependencies]
 nyx-physics = { path = "../nyx-physics" }
 femcore = { path = "../femcore" }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json.workspace = true
 
 [dev-dependencies]
 geom = { path = "../geom" }

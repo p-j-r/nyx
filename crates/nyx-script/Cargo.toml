@@ -10,7 +10,7 @@ description = "Scripts as a front-end of the nyx engine (productivity plan S4): 
 
 [dependencies]
 nyx-engine = { path = "../nyx-engine" }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json.workspace = true
 # Monty: a Python-syntax interpreter in pure Rust (MIT, from Pydantic), pinned exactly. The interpreter runs only in the worker program
 # (src/bin/nyx-script-worker.rs); this library talks to it through `local_pool`, so a script that aborts the process (memory, stack) ends one
 # worker and not the engine.

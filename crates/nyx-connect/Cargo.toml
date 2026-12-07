@@ -23,4 +23,4 @@ path = "examples/fake_mcp.rs"
 
 [dependencies]
 # preserve_order is a requirement of this crate, not an accident: the user's own config files are rewritten with their keys in the order they had
-serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+serde_json = { workspace = true, features = ["preserve_order"] }

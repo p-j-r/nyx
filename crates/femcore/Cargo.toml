@@ -13,7 +13,7 @@ geom = { path = "../geom" }
 faer = "0.24"
 num-complex = "0.4"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json.workspace = true
 spade = "2.15.1"
 rayon = "1"
 toml = { version = "1", features = ["preserve_order"] }
