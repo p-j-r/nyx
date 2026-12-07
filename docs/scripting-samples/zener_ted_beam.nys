@@ -1,0 +1,32 @@
+# zener_ted_beam.nys -- Zener / Lifshitz-Roukes thermoelastic damping Q_TED in a clamped-clamped Si beam.
+#
+# Solves 2D plane-stress mechanical eigenmodes (`sms::eigenfrequency`) with `silicon`,
+# then runs `nyx.analyse("thermoelastic_q", physics="sms", ...)` to solve the coupled
+# harmonic heat perturbation and report Q_TED, Delta f / f, and energy balance.
+# Check syntax: nyx check docs/scripting-samples/zener_ted_beam.nys --workspace .
+
+nyx.project_new(title="Zener TED Silicon Beam", dim=2, ephemeral=True)
+
+nyx.add_rect(name="beam", min=[0.0, 0.0], max=[120.0e-6, 4.0e-6])
+nyx.add_overlay(regions=[{"name": "Si", "input": "beam"}])
+nyx.set_mesh(h=1.0e-6)
+
+nyx.add_physics(
+    physics="sms",
+    study="eigenfrequency",
+    order=2,
+    study_params={"n_modes": 3, "f_search": 1.0e6, "damping": "off"},
+)
+nyx.set_physics_params(physics="sms", params={"plane": "stress"})
+nyx.set_material(physics="sms", region="Si", material="silicon")
+nyx.add_condition(physics="sms", on="plane(x = 0)", kind="fixed", params={})
+nyx.add_condition(physics="sms", on="plane(x = 120e-6)", kind="fixed", params={})
+
+nyx.solve_run(physics="sms")
+ted = nyx.analyse(
+    analysis="thermoelastic_q",
+    physics="sms",
+    params={"mode": 1, "temperature_k": 300.0},
+)
+print("Zener Q_TED:", ted["q_ted"], "df/f:", ted["delta_f_over_f"])
+ted

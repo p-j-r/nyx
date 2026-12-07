@@ -8,7 +8,7 @@ Geometry & meshing (`project_new(dim=3)` chips, `dim=2` CPW)
 
 Electrostatics, magnetostatics & convergence (`dfs`)
 - BCs: `add_condition(physics="dfs", on, kind="terminal"|"ground"|"open", params={"name":...})` solves `N` terminals in 1 factorization; `open` gives 1/r Robin far-field.
-- Studies: `electrostatic` (`"volumetric_fem"`+`"quarter_point"` or `"planar_bem"`+`richardson`, `amg_line_smooth=True`, `tol=1e-10`); `magnetostatic` (`london_sheet`, `current_terminal`, `flux_loop`, `analyse("inductance_matrix")`).
+- Studies: `electrostatic` (`"volumetric_fem"`+`"quarter_point"` or `"planar_bem"`+`richardson`, `amg_line_smooth=True`, `tol=1e-10`); `magnetostatic` (`london_sheet`, `current_terminal`, `flux_loop`, `analyse("inductance_matrix")`); `magnetodynamic` / `axisymmetric_magnetodynamic` (`freq` > 0 Hz AC skin/proximity & eddy currents with `coil` (`stranded=False|True`), `current_terminal`, `magnetic_field`, `voltage`/`current_density`, emitting `Q_joule` and complex `impedance_matrix_Ohm` via `analyse("inductance_matrix")`).
 - `convergence_check(physics="dfs", factor=1/1.5, scale_sizes=True, quantities=[...], extrapolate="richardson_log_spd", tolerance=0.05)`.
 
 Cavity & driven EM (`ems`)
