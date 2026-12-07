@@ -7,7 +7,9 @@ use super::bvh::{
     GapZone,
 };
 use crate::mesh::SimplexMesh;
-use crate::meshing::mesher::{mesh_chains_with_seeds, Chain, Fill, MeshParams, SheetChainExtras};
+use crate::meshing::mesher::{
+    mesh_chains_with_seeds, Chain, Fill, MeshParams, PeriodicEdge2, SheetChainExtras,
+};
 use crate::meshing::physics_size::PhysicsSizing;
 use crate::meshing::{wave_sizes_by_region, MeshPlan, Mesher, Sizing};
 use geom::complex::{EdgeGeom, FaceGeom};
@@ -117,7 +119,27 @@ pub(super) fn compute_sheet3d_sizing(
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
-    let h_global = plan.opts.h * scale_factor;
+    let mut h_global = plan.opts.h * scale_factor;
+    let mut period_warnings: Vec<String> = Vec::new();
+    for pp in ev.periodic_pairs() {
+        let p_len = (pp.translation[0] * pp.translation[0]
+            + pp.translation[1] * pp.translation[1]
+            + pp.translation[2] * pp.translation[2])
+            .sqrt();
+        if p_len > 0.0 && h_global > 0.5 * p_len * (1.0 + 1e-12) {
+            let capped = 0.49 * p_len;
+            let fname = ev
+                .list
+                .features
+                .iter()
+                .find(|f| f.id == pp.feature)
+                .map_or("<periodic>", |f| f.name.as_str());
+            period_warnings.push(format!(
+                "periodic pair '{fname}' has period {p_len:.3e} m < 2 * h ({h_global:.3e} m); capping effective h to {capped:.3e} m (h <= period / 2)"
+            ));
+            h_global = capped;
+        }
+    }
     let max_dev = plan.opts.max_dev.unwrap_or(h_global / 50.0);
     let cx = ev.complex();
     let st = cx
@@ -302,7 +324,7 @@ pub(super) fn compute_sheet3d_sizing(
     let mut gap_zones: Vec<GapZone> = Vec::new();
     let mut gap_seeds: Vec<(V2, f64)> = Vec::new();
     let mut sheet_local_gap_by_z: Vec<(f64, f64)> = Vec::new();
-    let mut sizing_warnings: Vec<String> = Vec::new();
+    let mut sizing_warnings: Vec<String> = period_warnings;
 
     if !sheet_zs.is_empty() {
         struct RimEdge<'a> {
@@ -333,10 +355,29 @@ pub(super) fn compute_sheet3d_sizing(
             search_r
         };
         let mut min_ungraded_gap: Option<f64> = None;
+        let mut min_ungraded_strip: Option<(f64, &str, f64)> = None;
+        let mut min_thin_sheet_layer: Option<(f64, f64)> = None;
+        let mut min_ungraded_small_rim: Option<(f64, &str, f64)> = None;
         // Respect explicit `eff_gap_cells` when provided; default to `2.0` for automatic narrow-gap detection (FR-28).
         let auto_gc = eff_gap_cells.unwrap_or(2.0);
 
         for &z_s in &sheet_zs {
+            if !has_explicit_fine && plan.opts.dz_min.is_none() {
+                for l in &st.layers {
+                    if (l.z0 - z_s).abs() <= tol || (l.z1 - z_s).abs() <= tol {
+                        let dz_l = (l.z1 - l.z0).abs();
+                        let layer_active =
+                            l.region_of.iter().flatten().any(|&r| meshable[r as usize]);
+                        if layer_active
+                            && dz_l > tol
+                            && dz_l < 0.25 * h_global * (1.0 - 1e-9)
+                            && min_thin_sheet_layer.is_none_or(|(prev, _)| dz_l < prev)
+                        {
+                            min_thin_sheet_layer = Some((dz_l, z_s));
+                        }
+                    }
+                }
+            }
             let mut local_gap_max = 0.0_f64;
             let mut cell_sheet: Vec<Option<&str>> = vec![None; ncell];
             for f in &cx.faces {
@@ -451,13 +492,31 @@ pub(super) fn compute_sheet3d_sizing(
                     let dot_a = dp[0] * na[0] + dp[1] * na[1];
                     let dot_b = -dp[0] * nb[0] - dp[1] * nb[1];
                     let dot_nn = na[0] * nb[0] + na[1] * nb[1];
-                    if !(dot_a > 0.15 * d && dot_b > 0.15 * d && dot_nn < 0.25) {
+                    let same_sheet = ra.sheet == rb.sheet;
+                    // Outward normals point into inter-sheet gaps (dot > 0), but away from the same sheet strip (dot < 0).
+                    let facing = if same_sheet {
+                        dot_a < -0.15 * d && dot_b < -0.15 * d
+                    } else {
+                        dot_a > 0.15 * d && dot_b > 0.15 * d
+                    };
+                    if !(facing && dot_nn < 0.25) {
                         return;
                     }
-                    if warn_ungraded_gaps
-                        && ra.sheet != rb.sheet
-                        && d < 0.5 * h_global * (1.0 - 1e-9)
-                    {
+                    if same_sheet {
+                        if !has_explicit_fine {
+                            let local_h = ov_edge_h[ra.e].min(ov_edge_h[rb.e]);
+                            if d < 0.15 * local_h * (1.0 - 1e-9) {
+                                let pm_best = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
+                                if ov
+                                    .locate(pm_best)
+                                    .is_some_and(|c| cell_sheet[c as usize] == Some(ra.sheet))
+                                    && min_ungraded_strip.is_none_or(|(prev, _, _)| d < prev)
+                                {
+                                    min_ungraded_strip = Some((d, ra.sheet, local_h));
+                                }
+                            }
+                        }
+                    } else if warn_ungraded_gaps && d < 0.5 * h_global * (1.0 - 1e-9) {
                         let pm_best = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
                         if ov
                             .locate(pm_best)
@@ -608,6 +667,17 @@ pub(super) fn compute_sheet3d_sizing(
                     }
                 }
             }
+            if !plan.opts.corner_grading {
+                for r in &rims {
+                    let eh = ov_edge_h[r.e];
+                    if r.len > tol
+                        && r.len < 0.25 * eh * (1.0 - 1e-9)
+                        && min_ungraded_small_rim.is_none_or(|(prev, _, _)| r.len < prev)
+                    {
+                        min_ungraded_small_rim = Some((r.len, r.sheet, eh));
+                    }
+                }
+            }
             if local_gap_max > 0.0 {
                 sheet_local_gap_by_z.push((z_s, local_gap_max));
             }
@@ -623,6 +693,22 @@ pub(super) fn compute_sheet3d_sizing(
             sizing_warnings.push(format!(
                 "narrow coplanar sheet gap ({d_min:.3e} m < 0.5 * h = {:.3e} m) detected with default ungraded sheet settings; consider setting gap_cells=2.5, z_coarsen=True, singular_edges=\"quarter_point\"",
                 0.5 * h_global
+            ));
+        }
+        if let Some((w_min, sh_name, local_h)) = min_ungraded_strip {
+            sizing_warnings.push(format!(
+                "sheet '{sh_name}' has narrow strip/trace width ({w_min:.3e} m < 0.15 * local size {local_h:.3e} m); add_size on '{sh_name}' (or its edges/substrate) to resolve the transverse trace width"
+            ));
+        }
+        if let Some((dz_l, z_s)) = min_thin_sheet_layer {
+            sizing_warnings.push(format!(
+                "sheet at z={z_s:.3e} m adjoins a thin layer ({dz_l:.3e} m < 0.25 * h = {:.3e} m) without local Size rules; consider add_size or dz_min + z_coarsen=True",
+                0.25 * h_global
+            ));
+        }
+        if let Some((r_len, sh_name, eh)) = min_ungraded_small_rim {
+            sizing_warnings.push(format!(
+                "sheet '{sh_name}' has small rim segment ({r_len:.3e} m < 0.25 * local size {eh:.3e} m); consider corner_grading=True or add_size on the sheet rim"
             ));
         }
     }
@@ -838,10 +924,148 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
                 .then(a.cmp(&b))
         });
     }
+    let mut ov_bb = Aabb::EMPTY;
+    for r in &ov.regions {
+        ov_bb = ov_bb.union(&r.bbox);
+    }
+    let ext_ov = (ov_bb.hi[0] - ov_bb.lo[0])
+        .hypot(ov_bb.hi[1] - ov_bb.lo[1])
+        .max(1e-12);
+    let pair_sets: Vec<(Vec<u32>, Vec<u32>, [f64; 2])> = ev
+        .periodic_pairs()
+        .iter()
+        .filter(|pp| pp.a.kind == EntityKind::Faces && pp.b.kind == EntityKind::Faces)
+        .filter_map(|pp| {
+            let t2 = [pp.translation[0], pp.translation[1]];
+            if t2[0].hypot(t2[1]) <= 1e-9 * ext_ov {
+                return None;
+            }
+            let collect_ov = |fids: &[u32]| -> Vec<u32> {
+                let mut oes = Vec::new();
+                for &fi in fids {
+                    if let Some(FaceGeom::Lateral { edge, .. }) =
+                        cx.faces.get(fi as usize).map(|f| &f.geom)
+                    {
+                        if (*edge as usize) < nedge {
+                            oes.push(*edge);
+                        }
+                    }
+                }
+                oes.sort_unstable();
+                oes.dedup();
+                oes
+            };
+            let a_oes = collect_ov(&pp.a.ids);
+            let b_oes = collect_ov(&pp.b.ids);
+            (!a_oes.is_empty() && !b_oes.is_empty()).then_some((a_oes, b_oes, t2))
+        })
+        .collect();
+    let mut is_per_edge = vec![false; nedge];
+    for (a_oes, b_oes, _) in &pair_sets {
+        for &e in a_oes.iter().chain(b_oes.iter()) {
+            is_per_edge[e as usize] = true;
+        }
+    }
+
+    type PeriodicSyncState = (Vec<Option<Vec<V2>>>, Vec<PeriodicEdge2>, Vec<Option<V2>>);
+    let (mut sync_chains, periodic_edges, synced_vert_pos): PeriodicSyncState = if pair_sets
+        .is_empty()
+    {
+        (vec![None; nedge], Vec::new(), Vec::new())
+    } else {
+        let mut sync_edge_h: Vec<Option<f64>> = sz.ov_edge_h.iter().copied().map(Some).collect();
+        for (e, eh_opt) in sync_edge_h.iter_mut().enumerate() {
+            if !is_per_edge[e] {
+                continue;
+            }
+            let ed = &ov.edges[e];
+            let curve = &ov.curves[ed.curve as usize];
+            let mut h_e = eh_opt.unwrap_or(h_global);
+            for k in 1..=5 {
+                let t = ed.t0 + (k as f64 / 6.0) * (ed.t1 - ed.t0);
+                let pm = curve.eval(t);
+                h_e = h_e.min(local_h_2d([pm[0], pm[1]]));
+            }
+            *eh_opt = Some(h_e);
+        }
+        let crate::meshing::geomdrive::SynchronizedPeriodicChains2d {
+            chains: sc,
+            periodic_copy,
+        } = crate::meshing::geomdrive::synchronize_periodic_chains_2d(
+            ov,
+            crate::meshing::geomdrive::PeriodicFrame2d {
+                vert_to2: |p| [p[0], p[1]],
+                curve_to2: |_cx, p| [p[0], p[1]],
+                from2: |_cx, q| [q[0], q[1]],
+            },
+            &pair_sets,
+            &mut sync_edge_h,
+            max_dev,
+            ext_ov,
+        );
+        let mut vpos = vec![None; ov.vertices.len()];
+        for (e, ed) in ov.edges.iter().enumerate() {
+            if !is_per_edge[e] {
+                continue;
+            }
+            if let Some(pts) = sc[e].as_ref() {
+                if let (Some(&p0), Some(&p1)) = (pts.first(), pts.last()) {
+                    vpos[ed.v0 as usize].get_or_insert(p0);
+                    vpos[ed.v1 as usize].get_or_insert(p1);
+                }
+            }
+        }
+        let mut pe: Vec<PeriodicEdge2> = Vec::new();
+        let mut seen_pe: HashSet<(usize, usize)> = HashSet::new();
+        for (dst_e, opt) in periodic_copy.iter().enumerate() {
+            if let Some((src_e, shift)) = *opt {
+                if seen_pe.insert((src_e, dst_e)) {
+                    pe.push(PeriodicEdge2 {
+                        src_part: src_e,
+                        dst_part: dst_e,
+                        shift,
+                    });
+                }
+            }
+        }
+        for (a_oes, b_oes, shift) in &pair_sets {
+            let asym = a_oes.iter().any(|&ea| {
+                !periodic_copy
+                    .iter()
+                    .any(|p| p.is_some_and(|(s, _)| s == ea as usize))
+            }) || b_oes.iter().any(|&eb| periodic_copy[eb as usize].is_none());
+            if asym {
+                for &ea in a_oes {
+                    for &eb in b_oes {
+                        if seen_pe.insert((ea as usize, eb as usize)) {
+                            pe.push(PeriodicEdge2 {
+                                src_part: ea as usize,
+                                dst_part: eb as usize,
+                                shift: *shift,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        (sc, pe, vpos)
+    };
+
     let mut chains = Vec::with_capacity(nedge);
     let mut chain_owner = Vec::with_capacity(nedge);
     for e in edge_order {
         let ed = &ov.edges[e];
+        if is_per_edge[e] {
+            if let Some(pts) = sync_chains[e].take() {
+                chains.push(Chain {
+                    pts,
+                    label: (e + 1) as i32,
+                    part: e,
+                });
+                chain_owner.push(sz.edge_sheet_owner[e]);
+                continue;
+            }
+        }
         let eh = sz.ov_edge_h[e];
         let mut t_pts = ov.discretize_edge(
             e as u32,
@@ -869,8 +1093,14 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
         let last = pts.len() - 1;
         let v0p = ov.vertices[ed.v0 as usize].p;
         let v1p = ov.vertices[ed.v1 as usize].p;
-        pts[0] = [v0p[0], v0p[1]];
-        pts[last] = [v1p[0], v1p[1]];
+        pts[0] = synced_vert_pos
+            .get(ed.v0 as usize)
+            .and_then(|&x| x)
+            .unwrap_or([v0p[0], v0p[1]]);
+        pts[last] = synced_vert_pos
+            .get(ed.v1 as usize)
+            .and_then(|&x| x)
+            .unwrap_or([v1p[0], v1p[1]]);
         chains.push(Chain {
             pts,
             label: (e + 1) as i32,
@@ -958,11 +1188,6 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
         }
     }
 
-    let mut ov_bb = Aabb::EMPTY;
-    for r in &ov.regions {
-        ov_bb = ov_bb.union(&r.bbox);
-    }
-
     let corner_h_min = corners_ref
         .iter()
         .map(|c| c.h_min())
@@ -1048,7 +1273,7 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
             max_steiner_multiplier: plan.opts.max_steiner_multiplier,
             strict_mesh: plan.opts.strict_mesh,
             max_cells: max_cells_2d,
-            periodic_edges: Vec::new(),
+            periodic_edges,
             sheet_labels: HashSet::new(),
         },
         &domain_at,

@@ -30,7 +30,8 @@ Field reductions (run in-engine): integrate, extremum, probe, line_cut, overlap,
 - Formulas accept strings or Python lambdas: nyx.integrate(expr=lambda p: p["eps_r"] * abs2(p["Ex"]), physics="ems", region="Si").
 
 Before you solve and quote
-- mesh_build reports `cost` (cells, estimate): coarsen if huge. convergence_check factor=0.6 refines 2D 6-8x: test dry_run=True or set max_cells.
+- mesh_build reports `cost` (cells, estimate): coarsen huge 3D meshes (`nyx run --memory MB --progress` guards cold-start RAM & streams stages).
+- Scripts can call `nyx.special` (`sph_jn`, `sph_yn`, `bessel_j`, `bessel_y`, scalar or list) for fast reference functions.
 - convergence_check with `tolerance` upgrades result state to `validated: checked` (else `exploratory`).
 - Never quote results with `stale: true`; check analyse so mode classes match what was asked.
 - State assumptions used (geometry, materials, mesh size, wavelength/frequency, BCs).

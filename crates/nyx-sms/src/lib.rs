@@ -930,6 +930,12 @@ pub fn run_prepared(
     if result.study.is_empty() {
         result.study = problem.study.kind().into();
     }
+    nyx_physics::append_permittivity_provenance(
+        &problem.permittivity_provenance,
+        "sms",
+        problem.study.kind(),
+        &mut result,
+    );
     diag::maybe_warn_ignored_residual_stress(problem, &mut result);
     Ok(result)
 }

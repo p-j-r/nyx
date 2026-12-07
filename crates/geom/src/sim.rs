@@ -671,15 +671,15 @@ impl Evaluated {
             // the scene's internal sweep frame (`axis_perm(scene.axis)`: profile plane first, sweep axis last) while `center` is
             // in world coordinates, so the centre is taken to the internal frame before comparing.
             let c_int = cx.iv(center);
-            let sheet_violates = dim == 3
-                && scene.sheets.iter().any(|s| {
+            let scene_sheet_violating = if dim == 3 {
+                scene.sheets.iter().find_map(|s| {
                     let sb = s.expr.bbox(&scene.prims);
                     if sb.is_empty() {
-                        return false;
+                        return None;
                     }
                     let dz = s.z - c_int[2];
                     if dz.abs() > r_in + tol {
-                        return false;
+                        return None;
                     }
                     let r_slice = (r_in * r_in - dz * dz).max(0.0).sqrt();
                     let d_max = [sb.lo[0], sb.hi[0]]
@@ -687,20 +687,49 @@ impl Evaluated {
                         .flat_map(|x| [sb.lo[1], sb.hi[1]].into_iter().map(move |y| (x - c_int[0]).hypot(y - c_int[1])))
                         .fold(0.0_f64, f64::max);
                     if d_max < r_slice - tol {
-                        return false;
+                        return None;
                     }
                     let eval_pt = |p2: [f64; 2]| {
                         s.expr.eval(&|pi| scene.prims.get(pi).is_some_and(|pr| pr.sdf_near(p2, 0.0) <= tol))
                     };
-                    if r_slice <= tol {
-                        return eval_pt([c_int[0], c_int[1]]);
+                    let hits = if r_slice <= tol {
+                        eval_pt([c_int[0], c_int[1]])
+                    } else {
+                        let r_chk = (r_slice - tol).max(0.0);
+                        (0..72).any(|k| {
+                            let th = std::f64::consts::TAU * (k as f64 + 0.5) / 72.0;
+                            eval_pt([c_int[0] + r_chk * th.cos(), c_int[1] + r_chk * th.sin()])
+                        })
+                    };
+                    hits.then(|| s.name.clone())
+                })
+            } else {
+                None
+            };
+            let plc3_sheet_violating = if dim == 3 && scene_sheet_violating.is_none() && self.plc3_scene.is_some() {
+                cx.faces.iter().enumerate().find_map(|(fi, f)| {
+                    if !f.is_sheet() {
+                        return None;
                     }
-                    let r_chk = (r_slice - tol).max(0.0);
-                    (0..72).any(|k| {
-                        let th = std::f64::consts::TAU * (k as f64 + 0.5) / 72.0;
-                        eval_pt([c_int[0] + r_chk * th.cos(), c_int[1] + r_chk * th.sin()])
-                    })
-                });
+                    let bb = f.bbox;
+                    if bb.is_empty() {
+                        return None;
+                    }
+                    let corners_inside = [bb.lo[0], bb.hi[0]].into_iter().all(|x| {
+                        [bb.lo[1], bb.hi[1]].into_iter().all(|y| {
+                            [bb.lo[2], bb.hi[2]].into_iter().all(|z| norm3(sub3([x, y, z], center)) < r_in - tol)
+                        })
+                    });
+                    if corners_inside {
+                        return None;
+                    }
+                    let hits = cx.facet_samples(fi as u32).into_iter().any(|p| norm3(sub3(p, center)) >= r_in - tol);
+                    hits.then(|| f.prov.first().map(|p| p.instance.clone()).unwrap_or_else(|| f.name.clone()))
+                })
+            } else {
+                None
+            };
+            let violating_sheet = scene_sheet_violating.or(plc3_sheet_violating);
 
             // In 2D axisymmetric spherical, check if multiple materials touch the semicircle across non-radial interfaces
             let mut non_radial_2d = false;
@@ -757,7 +786,13 @@ impl Evaluated {
                         d_max >= r_in - tol && cx.facet_samples(fi as u32).into_iter().any(|p| norm3(sub3(p, center)) >= r_in - tol)
                     }));
 
-            if sheet_violates || non_radial_2d || multi_mat_3d {
+            if let Some(sname) = violating_sheet {
+                return Err(GeomError(format!(
+                    "Spherical PML violates analytic-continuation ray invariance (d_R eps != 0): Sheet '{sname}' reaches or intersects the spherical boundary R = {:.3e} m around center ({:.3e}, {:.3e}, {:.3e}). Use Cartesian PML (coord = Cartesian) or keep sheets strictly inside R < r_in.",
+                    r_in, center[0], center[1], center[2]
+                )));
+            }
+            if non_radial_2d || multi_mat_3d {
                 return Err(GeomError(format!(
                     "Spherical PML violates analytic-continuation ray invariance (d_R eps != 0): multiple material layers or off-center interfaces/sheets intersect the spherical boundary R = {:.3e} m around center ({:.3e}, {:.3e}, {:.3e}). Use Cylindrical PML (coord = Cylindrical) for horizontally layered wafers/disks, or Cartesian PML (coord = Cartesian) when waveguides/conductors pierce the boundary.",
                     r_in, center[0], center[1], center[2]

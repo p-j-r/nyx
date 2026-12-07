@@ -143,9 +143,9 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
                             "region '{region}': property '{name}' is not a finite number"
                         )));
                     }
-                    if name == "loss_tangent" && *x < 0.0 {
+                    if matches!(name.as_str(), "loss_tangent" | "tan_delta") && *x < 0.0 {
                         return Err(Error::invalid(format!(
-                            "region '{region}': property 'loss_tangent' must be non-negative, got {x}"
+                            "region '{region}': property '{name}' must be non-negative, got {x}"
                         )));
                     }
                 }
@@ -160,9 +160,9 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
                             "region '{region}': property '{name}' has a non-finite tensor component"
                         )));
                     }
-                    if name == "loss_tangent" && d.iter().any(|&x| x < 0.0) {
+                    if matches!(name.as_str(), "loss_tangent" | "tan_delta") && d.iter().any(|&x| x < 0.0) {
                         return Err(Error::invalid(format!(
-                            "region '{region}': property 'loss_tangent' must be non-negative in every direction"
+                            "region '{region}': property '{name}' must be non-negative in every direction"
                         )));
                     }
                 }
@@ -177,9 +177,9 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
                             "region '{region}': property '{name}' has a non-finite tensor component"
                         )));
                     }
-                    if name == "loss_tangent" {
+                    if matches!(name.as_str(), "loss_tangent" | "tan_delta") {
                         femcore::material::tensor::TensorProp::Symmetric([s6[0], s6[1], s6[2], s6[5], s6[4], s6[3]])
-                            .check(femcore::material::tensor::Requirement::NonNegative, "loss_tangent")
+                            .check(femcore::material::tensor::Requirement::NonNegative, name)
                             .map_err(|msg| Error::invalid(format!("region '{region}': {msg}")))?;
                     }
                 }
@@ -205,7 +205,7 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
                             "region '{region}': tensor property '{name}' must be symmetric"
                         )));
                     }
-                    if name == "loss_tangent" {
+                    if matches!(name.as_str(), "loss_tangent" | "tan_delta") {
                         femcore::material::tensor::TensorProp::Symmetric([
                             mat[0][0],
                             mat[1][1],
@@ -214,7 +214,7 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
                             0.5 * (mat[0][2] + mat[2][0]),
                             0.5 * (mat[0][1] + mat[1][0]),
                         ])
-                        .check(femcore::material::tensor::Requirement::NonNegative, "loss_tangent")
+                        .check(femcore::material::tensor::Requirement::NonNegative, name)
                         .map_err(|msg| Error::invalid(format!("region '{region}': {msg}")))?;
                     }
                 }
@@ -257,9 +257,9 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
                             "region '{region}': property '{name}' is not a finite number"
                         )));
                     }
-                    if name == "loss_tangent" && *v < 0.0 {
+                    if matches!(name.as_str(), "loss_tangent" | "tan_delta") && *v < 0.0 {
                         return Err(Error::invalid(format!(
-                            "region '{region}': property 'loss_tangent' must be non-negative, got {v}"
+                            "region '{region}': property '{name}' must be non-negative, got {v}"
                         )));
                     }
                 }

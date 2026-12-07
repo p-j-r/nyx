@@ -1156,3 +1156,66 @@ fn repro_ax_mech_1_union_rect_circle_toroid() {
         }
     }
 }
+
+#[test]
+fn curved_cylinder_and_sliver_healing_produce_valid_2d_meshes() {
+    // FR-B-2: Convex cylinder r=15 inside air box across several element sizes (curved chord slivers)
+    let mut m = Model::new_2d();
+    let air = m.rect("air", (-30.0, -30.0), (30.0, 30.0));
+    let cyl = m.circle("cyl", (0.0, 0.0), 15.0);
+    m.overlay(&[("air", air), ("cyl", cyl)]);
+    for h in [5.0, 3.1, 1.7] {
+        let g = mesh_geom_2d(evaluate(&m.list).unwrap(), &GeomMeshOpts::new(h))
+            .unwrap_or_else(|e| panic!("2D curved cylinder r=15 failed at h={h}: {e}"));
+        assert!(g.mesh.n_cells() > 0);
+        g.mesh
+            .check()
+            .unwrap_or_else(|e| panic!("FR-B-2 cyl h={h} invalid mesh: {e}"));
+    }
+
+    // Concave hole inside a union around a circle also stays watertight with no boundary-edge failure
+    let mut mh = Model::new_2d();
+    let plate = mh.rect("plate", (-20.0, -20.0), (20.0, 20.0));
+    let hole = mh.circle("via", (0.0, 0.0), 5.0);
+    let plate_cut = mh.difference("plate_cut", plate, &[hole]);
+    mh.overlay(&[("plate", plate_cut)]);
+    for h in [3.5, 1.8] {
+        let gh = mesh_geom_2d(evaluate(&mh.list).unwrap(), &GeomMeshOpts::new(h))
+            .unwrap_or_else(|e| panic!("2D circular hole failed at h={h}: {e}"));
+        assert!(gh.mesh.n_cells() > 0);
+        gh.mesh
+            .check()
+            .unwrap_or_else(|e| panic!("FR-B-2 hole h={h} invalid mesh: {e}"));
+    }
+}
+
+#[test]
+fn narrow_2d_sheet_gap_warns_by_default_and_refines_under_gap_cells() {
+    let mut m = Model::new_2d();
+    let box_ = m.rect("box", (-20e-6, -20e-6), (20e-6, 20e-6));
+    let s0 = m.segment("s0", (-10e-6, 0.0), (10e-6, 0.0));
+    let s1 = m.segment("s1", (-10e-6, 1.0e-6), (10e-6, 1.0e-6));
+    m.sheet("bot_plate", s0, 0.0);
+    m.sheet("top_plate", s1, 0.0);
+    m.overlay(&[("box", box_)]);
+
+    let g_coarse = mesh_geom_2d(evaluate(&m.list).unwrap(), &GeomMeshOpts::new(10e-6)).unwrap();
+    assert!(
+        g_coarse
+            .warnings
+            .iter()
+            .any(|w| w.contains("narrow 2D gap")),
+        "expected narrow 2D gap warning (PCB-A-3), got {:?}",
+        g_coarse.warnings
+    );
+
+    let mut opts_gap = GeomMeshOpts::new(10e-6);
+    opts_gap.gap_cells = Some(3.0);
+    let g_fine = mesh_geom_2d(evaluate(&m.list).unwrap(), &opts_gap).unwrap();
+    assert!(
+        !g_fine.warnings.iter().any(|w| w.contains("narrow 2D gap")),
+        "unexpected narrow 2D gap warning when gap_cells=3: {:?}",
+        g_fine.warnings
+    );
+    assert!(g_fine.mesh.n_cells() > g_coarse.mesh.n_cells());
+}

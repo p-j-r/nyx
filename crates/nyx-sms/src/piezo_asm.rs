@@ -23,8 +23,7 @@ use crate::solid::{
     raw_face_dofs, thermal_strain, ResolvedIeDomains, Thermal,
 };
 use femcore::fem::{
-    add_boundary_load, assemble_mass, boundary_dofs, check_boundary_labels, geometry, quad_rule, shape,
-    shape_gradients, RefElement,
+    add_boundary_load, assemble_mass, boundary_dofs, geometry, quad_rule, shape, shape_gradients, RefElement,
 };
 use femcore::fem_mixed::{
     assemble_mass_mixed, eval_facet_jacobian, facet_lagrange_shape, facet_rule_mixed, lagrange_shape_into,
@@ -301,10 +300,7 @@ pub struct PiezoEigenAssembly {
 }
 
 fn check_labels_simplex(mesh: &SimplexMesh, spec: &Problem) -> Result<(), String> {
-    check_boundary_labels(
-        mesh,
-        spec.bcs.iter().filter(|b| !b.kind.is_domain_condition()).flat_map(|b| b.labels.iter().copied()),
-    )?;
+    crate::solid::check_active_boundary_labels_groups(&mesh.boundary_labels(), &spec.bcs)?;
     let doms = mesh.domain_labels();
     let bad: Vec<i32> = spec
         .bcs

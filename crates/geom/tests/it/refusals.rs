@@ -308,3 +308,46 @@ fn labels_selectors_and_periodic_pairs() {
     m.periodic("per", Selector::Name("cell.left".into()), Selector::Name("cell.right".into()), (1.0, 0.5, 0.0));
     assert!(refused(&m).contains("Periodic 'per'"));
 }
+
+#[test]
+fn consecutive_duplicate_polygon_vertex_is_refused() {
+    let mut m = Model::new_2d();
+    let poly = m.polygon("dup", &[(0.0, 0.0), (2.0, 0.0), (2.0, 0.0), (1.0, 2.0)]);
+    m.overlay(&[("dup", poly)]);
+    let err = refused(&m);
+    assert!(err.contains("Polygon 'dup'") && err.contains("duplicate"), "unexpected error: {err}");
+
+    let mut m3 = Model::new_3d();
+    let prof = m3.polygon("dup3", &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (1.0, 1.0)]);
+    let ex = m3.extrude_along("ex", Axis::Z, prof, 0.0, 1.0);
+    m3.overlay(&[("ex", ex)]);
+    let err3 = refused(&m3);
+    assert!(err3.contains("Polygon 'dup3'") && err3.contains("duplicate"), "unexpected error: {err3}");
+}
+
+#[test]
+fn ops_on_sheets_are_refused_with_helpful_message() {
+    // 1. Even an unreferenced Transform(Sheet) must be refused instead of silently ignored.
+    let mut m = Model::new_3d();
+    let box_ = m.box_("cav", (-2.0, -2.0, -2.0), (2.0, 2.0, 2.0));
+    let prof = m.rect("pad", (-0.5, -0.5), (0.5, 0.5));
+    let sh = m.sheet("sh", prof, 0.0);
+    let _bad_tr = m.transform(
+        "rot_sh",
+        sh,
+        vec![TStep::Rotate { axis: Axis::X, deg: 90.0.into(), about: [0.0.into(), 0.0.into(), 0.0.into()] }],
+    );
+    m.overlay(&[("cav", box_)]);
+    let err = refused(&m);
+    assert!(err.contains("Sheet 'sh'") && err.contains("inside Sheet"), "unexpected error: {err}");
+
+    // 2. Unused Pattern(Sheet) or Union(Sheet) in 2D also fails cleanly.
+    let mut m2 = Model::new_2d();
+    let bg = m2.rect("bg", (0.0, 0.0), (10.0, 5.0));
+    let seg = m2.segment("seg", (1.0, 1.0), (3.0, 1.0));
+    let sh2 = m2.sheet("sh2", seg, 0.0);
+    let _pat = m2.linear_pattern("pat_sh", sh2, (1.0, 0.0, 0.0), 3.0);
+    m2.overlay(&[("bg", bg)]);
+    let err2 = refused(&m2);
+    assert!(err2.contains("Sheet 'sh2'"), "unexpected error: {err2}");
+}

@@ -461,14 +461,23 @@ pub fn refine_to_size_periodic(
 
         // 2. terminal edges (or synchronized periodic twin edge groups) whose stars do not overlap
         let mut claimed = vec![false; cells.len()];
+        let mut dead_in_round = vec![false; cells.len()];
         let mut selected: Vec<Vec<(u32, u32, u8, P3)>> = vec![];
+        let mut trail: Vec<usize> = Vec::new();
         for &c0 in &marked {
-            if claimed[c0] {
+            if claimed[c0] || dead_in_round[c0] {
                 continue;
             }
+            trail.clear();
             let mut c = c0;
             let mut steps = 0;
+            let mut hit_dead = false;
             let group = loop {
+                if dead_in_round[c] {
+                    hit_dead = true;
+                    break Vec::new();
+                }
+                trail.push(c);
                 let e = cell_longest[c];
                 let grp = twin_group(e, &parent_v, &plane_bits, &twins_of, &around);
                 let mut next_cell: Option<u32> = None;
@@ -493,12 +502,21 @@ pub fn refine_to_size_periodic(
                     return Err("local refinement did not find a terminal edge".into());
                 }
             };
+            if hit_dead {
+                for &tc in &trail {
+                    dead_in_round[tc] = true;
+                }
+                continue;
+            }
             let overlaps = group.iter().any(|&(ga, gb, _, _)| {
                 around
                     .get(&key(ga, gb))
                     .is_some_and(|star| star.iter().any(|&s| claimed[s as usize]))
             });
             if overlaps {
+                for &tc in &trail {
+                    dead_in_round[tc] = true;
+                }
                 continue;
             }
             for &(ga, gb, _, _) in &group {

@@ -3588,6 +3588,9 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "b_0_t": {
+          "type": "number"
+        },
         "e_field": {
           "type": "number"
         },
@@ -3608,6 +3611,9 @@
           "type": "string"
         },
         "frequency": {
+          "type": "number"
+        },
+        "mu_c_ev": {
           "type": "number"
         },
         "name": {

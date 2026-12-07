@@ -1093,10 +1093,20 @@ impl Model {
     ) -> FeatureId {
         self.push(name, Op::Ellipse { center: e2(center), radii: e2(radii), angle_deg: angle_deg.into() })
     }
+    /// Closed 2D polygon profile (CCW or CW).
+    ///
+    /// Coordinate convention:
+    /// - In a 2D model (`Model::new_2d()`), each `(a, b)` point is `(x, z)` in the wafer cross-section (`y = 0`).
+    /// - In a 3D model (`Model::new_3d()`), each `(a, b)` point lies in the local `(u, v)` profile plane
+    ///   of the consuming `Extrude`, `Revolve`, or `Sheet` (`(x, y)` for default `Axis::Z` sheets, or `(x, z)`
+    ///   for default `Axis::Y` wafer extrusions).
     pub fn polygon<A: Into<Expr> + Clone, B: Into<Expr> + Clone>(&mut self, name: &str, pts: &[(A, B)]) -> FeatureId {
         let pts = pts.iter().cloned().map(e2).collect();
         self.push(name, Op::Polygon { pts, names: vec![] })
     }
+    /// Closed 2D polygon profile with explicit per-edge names (`edge_names.len() == pts.len()`).
+    ///
+    /// Coordinate convention: `(x, z)` in 2D (`y = 0`), or local `(u, v)` in 3D before `Extrude`/`Sheet`.
     pub fn polygon_named<A: Into<Expr> + Clone, B: Into<Expr> + Clone>(
         &mut self,
         name: &str,
@@ -1106,7 +1116,7 @@ impl Model {
         let pts = pts.iter().cloned().map(e2).collect();
         self.push(name, Op::Polygon { pts, names: edge_names.iter().map(|s| s.to_string()).collect() })
     }
-    /// Open 1D line-segment profile for a zero-thickness 2D `Op::Sheet`.
+    /// Open 1D line-segment profile for a zero-thickness 2D `Op::Sheet` (`(x, z)` in 2D, `(x, y)` in 3D Z-stack).
     pub fn segment(
         &mut self,
         name: &str,
@@ -1115,7 +1125,7 @@ impl Model {
     ) -> FeatureId {
         self.push(name, Op::Polygon { pts: vec![e2(p0), e2(p1)], names: vec!["s0".to_string()] })
     }
-    /// Open 1D polyline profile (`pts.len() >= 2`) for a zero-thickness 2D `Op::Sheet`.
+    /// Open 1D polyline profile (`pts.len() >= 2`) for a zero-thickness 2D `Op::Sheet` (`(x, z)` in 2D, `(x, y)` in 3D Z-stack).
     pub fn polyline<A: Into<Expr> + Clone, B: Into<Expr> + Clone>(&mut self, name: &str, pts: &[(A, B)]) -> FeatureId {
         let names = (0..pts.len().saturating_sub(1)).map(|i| format!("s{i}")).collect();
         let pts = pts.iter().cloned().map(e2).collect();
@@ -1406,6 +1416,315 @@ impl Model {
         }
 
         SteppedAirbridge { pad0, pad1, pads, deck_profile, sheet }
+    }
+
+    /// Creates a symmetric trapezoidal cross-section (e.g. a sloped-wall trench or ridge in 2D `(x, z)`)
+    /// lowered into an [`Op::Polygon`] with edges `["bottom", "right", "top", "left"]`.
+    ///
+    /// `sidewall_deg` is measured upward from the horizontal floor inside the bottom corner:
+    /// - `90.0` gives vertical walls (`top_width == bottom_width`),
+    /// - `> 90.0` (e.g. `93..109` deg) widens toward `z_top` (sloped etch trench),
+    /// - `< 90.0` narrows toward `z_top` (tapered mesa/ridge).
+    pub fn trapezoid(
+        &mut self,
+        name: &str,
+        center_x: f64,
+        z_bottom: f64,
+        z_top: f64,
+        bottom_width: f64,
+        sidewall_deg: f64,
+    ) -> GeomResult<FeatureId> {
+        if ![center_x, z_bottom, z_top, bottom_width, sidewall_deg].into_iter().all(f64::is_finite) {
+            return Err(GeomError(format!("trapezoid '{name}' has non-finite parameter")));
+        }
+        if z_top <= z_bottom {
+            return Err(GeomError(format!("trapezoid '{name}' requires z_top ({z_top}) > z_bottom ({z_bottom})")));
+        }
+        if bottom_width <= 0.0 {
+            return Err(GeomError(format!("trapezoid '{name}' requires bottom_width ({bottom_width}) > 0")));
+        }
+        if sidewall_deg <= 0.0 || sidewall_deg >= 180.0 {
+            return Err(GeomError(format!("trapezoid '{name}' requires 0 < sidewall_deg ({sidewall_deg}) < 180")));
+        }
+        let dz = z_top - z_bottom;
+        let dx = if (sidewall_deg - 90.0).abs() <= 1e-12 { 0.0 } else { -dz / sidewall_deg.to_radians().tan() };
+        let top_width = bottom_width + 2.0 * dx;
+        if top_width <= 1e-12 * bottom_width.max(dz) {
+            return Err(GeomError(format!(
+                "trapezoid '{name}' pinches off at z_top (top_width = {top_width:.6e} <= 0); increase bottom_width or sidewall_deg"
+            )));
+        }
+        let hb = 0.5 * bottom_width;
+        let ht = 0.5 * top_width;
+        let pts =
+            [(center_x - hb, z_bottom), (center_x + hb, z_bottom), (center_x + ht, z_top), (center_x - ht, z_top)];
+        Ok(self.polygon_named(name, &pts, &["bottom", "right", "top", "left"]))
+    }
+
+    /// Creates a rectangular 2D profile `[min.0, max.0] x [min.1, max.1]` with a sub-segment `[span.0, span.1]`
+    /// along `split_side` split out and named `patch_name` (so `name(<patch_name>)` selects just that patch).
+    ///
+    /// Note: `ZMin`/`YMin` refer to the `v = min.1` bottom edge, `ZMax`/`YMax` to `v = max.1`,
+    /// `XMin` to `u = min.0`, and `XMax` to `u = max.0`.
+    pub fn rect_with_split_edge(
+        &mut self,
+        name: &str,
+        min: (f64, f64),
+        max: (f64, f64),
+        split_side: Side,
+        span: (f64, f64),
+        patch_name: &str,
+    ) -> GeomResult<FeatureId> {
+        if ![min.0, min.1, max.0, max.1, span.0, span.1].into_iter().all(f64::is_finite) {
+            return Err(GeomError(format!("rect_with_split_edge '{name}' has non-finite coordinate")));
+        }
+        check_name("edge", patch_name)?;
+        let (u0, v0) = min;
+        let (u1, v1) = max;
+        if u1 <= u0 || v1 <= v0 {
+            return Err(GeomError(format!("rect_with_split_edge '{name}' requires max > min on both axes")));
+        }
+        if span.1 <= span.0 {
+            return Err(GeomError(format!("rect_with_split_edge '{name}' requires span.1 > span.0")));
+        }
+        let tol = 1e-12 * (u1 - u0).max(v1 - v0).max(1.0);
+        let check_span = |lo: f64, hi: f64| -> GeomResult<(f64, f64)> {
+            if span.0 < lo - tol || span.1 > hi + tol {
+                return Err(GeomError(format!(
+                    "rect_with_split_edge '{name}': span [{}, {}] lies outside side range [{lo}, {hi}]",
+                    span.0, span.1
+                )));
+            }
+            let s0 = span.0.max(lo);
+            let s1 = span.1.min(hi);
+            if s1 - s0 <= tol {
+                return Err(GeomError(format!("rect_with_split_edge '{name}' split patch has zero length")));
+            }
+            Ok((s0, s1))
+        };
+
+        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(6);
+        let mut names: Vec<String> = Vec::with_capacity(6);
+        let push_split = |pts: &mut Vec<(f64, f64)>,
+                          names: &mut Vec<String>,
+                          p_start: (f64, f64),
+                          p_s0: (f64, f64),
+                          p_s1: (f64, f64),
+                          d0: f64,
+                          d1: f64,
+                          base: &str| {
+            if d0 > tol {
+                pts.push(p_start);
+                names.push(format!("{base}_pre"));
+                pts.push(p_s0);
+            } else {
+                pts.push(p_start);
+            }
+            names.push(patch_name.to_string());
+            if d1 > tol {
+                pts.push(p_s1);
+                names.push(format!("{base}_post"));
+            }
+        };
+
+        // Side 0: bottom (u0, v0) -> (u1, v0)
+        if matches!(split_side, Side::ZMin | Side::YMin) {
+            let (s0, s1) = check_span(u0, u1)?;
+            push_split(&mut pts, &mut names, (u0, v0), (s0, v0), (s1, v0), s0 - u0, u1 - s1, "bottom");
+        } else {
+            pts.push((u0, v0));
+            names.push("bottom".to_string());
+        }
+        // Side 1: right (u1, v0) -> (u1, v1)
+        if matches!(split_side, Side::XMax) {
+            let (s0, s1) = check_span(v0, v1)?;
+            push_split(&mut pts, &mut names, (u1, v0), (u1, s0), (u1, s1), s0 - v0, v1 - s1, "right");
+        } else {
+            pts.push((u1, v0));
+            names.push("right".to_string());
+        }
+        // Side 2: top (u1, v1) -> (u0, v1)
+        if matches!(split_side, Side::ZMax | Side::YMax) {
+            let (s0, s1) = check_span(u0, u1)?;
+            push_split(&mut pts, &mut names, (u1, v1), (s1, v1), (s0, v1), u1 - s1, s0 - u0, "top");
+        } else {
+            pts.push((u1, v1));
+            names.push("top".to_string());
+        }
+        // Side 3: left (u0, v1) -> (u0, v0)
+        if matches!(split_side, Side::XMin) {
+            let (s0, s1) = check_span(v0, v1)?;
+            push_split(&mut pts, &mut names, (u0, v1), (u0, s1), (u0, s0), v1 - s1, s0 - v0, "left");
+        } else {
+            pts.push((u0, v1));
+            names.push("left".to_string());
+        }
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        Ok(self.polygon_named(name, &pts, &name_refs))
+    }
+
+    /// Creates a zero-thickness 3D rectangular `Op::Sheet` lying in an arbitrary plane parameterized by
+    /// `p(s, t) = origin + s * u_hat + t * v_hat` (`s in [0, width], t in [0, height]`).
+    ///
+    /// Intended for vertical wave/lumped ports and non-horizontal planar sheets in 3D `Plc3` models
+    /// whose default stack axis is `Axis::Z` (`Box`, `Sphere`, `Cylinder` along Z, `extrude_along(Z)`).
+    pub fn rect_sheet_3d(
+        &mut self,
+        name: &str,
+        origin: [f64; 3],
+        u_axis: [f64; 3],
+        v_axis: [f64; 3],
+        width: f64,
+        height: f64,
+    ) -> GeomResult<FeatureId> {
+        if origin.iter().chain(&u_axis).chain(&v_axis).any(|x| !x.is_finite())
+            || !width.is_finite()
+            || !height.is_finite()
+        {
+            return Err(GeomError(format!("rect_sheet_3d '{name}' has non-finite parameter")));
+        }
+        if width <= 0.0 || height <= 0.0 {
+            return Err(GeomError(format!(
+                "rect_sheet_3d '{name}' requires positive width ({width}) and height ({height})"
+            )));
+        }
+        let norm = |a: [f64; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let cross = |a: [f64; 3], b: [f64; 3]| {
+            [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        };
+        let ul = norm(u_axis);
+        let vl = norm(v_axis);
+        if ul <= 1e-12 || vl <= 1e-12 {
+            return Err(GeomError(format!("rect_sheet_3d '{name}' requires non-zero u_axis and v_axis")));
+        }
+        let u = [u_axis[0] / ul, u_axis[1] / ul, u_axis[2] / ul];
+        let proj = dot(v_axis, u);
+        let v_perp = [v_axis[0] - proj * u[0], v_axis[1] - proj * u[1], v_axis[2] - proj * u[2]];
+        let vpl = norm(v_perp);
+        if vpl <= 1e-9 * vl {
+            return Err(GeomError(format!(
+                "rect_sheet_3d '{name}' requires u_axis and v_axis to be linearly independent"
+            )));
+        }
+        let v = [v_perp[0] / vpl, v_perp[1] / vpl, v_perp[2] / vpl];
+        let n = cross(u, v);
+
+        // Factor R = [u, v, n] = Rz(alpha) * Ry(beta) * Rz(gamma) so local [0,width]x[0,height] maps to origin + s*u + t*v.
+        let sin_b = n[0].hypot(n[1]);
+        let (alpha, beta, gamma) = if sin_b > 1e-12 {
+            let a = n[1].atan2(n[0]);
+            let b = sin_b.atan2(n[2]);
+            let (sa, ca) = a.sin_cos();
+            let (sb, cb) = b.sin_cos();
+            let cx = (ca * u[0] + sa * u[1]) * cb - sb * u[2];
+            let cy = -sa * u[0] + ca * u[1];
+            (a, b, cy.atan2(cx))
+        } else if n[2] >= 0.0 {
+            (0.0, 0.0, u[1].atan2(u[0]))
+        } else {
+            (0.0, std::f64::consts::PI, u[1].atan2(-u[0]))
+        };
+
+        let mut steps = Vec::new();
+        let z0 = [Expr::Num(0.0), Expr::Num(0.0), Expr::Num(0.0)];
+        for (ax, rad) in [(Axis::Z, gamma), (Axis::Y, beta), (Axis::Z, alpha)] {
+            let deg = rad.to_degrees();
+            if deg.abs() > 1e-12 {
+                steps.push(TStep::Rotate { axis: ax, deg: Expr::Num(deg), about: z0.clone() });
+            }
+        }
+        if origin.iter().any(|x| x.abs() > 1e-30) {
+            steps.push(TStep::Translate([Expr::Num(origin[0]), Expr::Num(origin[1]), Expr::Num(origin[2])]));
+        }
+
+        let prof = self.rect(&format!("{name}_rect"), (0.0, 0.0), (width, height));
+        let posed = if steps.is_empty() { prof } else { self.transform(&format!("{name}_pose"), prof, steps) };
+        Ok(self.sheet(name, posed, 0.0))
+    }
+
+    /// Creates a parametric 3D microstrip transmission line geometry (`substrate`, optional `air` enclosure,
+    /// `gnd` sheet at `z = 0`, and `trace` sheet at `z = sub_height`) centered on `(x, y) = (0, 0)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn microstrip(
+        &mut self,
+        name: &str,
+        length: f64,
+        sub_width: f64,
+        sub_height: f64,
+        trace_width: f64,
+        trace_thickness: f64,
+        air_height: f64,
+    ) -> GeomResult<Microstrip> {
+        if ![length, sub_width, sub_height, trace_width, trace_thickness, air_height].into_iter().all(f64::is_finite) {
+            return Err(GeomError(format!("microstrip '{name}' has non-finite parameter")));
+        }
+        if length <= 0.0 || sub_width <= 0.0 || sub_height <= 0.0 || trace_width <= 0.0 {
+            return Err(GeomError(format!(
+                "microstrip '{name}' requires positive length, sub_width, sub_height, and trace_width"
+            )));
+        }
+        if trace_width >= sub_width {
+            return Err(GeomError(format!(
+                "microstrip '{name}' requires trace_width ({trace_width}) < sub_width ({sub_width})"
+            )));
+        }
+        if trace_thickness < 0.0 || (trace_thickness > 0.0 && trace_thickness < 1e-9) {
+            return Err(GeomError(format!(
+                "microstrip '{name}' trace_thickness ({trace_thickness}) must be 0 or >= 1e-9 m"
+            )));
+        }
+        if air_height < 0.0 {
+            return Err(GeomError(format!("microstrip '{name}' requires air_height >= 0")));
+        }
+        let hx = 0.5 * length;
+        let hy = 0.5 * sub_width;
+        let ht = 0.5 * trace_width;
+        let sub_box = self.box_(&format!("{name}_sub"), (-hx, -hy, 0.0), (hx, hy, sub_height));
+        let air_box = if air_height > 0.0 {
+            Some(self.box_(&format!("{name}_air"), (-hx, -hy, 0.0), (hx, hy, sub_height + air_height)))
+        } else {
+            None
+        };
+        let gnd_rect = self.rect(&format!("{name}_gnd_rect"), (-hx, -hy), (hx, hy));
+        let gnd_sheet = self.sheet(&format!("{name}_gnd"), gnd_rect, 0.0);
+        let trace_rect = self.rect(&format!("{name}_trace_rect"), (-hx, -ht), (hx, ht));
+        let trace_sheet = self.sheet_thick(&format!("{name}_trace"), trace_rect, sub_height, trace_thickness, 0.0);
+        Ok(Microstrip { sub_box, air_box, gnd_rect, gnd_sheet, trace_rect, trace_sheet })
+    }
+}
+
+/// Feature handles created by [`Model::microstrip`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Microstrip {
+    /// Dielectric substrate box (`[ -length/2..length/2 ] x [ -sub_width/2..sub_width/2 ] x [0..sub_height]`).
+    pub sub_box: FeatureId,
+    /// Optional enclosure air box covering `[0..sub_height + air_height]`, if `air_height > 0`.
+    pub air_box: Option<FeatureId>,
+    /// 2D ground plane profile (`Op::Rect`).
+    pub gnd_rect: FeatureId,
+    /// Conductive ground sheet (`Op::Sheet`) at `z = 0`.
+    pub gnd_sheet: FeatureId,
+    /// 2D trace profile (`Op::Rect`).
+    pub trace_rect: FeatureId,
+    /// Conductive microstrip trace (`Op::Sheet`) at `z = sub_height`.
+    pub trace_sheet: FeatureId,
+}
+
+impl Microstrip {
+    /// Returns [`RegionDef`]s in painter order (`[air, substrate]` when `air_box` is present, else `[substrate]`).
+    pub fn regions(&self, air_name: &str, sub_name: &str) -> Vec<RegionDef> {
+        let mut out = Vec::with_capacity(2);
+        if let Some(air) = self.air_box {
+            out.push(RegionDef { name: air_name.to_string(), input: air, kind: RegionKind::Material, pinned_id: None });
+        }
+        out.push(RegionDef {
+            name: sub_name.to_string(),
+            input: self.sub_box,
+            kind: RegionKind::Material,
+            pinned_id: None,
+        });
+        out
     }
 }
 

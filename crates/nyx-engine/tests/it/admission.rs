@@ -310,3 +310,79 @@ fn admit_timeout_aborts_promptly_names_need_free_total_timeout_and_obeys_priorit
         );
     }
 }
+
+#[test]
+fn cold_start_guard_enforces_ram_and_memory_ceiling() {
+    let mut e = Engine::new();
+    e.call("project_new", &json!({ "title": "cold-start-3d", "dim": 3, "h": 0.35 })).unwrap();
+    e.call("add_box", &json!({ "name": "box", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0] })).unwrap();
+    e.call("add_overlay", &json!({ "regions": [{ "name": "box", "input": "box" }] })).unwrap();
+    e.call(
+        "add_physics",
+        &json!({
+            "physics": "ems",
+            "study": "driven",
+            "study_params": { "f_min": 1.0e9, "f_max": 2.0e9, "solver": "direct" },
+            "order": 2
+        }),
+    )
+    .unwrap();
+    e.call("set_material", &json!({ "physics": "ems", "region": "box", "material": { "eps_r": 1.0 } })).unwrap();
+    let mesh_info = e.call("mesh_build", &json!({})).unwrap();
+    assert!(mesh_info["estimated_dofs"].as_u64().unwrap_or(0) > 0);
+
+    let mesh = e.model().expect("mesh").mesh();
+    let direct = nyx_engine::estimate::analytical_cold_start_estimate(e.project(), &["ems".into()], mesh).unwrap();
+    assert!(direct.is_direct_lu);
+
+    let mut e_iter = Engine::new();
+    e_iter.call("project_new", &json!({ "title": "cold-start-ams", "dim": 3, "h": 0.35 })).unwrap();
+    e_iter.call("add_box", &json!({ "name": "box", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0] })).unwrap();
+    e_iter.call("add_overlay", &json!({ "regions": [{ "name": "box", "input": "box" }] })).unwrap();
+    e_iter
+        .call(
+            "add_physics",
+            &json!({
+                "physics": "ems",
+                "study": "driven",
+                "study_params": { "f_min": 1.0e9, "f_max": 2.0e9, "solver": "ams_fgmres" },
+                "order": 2
+            }),
+        )
+        .unwrap();
+    let ams = nyx_engine::estimate::analytical_cold_start_estimate(e_iter.project(), &["ems".into()], mesh).unwrap();
+    assert!(!ams.is_direct_lu);
+    assert!(ams.typical_bytes < direct.typical_bytes);
+
+    // Zero history on a small simulated machine (50 MB RAM): conservative floor refuses immediately.
+    let (_, tiny_probe) = machine(0.05, 0.05);
+    e.set_memory_probe(tiny_probe);
+    let err = e.call("solve_run", &json!({ "isolate": false })).unwrap_err().to_string();
+    assert!(
+        err.contains("cold-start estimate") && err.contains("direct sparse LU"),
+        "expected cold-start guard refusal: {err}"
+    );
+
+    // Abundant physical RAM (64 GB) + explicit --memory ceiling (50 MB): refuses cleanly unless forced.
+    let (_, big_probe) = machine(64.0, 64.0);
+    e.set_memory_probe(big_probe);
+    e.set_memory_ceiling(Some(50_000_000));
+    let ceil_err = e.call("solve_run", &json!({ "isolate": false })).unwrap_err().to_string();
+    assert!(ceil_err.contains("configured memory limit"), "expected memory_ceiling refusal: {ceil_err}");
+}
+
+#[test]
+fn progress_sink_streams_job_stages() {
+    use std::sync::Mutex;
+    let mut e = open("02_cantilever");
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let lines_c = Arc::clone(&lines);
+    e.set_progress_sink(Some(Arc::new(move |line: &str| {
+        lines_c.lock().unwrap().push(line.to_string());
+    })));
+    assert!(e.has_progress_sink());
+    let r = e.call("solve_run", &json!({ "isolate": false })).unwrap();
+    assert_eq!(r["state"], "done");
+    let captured = lines.lock().unwrap();
+    assert!(captured.iter().any(|l| l.contains("job ")), "expected streamed job lines, got: {captured:?}");
+}

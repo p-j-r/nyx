@@ -479,4 +479,107 @@ fn farfield_validates_finite_and_planar_bem_rejects_with_unsupported() {
     let mesh = Mesh::from_solver_mesh(&femcore::testkit::rect(1.0, 1.0, 2, 2)).unwrap();
     let err = Dfs.solve(&mesh, &spec, &mut Ctx::new(&DummyResolver)).unwrap_err();
     assert_eq!(err.code(), "unsupported", "expected Error::Unsupported from planar_bem + far_field, got {err:?}");
+
+    spec.bcs.pop();
+    spec.bcs.push(nyx_physics::BcSpec { on: "outer".into(), kind: "open".into(), params: json!({}) });
+    let err_open = Dfs.solve(&mesh, &spec, &mut Ctx::new(&DummyResolver)).unwrap_err();
+    assert_eq!(err_open.code(), "unsupported", "expected Error::Unsupported from planar_bem + open, got {err_open:?}");
+}
+
+#[test]
+fn pcb_a_4_2d_open_electrostatic_works_simplex_and_mixed() {
+    let mut m = Model::new_2d();
+    let box_r = m.rect("domain", (-50.0e-6, -50.0e-6), (50.0e-6, 50.0e-6));
+    let wire = m.circle("wire", (0.0, 0.0), 10.0e-6);
+    m.overlay_full(
+        &[
+            ("domain", box_r, geom::model::RegionKind::Material, None),
+            ("wire", wire, geom::model::RegionKind::Hole, None),
+        ],
+        &[],
+    );
+    let plan = MeshPlan::simple(10.0e-6);
+    let g = mesh_model(&m.list, &plan).unwrap();
+    let ext = g.mesh.exterior_facets();
+    let mut wire_set = BTreeSet::new();
+    let mut outer_set = BTreeSet::new();
+    for (f, &is_ext) in ext.iter().enumerate() {
+        if is_ext {
+            let lab = g.mesh.facet_labels[f];
+            let fv = g.mesh.facet(f);
+            let cx = 0.5 * (g.mesh.point(fv[0] as usize)[0] + g.mesh.point(fv[1] as usize)[0]);
+            let cy = 0.5 * (g.mesh.point(fv[0] as usize)[1] + g.mesh.point(fv[1] as usize)[1]);
+            if cx.hypot(cy) < 20.0e-6 {
+                wire_set.insert(lab);
+            } else {
+                outer_set.insert(lab);
+            }
+        }
+    }
+    let wire_labs: Vec<i32> = wire_set.into_iter().collect();
+    let outer_labs: Vec<i32> = outer_set.into_iter().collect();
+    assert!(!wire_labs.is_empty() && !outer_labs.is_empty());
+
+    let mut prob = Problem::new(Study::Electrostatic, 2);
+    prob.bcs = vec![
+        Bc { labels: wire_labs.clone(), kind: BcKind::Potential(1.0) },
+        Bc { labels: outer_labs.clone(), kind: BcKind::Open { origin: None } },
+    ];
+    let res_s = solve_electrostatics(&g.mesh, &prob).unwrap();
+    let w_s = res_s.scalar("stored energy W_e (J; per metre in 2D)").unwrap();
+    let c_s = res_s.scalar("capacitance C = 2 W_e / dV^2 (F; per metre in 2D)").unwrap();
+    assert!(w_s > 0.0 && c_s > 0.0);
+
+    // Also exercise native mixed 2D path (`CellMesh::<2>` ring with `Quad` cells)
+    let mut cm = CellMesh::<2>::new();
+    let n_seg = 16usize;
+    let r_in = 10.0e-6_f64;
+    let r_out = 50.0e-6_f64;
+    for k in 0..2 {
+        let r = if k == 0 { r_in } else { r_out };
+        for i in 0..n_seg {
+            let th = 2.0 * PI * (i as f64) / (n_seg as f64);
+            cm.points.push([r * th.cos(), r * th.sin()]);
+        }
+    }
+    for i in 0..n_seg {
+        let j = (i + 1) % n_seg;
+        let i0 = i as u32;
+        let i1 = j as u32;
+        let o0 = (n_seg + i) as u32;
+        let o1 = (n_seg + j) as u32;
+        cm.push_cell(CellType::Quad, &[i0, o0, o1, i1], 1);
+        cm.push_facet(&[i0, i1], 1);
+        cm.push_facet(&[o0, o1], 2);
+    }
+    let mesh_q = Mesh::D2(cm);
+    let mut prob_q = Problem::new(Study::Electrostatic, 2);
+    prob_q.bcs = vec![
+        Bc { labels: vec![1], kind: BcKind::Potential(1.0) },
+        Bc { labels: vec![2], kind: BcKind::Open { origin: Some([0.0, 0.0, 0.0]) } },
+    ];
+    let res_m = solve_electrostatics_mixed(&mesh_q, &prob_q).unwrap();
+    let c_m = res_m.scalar("capacitance C = 2 W_e / dV^2 (F; per metre in 2D)").unwrap();
+    assert!(c_m > 0.0 && (c_m - c_s).abs() / c_s < 0.25);
+}
+
+#[test]
+fn pcbf6_partial_domain_boundary_labels_resolve_without_error() {
+    let sm = femcore::testkit::rect(1.0, 1.0, 2, 2);
+    let known = sm.boundary_labels();
+    let l0 = known[0];
+    let l1 = known[1];
+
+    // Multi-label BC containing one active label (`l0`) and one pruned/inactive label (`999`) succeeds
+    let mut prob_ok = Problem::new(Study::Electrostatic, 1);
+    prob_ok.bcs =
+        vec![Bc { labels: vec![l0, 999], kind: BcKind::Potential(1.0) }, Bc { labels: vec![l1], kind: BcKind::Ground }];
+    let res = solve_electrostatics(&sm, &prob_ok).unwrap();
+    assert!(res.scalar("stored energy W_e (J; per metre in 2D)").unwrap() > 0.0);
+
+    // Purely nonexistent BC (`[999]`) must still fail
+    let mut prob_bad = Problem::new(Study::Electrostatic, 1);
+    prob_bad.bcs =
+        vec![Bc { labels: vec![999], kind: BcKind::Potential(1.0) }, Bc { labels: vec![l1], kind: BcKind::Ground }];
+    assert!(solve_electrostatics(&sm, &prob_bad).is_err());
 }

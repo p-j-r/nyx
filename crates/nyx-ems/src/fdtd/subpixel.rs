@@ -149,7 +149,20 @@ impl YeeMaterialCoeffs {
     }
 }
 
+/// Optional mesh-facet PEC sheet overlay preserved when `geom_feature_list` is paired with mesh `problem.pec` labels.
+pub enum GeomPecSheetOverlay {
+    TwoD(Box<MeshGridLocator2d>),
+    ThreeD(Box<MeshGridLocator3d>),
+}
+
 /// Geometry oracle queried during Stage 1 subpixel dielectric & Dey–Mittra PEC assembly.
+///
+/// ## Deterministic Boundary-Aligned PEC Classification Rule
+/// Query points lying within geometric surface tolerance (`tol = 1e-8 * diag` for simplex meshes,
+/// `ev.tol()` for exact `geom` models) of any PEC domain, explicit zero-thickness PEC facet sheet,
+/// or exterior boundary when `outside_is_pec == true` deterministically classify as [`PointClass::Pec`]
+/// (`E_parallel = 0`, `B_perp = 0` on aligned Yee faces), independent of cell/tetrahedron ordering.
+/// Multi-domain non-PEC interface ties break deterministically by smallest domain label.
 pub enum FdtdGeometryOracle {
     Geom {
         ev: Arc<Evaluated>,
@@ -158,6 +171,7 @@ pub enum FdtdGeometryOracle {
         outside_is_pec: bool,
         periodic: [bool; 3],
         bounds: ([f64; 3], [f64; 3]),
+        pec_sheets: Option<Arc<GeomPecSheetOverlay>>,
     },
     Simplex2d {
         bvh: MeshGridLocator2d,
@@ -192,6 +206,18 @@ impl FdtdGeometryOracle {
         periodic: [bool; 3],
         bounds: ([f64; 3], [f64; 3]),
     ) -> Self {
+        Self::from_geom_with_pec_sheets(ev, labels, pec_domains, outside_is_pec, periodic, bounds, None)
+    }
+
+    pub fn from_geom_with_pec_sheets(
+        ev: Arc<Evaluated>,
+        labels: &LabelMap,
+        pec_domains: BTreeSet<i32>,
+        outside_is_pec: bool,
+        periodic: [bool; 3],
+        bounds: ([f64; 3], [f64; 3]),
+        pec_mesh: Option<(&SimplexMesh, &BTreeSet<i32>)>,
+    ) -> Self {
         let nr = ev.scene().regions.len();
         let mut region_to_domain = vec![None; nr];
         if ev.complex.is_some() {
@@ -209,7 +235,16 @@ impl FdtdGeometryOracle {
                 *slot = Some((i + 1) as i32);
             }
         }
-        Self::Geom { ev, region_to_domain, pec_domains, outside_is_pec, periodic, bounds }
+        let pec_sheets = pec_mesh.and_then(|(mesh, labels_set)| {
+            if labels_set.is_empty() {
+                None
+            } else if mesh.dim == 2 {
+                Some(Arc::new(GeomPecSheetOverlay::TwoD(Box::new(MeshGridLocator2d::new(mesh, labels_set)))))
+            } else {
+                Some(Arc::new(GeomPecSheetOverlay::ThreeD(Box::new(MeshGridLocator3d::new(mesh, labels_set)))))
+            }
+        });
+        Self::Geom { ev, region_to_domain, pec_domains, outside_is_pec, periodic, bounds, pec_sheets }
     }
 
     pub fn from_simplex(
@@ -268,100 +303,131 @@ impl FdtdGeometryOracle {
     #[inline]
     pub fn homogeneous_clearance(&self, p: [f64; 3], margin: f64) -> f64 {
         match self {
-            Self::Geom { ev, periodic, bounds, .. } => {
+            Self::Geom { ev, periodic, bounds, pec_sheets, .. } => {
                 let q = Self::map_query_point(p, *periodic, *bounds, false);
-                ev.sdf_bound(q, margin).abs()
+                let mut d = ev.sdf_bound(q, margin).abs();
+                if let Some(sh) = pec_sheets {
+                    let d_sh = match sh.as_ref() {
+                        GeomPecSheetOverlay::TwoD(b) => b.interface_clearance([q[0], q[2]], margin, false),
+                        GeomPecSheetOverlay::ThreeD(b) => b.interface_clearance(q, margin, false),
+                    };
+                    d = d.min(d_sh);
+                }
+                d
             }
             Self::Simplex2d { bvh, periodic, bounds, outside_is_pec, .. } => {
                 let q = Self::map_query_point(p, *periodic, *bounds, !*outside_is_pec);
-                bvh.interface_clearance([q[0], q[2]], margin)
+                bvh.interface_clearance([q[0], q[2]], margin, *outside_is_pec)
             }
             Self::Simplex3d { bvh, periodic, bounds, outside_is_pec, .. } => {
                 let q = Self::map_query_point(p, *periodic, *bounds, !*outside_is_pec);
-                bvh.interface_clearance(q, margin)
+                bvh.interface_clearance(q, margin, *outside_is_pec)
             }
         }
     }
 
-    /// Classifies `p = [x, y, z]` into a 1-based domain label, volumetric/exterior PEC, or outside background.
+    /// Classifies `p = [x, y, z]` into a 1-based domain label, volumetric/exterior/sheet PEC, or outside background.
     #[inline]
     pub fn classify(&self, p: [f64; 3]) -> PointClass {
         match self {
-            Self::Geom { ev, region_to_domain, pec_domains, outside_is_pec, periodic, bounds } => {
+            Self::Geom { ev, region_to_domain, pec_domains, outside_is_pec, periodic, bounds, pec_sheets } => {
                 let q = Self::map_query_point(p, *periodic, *bounds, false);
-                match ev.classify(q) {
-                    Some(rid) => {
-                        let dom = if ev.complex.is_some() {
-                            ev.regions()
-                                .get(rid as usize)
-                                .and_then(|r| region_to_domain.get(r.scene_index).copied().flatten())
-                                .unwrap_or(rid as i32 + 1)
-                        } else {
-                            region_to_domain.get(rid as usize).copied().flatten().unwrap_or(rid as i32 + 1)
-                        };
-                        if pec_domains.contains(&dom) {
-                            PointClass::Pec
-                        } else {
-                            PointClass::Domain(dom)
+                if let Some(sh) = pec_sheets {
+                    let touches = match sh.as_ref() {
+                        GeomPecSheetOverlay::TwoD(b) => b.point_touches_pec([q[0], q[2]], false),
+                        GeomPecSheetOverlay::ThreeD(b) => b.point_touches_pec(q, false),
+                    };
+                    if touches {
+                        return PointClass::Pec;
+                    }
+                }
+                let classify_raw = |pt: [f64; 3]| -> PointClass {
+                    match ev.classify(pt) {
+                        Some(rid) => {
+                            let dom = if ev.complex.is_some() {
+                                ev.regions()
+                                    .get(rid as usize)
+                                    .and_then(|r| region_to_domain.get(r.scene_index).copied().flatten())
+                                    .unwrap_or(rid as i32 + 1)
+                            } else {
+                                region_to_domain.get(rid as usize).copied().flatten().unwrap_or(rid as i32 + 1)
+                            };
+                            if pec_domains.contains(&dom) {
+                                PointClass::Pec
+                            } else {
+                                PointClass::Domain(dom)
+                            }
+                        }
+                        None => {
+                            if *outside_is_pec {
+                                PointClass::Pec
+                            } else {
+                                PointClass::Outside
+                            }
                         }
                     }
-                    None => {
-                        if *outside_is_pec {
-                            PointClass::Pec
-                        } else {
-                            PointClass::Outside
+                };
+                let base = classify_raw(q);
+                if base == PointClass::Pec {
+                    return PointClass::Pec;
+                }
+                if !pec_domains.is_empty() || *outside_is_pec {
+                    let tol = ev.tol().max(1e-12);
+                    if ev.sdf_bound(q, 2.0 * tol).abs() <= 1.25 * tol {
+                        let d = 2.5 * tol;
+                        for ax in 0..3 {
+                            if bounds.1[ax] - bounds.0[ax] <= 1e-12 {
+                                continue;
+                            }
+                            for sgn in [-1.0_f64, 1.0] {
+                                let mut qp = q;
+                                qp[ax] += sgn * d;
+                                if classify_raw(qp) == PointClass::Pec {
+                                    return PointClass::Pec;
+                                }
+                            }
                         }
                     }
                 }
+                base
             }
             Self::Simplex2d { bvh, pec_domains, outside_is_pec, periodic, bounds } => {
                 let q = Self::map_query_point(p, *periodic, *bounds, !*outside_is_pec);
-                match bvh.locate_domain([q[0], q[2]]) {
-                    Some(dom) => {
-                        if pec_domains.contains(&dom) {
-                            PointClass::Pec
-                        } else {
-                            PointClass::Domain(dom)
-                        }
-                    }
-                    None => {
-                        if *outside_is_pec {
-                            PointClass::Pec
-                        } else {
-                            PointClass::Outside
-                        }
-                    }
-                }
+                bvh.classify_point([q[0], q[2]], pec_domains, *outside_is_pec)
             }
             Self::Simplex3d { bvh, pec_domains, outside_is_pec, periodic, bounds } => {
                 let q = Self::map_query_point(p, *periodic, *bounds, !*outside_is_pec);
-                match bvh.locate_domain(q) {
-                    Some(dom) => {
-                        if pec_domains.contains(&dom) {
-                            PointClass::Pec
-                        } else {
-                            PointClass::Domain(dom)
-                        }
-                    }
-                    None => {
-                        if *outside_is_pec {
-                            PointClass::Pec
-                        } else {
-                            PointClass::Outside
-                        }
-                    }
-                }
+                bvh.classify_point(q, pec_domains, *outside_is_pec)
             }
         }
     }
 
-    /// Checks whether the straight primal segment `a -> b` crosses an explicit zero-thickness PEC facet sheet.
+    /// Checks whether the straight primal segment `a -> b` strictly crosses an explicit zero-thickness PEC facet sheet
+    /// (`t in (1e-4, 1 - 1e-4)`) or lies tangentially along it (perpendicular endpoints resting at `t = 0` or `1` do not trigger).
     #[inline]
     pub fn segment_hits_pec_sheet(&self, a: [f64; 3], b: [f64; 3]) -> bool {
         match self {
-            Self::Geom { .. } => false,
+            Self::Geom { pec_sheets, .. } => match pec_sheets.as_deref() {
+                Some(GeomPecSheetOverlay::TwoD(bvh)) => bvh.segment_hits_pec([a[0], a[2]], [b[0], b[2]]),
+                Some(GeomPecSheetOverlay::ThreeD(bvh)) => bvh.segment_hits_pec(a, b),
+                None => false,
+            },
             Self::Simplex2d { bvh, .. } => bvh.segment_hits_pec([a[0], a[2]], [b[0], b[2]]),
             Self::Simplex3d { bvh, .. } => bvh.segment_hits_pec(a, b),
+        }
+    }
+
+    /// Checks strictly interior piercing (`t in (1e-4, 1 - 1e-4)`) through an explicit zero-thickness PEC facet sheet.
+    #[inline]
+    pub fn segment_crosses_pec_sheet(&self, a: [f64; 3], b: [f64; 3]) -> bool {
+        match self {
+            Self::Geom { pec_sheets, .. } => match pec_sheets.as_deref() {
+                Some(GeomPecSheetOverlay::TwoD(bvh)) => bvh.segment_crosses_pec([a[0], a[2]], [b[0], b[2]]),
+                Some(GeomPecSheetOverlay::ThreeD(bvh)) => bvh.segment_crosses_pec(a, b),
+                None => false,
+            },
+            Self::Simplex2d { bvh, .. } => bvh.segment_crosses_pec([a[0], a[2]], [b[0], b[2]]),
+            Self::Simplex3d { bvh, .. } => bvh.segment_crosses_pec(a, b),
         }
     }
 
@@ -485,8 +551,11 @@ pub fn assemble_yee_materials(
                            seg_a: [f64; 3],
                            seg_b: [f64; 3]|
          -> ([[f64; 3]; 3], f64, i32, f64, f64, f64) {
-            // Check explicit zero-thickness PEC facet sheet first
-            if oracle.segment_hits_pec_sheet(seg_a, seg_b) {
+            // Check explicit zero-thickness PEC facet sheet crossing first (strictly interior intersections always clamp;
+            // coplanar tangential edges clamp via midpoint under non-conformal or Dey-Mittra line fraction under conformal).
+            if oracle.segment_crosses_pec_sheet(seg_a, seg_b)
+                || (!enable_conformal_pec && oracle.segment_hits_pec_sheet(seg_a, seg_b))
+            {
                 return ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], 0.0, 0, 0.0, 0.0, f64::INFINITY);
             }
             let half_diag = 0.5
@@ -936,6 +1005,160 @@ fn sample_face_open_fraction(oracle: &FdtdGeometryOracle, origin: [f64; 3], u_ve
     (open as f64) / ((n * n) as f64)
 }
 
+/// Detects interior PEC walls/sheets and interior PEC-bounded air gaps/slots thinner than 3 Yee cells.
+///
+/// Outer grid boundary PEC planes (`i = 0` or `i = n_a`) are excluded so standard closed PEC cavities
+/// or outer box walls do not trigger false positives. Returns human-readable warning messages suitable
+/// for `DiagnosticWarning` (`code: "fdtd_thin_pec_feature"`).
+pub fn detect_thin_pec_warnings(grid: &YeeGrid, coeffs: &YeeMaterialCoeffs) -> Vec<String> {
+    let is_2d = matches!(grid.dim, FdtdDim::TwoD { .. });
+    let plx = coeffs.pec_len_x.as_slice();
+    let ply = coeffs.pec_len_y.as_slice();
+    let plz = coeffs.pec_len_z.as_slice();
+    let imx = coeffs.inv_mu_x.as_slice();
+    let imy = coeffs.inv_mu_y.as_slice();
+    let imz = coeffs.inv_mu_z.as_slice();
+
+    let any_pec =
+        imx.iter().chain(imy).chain(imz).any(|&v| v <= 0.0) || plx.iter().chain(ply).chain(plz).any(|&v| v <= 0.0);
+    if !any_pec {
+        return Vec::new();
+    }
+
+    // (min_cells, phys_m, axis_name)
+    let mut best_thin_wall: Option<(usize, f64, &'static str)> = None;
+    let mut best_thin_gap: Option<(usize, f64, &'static str)> = None;
+
+    let record = |best: &mut Option<(usize, f64, &'static str)>, cells: usize, phys: f64, ax: &'static str| {
+        if cells < 3 {
+            let replace = match *best {
+                None => true,
+                Some((bc, bp, _)) => cells < bc || (cells == bc && phys < bp),
+            };
+            if replace {
+                *best = Some((cells, phys, ax));
+            }
+        }
+    };
+
+    let scan_line = |n_cells: usize,
+                     dp: &[f64],
+                     plane_is_pec: &dyn Fn(usize) -> bool,
+                     edge_is_pec: &dyn Fn(usize) -> bool,
+                     ax_name: &'static str,
+                     thin_wall: &mut Option<(usize, f64, &'static str)>,
+                     thin_gap: &mut Option<(usize, f64, &'static str)>| {
+        if n_cells < 4 {
+            return;
+        }
+        // 1. Interior PEC planes/slabs strictly bounded by non-PEC on both sides (`k in 1..=n_cells-1`)
+        let mut k = 1usize;
+        while k < n_cells {
+            if plane_is_pec(k) && !plane_is_pec(k - 1) {
+                let start = k;
+                while k < n_cells && plane_is_pec(k) {
+                    k += 1;
+                }
+                if k <= n_cells && !plane_is_pec(k) {
+                    let end = k - 1;
+                    let wall_cells = end - start;
+                    let phys = (start..end).map(|i| dp[i]).sum::<f64>();
+                    record(thin_wall, wall_cells, phys, ax_name);
+                }
+            } else {
+                k += 1;
+            }
+        }
+        // 2. Interior open air slots/apertures strictly bounded by PEC along the ray (`i in 1..n_cells-1`)
+        let mut i = 1usize;
+        while i + 1 < n_cells {
+            if !edge_is_pec(i) && edge_is_pec(i - 1) {
+                let start = i;
+                while i + 1 < n_cells && !edge_is_pec(i) {
+                    i += 1;
+                }
+                if i < n_cells && edge_is_pec(i) {
+                    let gap_cells = i - start;
+                    let phys = (start..i).map(|c| dp[c]).sum::<f64>();
+                    record(thin_gap, gap_cells, phys, ax_name);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    };
+
+    // Scan along X
+    for iy in 0..grid.ny {
+        for iz in 0..grid.nz {
+            scan_line(
+                grid.nx,
+                &grid.dp_x,
+                &|ix| {
+                    let g = grid.idx(ix, iy, iz);
+                    imx[g] <= 0.0 || (ply[g] <= 0.0 && plz[g] <= 0.0)
+                },
+                &|ix| plx[grid.idx(ix, iy, iz)] <= 0.0,
+                "x",
+                &mut best_thin_wall,
+                &mut best_thin_gap,
+            );
+        }
+    }
+    // Scan along Y (3D only)
+    if !is_2d {
+        for ix in 0..grid.nx {
+            for iz in 0..grid.nz {
+                scan_line(
+                    grid.ny,
+                    &grid.dp_y,
+                    &|iy| {
+                        let g = grid.idx(ix, iy, iz);
+                        imy[g] <= 0.0 || (plx[g] <= 0.0 && plz[g] <= 0.0)
+                    },
+                    &|iy| ply[grid.idx(ix, iy, iz)] <= 0.0,
+                    "y",
+                    &mut best_thin_wall,
+                    &mut best_thin_gap,
+                );
+            }
+        }
+    }
+    // Scan along Z
+    for ix in 0..grid.nx {
+        for iy in 0..grid.ny {
+            scan_line(
+                grid.nz,
+                &grid.dp_z,
+                &|iz| {
+                    let g = grid.idx(ix, iy, iz);
+                    imz[g] <= 0.0 || (plx[g] <= 0.0 && (is_2d || ply[g] <= 0.0))
+                },
+                &|iz| plz[grid.idx(ix, iy, iz)] <= 0.0,
+                "z",
+                &mut best_thin_wall,
+                &mut best_thin_gap,
+            );
+        }
+    }
+
+    let mut warnings = Vec::new();
+    if let Some((cells, phys, ax)) = best_thin_wall {
+        let kind = if cells == 0 { "zero-thickness PEC sheet".to_string() } else { format!("{cells}-cell PEC wall") };
+        warnings.push(format!(
+            "FDTD interior {kind} along {ax}-axis (thickness {:.3e} m, < 3 Yee cells): staircased/aligned faces may exhibit +/-0.5 cell effective size sensitivity; refine below dl/3 or enable `geom_feature_list` with conformal PEC.",
+            phys
+        ));
+    }
+    if let Some((cells, phys, ax)) = best_thin_gap {
+        warnings.push(format!(
+            "FDTD narrow PEC-bounded aperture/gap along {ax}-axis ({cells} Yee cell(s), width {:.3e} m, < 3 cells): aligned edges can shift effective aperture dimensions; verify with >= 3 cells across the slot or non-aligned subcell refinement.",
+            phys
+        ));
+    }
+    warnings
+}
+
 /// Computes `W = P <eps^-1> P + (I - P) <eps>^-1 (I - P)` where `P = n n^T`.
 #[inline]
 pub fn polarized_inverse_eps(
@@ -1010,18 +1233,25 @@ fn min_principal_n(m: &DomainMedium) -> f64 {
 
 pub struct MeshGridLocator2d {
     lo: [f64; 2],
+    hi: [f64; 2],
+    diag: f64,
     size: [f64; 2],
     dims: [usize; 2],
     bins: Vec<Vec<u32>>,
     tris: Vec<([f64; 2], [f64; 2], [f64; 2], i32)>,
-    interface_segs: Vec<([f64; 2], [f64; 2], bool)>,
+    /// `(pa, pb, is_pec, is_exterior)`
+    interface_segs: Vec<([f64; 2], [f64; 2], bool, bool)>,
+    seg_bins: Vec<Vec<u32>>,
 }
 
 impl MeshGridLocator2d {
     pub fn new(mesh: &SimplexMesh, pec_facet_labels: &BTreeSet<i32>) -> Self {
         let (mlo, mhi) = mesh.bbox();
         let lo = [mlo[0], mlo[1]];
+        let hi = [mhi[0], mhi[1]];
         let ext = [(mhi[0] - mlo[0]).max(1e-30), (mhi[1] - mlo[1]).max(1e-30)];
+        let diag = ext[0].hypot(ext[1]).max(1e-30);
+        let tol = 1e-8 * diag;
         let s = (ext[0] * ext[1] / (mesh.n_cells().max(1) as f64)).sqrt().max(1e-30);
         let dims = [((ext[0] / s).ceil() as usize).clamp(1, 256), ((ext[1] / s).ceil() as usize).clamp(1, 256)];
         let size = [ext[0] / (dims[0] as f64), ext[1] / (dims[1] as f64)];
@@ -1039,13 +1269,13 @@ impl MeshGridLocator2d {
             for (u, w) in [(cv[0], cv[1]), (cv[1], cv[2]), (cv[2], cv[0])] {
                 edge_doms.entry((u.min(w), u.max(w))).or_default().push(lab);
             }
-            let bx0 = (((p0[0].min(p1[0]).min(p2[0]) - lo[0]) / size[0]).floor() as isize)
+            let bx0 = (((p0[0].min(p1[0]).min(p2[0]) - tol - lo[0]) / size[0]).floor() as isize)
                 .clamp(0, dims[0] as isize - 1) as usize;
-            let bx1 = (((p0[0].max(p1[0]).max(p2[0]) - lo[0]) / size[0]).floor() as isize)
+            let bx1 = (((p0[0].max(p1[0]).max(p2[0]) + tol - lo[0]) / size[0]).floor() as isize)
                 .clamp(0, dims[0] as isize - 1) as usize;
-            let bz0 = (((p0[1].min(p1[1]).min(p2[1]) - lo[1]) / size[1]).floor() as isize)
+            let bz0 = (((p0[1].min(p1[1]).min(p2[1]) - tol - lo[1]) / size[1]).floor() as isize)
                 .clamp(0, dims[1] as isize - 1) as usize;
-            let bz1 = (((p0[1].max(p1[1]).max(p2[1]) - lo[1]) / size[1]).floor() as isize)
+            let bz1 = (((p0[1].max(p1[1]).max(p2[1]) + tol - lo[1]) / size[1]).floor() as isize)
                 .clamp(0, dims[1] as isize - 1) as usize;
             for ix in bx0..=bx1 {
                 for iz in bz0..=bz1 {
@@ -1063,17 +1293,44 @@ impl MeshGridLocator2d {
         }
 
         let mut interface_segs = Vec::new();
+        let mut seg_bins = vec![Vec::new(); dims[0] * dims[1]];
         for ((u, w), doms) in edge_doms {
             let is_pec = pec_edges.contains(&(u, w));
-            let is_iface = (doms.len() == 2 && doms[0] != doms[1]) || is_pec;
+            let is_ext = doms.len() == 1;
+            let is_iface = (doms.len() == 2 && doms[0] != doms[1]) || is_pec || is_ext;
             if is_iface {
                 let pa = [mesh.point(u as usize)[0], mesh.point(u as usize)[1]];
                 let pb = [mesh.point(w as usize)[0], mesh.point(w as usize)[1]];
-                interface_segs.push((pa, pb, is_pec));
+                let si = interface_segs.len() as u32;
+                let bx0 = (((pa[0].min(pb[0]) - tol - lo[0]) / size[0]).floor() as isize).clamp(0, dims[0] as isize - 1)
+                    as usize;
+                let bx1 = (((pa[0].max(pb[0]) + tol - lo[0]) / size[0]).floor() as isize).clamp(0, dims[0] as isize - 1)
+                    as usize;
+                let bz0 = (((pa[1].min(pb[1]) - tol - lo[1]) / size[1]).floor() as isize).clamp(0, dims[1] as isize - 1)
+                    as usize;
+                let bz1 = (((pa[1].max(pb[1]) + tol - lo[1]) / size[1]).floor() as isize).clamp(0, dims[1] as isize - 1)
+                    as usize;
+                for ix in bx0..=bx1 {
+                    for iz in bz0..=bz1 {
+                        seg_bins[ix * dims[1] + iz].push(si);
+                    }
+                }
+                interface_segs.push((pa, pb, is_pec, is_ext));
             }
         }
 
-        Self { lo, size, dims, bins, tris, interface_segs }
+        Self { lo, hi, diag, size, dims, bins, tris, interface_segs, seg_bins }
+    }
+
+    #[inline]
+    fn bin_coords(&self, q: [f64; 2]) -> Option<(usize, usize)> {
+        let tol = 1e-8 * self.diag;
+        if q[0] < self.lo[0] - tol || q[0] > self.hi[0] + tol || q[1] < self.lo[1] - tol || q[1] > self.hi[1] + tol {
+            return None;
+        }
+        let ix = (((q[0] - self.lo[0]) / self.size[0]).floor() as isize).clamp(0, self.dims[0] as isize - 1) as usize;
+        let iz = (((q[1] - self.lo[1]) / self.size[1]).floor() as isize).clamp(0, self.dims[1] as isize - 1) as usize;
+        Some((ix, iz))
     }
 
     pub fn locate_domain(&self, q: [f64; 2]) -> Option<i32> {
@@ -1081,12 +1338,9 @@ impl MeshGridLocator2d {
     }
 
     pub fn locate_cell(&self, q: [f64; 2]) -> Option<(usize, i32)> {
-        let ix = ((q[0] - self.lo[0]) / self.size[0]).floor() as isize;
-        let iz = ((q[1] - self.lo[1]) / self.size[1]).floor() as isize;
-        if ix < 0 || iz < 0 || ix >= self.dims[0] as isize || iz >= self.dims[1] as isize {
-            return None;
-        }
-        for &ci in &self.bins[(ix as usize) * self.dims[1] + (iz as usize)] {
+        let (ix, iz) = self.bin_coords(q)?;
+        let mut best: Option<(usize, i32)> = None;
+        for &ci in &self.bins[ix * self.dims[1] + iz] {
             let (p0, p1, p2, lab) = self.tris[ci as usize];
             let det = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
             if det.abs() <= 1e-30 {
@@ -1095,38 +1349,211 @@ impl MeshGridLocator2d {
             let l1 = ((q[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (q[1] - p0[1])) / det;
             let l2 = ((p1[0] - p0[0]) * (q[1] - p0[1]) - (q[0] - p0[0]) * (p1[1] - p0[1])) / det;
             let l0 = 1.0 - l1 - l2;
-            if l0 >= -1e-9 && l1 >= -1e-9 && l2 >= -1e-9 {
-                return Some((ci as usize, lab));
+            let lmin = l0.min(l1).min(l2);
+            if lmin >= -1e-9 {
+                if lmin > 1e-6 {
+                    return Some((ci as usize, lab));
+                }
+                let replace = match best {
+                    None => true,
+                    Some((bci, blab)) => lab < blab || (lab == blab && (ci as usize) < bci),
+                };
+                if replace {
+                    best = Some((ci as usize, lab));
+                }
             }
         }
-        None
+        best
     }
 
-    pub fn interface_clearance(&self, q: [f64; 2], margin: f64) -> f64 {
-        let mut best2 = margin * margin;
-        for &(a, b, _) in &self.interface_segs {
-            let lo_x = a[0].min(b[0]) - margin;
-            let hi_x = a[0].max(b[0]) + margin;
-            let lo_z = a[1].min(b[1]) - margin;
-            let hi_z = a[1].max(b[1]) + margin;
-            if q[0] < lo_x || q[0] > hi_x || q[1] < lo_z || q[1] > hi_z {
+    pub fn point_touches_pec(&self, q: [f64; 2], include_exterior: bool) -> bool {
+        let Some((ix, iz)) = self.bin_coords(q) else {
+            return false;
+        };
+        let tol = 1e-8 * self.diag;
+        let tol2 = tol * tol;
+        for &si in &self.seg_bins[ix * self.dims[1] + iz] {
+            let (pa, pb, is_pec, is_ext) = self.interface_segs[si as usize];
+            if (is_pec || (include_exterior && is_ext)) && point_seg_dist2_2d(q, pa, pb) <= tol2 {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn classify_point(&self, q: [f64; 2], pec_domains: &BTreeSet<i32>, outside_is_pec: bool) -> PointClass {
+        let Some((ix, iz)) = self.bin_coords(q) else {
+            return if outside_is_pec { PointClass::Pec } else { PointClass::Outside };
+        };
+        let mut any_pec = false;
+        let mut min_nonpec: Option<i32> = None;
+        let mut boundary_risk = false;
+        for &ci in &self.bins[ix * self.dims[1] + iz] {
+            let (p0, p1, p2, lab) = self.tris[ci as usize];
+            let det = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+            if det.abs() <= 1e-30 {
                 continue;
             }
-            let d2 = point_seg_dist2_2d(q, a, b);
-            if d2 < best2 {
-                best2 = d2;
+            let l1 = ((q[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (q[1] - p0[1])) / det;
+            let l2 = ((p1[0] - p0[0]) * (q[1] - p0[1]) - (q[0] - p0[0]) * (p1[1] - p0[1])) / det;
+            let l0 = 1.0 - l1 - l2;
+            let lmin = l0.min(l1).min(l2);
+            if lmin >= -1e-9 {
+                if pec_domains.contains(&lab) {
+                    any_pec = true;
+                } else {
+                    if min_nonpec.is_some_and(|prev| prev != lab) {
+                        boundary_risk = true;
+                    }
+                    min_nonpec = Some(min_nonpec.map_or(lab, |p| p.min(lab)));
+                }
+                if lmin <= 1e-6 {
+                    boundary_risk = true;
+                }
+            }
+        }
+        if any_pec {
+            return PointClass::Pec;
+        }
+        if (boundary_risk || min_nonpec.is_none()) && self.point_touches_pec(q, outside_is_pec) {
+            return PointClass::Pec;
+        }
+        match min_nonpec {
+            Some(dom) => PointClass::Domain(dom),
+            None => {
+                if outside_is_pec {
+                    PointClass::Pec
+                } else {
+                    PointClass::Outside
+                }
+            }
+        }
+    }
+
+    pub fn interface_clearance(&self, q: [f64; 2], margin: f64, include_exterior: bool) -> f64 {
+        let mut best2 = margin * margin;
+        let bx0 = (((q[0] - margin - self.lo[0]) / self.size[0]).floor() as isize).clamp(0, self.dims[0] as isize - 1)
+            as usize;
+        let bx1 = (((q[0] + margin - self.lo[0]) / self.size[0]).floor() as isize).clamp(0, self.dims[0] as isize - 1)
+            as usize;
+        let bz0 = (((q[1] - margin - self.lo[1]) / self.size[1]).floor() as isize).clamp(0, self.dims[1] as isize - 1)
+            as usize;
+        let bz1 = (((q[1] + margin - self.lo[1]) / self.size[1]).floor() as isize).clamp(0, self.dims[1] as isize - 1)
+            as usize;
+        for ix in bx0..=bx1 {
+            for iz in bz0..=bz1 {
+                for &si in &self.seg_bins[ix * self.dims[1] + iz] {
+                    let (a, b, is_pec, is_ext) = self.interface_segs[si as usize];
+                    if is_ext && !is_pec && !include_exterior {
+                        continue;
+                    }
+                    let lo_x = a[0].min(b[0]) - margin;
+                    let hi_x = a[0].max(b[0]) + margin;
+                    let lo_z = a[1].min(b[1]) - margin;
+                    let hi_z = a[1].max(b[1]) + margin;
+                    if q[0] < lo_x || q[0] > hi_x || q[1] < lo_z || q[1] > hi_z {
+                        continue;
+                    }
+                    let d2 = point_seg_dist2_2d(q, a, b);
+                    if d2 < best2 {
+                        best2 = d2;
+                    }
+                }
             }
         }
         best2.sqrt()
     }
 
-    pub fn segment_hits_pec(&self, a: [f64; 2], b: [f64; 2]) -> bool {
-        for &(pa, pb, is_pec) in &self.interface_segs {
-            if is_pec && segments_intersect_2d(a, b, pa, pb) {
-                return true;
+    pub fn segment_crosses_pec(&self, a: [f64; 2], b: [f64; 2]) -> bool {
+        let slo = [a[0].min(b[0]), a[1].min(b[1])];
+        let shi = [a[0].max(b[0]), a[1].max(b[1])];
+        let tol = 1e-8 * self.diag;
+        if shi[0] < self.lo[0] - tol
+            || slo[0] > self.hi[0] + tol
+            || shi[1] < self.lo[1] - tol
+            || slo[1] > self.hi[1] + tol
+        {
+            return false;
+        }
+        let bx0 = (((slo[0] - tol - self.lo[0]) / self.size[0]).floor() as isize).clamp(0, self.dims[0] as isize - 1)
+            as usize;
+        let bx1 = (((shi[0] + tol - self.lo[0]) / self.size[0]).floor() as isize).clamp(0, self.dims[0] as isize - 1)
+            as usize;
+        let bz0 = (((slo[1] - tol - self.lo[1]) / self.size[1]).floor() as isize).clamp(0, self.dims[1] as isize - 1)
+            as usize;
+        let bz1 = (((shi[1] + tol - self.lo[1]) / self.size[1]).floor() as isize).clamp(0, self.dims[1] as isize - 1)
+            as usize;
+        for ix in bx0..=bx1 {
+            for iz in bz0..=bz1 {
+                for &si in &self.seg_bins[ix * self.dims[1] + iz] {
+                    let (pa, pb, is_pec, _) = self.interface_segs[si as usize];
+                    if is_pec && segments_intersect_2d_strict(a, b, pa, pb) {
+                        return true;
+                    }
+                }
             }
         }
         false
+    }
+
+    pub fn segment_hits_pec(&self, a: [f64; 2], b: [f64; 2]) -> bool {
+        let slo = [a[0].min(b[0]), a[1].min(b[1])];
+        let shi = [a[0].max(b[0]), a[1].max(b[1])];
+        let seg_len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let tol = (1e-8 * self.diag).min(1e-4 * seg_len.max(1e-30)).max(1e-18);
+        let tol2 = tol * tol;
+        if shi[0] < self.lo[0] - tol
+            || slo[0] > self.hi[0] + tol
+            || shi[1] < self.lo[1] - tol
+            || slo[1] > self.hi[1] + tol
+        {
+            return false;
+        }
+        let bx0 = (((slo[0] - tol - self.lo[0]) / self.size[0]).floor() as isize).clamp(0, self.dims[0] as isize - 1)
+            as usize;
+        let bx1 = (((shi[0] + tol - self.lo[0]) / self.size[0]).floor() as isize).clamp(0, self.dims[0] as isize - 1)
+            as usize;
+        let bz0 = (((slo[1] - tol - self.lo[1]) / self.size[1]).floor() as isize).clamp(0, self.dims[1] as isize - 1)
+            as usize;
+        let bz1 = (((shi[1] + tol - self.lo[1]) / self.size[1]).floor() as isize).clamp(0, self.dims[1] as isize - 1)
+            as usize;
+        let p25 = [0.75 * a[0] + 0.25 * b[0], 0.75 * a[1] + 0.25 * b[1]];
+        let p50 = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+        let p75 = [0.25 * a[0] + 0.75 * b[0], 0.25 * a[1] + 0.75 * b[1]];
+        let mut hit25 = false;
+        let mut hit50 = false;
+        let mut hit75 = false;
+        for ix in bx0..=bx1 {
+            for iz in bz0..=bz1 {
+                for &si in &self.seg_bins[ix * self.dims[1] + iz] {
+                    let (pa, pb, is_pec, _) = self.interface_segs[si as usize];
+                    if !is_pec
+                        || shi[0] < pa[0].min(pb[0]) - tol
+                        || slo[0] > pa[0].max(pb[0]) + tol
+                        || shi[1] < pa[1].min(pb[1]) - tol
+                        || slo[1] > pa[1].max(pb[1]) + tol
+                    {
+                        continue;
+                    }
+                    if segments_intersect_2d_strict(a, b, pa, pb) {
+                        return true;
+                    }
+                    if point_seg_dist2_2d(p50, pa, pb) <= tol2 {
+                        hit50 = true;
+                    }
+                    if point_seg_dist2_2d(p25, pa, pb) <= tol2 {
+                        hit25 = true;
+                    }
+                    if point_seg_dist2_2d(p75, pa, pb) <= tol2 {
+                        hit75 = true;
+                    }
+                    if hit50 && (hit25 || hit75) {
+                        return true;
+                    }
+                }
+            }
+        }
+        hit50 && (hit25 || hit75)
     }
 }
 
@@ -1140,29 +1567,60 @@ fn point_seg_dist2_2d(q: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     (q[0] - (a[0] + t * dx)).powi(2) + (q[1] - (a[1] + t * dz)).powi(2)
 }
 
-fn segments_intersect_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
-    let cross = |o: [f64; 2], p: [f64; 2], q: [f64; 2]| (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]);
-    let d1 = cross(c, d, a);
-    let d2 = cross(c, d, b);
-    let d3 = cross(a, b, c);
-    let d4 = cross(a, b, d);
-    ((d1 <= 0.0 && d2 >= 0.0) || (d1 >= 0.0 && d2 <= 0.0)) && ((d3 <= 0.0 && d4 >= 0.0) || (d3 >= 0.0 && d4 <= 0.0))
+/// Strictly interior 2D segment crossing (`t_ab in [1e-4, 1 - 1e-4]`), rejecting endpoint-only touches and disjoint collinear segments.
+fn segments_intersect_2d_strict(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    if a[0].max(b[0]) < c[0].min(d[0]) - 1e-12
+        || a[0].min(b[0]) > c[0].max(d[0]) + 1e-12
+        || a[1].max(b[1]) < c[1].min(d[1]) - 1e-12
+        || a[1].min(b[1]) > c[1].max(d[1]) + 1e-12
+    {
+        return false;
+    }
+    let abx = b[0] - a[0];
+    let abz = b[1] - a[1];
+    let cdx = d[0] - c[0];
+    let cdz = d[1] - c[1];
+    let scale = (abx.hypot(abz) * cdx.hypot(cdz)).max(1e-30);
+    let denom = abx * cdz - abz * cdx;
+    if denom.abs() <= 1e-11 * scale {
+        // Collinear/parallel: true only if collinear and tangential overlap covers > 1e-4 of `a -> b`.
+        let cross_ac = (c[0] - a[0]) * abz - (c[1] - a[1]) * abx;
+        let len_ab2 = abx * abx + abz * abz;
+        if len_ab2 <= 1e-30 || cross_ac.abs() > 1e-9 * len_ab2 {
+            return false;
+        }
+        let t0 = ((c[0] - a[0]) * abx + (c[1] - a[1]) * abz) / len_ab2;
+        let t1 = ((d[0] - a[0]) * abx + (d[1] - a[1]) * abz) / len_ab2;
+        let lo = t0.min(t1).max(0.0);
+        let hi = t0.max(t1).min(1.0);
+        return hi - lo > 1e-4;
+    }
+    let t_ab = ((c[0] - a[0]) * cdz - (c[1] - a[1]) * cdx) / denom;
+    let t_cd = ((c[0] - a[0]) * abz - (c[1] - a[1]) * abx) / denom;
+    (1e-4..=1.0 - 1e-4).contains(&t_ab) && (-1e-6..=1.0 + 1e-6).contains(&t_cd)
 }
 
 pub struct MeshGridLocator3d {
     lo: [f64; 3],
+    hi: [f64; 3],
+    diag: f64,
     size: [f64; 3],
     dims: [usize; 3],
     bins: Vec<Vec<u32>>,
     tets: Vec<([f64; 3], [f64; 3], [f64; 3], [f64; 3], Option<Box<CurvedTet>>, i32)>,
-    interface_tris: Vec<([f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3], bool)>,
+    /// `(a, b, c, tlo, thi, is_pec, is_exterior)`
+    interface_tris: Vec<([f64; 3], [f64; 3], [f64; 3], [f64; 3], [f64; 3], bool, bool)>,
+    tri_bins: Vec<Vec<u32>>,
 }
 
 impl MeshGridLocator3d {
     pub fn new(mesh: &SimplexMesh, pec_facet_labels: &BTreeSet<i32>) -> Self {
         let (mlo, mhi) = mesh.bbox();
         let lo = [mlo[0], mlo[1], mlo[2]];
+        let hi = [mhi[0], mhi[1], mhi[2]];
         let ext = [(mhi[0] - mlo[0]).max(1e-30), (mhi[1] - mlo[1]).max(1e-30), (mhi[2] - mlo[2]).max(1e-30)];
+        let diag = (ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).sqrt().max(1e-30);
+        let tol = 1e-8 * diag;
         let s = (ext[0] * ext[1] * ext[2] / (mesh.n_cells().max(1) as f64)).cbrt().max(1e-30);
         let dims = [0, 1, 2].map(|k| ((ext[k] / s).ceil() as usize).clamp(1, 96));
         let size = [0, 1, 2].map(|k| ext[k] / (dims[k] as f64));
@@ -1201,9 +1659,9 @@ impl MeshGridLocator3d {
                 }
             }
             let b0 = [0, 1, 2]
-                .map(|k| (((clo[k] - lo[k]) / size[k]).floor() as isize).clamp(0, dims[k] as isize - 1) as usize);
+                .map(|k| (((clo[k] - tol - lo[k]) / size[k]).floor() as isize).clamp(0, dims[k] as isize - 1) as usize);
             let b1 = [0, 1, 2]
-                .map(|k| (((chi[k] - lo[k]) / size[k]).floor() as isize).clamp(0, dims[k] as isize - 1) as usize);
+                .map(|k| (((chi[k] + tol - lo[k]) / size[k]).floor() as isize).clamp(0, dims[k] as isize - 1) as usize);
             for ix in b0[0]..=b1[0] {
                 for iy in b0[1]..=b1[1] {
                     for iz in b0[2]..=b1[2] {
@@ -1225,9 +1683,11 @@ impl MeshGridLocator3d {
         }
 
         let mut interface_tris = Vec::new();
+        let mut tri_bins = vec![Vec::new(); dims[0] * dims[1] * dims[2]];
         for (fk, doms) in face_doms {
             let is_pec = pec_faces.contains(&fk);
-            let is_iface = (doms.len() == 2 && doms[0] != doms[1]) || is_pec;
+            let is_ext = doms.len() == 1;
+            let is_iface = (doms.len() == 2 && doms[0] != doms[1]) || is_pec || is_ext;
             if is_iface {
                 let pt = |u: u32| {
                     let p = mesh.point(u as usize);
@@ -1236,11 +1696,43 @@ impl MeshGridLocator3d {
                 let (a, b, c) = (pt(fk[0]), pt(fk[1]), pt(fk[2]));
                 let tlo = [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]), a[2].min(b[2]).min(c[2])];
                 let thi = [a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]), a[2].max(b[2]).max(c[2])];
-                interface_tris.push((a, b, c, tlo, thi, is_pec));
+                let ti = interface_tris.len() as u32;
+                let b0 = [0, 1, 2].map(|k| {
+                    (((tlo[k] - tol - lo[k]) / size[k]).floor() as isize).clamp(0, dims[k] as isize - 1) as usize
+                });
+                let b1 = [0, 1, 2].map(|k| {
+                    (((thi[k] + tol - lo[k]) / size[k]).floor() as isize).clamp(0, dims[k] as isize - 1) as usize
+                });
+                for ix in b0[0]..=b1[0] {
+                    for iy in b0[1]..=b1[1] {
+                        for iz in b0[2]..=b1[2] {
+                            tri_bins[(ix * dims[1] + iy) * dims[2] + iz].push(ti);
+                        }
+                    }
+                }
+                interface_tris.push((a, b, c, tlo, thi, is_pec, is_ext));
             }
         }
 
-        Self { lo, size, dims, bins, tets, interface_tris }
+        Self { lo, hi, diag, size, dims, bins, tets, interface_tris, tri_bins }
+    }
+
+    #[inline]
+    fn bin_coords(&self, q: [f64; 3]) -> Option<(usize, usize, usize)> {
+        let tol = 1e-8 * self.diag;
+        if q[0] < self.lo[0] - tol
+            || q[0] > self.hi[0] + tol
+            || q[1] < self.lo[1] - tol
+            || q[1] > self.hi[1] + tol
+            || q[2] < self.lo[2] - tol
+            || q[2] > self.hi[2] + tol
+        {
+            return None;
+        }
+        let ix = (((q[0] - self.lo[0]) / self.size[0]).floor() as isize).clamp(0, self.dims[0] as isize - 1) as usize;
+        let iy = (((q[1] - self.lo[1]) / self.size[1]).floor() as isize).clamp(0, self.dims[1] as isize - 1) as usize;
+        let iz = (((q[2] - self.lo[2]) / self.size[2]).floor() as isize).clamp(0, self.dims[2] as isize - 1) as usize;
+        Some((ix, iy, iz))
     }
 
     pub fn locate_domain(&self, q: [f64; 3]) -> Option<i32> {
@@ -1248,73 +1740,258 @@ impl MeshGridLocator3d {
     }
 
     pub fn locate_cell(&self, q: [f64; 3]) -> Option<(usize, i32)> {
-        let ix = ((q[0] - self.lo[0]) / self.size[0]).floor() as isize;
-        let iy = ((q[1] - self.lo[1]) / self.size[1]).floor() as isize;
-        let iz = ((q[2] - self.lo[2]) / self.size[2]).floor() as isize;
-        if ix < 0
-            || iy < 0
-            || iz < 0
-            || ix >= self.dims[0] as isize
-            || iy >= self.dims[1] as isize
-            || iz >= self.dims[2] as isize
-        {
-            return None;
-        }
-        let bin = &self.bins[((ix as usize) * self.dims[1] + (iy as usize)) * self.dims[2] + (iz as usize)];
+        let (ix, iy, iz) = self.bin_coords(q)?;
+        let bin = &self.bins[(ix * self.dims[1] + iy) * self.dims[2] + iz];
+        let mut best: Option<(usize, i32)> = None;
         for &ci in bin {
             let (p0, p1, p2, p3, ref curved, lab) = self.tets[ci as usize];
             if let Some(ct) = curved {
                 if point_in_curved_tet(ct, p0, p1, p2, p3, q) {
-                    return Some((ci as usize, lab));
+                    let replace = match best {
+                        None => true,
+                        Some((bci, blab)) => lab < blab || (lab == blab && (ci as usize) < bci),
+                    };
+                    if replace {
+                        best = Some((ci as usize, lab));
+                    }
                 }
             } else if let Some(lam) = tet_bary(p0, p1, p2, p3, q) {
-                if lam.iter().all(|&l| l >= -1e-9) {
-                    return Some((ci as usize, lab));
+                let lmin = lam[0].min(lam[1]).min(lam[2]).min(lam[3]);
+                if lmin >= -1e-9 {
+                    if lmin > 1e-6 {
+                        return Some((ci as usize, lab));
+                    }
+                    let replace = match best {
+                        None => true,
+                        Some((bci, blab)) => lab < blab || (lab == blab && (ci as usize) < bci),
+                    };
+                    if replace {
+                        best = Some((ci as usize, lab));
+                    }
                 }
             }
         }
-        None
+        best
     }
 
-    pub fn interface_clearance(&self, q: [f64; 3], margin: f64) -> f64 {
-        let mut best2 = margin * margin;
-        for &(a, b, c, tlo, thi, _) in &self.interface_tris {
-            if q[0] < tlo[0] - margin
-                || q[0] > thi[0] + margin
-                || q[1] < tlo[1] - margin
-                || q[1] > thi[1] + margin
-                || q[2] < tlo[2] - margin
-                || q[2] > thi[2] + margin
+    pub fn point_touches_pec(&self, q: [f64; 3], include_exterior: bool) -> bool {
+        let Some((ix, iy, iz)) = self.bin_coords(q) else {
+            return false;
+        };
+        let tol = 1e-8 * self.diag;
+        let tol2 = tol * tol;
+        for &ti in &self.tri_bins[(ix * self.dims[1] + iy) * self.dims[2] + iz] {
+            let (a, b, c, tlo, thi, is_pec, is_ext) = self.interface_tris[ti as usize];
+            if !(is_pec || (include_exterior && is_ext))
+                || q[0] < tlo[0] - tol
+                || q[0] > thi[0] + tol
+                || q[1] < tlo[1] - tol
+                || q[1] > thi[1] + tol
+                || q[2] < tlo[2] - tol
+                || q[2] > thi[2] + tol
             {
                 continue;
             }
-            let d2 = point_tri_dist2_3d(q, a, b, c);
-            if d2 < best2 {
-                best2 = d2;
+            if point_tri_dist2_3d(q, a, b, c) <= tol2 {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn classify_point(&self, q: [f64; 3], pec_domains: &BTreeSet<i32>, outside_is_pec: bool) -> PointClass {
+        let Some((ix, iy, iz)) = self.bin_coords(q) else {
+            return if outside_is_pec { PointClass::Pec } else { PointClass::Outside };
+        };
+        let bin = &self.bins[(ix * self.dims[1] + iy) * self.dims[2] + iz];
+        let mut any_pec = false;
+        let mut min_nonpec: Option<i32> = None;
+        let mut boundary_risk = false;
+        for &ci in bin {
+            let (p0, p1, p2, p3, ref curved, lab) = self.tets[ci as usize];
+            let (matched, strict_interior) = if let Some(ct) = curved {
+                (point_in_curved_tet(ct, p0, p1, p2, p3, q), false)
+            } else if let Some(lam) = tet_bary(p0, p1, p2, p3, q) {
+                let lmin = lam[0].min(lam[1]).min(lam[2]).min(lam[3]);
+                (lmin >= -1e-9, lmin > 1e-6)
+            } else {
+                (false, false)
+            };
+            if matched {
+                if pec_domains.contains(&lab) {
+                    any_pec = true;
+                } else {
+                    if min_nonpec.is_some_and(|prev| prev != lab) {
+                        boundary_risk = true;
+                    }
+                    min_nonpec = Some(min_nonpec.map_or(lab, |p| p.min(lab)));
+                }
+                if !strict_interior {
+                    boundary_risk = true;
+                }
+            }
+        }
+        if any_pec {
+            return PointClass::Pec;
+        }
+        if (boundary_risk || min_nonpec.is_none()) && self.point_touches_pec(q, outside_is_pec) {
+            return PointClass::Pec;
+        }
+        match min_nonpec {
+            Some(dom) => PointClass::Domain(dom),
+            None => {
+                if outside_is_pec {
+                    PointClass::Pec
+                } else {
+                    PointClass::Outside
+                }
+            }
+        }
+    }
+
+    pub fn interface_clearance(&self, q: [f64; 3], margin: f64, include_exterior: bool) -> f64 {
+        let mut best2 = margin * margin;
+        let b0 = [0, 1, 2].map(|k| {
+            (((q[k] - margin - self.lo[k]) / self.size[k]).floor() as isize).clamp(0, self.dims[k] as isize - 1)
+                as usize
+        });
+        let b1 = [0, 1, 2].map(|k| {
+            (((q[k] + margin - self.lo[k]) / self.size[k]).floor() as isize).clamp(0, self.dims[k] as isize - 1)
+                as usize
+        });
+        for ix in b0[0]..=b1[0] {
+            for iy in b0[1]..=b1[1] {
+                for iz in b0[2]..=b1[2] {
+                    for &ti in &self.tri_bins[(ix * self.dims[1] + iy) * self.dims[2] + iz] {
+                        let (a, b, c, tlo, thi, is_pec, is_ext) = self.interface_tris[ti as usize];
+                        if (is_ext && !is_pec && !include_exterior)
+                            || q[0] < tlo[0] - margin
+                            || q[0] > thi[0] + margin
+                            || q[1] < tlo[1] - margin
+                            || q[1] > thi[1] + margin
+                            || q[2] < tlo[2] - margin
+                            || q[2] > thi[2] + margin
+                        {
+                            continue;
+                        }
+                        let d2 = point_tri_dist2_3d(q, a, b, c);
+                        if d2 < best2 {
+                            best2 = d2;
+                        }
+                    }
+                }
             }
         }
         best2.sqrt()
     }
 
-    pub fn segment_hits_pec(&self, a: [f64; 3], b: [f64; 3]) -> bool {
+    pub fn segment_crosses_pec(&self, a: [f64; 3], b: [f64; 3]) -> bool {
         let slo = [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
         let shi = [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
-        for &(p0, p1, p2, tlo, thi, is_pec) in &self.interface_tris {
-            if !is_pec
-                || shi[0] < tlo[0] - 1e-12
-                || slo[0] > thi[0] + 1e-12
-                || shi[1] < tlo[1] - 1e-12
-                || slo[1] > thi[1] + 1e-12
-                || shi[2] < tlo[2] - 1e-12
-                || slo[2] > thi[2] + 1e-12
-            {
-                continue;
-            }
-            if seg_hits_tri_3d(a, b, p0, p1, p2) {
-                return true;
+        let tol = 1e-8 * self.diag;
+        if shi[0] < self.lo[0] - tol
+            || slo[0] > self.hi[0] + tol
+            || shi[1] < self.lo[1] - tol
+            || slo[1] > self.hi[1] + tol
+            || shi[2] < self.lo[2] - tol
+            || slo[2] > self.hi[2] + tol
+        {
+            return false;
+        }
+        let b0 = [0, 1, 2].map(|k| {
+            (((slo[k] - tol - self.lo[k]) / self.size[k]).floor() as isize).clamp(0, self.dims[k] as isize - 1) as usize
+        });
+        let b1 = [0, 1, 2].map(|k| {
+            (((shi[k] + tol - self.lo[k]) / self.size[k]).floor() as isize).clamp(0, self.dims[k] as isize - 1) as usize
+        });
+        for ix in b0[0]..=b1[0] {
+            for iy in b0[1]..=b1[1] {
+                for iz in b0[2]..=b1[2] {
+                    for &ti in &self.tri_bins[(ix * self.dims[1] + iy) * self.dims[2] + iz] {
+                        let (p0, p1, p2, tlo, thi, is_pec, _) = self.interface_tris[ti as usize];
+                        if !is_pec
+                            || shi[0] < tlo[0] - tol
+                            || slo[0] > thi[0] + tol
+                            || shi[1] < tlo[1] - tol
+                            || slo[1] > thi[1] + tol
+                            || shi[2] < tlo[2] - tol
+                            || slo[2] > thi[2] + tol
+                        {
+                            continue;
+                        }
+                        if seg_hits_tri_3d_strict(a, b, p0, p1, p2) {
+                            return true;
+                        }
+                    }
+                }
             }
         }
         false
+    }
+
+    pub fn segment_hits_pec(&self, a: [f64; 3], b: [f64; 3]) -> bool {
+        let slo = [a[0].min(b[0]), a[1].min(b[1]), a[2].min(b[2])];
+        let shi = [a[0].max(b[0]), a[1].max(b[1]), a[2].max(b[2])];
+        let d = sub3(b, a);
+        let seg_len = dot3(d, d).sqrt();
+        let tol = (1e-8 * self.diag).min(1e-4 * seg_len.max(1e-30)).max(1e-18);
+        let tol2 = tol * tol;
+        if shi[0] < self.lo[0] - tol
+            || slo[0] > self.hi[0] + tol
+            || shi[1] < self.lo[1] - tol
+            || slo[1] > self.hi[1] + tol
+            || shi[2] < self.lo[2] - tol
+            || slo[2] > self.hi[2] + tol
+        {
+            return false;
+        }
+        let b0 = [0, 1, 2].map(|k| {
+            (((slo[k] - tol - self.lo[k]) / self.size[k]).floor() as isize).clamp(0, self.dims[k] as isize - 1) as usize
+        });
+        let b1 = [0, 1, 2].map(|k| {
+            (((shi[k] + tol - self.lo[k]) / self.size[k]).floor() as isize).clamp(0, self.dims[k] as isize - 1) as usize
+        });
+        let p25 = [0.75 * a[0] + 0.25 * b[0], 0.75 * a[1] + 0.25 * b[1], 0.75 * a[2] + 0.25 * b[2]];
+        let p50 = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])];
+        let p75 = [0.25 * a[0] + 0.75 * b[0], 0.25 * a[1] + 0.75 * b[1], 0.25 * a[2] + 0.75 * b[2]];
+        let mut hit25 = false;
+        let mut hit50 = false;
+        let mut hit75 = false;
+        for ix in b0[0]..=b1[0] {
+            for iy in b0[1]..=b1[1] {
+                for iz in b0[2]..=b1[2] {
+                    for &ti in &self.tri_bins[(ix * self.dims[1] + iy) * self.dims[2] + iz] {
+                        let (p0, p1, p2, tlo, thi, is_pec, _) = self.interface_tris[ti as usize];
+                        if !is_pec
+                            || shi[0] < tlo[0] - tol
+                            || slo[0] > thi[0] + tol
+                            || shi[1] < tlo[1] - tol
+                            || slo[1] > thi[1] + tol
+                            || shi[2] < tlo[2] - tol
+                            || slo[2] > thi[2] + tol
+                        {
+                            continue;
+                        }
+                        if seg_hits_tri_3d_strict(a, b, p0, p1, p2) {
+                            return true;
+                        }
+                        if point_tri_dist2_3d(p50, p0, p1, p2) <= tol2 {
+                            hit50 = true;
+                        }
+                        if point_tri_dist2_3d(p25, p0, p1, p2) <= tol2 {
+                            hit25 = true;
+                        }
+                        if point_tri_dist2_3d(p75, p0, p1, p2) <= tol2 {
+                            hit75 = true;
+                        }
+                        if hit50 && (hit25 || hit75) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        hit50 && (hit25 || hit75)
     }
 }
 
@@ -1422,26 +2099,217 @@ fn point_tri_dist2_3d(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64
     dot3(d, d)
 }
 
-fn seg_hits_tri_3d(a: [f64; 3], b: [f64; 3], p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> bool {
+/// Strictly interior 3D segment-vs-triangle piercing (`t in [1e-4, 1 - 1e-4]`), ignoring endpoint-only rests (`t = 0` or `t = 1`).
+fn seg_hits_tri_3d_strict(a: [f64; 3], b: [f64; 3], p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> bool {
     let dir = sub3(b, a);
     let e1 = sub3(p1, p0);
     let e2 = sub3(p2, p0);
     let h = cross3(dir, e2);
     let det = dot3(e1, h);
-    if det.abs() < 1e-24 {
+    let dir_len = dot3(dir, dir).sqrt();
+    let tri_norm = cross3(e1, e2);
+    let area2 = dot3(tri_norm, tri_norm).sqrt();
+    if det.abs() <= 1e-12 * dir_len * area2.max(1e-30) {
         return false;
     }
     let inv_det = 1.0 / det;
     let s = sub3(a, p0);
     let u = inv_det * dot3(s, h);
-    if !(-1e-7..=1.0 + 1e-7).contains(&u) {
+    if !(-1e-6..=1.0 + 1e-6).contains(&u) {
         return false;
     }
     let q = cross3(s, e1);
     let v = inv_det * dot3(dir, q);
-    if v < -1e-7 || u + v > 1.0 + 1e-7 {
+    if v < -1e-6 || u + v > 1.0 + 1e-6 {
         return false;
     }
     let t = inv_det * dot3(e2, q);
-    (-1e-7..=1.0 + 1e-7).contains(&t)
+    (1e-4..=1.0 - 1e-4).contains(&t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fdtd::grid::GridSpec;
+
+    fn rect_block_mesh(
+        x0: f64,
+        x1: f64,
+        y0: f64,
+        y1: f64,
+        z0: f64,
+        z1: f64,
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        label: i32,
+    ) -> SimplexMesh {
+        let mut pts = Vec::new();
+        let vid = |i: usize, j: usize, k: usize| -> u32 { ((i * (ny + 1) + j) * (nz + 1) + k) as u32 };
+        for i in 0..=nx {
+            let x = x0 + (x1 - x0) * (i as f64) / (nx as f64);
+            for j in 0..=ny {
+                let y = y0 + (y1 - y0) * (j as f64) / (ny as f64);
+                for k in 0..=nz {
+                    let z = z0 + (z1 - z0) * (k as f64) / (nz as f64);
+                    pts.extend_from_slice(&[x, y, z]);
+                }
+            }
+        }
+        let mut cells = Vec::new();
+        let mut cell_labels = Vec::new();
+        for i in 0..nx {
+            for j in 0..ny {
+                for k in 0..nz {
+                    let v = [
+                        vid(i, j, k),
+                        vid(i + 1, j, k),
+                        vid(i + 1, j + 1, k),
+                        vid(i, j + 1, k),
+                        vid(i, j, k + 1),
+                        vid(i + 1, j, k + 1),
+                        vid(i + 1, j + 1, k + 1),
+                        vid(i, j + 1, k + 1),
+                    ];
+                    let tets = [
+                        [v[0], v[1], v[2], v[6]],
+                        [v[0], v[2], v[3], v[6]],
+                        [v[0], v[1], v[5], v[6]],
+                        [v[0], v[5], v[4], v[6]],
+                        [v[0], v[4], v[7], v[6]],
+                        [v[0], v[7], v[3], v[6]],
+                    ];
+                    for t in tets {
+                        cells.extend_from_slice(&t);
+                        cell_labels.push(label);
+                    }
+                }
+            }
+        }
+        SimplexMesh::new(3, pts, cells, cell_labels, Vec::new(), Vec::new())
+    }
+
+    #[test]
+    fn pcbc1_pec_boundary_tiebreak_and_endpoint_nonclamping_are_deterministic() {
+        // Build a 3D mesh spanning [-0.01, 0.01] x [-0.005, 0.005] x [-0.005, 0.005] with a PEC facet sheet at y = -0.0025 on [-0.01..0.01] x [0..0.005].
+        let mesh = rect_block_mesh(-0.01, 0.01, -0.005, 0.005, -0.005, 0.005, 4, 4, 4, 1);
+        let mut facets = Vec::new();
+        let mut flabels = Vec::new();
+        let vid = |i: usize, j: usize, k: usize| -> u32 { ((i * 5 + j) * 5 + k) as u32 };
+        for i in 0..4 {
+            for k in 2..4 {
+                // y index j = 1 corresponds to y = -0.005 + 0.0025 = -0.0025
+                facets.extend_from_slice(&[vid(i, 1, k), vid(i + 1, 1, k), vid(i + 1, 1, k + 1)]);
+                flabels.push(99);
+                facets.extend_from_slice(&[vid(i, 1, k), vid(i + 1, 1, k + 1), vid(i, 1, k + 1)]);
+                flabels.push(99);
+            }
+        }
+        let mesh =
+            SimplexMesh::new(3, mesh.points.clone(), mesh.cells.clone(), mesh.cell_labels.clone(), facets, flabels);
+        let pec_facets: BTreeSet<i32> = [99].into_iter().collect();
+        let bvh = MeshGridLocator3d::new(&mesh, &pec_facets);
+
+        // 1. Perpendicular air edge starting at wall y = -0.0025 and going to y = 0.0 MUST NOT clamp!
+        assert!(
+            !bvh.segment_crosses_pec([0.0, -0.0025, 0.0025], [0.0, 0.0, 0.0025]),
+            "perpendicular endpoint touch at t=0 must not falsely pierce PEC facet"
+        );
+        assert!(
+            !bvh.segment_hits_pec([0.0, -0.0025, 0.0025], [0.0, 0.0, 0.0025]),
+            "normal air edge starting on PEC wall must stay open"
+        );
+        // 2. Tangential edge lying ON y = -0.0025 wall MUST classify as PEC!
+        assert!(bvh.segment_hits_pec([0.0, -0.0025, 0.0025], [0.0025, -0.0025, 0.0025]));
+        assert_eq!(bvh.classify_point([0.00125, -0.0025, 0.0025], &BTreeSet::new(), false), PointClass::Pec);
+        // 3. Strictly interior crossing through y = -0.0025 MUST clamp!
+        assert!(bvh.segment_crosses_pec([0.0, -0.004, 0.0025], [0.0, -0.001, 0.0025]));
+        // 4. Midpoint of air Ey edge inside slot is Air!
+        assert_eq!(bvh.classify_point([0.0, -0.00125, 0.0025], &BTreeSet::new(), false), PointClass::Domain(1));
+    }
+
+    #[test]
+    fn pcbc1_2d_collinear_disjoint_segments_do_not_clamp() {
+        assert!(!segments_intersect_2d_strict([0.0, 0.0], [1.0, 0.0], [10.0, 0.0], [11.0, 0.0]));
+        assert!(!segments_intersect_2d_strict([0.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [1.0, 0.0]));
+        assert!(segments_intersect_2d_strict([0.0, -1.0], [0.0, 1.0], [-1.0, 0.0], [1.0, 0.0]));
+    }
+
+    #[test]
+    fn pcbc1_thin_pec_detector_flags_sub3cell_wall_and_gap() {
+        let vx: Vec<f64> = (0..=8).map(|i| -0.01 + (i as f64) * 0.0025).collect();
+        let vy = vx.clone();
+        let vz: Vec<f64> = (0..=8).map(|i| -0.0075 + (i as f64) * 0.0025).collect();
+        let grid_spec = GridSpec {
+            uniform_dl: Some([0.0025, 0.0025, 0.0025]),
+            explicit_vertices: Some([vx, vy, vz]),
+            ..GridSpec::default()
+        };
+        let simplex = rect_block_mesh(-0.01, 0.01, -0.01, 0.01, -0.0075, 0.0125, 4, 4, 4, 1);
+        let exchange = femcore::mesh::Mesh::from_solver_mesh(&simplex).unwrap();
+        let grid =
+            YeeGrid::from_mesh(&exchange, super::super::grid::Pol2d::TmEy, &grid_spec, &BTreeMap::new(), [false; 3])
+                .unwrap();
+
+        // Build a synthetic 2-cell thick PEC plate at z in [0, 0.005] (k = 3..=5) with a 2-cell wide slot in y in [-0.0025, +0.0025] (j = 3, 4).
+        let n_slab = grid.slab_len();
+        let mut coeffs = YeeMaterialCoeffs {
+            inv_eps_x: AlignedSlab::zeros(n_slab),
+            inv_eps_y: AlignedSlab::zeros(n_slab),
+            inv_eps_z: AlignedSlab::zeros(n_slab),
+            sigma_ex: AlignedSlab::zeros(n_slab),
+            sigma_ey: AlignedSlab::zeros(n_slab),
+            sigma_ez: AlignedSlab::zeros(n_slab),
+            dom_ex: vec![1; n_slab],
+            dom_ey: vec![1; n_slab],
+            dom_ez: vec![1; n_slab],
+            disp_frac_x: vec![1.0; n_slab],
+            disp_frac_y: vec![1.0; n_slab],
+            disp_frac_z: vec![1.0; n_slab],
+            inv_mu_x: AlignedSlab::zeros(n_slab),
+            inv_mu_y: AlignedSlab::zeros(n_slab),
+            inv_mu_z: AlignedSlab::zeros(n_slab),
+            pec_len_x: AlignedSlab::zeros(n_slab),
+            pec_len_y: AlignedSlab::zeros(n_slab),
+            pec_len_z: AlignedSlab::zeros(n_slab),
+            has_conformal_pec: false,
+            conformal_cfl_scale: 1.0,
+            offdiag_x: Vec::new(),
+            offdiag_y: Vec::new(),
+            offdiag_z: Vec::new(),
+            min_refractive_index: 1.0,
+        };
+        coeffs.pec_len_x.as_mut_slice().fill(1.0);
+        coeffs.pec_len_y.as_mut_slice().fill(1.0);
+        coeffs.pec_len_z.as_mut_slice().fill(1.0);
+        coeffs.inv_mu_x.as_mut_slice().fill(1.0);
+        coeffs.inv_mu_y.as_mut_slice().fill(1.0);
+        coeffs.inv_mu_z.as_mut_slice().fill(1.0);
+
+        for ix in 0..=8 {
+            for iy in 0..=8 {
+                let in_slot_y = iy == 3 || iy == 4;
+                for iz in 3..=5 {
+                    let g = grid.idx(ix, iy, iz);
+                    if !in_slot_y {
+                        coeffs.pec_len_x.as_mut_slice()[g] = 0.0;
+                        coeffs.pec_len_y.as_mut_slice()[g] = 0.0;
+                        coeffs.inv_mu_z.as_mut_slice()[g] = 0.0;
+                        if iz < 5 {
+                            coeffs.pec_len_z.as_mut_slice()[g] = 0.0;
+                        }
+                    }
+                }
+            }
+        }
+        let warns = detect_thin_pec_warnings(&grid, &coeffs);
+        assert!(
+            warns.iter().any(|w| w.contains("2-cell PEC wall along z-axis")),
+            "expected thin wall warning: {warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| w.contains("along y-axis (2 Yee cell")),
+            "expected narrow slot warning: {warns:?}"
+        );
+    }
 }

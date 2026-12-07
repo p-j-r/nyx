@@ -816,6 +816,7 @@ pub struct Cdt3dReport {
     pub output_tets: usize,
     pub output_facets: usize,
     pub regions: usize,
+    pub refine_capped: bool,
 }
 
 /// Complete output of [`tetrahedralize_plc`] carrying exact tetrahedral connectivity, 1-based domain
@@ -1119,6 +1120,24 @@ impl Delaunay3 {
         if (cur as usize) >= self.tets.len() || !self.tets[cur as usize].alive {
             cur = self.tets.iter().position(|t| t.alive)? as u32;
         }
+        self.locate_walk(cur, p)
+    }
+
+    /// Walking point location starting from `start_tet` (avoiding unrelated cross-domain walks).
+    fn locate_from(&self, start_tet: u32, p: [f64; 3]) -> Option<u32> {
+        let cur = if (start_tet as usize) < self.tets.len() && self.tets[start_tet as usize].alive {
+            start_tet
+        } else {
+            self.last_tet
+        };
+        if (cur as usize) >= self.tets.len() || !self.tets[cur as usize].alive {
+            let first = self.tets.iter().position(|t| t.alive)? as u32;
+            return self.locate_walk(first, p);
+        }
+        self.locate_walk(cur, p)
+    }
+
+    fn locate_walk(&self, mut cur: u32, p: [f64; 3]) -> Option<u32> {
         let max_steps = (self.tets.len() * 2).clamp(64, 4096);
         for step in 0..max_steps {
             let t = &self.tets[cur as usize];
@@ -1177,9 +1196,36 @@ impl Delaunay3 {
         blocked_faces: Option<&BTreeSet<[u32; 3]>>,
         region_filter: Option<(&[u32], u32)>,
     ) -> bool {
+        self.insert_vertex_impl(vid, blocked_faces, None, region_filter, None)
+    }
+
+    fn insert_vertex_fast(
+        &mut self,
+        vid: u32,
+        blocked_faces: &HashSet<[u32; 3]>,
+        region_filter: Option<(&[u32], u32)>,
+        seed_hint: Option<u32>,
+    ) -> bool {
+        self.insert_vertex_impl(vid, None, Some(blocked_faces), region_filter, seed_hint)
+    }
+
+    fn insert_vertex_impl(
+        &mut self,
+        vid: u32,
+        blocked_btree: Option<&BTreeSet<[u32; 3]>>,
+        blocked_hash: Option<&HashSet<[u32; 3]>>,
+        region_filter: Option<(&[u32], u32)>,
+        seed_hint: Option<u32>,
+    ) -> bool {
         let p = self.pts[vid as usize];
-        let Some(seed) = self.locate(p) else {
-            return false;
+        let seed = match seed_hint
+            .filter(|&s| (s as usize) < self.tets.len() && self.tets[s as usize].alive)
+        {
+            Some(s) => s,
+            None => match self.locate(p) {
+                Some(s) => s,
+                None => return false,
+            },
         };
         if let Some((tags, reg)) = region_filter {
             if tags.get(seed as usize).copied() != Some(reg) {
@@ -1194,21 +1240,26 @@ impl Delaunay3 {
             }
         }
 
-        let encloses_blocked = |cand: u32, set: &BTreeSet<u32>| -> bool {
+        let is_blocked = |fk: &[u32; 3]| -> bool {
+            blocked_hash.is_some_and(|h| h.contains(fk))
+                || blocked_btree.is_some_and(|b| b.contains(fk))
+        };
+
+        let encloses_blocked = |cand: u32, set: &HashSet<u32>| -> bool {
             if let Some((tags, reg)) = region_filter {
                 if tags.get(cand as usize).copied() != Some(reg) {
                     return true;
                 }
             }
-            let Some(blocked) = blocked_faces else {
+            if blocked_hash.is_none() && blocked_btree.is_none() {
                 return false;
-            };
+            }
             let ct = self.tets[cand as usize];
             for ck in 0..4 {
                 let cnb = ct.nb[ck];
                 if cnb != NONE && set.contains(&cnb) {
                     let cf = OUTWARD_FACE[ck];
-                    if blocked.contains(&sorted_face(ct.v[cf[0]], ct.v[cf[1]], ct.v[cf[2]])) {
+                    if is_blocked(&sorted_face(ct.v[cf[0]], ct.v[cf[1]], ct.v[cf[2]])) {
                         return true;
                     }
                 }
@@ -1219,9 +1270,11 @@ impl Delaunay3 {
         // Step A: Coplanar-face / edge seed closure.
         // If `p` lies on a shared face or edge of `seed` (`tet_orient == 0`), include every adjacent
         // alive tet that also contains `p` in its closed simplex so `seed_set` is strictly star-shaped.
-        let mut seed_set: BTreeSet<u32> = BTreeSet::new();
+        let mut seed_set: HashSet<u32> = HashSet::new();
+        let mut seed_order: Vec<u32> = Vec::new();
         let mut sq: VecDeque<u32> = VecDeque::new();
         seed_set.insert(seed);
+        seed_order.push(seed);
         sq.push_back(seed);
         while let Some(ti) = sq.pop_front() {
             let t = self.tets[ti as usize];
@@ -1260,14 +1313,16 @@ impl Delaunay3 {
                         }
                     }
                     seed_set.insert(nb);
+                    seed_order.push(nb);
                     sq.push_back(nb);
                 }
             }
         }
 
         // Step B: BFS from `seed_set` collecting all alive tets whose circumsphere contains `vid` (under SoS).
-        let mut in_cav: BTreeSet<u32> = seed_set.clone();
-        let mut queue: VecDeque<u32> = seed_set.iter().copied().collect();
+        let mut in_cav: HashSet<u32> = seed_set.clone();
+        let mut cav_order: Vec<u32> = seed_order.clone();
+        let mut queue: VecDeque<u32> = seed_order.iter().copied().collect();
         while let Some(ti) = queue.pop_front() {
             let t = self.tets[ti as usize];
             for k in 0..4 {
@@ -1280,6 +1335,7 @@ impl Delaunay3 {
                 }
                 if in_circumsphere_sos(&self.pts, self.tets[nb as usize].v, vid) {
                     in_cav.insert(nb);
+                    cav_order.push(nb);
                     queue.push_back(nb);
                 }
             }
@@ -1289,7 +1345,7 @@ impl Delaunay3 {
         // `tet_orient(f0, f2, f1, p) > 0.0`. Shrink non-seed cavity tets violating visibility.
         loop {
             let mut bad: Vec<u32> = Vec::new();
-            for &ti in &in_cav {
+            for &ti in &cav_order {
                 if seed_set.contains(&ti) {
                     continue;
                 }
@@ -1321,18 +1377,21 @@ impl Delaunay3 {
                 in_cav.remove(&ti);
             }
             // Keep only the component connected to `seed_set` so the cavity remains a single topological ball.
-            let mut reach: BTreeSet<u32> = seed_set.clone();
-            let mut q2: VecDeque<u32> = seed_set.iter().copied().collect();
+            let mut reach: HashSet<u32> = seed_set.clone();
+            let mut reach_order: Vec<u32> = seed_order.clone();
+            let mut q2: VecDeque<u32> = seed_order.iter().copied().collect();
             while let Some(ti) = q2.pop_front() {
                 let t = self.tets[ti as usize];
                 for k in 0..4 {
                     let nb = t.nb[k];
                     if nb != NONE && in_cav.contains(&nb) && reach.insert(nb) {
+                        reach_order.push(nb);
                         q2.push_back(nb);
                     }
                 }
             }
             in_cav = reach;
+            cav_order = reach_order;
         }
 
         // Step D: Expand across any unblocked coplanar or `f64`-degenerate cavity boundary face
@@ -1340,7 +1399,7 @@ impl Delaunay3 {
         // never create zero-measure slivers.
         for _ in 0..64 {
             let mut expand: Option<u32> = None;
-            for &ti in &in_cav {
+            for &ti in &cav_order {
                 let t = self.tets[ti as usize];
                 for k in 0..4 {
                     let nb = t.nb[k];
@@ -1368,7 +1427,9 @@ impl Delaunay3 {
             }
             if let Some(nb) = expand {
                 seed_set.insert(nb);
+                seed_order.push(nb);
                 in_cav.insert(nb);
+                cav_order.push(nb);
             } else {
                 break;
             }
@@ -1377,7 +1438,7 @@ impl Delaunay3 {
         // Collect cavity boundary faces and verify strict positive volume for all new tets.
         // Entry: (f0, f1, f2, outer_nb, outer_slot)
         let mut bfaces: Vec<(u32, u32, u32, u32, usize)> = Vec::new();
-        for &ti in &in_cav {
+        for &ti in &cav_order {
             let t = self.tets[ti as usize];
             for k in 0..4 {
                 let nb = t.nb[k];
@@ -1412,11 +1473,12 @@ impl Delaunay3 {
         }
 
         // Delete cavity tets and create new star tets `[a, c, b, vid]`.
-        for &ti in &in_cav {
+        for &ti in &cav_order {
             self.tets[ti as usize].alive = false;
         }
         let first_new = self.tets.len() as u32;
-        let mut internal_faces: BTreeMap<[u32; 3], (u32, usize)> = BTreeMap::new();
+        let mut internal_faces: HashMap<[u32; 3], (u32, usize)> =
+            HashMap::with_capacity(bfaces.len() * 2);
         for (a, b, c, outer_nb, outer_slot) in bfaces {
             let new_id = self.tets.len() as u32;
             let mut nt = Tet {
@@ -2445,9 +2507,10 @@ fn subdivide_plc_long_edges(
             *tris = next_tris;
         };
 
-    // Passes 1..=5: split feature edges exceeding `1.5 * h_tri`.
-    for _pass in 0..5 {
-        if pts.len() >= 8_000 {
+    // Passes 1..=10: split feature edges exceeding `1.5 * h_tri`.
+    let max_plc_pts = (opts.max_steiner_points / 8).clamp(8_000, 64_000);
+    for _pass in 0..10 {
+        if pts.len() >= max_plc_pts {
             break;
         }
         let feature_edges = classify_feature_edges(pts, tris, creases);
@@ -5932,6 +5995,7 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
             .collect(),
     );
     let mut steiner_int = 0usize;
+    let mut refine_capped = false;
     let target_h_for = |reg: u32| -> f64 {
         let mut h = opts.max_edge_len.unwrap_or(f64::INFINITY);
         if let Some(&rh) = plc.region_sizes.get(&reg) {
@@ -6025,7 +6089,8 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                 heap.push((sb, std::cmp::Reverse(ti)));
             }
         }
-        let mut rejected_tets: BTreeSet<usize> = BTreeSet::new();
+        let blocked_hash: HashSet<[u32; 3]> = blocked_faces.iter().copied().collect();
+        let mut rejected_tets: HashSet<usize> = HashSet::new();
         while steiner_int < opts.max_refine_points
             && steiner_seg + steiner_fac + steiner_int < opts.max_steiner_points
         {
@@ -6042,7 +6107,7 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
                 continue;
             };
             // Verify circumcenter lies inside the same region and stays safely away from constrained PLC walls.
-            let Some(loc) = dt.locate(cc) else {
+            let Some(loc) = dt.locate_from(ti as u32, cc) else {
                 rejected_tets.insert(ti);
                 continue;
             };
@@ -6079,7 +6144,7 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
             let prev_len = dt.tets.len();
             let vid = dt.pts.len() as u32;
             dt.pts.push(cc);
-            if dt.insert_vertex(vid, Some(&blocked_faces), Some((&tet_tag, reg))) {
+            if dt.insert_vertex_fast(vid, &blocked_hash, Some((&tet_tag, reg)), Some(loc)) {
                 tet_tag.resize(dt.tets.len(), reg);
                 for slot in &mut tet_tag[prev_len..] {
                     *slot = reg;
@@ -6093,6 +6158,16 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
             } else {
                 dt.pts.pop();
                 rejected_tets.insert(ti);
+            }
+        }
+        if steiner_int >= opts.max_refine_points
+            || steiner_seg + steiner_fac + steiner_int >= opts.max_steiner_points
+        {
+            while let Some((_, std::cmp::Reverse(ti))) = heap.pop() {
+                if !rejected_tets.contains(&ti) && eval_tet(&dt, &tet_tag, ti).is_some() {
+                    refine_capped = true;
+                    break;
+                }
             }
         }
     }
@@ -6959,6 +7034,7 @@ pub fn tetrahedralize_plc(plc: &PlcInput3, opts: &Cdt3dOptions) -> Result<Cdt3dO
         output_tets: out_tets.len(),
         output_facets: out_facets.len(),
         regions: region_set.len(),
+        refine_capped,
     };
 
     Ok(Cdt3dOutput {

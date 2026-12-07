@@ -25,11 +25,14 @@
 //! `COUPLED_BETA_TOL` (relative) between two steps.
 
 use crate::ibc::{
-    add_ibc_2d_waveguide, add_ibc_2d_waveguide_mixed, pec_edges_and_nodes_2d, pec_edges_and_nodes_2d_mixed, EPS0, MU0,
+    add_ibc_2d_waveguide, add_ibc_2d_waveguide_mixed, add_open_2d_waveguide, add_open_2d_waveguide_mixed,
+    pec_edges_and_nodes_2d, pec_edges_and_nodes_2d_mixed, EPS0, MU0,
 };
 use crate::mixed_ops::{mixed_output_space, sample_mixed_cell_nodes, EmPmlTable, MixedCellMaterials, C3};
 use crate::modes::C0;
-use crate::problem::{pec_edges_and_nodes_2d_with_symmetry, Problem, Sheet2dBc, Study, SurfaceImpedanceBc, Symmetry};
+use crate::problem::{
+    pec_edges_and_nodes_2d_with_symmetry, OpenBc, Problem, Sheet2dBc, Study, SurfaceImpedanceBc, Symmetry,
+};
 use femcore::edge::{cell_data, edge_basis, tri_g};
 use femcore::edge_mixed::{eval_cell_basis_2d, nedelec_nloc, NedEvalScratch, NedMixed};
 use femcore::fem::*;
@@ -207,6 +210,41 @@ pub(crate) fn assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp(
     pmc_labels: &[i32],
     symmetry: Symmetry,
 ) -> Result<ModeAssemblyC, String> {
+    assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp_and_open(
+        mesh,
+        freq,
+        eps,
+        mu,
+        order,
+        pec_labels,
+        ibc_bcs,
+        sheet_bcs,
+        imported_potential,
+        temperature_field,
+        cell_temperatures,
+        pmc_labels,
+        &[],
+        symmetry,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp_and_open(
+    mesh: &Discretisation,
+    freq: f64,
+    eps: &[EpsC],
+    mu: &[MuC],
+    order: usize,
+    pec_labels: &[i32],
+    ibc_bcs: &[SurfaceImpedanceBc],
+    sheet_bcs: &[crate::problem::Sheet2dBc],
+    imported_potential: Option<&[f64]>,
+    temperature_field: Option<&[f64]>,
+    cell_temperatures: Option<&[f64]>,
+    pmc_labels: &[i32],
+    open_bcs: &[OpenBc],
+    symmetry: Symmetry,
+) -> Result<ModeAssemblyC, String> {
     if mesh.has_curved() {
         return Err(
             "curved meshes are not supported by simplex 2D complex mode kernels; use mixed/isoparametric path or a straight mesh"
@@ -375,6 +413,10 @@ pub(crate) fn assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp(
         }
     }
     add_ibc_2d_waveguide(mesh, order, freq, pec_labels, ibc_bcs, &mut a_coo, &mut b_coo)?;
+    if !open_bcs.is_empty() {
+        let mu_z_re: Vec<f64> = mu.iter().map(|m| m.z.re).collect();
+        add_open_2d_waveguide(mesh, order, pec_labels, open_bcs, Some(&mu_z_re), &mut a_coo, &mut b_coo)?;
+    }
     let sheet_cpl = crate::ibc::add_sheet2d_2d_waveguide_with_temp(
         mesh,
         order,
@@ -394,6 +436,9 @@ pub(crate) fn assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp(
     let mut non_pec_labels: Vec<i32> = pmc_labels.to_vec();
     for sb in sheet_bcs {
         non_pec_labels.extend(sb.labels.iter().copied());
+    }
+    for ob in open_bcs {
+        non_pec_labels.extend(ob.labels.iter().copied());
     }
     // PEC walls
     let (be, bn) =
@@ -875,12 +920,13 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
         && problem.surface_impedance.is_empty()
         && problem.sheet_2d.is_empty()
         && problem.pmc.is_empty()
+        && problem.open.is_empty()
         && problem.symmetry == Symmetry::None
     {
         let (ep_loc, mu_loc) = femcore::optical::cell_materials(mesh, &problem.materials)?;
         assemble_modes_complex(mesh, freq, &ep_loc, &mu_loc, problem.order)?
     } else {
-        assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp(
+        assemble_modes_complex_with_bcs_and_symmetry_and_sheets_with_temp_and_open(
             mesh,
             freq,
             &eps,
@@ -893,6 +939,7 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
             problem.sheet2d_temperature(),
             problem.cell_temperatures.as_deref(),
             &problem.pmc,
+            &problem.open,
             problem.symmetry,
         )?
     };
@@ -1505,6 +1552,11 @@ pub(crate) fn assemble_modes_complex_quad_pml(
     }
 
     add_ibc_2d_waveguide(mesh, order, freq, &problem.pec, &problem.surface_impedance, &mut a_coo, &mut b_coo)?;
+    if !problem.open.is_empty() {
+        let mu_z_re: Vec<f64> =
+            mui_loc.iter().map(|m| if m[2][2].re.abs() > 1e-30 { 1.0 / m[2][2].re } else { 1.0 }).collect();
+        add_open_2d_waveguide(mesh, order, &problem.pec, &problem.open, Some(&mu_z_re), &mut a_coo, &mut b_coo)?;
+    }
     let sheet_cpl = crate::ibc::add_sheet2d_2d_waveguide_with_temp(
         mesh,
         order,
@@ -1524,6 +1576,9 @@ pub(crate) fn assemble_modes_complex_quad_pml(
     let mut non_pec_labels: Vec<i32> = problem.pmc.clone();
     for sb in &problem.sheet_2d {
         non_pec_labels.extend(sb.labels.iter().copied());
+    }
+    for ob in &problem.open {
+        non_pec_labels.extend(ob.labels.iter().copied());
     }
     let (be, bn) = if problem.pec.is_empty()
         && problem.surface_impedance.is_empty()
@@ -1826,6 +1881,19 @@ pub fn assemble_modes_complex_mixed(
         &mut a_coo,
         &mut b_coo,
     )?;
+    if !problem.open.is_empty() {
+        let mur_phys = mats.mur_phys.to_cell_vec(&mesh.cell_labels);
+        add_open_2d_waveguide_mixed(
+            mesh,
+            &ned,
+            &phi_map,
+            &problem.pec,
+            &problem.open,
+            Some(&mur_phys),
+            &mut a_coo,
+            &mut b_coo,
+        )?;
+    }
     let sheet_cpl = crate::ibc::add_sheet2d_2d_waveguide_mixed_with_temp(
         mesh,
         &ned,
@@ -1847,6 +1915,9 @@ pub fn assemble_modes_complex_mixed(
     let mut non_pec_labels: Vec<i32> = problem.pmc.clone();
     for sb in &problem.sheet_2d {
         non_pec_labels.extend(sb.labels.iter().copied());
+    }
+    for ob in &problem.open {
+        non_pec_labels.extend(ob.labels.iter().copied());
     }
     let (be, bn) = pec_edges_and_nodes_2d_mixed(
         mesh,

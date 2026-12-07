@@ -11,10 +11,10 @@ use nyx_analysis::{
     fit_pce, network_with_params, optomechanics_scan_modes, optomechanics_with_stokes_meshes,
     tls_participation_quasi_electrostatic, transmission_line_with_vacuum_and_params, uq_cqed_with_companion_and_params,
     Analysis, BeamOverlapAnalysis, CapacitanceMatrixAnalysis, CavityMetricsAnalysis, DissipationAnalysis, EprAnalysis,
-    FarFieldAnalysis, HamiltonianAnalysis, InductanceMatrixAnalysis, ModeAnalysis, ModeVolumeAnalysis, NetworkAnalysis,
-    OptomechanicsAnalysis, OptomechanicsDomainMat, OptomechanicsOptions, PceDistribution, PceOptions, PceParamSpec,
-    PiezoResonatorAnalysis, PolarizationAnalysis, ThermoOpticAnalysis, TlsParticipationAnalysis,
-    TransmissionLineAnalysis, UqCqedAnalysis, WallLossAnalysis,
+    FarFieldAnalysis, HamiltonianAnalysis, InductanceMatrixAnalysis, JonesAnalysis, KineticInductanceAnalysis,
+    ModeAnalysis, ModeVolumeAnalysis, NetworkAnalysis, OptomechanicsAnalysis, OptomechanicsDomainMat,
+    OptomechanicsOptions, PceDistribution, PceOptions, PceParamSpec, PiezoResonatorAnalysis, PolarizationAnalysis,
+    ThermoOpticAnalysis, TlsParticipationAnalysis, TransmissionLineAnalysis, UqCqedAnalysis, WallLossAnalysis,
 };
 use nyx_physics::{
     CapacitanceMatrixData, CircuitRom, Ctx, Error, LabelResolver, MaterialAssign, ProblemSpec, Registry, SolveResult,
@@ -450,15 +450,17 @@ pub(crate) fn populate_optomechanics_options_from_specs(
 
 /// The analyses of this build.
 pub fn analyses() -> Vec<Box<dyn Analysis>> {
-    vec![
+    let mut out: Vec<Box<dyn Analysis>> = vec![
         Box::new(PolarizationAnalysis),
         Box::new(CapacitanceMatrixAnalysis),
         Box::new(InductanceMatrixAnalysis),
         Box::new(TransmissionLineAnalysis),
+        Box::new(KineticInductanceAnalysis),
         Box::new(EprAnalysis),
         Box::new(HamiltonianAnalysis),
         Box::new(TlsParticipationAnalysis),
         Box::new(NetworkAnalysis),
+        Box::new(JonesAnalysis),
         Box::new(PiezoResonatorAnalysis),
         Box::new(UqCqedAnalysis),
         Box::new(FarFieldAnalysis),
@@ -469,7 +471,13 @@ pub fn analyses() -> Vec<Box<dyn Analysis>> {
         Box::new(CavityMetricsAnalysis),
         Box::new(DissipationAnalysis),
         Box::new(OptomechanicsAnalysis),
-    ]
+    ];
+    #[cfg(feature = "ems")]
+    {
+        out.push(Box::new(FdtdTimeMonitorAnalysis));
+        out.push(Box::new(FdtdFieldMonitorAnalysis));
+    }
+    out
 }
 
 /// True when `params` carries tabulated `Y(w)` or Touchstone `.s1p` data for standalone `network` analysis.
@@ -2224,4 +2232,150 @@ fn extract_sweep_row_quantity(row: &Value, quantity: &str) -> Result<f64, Error>
         return val.as_f64().ok_or_else(|| Error::invalid(format!("metric '{quantity}' is not a finite scalar")));
     }
     Err(Error::invalid(format!("quantity '{quantity}' not found in sweep row")))
+}
+
+#[cfg(feature = "ems")]
+struct FdtdTimeMonitorAnalysis;
+
+#[cfg(feature = "ems")]
+impl Analysis for FdtdTimeMonitorAnalysis {
+    fn id(&self) -> &'static str {
+        "fdtd_time_monitor"
+    }
+
+    fn name(&self) -> &'static str {
+        "FDTD time-monitor waveform and DFT spectroscopy"
+    }
+
+    fn applies_to(&self, result: &SolveResult) -> bool {
+        result.physics == "ems" && result.study == "fdtd" && nyx_ems::FdtdMonitorData::of(result).is_some()
+    }
+
+    fn run(&self, mesh: &nyx_physics::Mesh, result: &SolveResult) -> Result<Value, Error> {
+        self.run_with_params(mesh, result, &Value::Null)
+    }
+
+    fn run_with_params(&self, _mesh: &nyx_physics::Mesh, result: &SolveResult, params: &Value) -> Result<Value, Error> {
+        if let Some(obj) = params.as_object() {
+            for k in obj.keys() {
+                if !matches!(k.as_str(), "name" | "freqs_hz" | "normalize" | "start_time_s" | "end_time_s" | "window") {
+                    return Err(Error::invalid(format!("unknown fdtd_time_monitor parameter '{k}'")));
+                }
+            }
+        }
+        let mdata = nyx_ems::FdtdMonitorData::of(result)
+            .ok_or_else(|| Error::invalid("fdtd_time_monitor requires an ems fdtd result carrying FdtdMonitorData"))?;
+        let available: Vec<&str> = mdata.time_monitors.iter().map(|m| m.name.as_str()).collect();
+        let name =
+            params.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                Error::invalid(format!(
+                    "fdtd_time_monitor requires parameter 'name' (available time monitors: {})",
+                    if available.is_empty() { "none".to_string() } else { available.join(", ") }
+                ))
+            })?;
+        let freqs_opt = match params.get("freqs_hz").filter(|v| !v.is_null()) {
+            Some(v) => {
+                let arr = v
+                    .as_array()
+                    .ok_or_else(|| Error::invalid("fdtd_time_monitor: 'freqs_hz' must be an array of Hz"))?;
+                let mut freqs = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let f = item
+                        .as_f64()
+                        .filter(|f| f.is_finite() && *f > 0.0)
+                        .ok_or_else(|| Error::invalid("fdtd_time_monitor: every freq in 'freqs_hz' must be > 0"))?;
+                    freqs.push(f);
+                }
+                Some(freqs)
+            }
+            None => None,
+        };
+        if let Some(freqs) = freqs_opt {
+            let normalize = match params.get("normalize").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    v.as_bool().ok_or_else(|| Error::invalid("fdtd_time_monitor: 'normalize' must be a boolean"))?
+                }
+                None => true,
+            };
+            let start_time_s = match params.get("start_time_s").filter(|v| !v.is_null()) {
+                Some(v) => Some(
+                    v.as_f64()
+                        .filter(|t| t.is_finite())
+                        .ok_or_else(|| Error::invalid("fdtd_time_monitor: 'start_time_s' must be finite"))?,
+                ),
+                None => None,
+            };
+            let end_time_s = match params.get("end_time_s").filter(|v| !v.is_null()) {
+                Some(v) => Some(
+                    v.as_f64()
+                        .filter(|t| t.is_finite())
+                        .ok_or_else(|| Error::invalid("fdtd_time_monitor: 'end_time_s' must be finite"))?,
+                ),
+                None => None,
+            };
+            let window = match params.get("window").filter(|v| !v.is_null()) {
+                Some(v) => Some(v.as_str().ok_or_else(|| Error::invalid("fdtd_time_monitor: 'window' must be text"))?),
+                None => None,
+            };
+            let dft = mdata
+                .dft_time_monitor(name, &freqs, normalize, start_time_s, end_time_s, window)
+                .map_err(Error::invalid)?;
+            return serde_json::to_value(dft).map_err(|e| Error::invalid(format!("fdtd_time_monitor serialize: {e}")));
+        }
+        let tm =
+            mdata.time_monitor(name).ok_or_else(|| Error::invalid(format!("FDTD time monitor '{name}' not found")))?;
+        Ok(json!({
+            "monitor": tm,
+            "stacked_resonances": mdata.stacked_resonances,
+        }))
+    }
+}
+
+#[cfg(feature = "ems")]
+struct FdtdFieldMonitorAnalysis;
+
+#[cfg(feature = "ems")]
+impl Analysis for FdtdFieldMonitorAnalysis {
+    fn id(&self) -> &'static str {
+        "fdtd_field_monitor"
+    }
+
+    fn name(&self) -> &'static str {
+        "FDTD Yee-grid point field DFT monitors and stacked resonances"
+    }
+
+    fn applies_to(&self, result: &SolveResult) -> bool {
+        result.physics == "ems" && result.study == "fdtd" && nyx_ems::FdtdMonitorData::of(result).is_some()
+    }
+
+    fn run(&self, mesh: &nyx_physics::Mesh, result: &SolveResult) -> Result<Value, Error> {
+        self.run_with_params(mesh, result, &Value::Null)
+    }
+
+    fn run_with_params(&self, _mesh: &nyx_physics::Mesh, result: &SolveResult, params: &Value) -> Result<Value, Error> {
+        if let Some(obj) = params.as_object() {
+            for k in obj.keys() {
+                if k != "name" {
+                    return Err(Error::invalid(format!("unknown fdtd_field_monitor parameter '{k}'")));
+                }
+            }
+        }
+        let mdata = nyx_ems::FdtdMonitorData::of(result)
+            .ok_or_else(|| Error::invalid("fdtd_field_monitor requires an ems fdtd result carrying FdtdMonitorData"))?;
+        if let Some(name_val) = params.get("name").filter(|v| !v.is_null()) {
+            let name = name_val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::invalid("fdtd_field_monitor: 'name' must be a non-empty string"))?;
+            let fm = mdata
+                .field_monitor(name)
+                .ok_or_else(|| Error::invalid(format!("FDTD point field monitor '{name}' not found")))?;
+            return serde_json::to_value(fm).map_err(|e| Error::invalid(format!("fdtd_field_monitor serialize: {e}")));
+        }
+        Ok(json!({
+            "field_monitors": mdata.field_monitors,
+            "stacked_resonances": mdata.stacked_resonances,
+        }))
+    }
 }

@@ -147,3 +147,56 @@ fn refuses_2d_finite_thickness_and_bare_open_segment_in_overlay() {
     };
     assert!(err_bare.0.contains("at least 3 points"), "unexpected error for bare segment in overlay: {}", err_bare.0);
 }
+
+#[test]
+fn trapezoid_trench_angles_and_pinchoff_validation() {
+    use geom::model::RegionKind;
+    for angle in [90.0_f64, 95.0, 109.0] {
+        let mut m = Model::new_2d();
+        let sub = m.rect("sub", (-20e-6, -10e-6), (20e-6, 0.0));
+        let air = m.rect("air", (-20e-6, 0.0), (20e-6, 10e-6));
+        let trench = m.trapezoid("trench", 0.0, -2e-6, 0.0, 4e-6, angle).unwrap();
+        let sub_etched = m.difference("sub_e", sub, &[trench]);
+        m.overlay(&[("air", air), ("sub", sub_etched)]);
+        let ev = m.eval(Tier::Complex).unwrap();
+        ev.complex().check().unwrap();
+        let dz = 2e-6;
+        let expected_top = if (angle - 90.0).abs() < 1e-12 { 4e-6 } else { 4e-6 - 2.0 * dz / angle.to_radians().tan() };
+        let expected_area = 40e-6 * 10e-6 - 0.5 * (4e-6 + expected_top) * dz;
+        assert!(close(ev.regions()[1].measure, expected_area), "angle {angle} area mismatch");
+    }
+
+    // Steep inward angle that pinches top_width <= 0 is refused cleanly.
+    let mut bad = Model::new_2d();
+    assert!(bad.trapezoid("pinch", 0.0, 0.0, 5.0, 2.0, 60.0).is_err());
+    let _ = RegionKind::Hole;
+}
+
+#[test]
+fn hole_overlap_warning_triggers_only_when_material_overpaints_hole() {
+    use geom::model::RegionKind;
+    // Hole before Material without subtracting -> emits FR-B-10 warning
+    let mut m_warn = Model::new_2d();
+    let box_ = m_warn.rect("box", (0.0, 0.0), (10.0, 10.0));
+    let hole = m_warn.rect("hole", (3.0, 3.0), (7.0, 7.0));
+    m_warn.overlay_full(&[("via", hole, RegionKind::Hole, None), ("air", box_, RegionKind::Material, None)], &[]);
+    let ev_warn = m_warn.eval(Tier::Complex).unwrap();
+    assert!(
+        ev_warn.warnings.iter().any(|w| w.contains("overlaps Hole region 'via'") && w.contains("air")),
+        "expected filled-hole warning, got {:?}",
+        ev_warn.warnings
+    );
+
+    // Proper difference subtracting the hole -> zero filled-hole warnings
+    let mut m_ok = Model::new_2d();
+    let box_ok = m_ok.rect("box", (0.0, 0.0), (10.0, 10.0));
+    let hole_ok = m_ok.rect("hole", (3.0, 3.0), (7.0, 7.0));
+    let air_sub = m_ok.difference("air_sub", box_ok, &[hole_ok]);
+    m_ok.overlay_full(&[("via", hole_ok, RegionKind::Hole, None), ("air", air_sub, RegionKind::Material, None)], &[]);
+    let ev_ok = m_ok.eval(Tier::Complex).unwrap();
+    assert!(
+        !ev_ok.warnings.iter().any(|w| w.contains("overlaps Hole region")),
+        "unexpected filled-hole warning: {:?}",
+        ev_ok.warnings
+    );
+}

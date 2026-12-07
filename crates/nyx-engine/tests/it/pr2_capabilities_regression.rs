@@ -601,3 +601,123 @@ fn pr1_engine_driven_sparams_network_farfield_and_active_reflection() {
     );
     assert_eq!(ar_pairs["count"], json!(4), "{ar_pairs}");
 }
+
+#[test]
+fn v052_pr2_sheet2d_eval_fdtd_monitors_and_active_domains() {
+    // 1. Evaluate [sheet_2d] material with chemical potential & magnetic bias overrides + list_analyses coverage.
+    let mut e0 = Engine::new();
+    let ev = cmd(
+        &mut e0,
+        "evaluate_material",
+        json!({ "name": "graphene", "frequency": 1.0e12, "mu_c_ev": 0.4, "b_0_t": 2.0 }),
+    );
+    let s2d = &ev["sheet_2d"];
+    assert_eq!(s2d["is_non_symmetric"], json!(true), "{ev}");
+    assert!(s2d["sigma_xx"][0].as_f64().is_some_and(|x| x.is_finite() && x > 0.0), "{ev}");
+    let sxy_re = s2d["sigma_xy"][0].as_f64().unwrap_or(0.0);
+    let sxy_im = s2d["sigma_xy"][1].as_f64().unwrap_or(0.0);
+    assert!(sxy_re.hypot(sxy_im) > 0.0, "magnetic field b_0_t must induce non-zero sigma_xy: {ev}");
+
+    let la = cmd(&mut e0, "list_analyses", json!({}));
+    let la_ids: Vec<&str> =
+        la.as_array().expect("list_analyses array").iter().filter_map(|v| v["analysis"].as_str()).collect();
+    for id in ["jones", "kinetic_inductance", "fdtd_time_monitor", "fdtd_field_monitor"] {
+        assert!(la_ids.contains(&id), "list_analyses missing '{id}': {la_ids:?}");
+    }
+
+    // 2. FDTD Engine solve + fdtd_time_monitor / fdtd_field_monitor analyses.
+    let mut ef = Engine::new();
+    cmd(&mut ef, "project_new", json!({ "title": "FDTD Monitors E2E", "dim": 2, "h": 0.003, "ephemeral": true }));
+    cmd(&mut ef, "add_rect", json!({ "name": "air", "min": [0.0, 0.0], "max": [0.015, 0.015] }));
+    cmd(&mut ef, "add_overlay", json!({ "regions": [{ "name": "air", "input": "air" }] }));
+    let fdtd_cfg = json!({
+        "max_steps": 40,
+        "grid": { "auto": { "wavelength_min_m": 0.03, "min_steps_per_wave": 6.0 } },
+        "sources": [{
+            "kind": "point_dipole",
+            "name": "src",
+            "position": [0.005, 0.0, 0.005],
+            "component": 1,
+            "magnetic": false,
+            "waveform": { "kind": "ricker", "f0_hz": 10.0e9, "amplitude": 1.0 }
+        }],
+        "monitors": [
+            {
+                "kind": "field_time_monitor",
+                "name": "probe_t",
+                "position": [0.008, 0.0, 0.005],
+                "component": 1,
+                "sample_stride": 1
+            },
+            {
+                "kind": "field_monitor",
+                "name": "probe_f",
+                "lo": [0.008, 0.0, 0.005],
+                "hi": [0.008, 0.0, 0.005],
+                "freqs_hz": [10.0e9]
+            }
+        ]
+    });
+    cmd(
+        &mut ef,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "fdtd",
+            "order": 1,
+            "study_params": { "config_json": serde_json::to_string(&fdtd_cfg).unwrap() }
+        }),
+    );
+    cmd(&mut ef, "set_material", json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0 } }));
+    let sol_f = cmd(&mut ef, "solve_run", json!({}));
+    assert_eq!(sol_f["results"][0]["diagnostics"]["converged"], json!(true), "{sol_f}");
+
+    let tm = cmd(
+        &mut ef,
+        "analyse",
+        json!({ "analysis": "fdtd_time_monitor", "physics": "ems", "params": { "name": "probe_t", "freqs_hz": [10.0e9] } }),
+    );
+    assert_eq!(tm["freqs_hz"].as_array().map(|a| a.len()), Some(1), "{tm}");
+    let fm = cmd(
+        &mut ef,
+        "analyse",
+        json!({ "analysis": "fdtd_field_monitor", "physics": "ems", "params": { "name": "probe_f" } }),
+    );
+    assert_eq!(fm["name"], json!("probe_f"), "{fm}");
+    assert_eq!(fm["freqs_hz"].as_array().map(|a| a.len()), Some(1), "{fm}");
+
+    // 3. active_domains partial boundary resolution on plane(z = 0) spanning kept & pruned domains.
+    let mut ea = Engine::new();
+    cmd(&mut ea, "project_new", json!({ "title": "Active Domains BC", "dim": 2, "h": 0.25, "ephemeral": true }));
+    cmd(&mut ea, "add_rect", json!({ "name": "keep", "min": [0.0, 0.0], "max": [1.0, 1.0] }));
+    cmd(&mut ea, "add_rect", json!({ "name": "prune", "min": [1.0, 0.0], "max": [2.0, 1.0] }));
+    cmd(
+        &mut ea,
+        "add_overlay",
+        json!({ "regions": [{ "name": "keep", "input": "keep" }, { "name": "prune", "input": "prune" }] }),
+    );
+    cmd(&mut ea, "add_physics", json!({ "physics": "sms", "study": "static", "order": 1 }));
+    cmd(
+        &mut ea,
+        "set_material",
+        json!({ "physics": "sms", "region": "keep", "material": { "E": 100e9, "nu": 0.3, "rho": 7800.0 } }),
+    );
+    cmd(
+        &mut ea,
+        "set_material",
+        json!({ "physics": "sms", "region": "prune", "material": { "E": 100e9, "nu": 0.3, "rho": 7800.0 } }),
+    );
+    cmd(&mut ea, "set_mesh", json!({ "active_domains": ["keep"] }));
+    cmd(
+        &mut ea,
+        "add_condition",
+        json!({ "physics": "sms", "on": "plane(z = 0.0)", "kind": "fixed", "params": { "ux": 0.0, "uz": 0.0 } }),
+    );
+    cmd(
+        &mut ea,
+        "add_condition",
+        json!({ "physics": "sms", "on": "boundary(region(keep)) & plane(z = 1.0)", "kind": "load", "params": { "traction": [0.0, 0.0, -1.0e5] } }),
+    );
+    let sol_a = cmd(&mut ea, "solve_run", json!({}));
+    assert_eq!(sol_a["results"][0]["diagnostics"]["converged"], json!(true), "{sol_a}");
+}

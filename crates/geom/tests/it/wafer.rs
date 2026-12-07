@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! The wafer frame is native: x lateral, y along the propagation direction, z the surface normal. A 2D model is the x-z
 //! cross-section (entities at y = 0); a 3D waveguide is that profile swept along y. No conversions anywhere.
@@ -409,4 +409,62 @@ fn pml_serde_backward_and_outward_round_trip() {
     assert!(!json_text.contains("\"window\""), "Outward mode with None window omits window key: {json_text}");
     let back: FeatureList = serde_json::from_str(&json_text).unwrap();
     assert_eq!(back, m.list);
+}
+
+#[test]
+fn spherical_pml_allows_strictly_interior_sheet_and_rejects_piercing_sheet() {
+    // Interior sheet strictly inside the physical sphere succeeds under Spherical PML.
+    let mut m_ok = Model::new_3d();
+    let sph = m_ok.sphere("air", (0.0, 0.0, 0.0), 2.0);
+    let disk = m_ok.circle("disk", (0.0, 0.0), 0.8);
+    m_ok.sheet("patch", disk, 0.0);
+    m_ok.overlay(&[("air", sph)]);
+    m_ok.absorbing_layer("pml", PmlCoordKind::Spherical, 0.5, 4.0);
+    let ev_ok = m_ok.eval(Tier::Complex).expect("interior disk sheet under spherical PML must pass");
+    assert!(ev_ok.faces().iter().any(|f| f.is_sheet()));
+    assert_eq!(ev_ok.pml_regions().len(), 1);
+
+    // Sheet extending out to or beyond r_in breaks spherical ray invariance and must be refused.
+    let mut m_bad = Model::new_3d();
+    let sph_b = m_bad.sphere("air", (0.0, 0.0, 0.0), 2.0);
+    let disk_b = m_bad.circle("disk", (0.0, 0.0), 2.1);
+    m_bad.sheet("big_patch", disk_b, 0.0);
+    m_bad.overlay(&[("air", sph_b)]);
+    m_bad.absorbing_layer("pml", PmlCoordKind::Spherical, 0.5, 4.0);
+    let err = m_bad.eval(Tier::Complex).err().expect("piercing sheet under spherical PML must fail").0;
+    assert!(err.contains("Spherical PML") && err.contains("Sheet 'big_patch'"), "unexpected error: {err}");
+}
+
+#[test]
+fn rect_sheet_3d_builds_vertical_and_tilted_3d_sheets() {
+    let mut m = Model::new_3d();
+    let cav = m.box_("cav", (-2.0, -2.0, -2.0), (2.0, 2.0, 2.0));
+    m.rect_sheet_3d("y_port", [-1.0, 0.0, -0.5], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 2.0, 1.0).unwrap();
+    m.rect_sheet_3d("x_port", [0.5, -0.5, -0.5], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 1.0, 1.0).unwrap();
+    m.overlay(&[("cav", cav)]);
+    let ev = m.eval(Tier::Complex).unwrap();
+    ev.complex().check().unwrap();
+    let y_faces: Vec<_> = ev.faces().iter().filter(|f| f.is_sheet() && f.name.contains("y_port")).collect();
+    let x_faces: Vec<_> = ev.faces().iter().filter(|f| f.is_sheet() && f.name.contains("x_port")).collect();
+    assert!(!y_faces.is_empty());
+    assert!(!x_faces.is_empty());
+    let y_area: f64 = y_faces.iter().map(|f| f.area).sum();
+    let x_area: f64 = x_faces.iter().map(|f| f.area).sum();
+    assert!(close(y_area, 2.0), "expected y_port area 2.0, got {y_area}");
+    assert!(close(x_area, 1.0), "expected x_port area 1.0, got {x_area}");
+    assert!(y_faces.iter().all(|f| close(f.bbox.lo[1], 0.0) && close(f.bbox.hi[1], 0.0)));
+    assert!(x_faces.iter().all(|f| close(f.bbox.lo[0], 0.5) && close(f.bbox.hi[0], 0.5)));
+}
+
+#[test]
+fn microstrip_builder_produces_conforming_3d_sheets_and_regions() {
+    let mut m = Model::new_3d();
+    let ms = m.microstrip("ms", 10e-3, 4e-3, 0.5e-3, 0.8e-3, 0.0, 2.5e-3).unwrap();
+    m.overlay_defs(ms.regions("air", "sub"), vec![]);
+    let ev = m.eval(Tier::Complex).unwrap();
+    ev.complex().check().unwrap();
+    assert_eq!(ev.regions().len(), 2);
+    let trace_area: f64 =
+        ev.faces().iter().filter(|f| f.is_sheet() && f.name.contains("ms_trace")).map(|f| f.area).sum();
+    assert!(close(trace_area, 10e-3 * 0.8e-3), "expected trace area 8e-6, got {trace_area}");
 }

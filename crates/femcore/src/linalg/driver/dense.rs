@@ -342,3 +342,27 @@ pub fn svd_c64_dense(a: &crate::linalg::dense::Dense<C64>) -> Result<DenseSvdC64
     }
     Ok((u_dense, s, v_dense))
 }
+
+/// General nonsymmetric complex eigenvalues of a real `n × n` row-major matrix via `faer`.
+pub fn dense_eig_f64(a: &[f64], n: usize) -> Result<Vec<C64>, String> {
+    if a.len() != n * n {
+        return Err(format!(
+            "dense_eig_f64: expected {} elements, got {}",
+            n * n,
+            a.len()
+        ));
+    }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if a.iter().any(|x| !x.is_finite()) {
+        return Err("dense_eig_f64 failed: matrix contains NaN or infinity".into());
+    }
+    let m = to_faer(a, n, n);
+    let eigs = m
+        .eigenvalues()
+        .map_err(|e| format!("dense_eig_f64 failed: {e:?}"));
+    crate::linalg::faer_glue::clear_upper_vector_state();
+    let eigs = eigs?;
+    Ok(eigs.into_iter().map(|z| C64::new(z.re, z.im)).collect())
+}

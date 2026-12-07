@@ -58,7 +58,7 @@ fn extrude_overlay_2d_inner(
     waves: Option<(&Sizing, &PhysicsSizing)>,
     sheet_dz_override: Option<f64>,
     infer_dz_from_m2: bool,
-    warnings: Vec<String>,
+    mut warnings: Vec<String>,
 ) -> Result<MeshedGeom, String> {
     if ev.list.dim != 3 || m2.dim != 2 {
         return Err(
@@ -586,8 +586,9 @@ fn extrude_overlay_2d_inner(
 
     // Canonical Dompierre vertex ordering synchronized across 2D horizontal periodic boundary twins
     // so vertical side-wall quad diagonals agree vertex-for-vertex on paired source/dest boundaries.
-    let dompierre_rank: Vec<usize> = {
+    let (dompierre_rank, periodic_v): (Vec<usize>, Vec<bool>) = {
         let mut rank: Vec<usize> = (0..n2).collect();
+        let mut per_v = vec![false; n2];
         let pairs = ev.periodic_pairs();
         if !pairs.is_empty() && n2 > 0 {
             let mut face_to_oes: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -649,6 +650,12 @@ fn extrude_overlay_2d_inner(
                 if src_v.is_empty() || dst_v.is_empty() {
                     continue;
                 }
+                for &sv in &src_v {
+                    per_v[sv as usize] = true;
+                }
+                for &dv in &dst_v {
+                    per_v[dv as usize] = true;
+                }
                 let mut grid: HashMap<(i64, i64), Vec<u32>> = HashMap::new();
                 for &sv in &src_v {
                     grid.entry(gkey(pt2(sv))).or_default().push(sv);
@@ -681,7 +688,7 @@ fn extrude_overlay_2d_inner(
                     }
                 }
             }
-            let max_hops = pairs.len().min(6);
+            let max_hops = pairs.len().max(4);
             let mut order: Vec<(u32, u32)> = (0..n2 as u32)
                 .map(|v| {
                     let mut cur = v;
@@ -703,7 +710,7 @@ fn extrude_overlay_2d_inner(
                 rank[v as usize] = r;
             }
         }
-        rank
+        (rank, per_v)
     };
 
     if !use_z_coarsen {
@@ -719,6 +726,15 @@ fn extrude_overlay_2d_inner(
         if projected_tets > max_cells as u128 {
             return Err(format!(
                 "3D sheet mesh exceeds max_cells limit: n_tri2={ntri2}, n_slabs={n_active_slabs}, projected_tets={projected_tets} > max_cells={max_cells}; increase h / dz_min / z_growth_ratio, lower max_z_slabs, enable z_coarsen, or raise max_cells"
+            ));
+        }
+        if plan.opts.gap_cells.is_some()
+            && (projected_tets > 150_000
+                || (eff_max_cells.is_some() && projected_tets * 5 > max_cells as u128))
+        {
+            warnings.push(format!(
+                "3D sheet mesh with gap_cells={:.2} and {n_active_slabs} z-slabs projects {projected_tets} tets (cell count scales ~ n_tri2 * n_slabs); consider enabling z_coarsen=True, capping max_z_slabs, or increasing dz_min",
+                plan.opts.gap_cells.unwrap_or(0.0)
             ));
         }
         // Default exact prismatic Dompierre path (bit-identical to baseline when AF-2/5/6 flags are off)
@@ -1075,6 +1091,15 @@ fn extrude_overlay_2d_inner(
                 "3D sheet mesh exceeds max_cells limit: n_tri2={ntri2}, n_slabs={n_active_slabs}, projected_tets={min_uncoarsened_tets} > max_cells={max_cells}; increase h / dz_min / z_growth_ratio, lower max_z_slabs, or raise max_cells"
             ));
         }
+        if plan.opts.gap_cells.is_some()
+            && (min_uncoarsened_tets > 150_000
+                || (eff_max_cells.is_some() && min_uncoarsened_tets * 5 > max_cells as u128))
+        {
+            warnings.push(format!(
+                "3D sheet mesh with gap_cells={:.2} and {n_active_slabs} z-slabs projects {min_uncoarsened_tets} near-sheet tets (cell count scales ~ n_tri2 * n_slabs); consider capping max_z_slabs or increasing dz_min",
+                plan.opts.gap_cells.unwrap_or(0.0)
+            ));
+        }
     }
 
     let max_lvl = *level_of_zp.iter().max().unwrap_or(&0);
@@ -1145,6 +1170,7 @@ fn extrude_overlay_2d_inner(
             &levels_2d[m],
             &pts2,
             &frozen_v,
+            &periodic_v,
             &dompierre_rank,
             h_target,
             h_layer_max,

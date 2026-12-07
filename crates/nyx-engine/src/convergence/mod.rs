@@ -194,6 +194,8 @@ pub struct ConvergenceJob {
     pub(crate) isolable: bool,
     /// machine RAM probe used for admission checks (`estimate::admit`)
     pub(crate) memory_probe: crate::estimate::MemoryProbe,
+    /// optional explicit solver RAM ceiling in bytes (`--memory MB`)
+    pub(crate) memory_ceiling: Option<u64>,
     /// timeout when waiting for memory headroom during admission
     pub(crate) memory_wait_timeout: Option<f64>,
     /// cached algebraic residual of the present solve (used when present grid solve is reused)
@@ -515,7 +517,22 @@ impl ConvergenceJob {
         let cells = model.mesh().n_cells() as u64;
         let chain_key = crate::estimate::chain_key_for_project(&project, targets);
         if let Some(est) = self.history.estimate(&chain_key, dim, cells) {
-            crate::estimate::admit(&est, self.limits.force, &self.memory_probe, progress, self.memory_wait_timeout)?;
+            crate::estimate::admit_with_ceiling(
+                &est,
+                self.limits.force,
+                &self.memory_probe,
+                progress,
+                self.memory_wait_timeout,
+                self.memory_ceiling,
+            )?;
+        } else if let Some(cold) = crate::estimate::analytical_cold_start_estimate(&project, targets, model.mesh()) {
+            crate::estimate::admit_cold_start(
+                &cold,
+                self.limits.force,
+                &self.memory_probe,
+                progress,
+                self.memory_ceiling,
+            )?;
         }
 
         if self.isolate_locked {
@@ -706,6 +723,7 @@ impl Engine {
             path_roots: self.path_roots.clone(),
             isolable: self.isolable,
             memory_probe: self.memory_probe.clone(),
+            memory_ceiling: self.memory_ceiling,
             memory_wait_timeout: self.memory_wait_timeout,
             present_residual: None,
         }

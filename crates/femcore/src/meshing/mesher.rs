@@ -1010,9 +1010,21 @@ pub(crate) fn mesh_chains_with_seeds(
             }
         }
     }
+    let max_fi = cdt
+        .inner_faces()
+        .map(|f| f.fix().index())
+        .max()
+        .unwrap_or(0);
+    let mut face_verts: Vec<Option<[usize; 3]>> = vec![None; max_fi + 1];
+    let mut face_area2 = vec![0.0_f64; max_fi + 1];
+    let mut face_dom: Vec<Option<i32>> = vec![None; max_fi + 1];
+    let mut face_touches_con = vec![false; max_fi + 1];
+    let mut face_adj_uncon: Vec<Vec<usize>> = vec![Vec::new(); max_fi + 1];
+
     let mut kept_without_outer_guard = 0usize;
     let mut skipped_exterior = 0usize;
     for f in cdt.inner_faces() {
+        let fi = f.fix().index();
         let [a, b, c] = f.vertices();
         let (ia, ib, ic) = (
             canon[a.fix().index()],
@@ -1050,12 +1062,80 @@ pub(crate) fn mesh_chains_with_seeds(
             (pos[0][0] + pos[1][0] + pos[2][0]) / 3.0,
             (pos[0][1] + pos[1][1] + pos[2][1]) / 3.0,
         ]);
-        if let Some(domain) = domain_at(cen) {
+        let dom = domain_at(cen);
+        if dom.is_some() {
             kept_without_outer_guard += 1;
-            if exterior_face.contains(&f.fix().index()) {
+            if exterior_face.contains(&fi) {
                 skipped_exterior += 1;
                 continue;
             }
+        } else if exterior_face.contains(&fi) {
+            continue;
+        }
+        face_verts[fi] = Some([ia, ib, ic]);
+        face_area2[fi] = area2;
+        face_dom[fi] = dom;
+        for de in f.adjacent_edges() {
+            if de.is_constraint_edge() {
+                face_touches_con[fi] = true;
+            } else if let Some(nf) = de.rev().face().as_inner() {
+                let nfi = nf.fix().index();
+                if nfi <= max_fi && !exterior_face.contains(&nfi) {
+                    face_adj_uncon[fi].push(nfi);
+                }
+            }
+        }
+    }
+
+    // Harmonize curved-chord boundary slivers whose centroids drifted across an analytical
+    // boundary curve while still sitting inside a constraint-bounded connected CDT component (`FR-B-2`).
+    let mut visited_comp = vec![false; max_fi + 1];
+    for start in 0..=max_fi {
+        if visited_comp[start] || face_verts[start].is_none() {
+            continue;
+        }
+        let mut comp = vec![start];
+        visited_comp[start] = true;
+        let mut head = 0;
+        while head < comp.len() {
+            let u = comp[head];
+            head += 1;
+            for &v in &face_adj_uncon[u] {
+                if !visited_comp[v] && face_verts[v].is_some() {
+                    visited_comp[v] = true;
+                    comp.push(v);
+                }
+            }
+        }
+        if comp.len() >= 2 {
+            let mut votes: Vec<(Option<i32>, f64)> = Vec::new();
+            let mut total_a2 = 0.0_f64;
+            for &fi in &comp {
+                let a = face_area2[fi];
+                total_a2 += a;
+                let d = face_dom[fi];
+                if let Some(entry) = votes.iter_mut().find(|(k, _)| *k == d) {
+                    entry.1 += a;
+                } else {
+                    votes.push((d, a));
+                }
+            }
+            if votes.len() > 1 && total_a2 > 0.0 {
+                votes.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let (maj_dom, maj_area) = votes[0];
+                if maj_area >= 0.90 * total_a2 {
+                    for &fi in &comp {
+                        if face_dom[fi] != maj_dom && face_touches_con[fi] {
+                            face_dom[fi] = maj_dom;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for fi in 0..=max_fi {
+        if let (Some([ia, ib, ic]), Some(domain)) = (face_verts[fi], face_dom[fi]) {
             cells.extend_from_slice(&[ia as u32, ib as u32, ic as u32]);
             cell_labels.push(domain);
         }
@@ -1115,6 +1195,16 @@ pub(crate) fn mesh_chains_with_seeds(
                 }
             }
             let mut any = false;
+            let cap_seg_tol = (1e-6 * scale).max(1e-12);
+            let mut cap_cands = Vec::new();
+            let on_seg_bvh = |p0: [f64; 2], p1: [f64; 2], cands: &mut Vec<usize>| -> bool {
+                let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
+                seg_bvh.candidates_within(mid, cap_seg_tol, cands);
+                cands.iter().any(|&si| {
+                    let s = &seg_bvh.segs[si];
+                    dist_point_segment(mid, s.a, s.b) <= cap_seg_tol
+                })
+            };
             for (ci_cap, &(u, v, m)) in caps.iter().enumerate() {
                 if cap_healed[ci_cap] {
                     continue;
@@ -1123,10 +1213,31 @@ pub(crate) fn mesh_chains_with_seeds(
                 let e_um = (u.min(m), u.max(m));
                 let e_mv = (m.min(v), m.max(v));
                 if let Some(&(1, ci)) = e_info.get(&e_uv) {
-                    if e_info.get(&e_um).map(|&(cnt, _)| cnt) == Some(1)
-                        && e_info.get(&e_mv).map(|&(cnt, _)| cnt) == Some(1)
-                    {
+                    let interior_slit = e_info.get(&e_um).map(|&(cnt, _)| cnt) == Some(1)
+                        && e_info.get(&e_mv).map(|&(cnt, _)| cnt) == Some(1);
+                    let outer_slit = !interior_slit
+                        && !e_info.contains_key(&e_um)
+                        && !e_info.contains_key(&e_mv)
+                        && {
+                            let (pu, pv, pm) = (
+                                den(vpos[u as usize]),
+                                den(vpos[v as usize]),
+                                den(vpos[m as usize]),
+                            );
+                            let (dx, dy) = (pv[0] - pu[0], pv[1] - pu[1]);
+                            let t_num = (pm[0] - pu[0]) * dx + (pm[1] - pu[1]) * dy;
+                            let len2 = dx * dx + dy * dy;
+                            len2 > 0.0
+                                && t_num > 0.0
+                                && t_num < len2
+                                && on_seg_bvh(pu, pm, &mut cap_cands)
+                                && on_seg_bvh(pm, pv, &mut cap_cands)
+                        };
+                    if interior_slit || outer_slit {
                         let t = [cells[3 * ci], cells[3 * ci + 1], cells[3 * ci + 2]];
+                        if t.contains(&m) {
+                            continue;
+                        }
                         let (d, p, q) = if (t[0].min(t[1]), t[0].max(t[1])) == e_uv {
                             (t[2], t[0], t[1])
                         } else if (t[1].min(t[2]), t[1].max(t[2])) == e_uv {
@@ -1134,6 +1245,24 @@ pub(crate) fn mesh_chains_with_seeds(
                         } else {
                             (t[1], t[2], t[0])
                         };
+                        let (pd, pp, pq, pm_n) = (
+                            vpos[d as usize],
+                            vpos[p as usize],
+                            vpos[q as usize],
+                            vpos[m as usize],
+                        );
+                        let c_orig =
+                            (pp[0] - pd[0]) * (pq[1] - pd[1]) - (pp[1] - pd[1]) * (pq[0] - pd[0]);
+                        let c_left = (pp[0] - pd[0]) * (pm_n[1] - pd[1])
+                            - (pp[1] - pd[1]) * (pm_n[0] - pd[0]);
+                        let c_right = (pm_n[0] - pd[0]) * (pq[1] - pd[1])
+                            - (pm_n[1] - pd[1]) * (pq[0] - pd[0]);
+                        if c_orig == 0.0
+                            || c_left * c_orig <= 1e-12 * c_orig * c_orig
+                            || c_right * c_orig <= 1e-12 * c_orig * c_orig
+                        {
+                            continue;
+                        }
                         let dom = cell_labels[ci];
                         let new_ci = cells.len() / 3;
                         cells[3 * ci..3 * ci + 3].copy_from_slice(&[d, p, m]);
@@ -1248,9 +1377,13 @@ pub(crate) fn mesh_chains_with_seeds(
     }
     // boundary facets: edges used by exactly one kept cell
     let mut edge_count: HashMap<(u32, u32), u32> = HashMap::new();
-    for t in cells.chunks(3) {
+    let mut edge_owner: HashMap<(u32, u32), i32> = HashMap::new();
+    for (ci, t) in cells.chunks(3).enumerate() {
+        let dom = cell_labels[ci];
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-            *edge_count.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            let k = (a.min(b), a.max(b));
+            *edge_count.entry(k).or_insert(0) += 1;
+            edge_owner.insert(k, dom);
         }
     }
     let mut boundary: Vec<(u32, u32)> = edge_count
@@ -1280,8 +1413,22 @@ pub(crate) fn mesh_chains_with_seeds(
             }
         }
         let lab = best.map(|b| b.2).ok_or_else(|| {
+            let dom_str = edge_owner
+                .get(&(a.min(b), a.max(b)))
+                .map_or_else(|| "?".to_string(), |d| d.to_string());
+            let mut near: Option<(f64, i32)> = None;
+            for s in &seg_bvh.segs {
+                let d = dist_point_segment(mid, s.a, s.b);
+                if near.is_none_or(|(bd, _)| d < bd) {
+                    near = Some((d, s.label));
+                }
+            }
+            let near_str = near.map_or_else(
+                || "none".to_string(),
+                |(d, l)| format!("label {l} at dist={d:.3e}"),
+            );
             format!(
-                "a boundary edge near ({:.4e}, {:.4e}) belongs to no shape edge",
+                "a boundary edge near ({:.4e}, {:.4e}) in domain {dom_str} belongs to no shape edge (search_r={search_r:.3e}, nearest {near_str})",
                 mid[0], mid[1]
             )
         })?;

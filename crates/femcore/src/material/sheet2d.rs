@@ -84,6 +84,8 @@ pub const SHEET_2D_KEYS: &[&str] = &[
     "sigma_uu_im",
     "sigma_vv_re",
     "sigma_vv_im",
+    "sigma_xy_re",
+    "sigma_xy_im",
     "sigma_unit",
     "frequency_unit",
     "poles_u",
@@ -92,6 +94,7 @@ pub const SHEET_2D_KEYS: &[&str] = &[
     "data",
     "data_uu",
     "data_vv",
+    "data_xy",
 ];
 
 // 32-point Gauss-Legendre nodes and weights on [-1, 1] (deterministic fixed-order quadrature).
@@ -297,6 +300,9 @@ pub enum Sheet2dModel {
         sigma_uu_0: [f64; 2],
         /// Constant baseline complex sheet conductivity `[re, im]` $\sigma_{vv,0}$ in Siemens.
         sigma_vv_0: [f64; 2],
+        /// Optional constant antisymmetric Hall baseline `[re, im]` ($\sigma_{uv} = -\sigma_{vu} = \sigma_{xy,0}$) in Siemens.
+        #[serde(default)]
+        sigma_xy_0: [f64; 2],
         /// Oscillator poles along principal axis $u$.
         poles_u: Vec<Sheet2dPole>,
         /// Oscillator poles along principal axis $v$.
@@ -304,7 +310,8 @@ pub enum Sheet2dModel {
         /// Frequency unit string used in TOML representation (e.g. `"THz"` or `"rad/s"`).
         frequency_unit: String,
     },
-    /// Tabulated complex 2D surface conductivity $\sigma_{uu}(\omega), \sigma_{vv}(\omega)$ interpolated via PCHIP.
+    /// Tabulated complex 2D surface conductivity $\sigma_{uu}(\omega), \sigma_{vv}(\omega)$ and optional
+    /// antisymmetric Hall component $\sigma_{xy}(\omega) = -\sigma_{yx}(\omega)$ interpolated via PCHIP.
     Tabulated {
         /// Strictly increasing angular frequency knots $\omega_k$ in $\text{rad/s}$.
         omega: Vec<f64>,
@@ -316,6 +323,12 @@ pub enum Sheet2dModel {
         sigma_vv_re: Vec<f64>,
         /// Imaginary part of $\sigma_{vv}(\omega_k)$ in Siemens (in $\exp(+i\omega t)$ convention).
         sigma_vv_im: Vec<f64>,
+        /// Optional real part of antisymmetric Hall $\sigma_{xy}(\omega_k)$ in Siemens (empty = zero).
+        #[serde(default)]
+        sigma_xy_re: Vec<f64>,
+        /// Optional imaginary part of antisymmetric Hall $\sigma_{xy}(\omega_k)$ in Siemens (empty = zero).
+        #[serde(default)]
+        sigma_xy_im: Vec<f64>,
         /// Frequency unit string used in TOML representation.
         frequency_unit: String,
     },
@@ -517,6 +530,12 @@ impl Sheet2d {
                 let sv_im = s
                     .quantity("sigma_vv_im", Dim::SheetConductivity, Some(&sigma_unit))?
                     .unwrap_or(su_im);
+                let sxy_re = s
+                    .quantity("sigma_xy_re", Dim::SheetConductivity, Some(&sigma_unit))?
+                    .unwrap_or(0.0);
+                let sxy_im = s
+                    .quantity("sigma_xy_im", Dim::SheetConductivity, Some(&sigma_unit))?
+                    .unwrap_or(0.0);
 
                 let read_poles = |sec: &mut Section, key: &str| -> Result<Vec<Sheet2dPole>, MaterialError> {
                     let Some(val) = sec.value(key) else {
@@ -566,6 +585,7 @@ impl Sheet2d {
                 Sheet2dModel::Anisotropic {
                     sigma_uu_0: [su_re, su_im],
                     sigma_vv_0: [sv_re, sv_im],
+                    sigma_xy_0: [sxy_re, sxy_im],
                     poles_u,
                     poles_v,
                     frequency_unit: freq_unit,
@@ -579,10 +599,10 @@ impl Sheet2d {
                 let freq_scale = units::to_si(1.0, &freq_unit, Dim::Frequency)
                     .map_err(|m| s.err("frequency_unit", m))?;
 
-                let (omega, sigma_uu_re, sigma_uu_im, sigma_vv_re, sigma_vv_im) =
+                let (omega, sigma_uu_re, sigma_uu_im, sigma_vv_re, sigma_vv_im, sigma_xy_re, sigma_xy_im) =
                     if let Some(val) = s.value("data") {
                         let toml::Value::Array(rows) = val else {
-                            return Err(s.err("data", "must be an array of rows [freq, sigma_re, sigma_im] or [freq, su_re, su_im, sv_re, sv_im]"));
+                            return Err(s.err("data", "must be an array of rows [freq, sigma_re, sigma_im], [freq, su_re, su_im, sv_re, sv_im], or [freq, su_re, su_im, sv_re, sv_im, sxy_re, sxy_im]"));
                         };
                         if rows.len() < 2 {
                             return Err(s.err("data", "tabulated sheet_2d requires at least 2 frequency points"));
@@ -592,17 +612,22 @@ impl Sheet2d {
                         let mut u_im = Vec::with_capacity(rows.len());
                         let mut v_re = Vec::with_capacity(rows.len());
                         let mut v_im = Vec::with_capacity(rows.len());
+                        let mut xy_re = Vec::with_capacity(rows.len());
+                        let mut xy_im = Vec::with_capacity(rows.len());
                         for (idx, r) in rows.iter().enumerate() {
                             let toml::Value::Array(cols) = r else {
                                 return Err(s.err("data", format!("row {idx} must be a list of numbers")));
                             };
-                            if cols.len() != 3 && cols.len() != 5 {
-                                return Err(s.err("data", format!("row {idx} must have 3 (isotropic) or 5 (anisotropic) columns")));
+                            if !matches!(cols.len(), 3 | 5 | 7) {
+                                return Err(s.err(
+                                    "data",
+                                    format!("row {idx} must have 3 (isotropic), 5 (anisotropic), or 7 (anisotropic + Hall sigma_xy) columns"),
+                                ));
                             }
                             let wk = s.number_of("data", &cols[0])? * freq_scale;
                             let ure = s.number_of("data", &cols[1])? * sigma_scale;
                             let uim = s.number_of("data", &cols[2])? * sigma_scale;
-                            let (vre, vim) = if cols.len() == 5 {
+                            let (vre, vim) = if cols.len() >= 5 {
                                 (
                                     s.number_of("data", &cols[3])? * sigma_scale,
                                     s.number_of("data", &cols[4])? * sigma_scale,
@@ -610,13 +635,32 @@ impl Sheet2d {
                             } else {
                                 (ure, uim)
                             };
+                            let (xre, xim) = if cols.len() == 7 {
+                                (
+                                    s.number_of("data", &cols[5])? * sigma_scale,
+                                    s.number_of("data", &cols[6])? * sigma_scale,
+                                )
+                            } else {
+                                (0.0, 0.0)
+                            };
                             w.push(wk);
                             u_re.push(ure);
                             u_im.push(uim);
                             v_re.push(vre);
                             v_im.push(vim);
+                            xy_re.push(xre);
+                            xy_im.push(xim);
                         }
-                        (w, u_re, u_im, v_re, v_im)
+                        let has_xy = xy_re.iter().chain(&xy_im).any(|&v| v != 0.0);
+                        (
+                            w,
+                            u_re,
+                            u_im,
+                            v_re,
+                            v_im,
+                            if has_xy { xy_re } else { Vec::new() },
+                            if has_xy { xy_im } else { Vec::new() },
+                        )
                     } else if let Some(val_uu) = s.value("data_uu").cloned() {
                         type Col3 = (Vec<f64>, Vec<f64>, Vec<f64>);
                         let parse_3col = |sec: &Section, key: &str, v: &toml::Value| -> Result<Col3, MaterialError> {
@@ -654,7 +698,18 @@ impl Sheet2d {
                         } else {
                             (u_re.clone(), u_im.clone())
                         };
-                        (w, u_re, u_im, v_re, v_im)
+                        let (xy_re, xy_im) = if let Some(val_xy) = s.value("data_xy").cloned() {
+                            let (wxy, xre, xim) = parse_3col(s, "data_xy", &val_xy)?;
+                            if wxy.len() != w.len()
+                                || wxy.iter().zip(&w).any(|(a, b)| (a - b).abs() > 1e-12 * b.abs().max(1.0))
+                            {
+                                return Err(s.err("data_xy", "data_xy frequency knots must match data_uu"));
+                            }
+                            (xre, xim)
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                        (w, u_re, u_im, v_re, v_im, xy_re, xy_im)
                     } else if let Some(w_raw) = s.numbers("omega")? {
                         if w_raw.len() < 2 {
                             return Err(s.err("omega", "tabulated sheet_2d requires at least 2 frequency points"));
@@ -680,14 +735,26 @@ impl Sheet2d {
                             .numbers("sigma_vv_im")?
                             .map(|arr| arr.into_iter().map(|v| v * sigma_scale).collect())
                             .unwrap_or_else(|| u_im.clone());
+                        let xy_re: Vec<f64> = s
+                            .numbers("sigma_xy_re")?
+                            .map(|arr| arr.into_iter().map(|v| v * sigma_scale).collect())
+                            .unwrap_or_default();
+                        let xy_im: Vec<f64> = s
+                            .numbers("sigma_xy_im")?
+                            .map(|arr| arr.into_iter().map(|v| v * sigma_scale).collect())
+                            .unwrap_or_default();
                         if u_re.len() != w.len()
                             || u_im.len() != w.len()
                             || v_re.len() != w.len()
                             || v_im.len() != w.len()
+                            || (!xy_re.is_empty() && xy_re.len() != w.len())
+                            || (!xy_im.is_empty() && xy_im.len() != w.len())
                         {
                             return Err(s.err("omega", "all conductivity arrays must have the same length as omega"));
                         }
-                        (w, u_re, u_im, v_re, v_im)
+                        let xy_re = if !xy_im.is_empty() && xy_re.is_empty() { vec![0.0; w.len()] } else { xy_re };
+                        let xy_im = if !xy_re.is_empty() && xy_im.is_empty() { vec![0.0; w.len()] } else { xy_im };
+                        (w, u_re, u_im, v_re, v_im, xy_re, xy_im)
                     } else {
                         return Err(s.err("data", "tabulated sheet_2d requires `data` rows or `omega` + `sigma_uu_re` + `sigma_uu_im` arrays"));
                     };
@@ -710,6 +777,8 @@ impl Sheet2d {
                     sigma_uu_im,
                     sigma_vv_re,
                     sigma_vv_im,
+                    sigma_xy_re,
+                    sigma_xy_im,
                     frequency_unit: freq_unit,
                 }
             }
@@ -773,6 +842,7 @@ impl Sheet2d {
             Sheet2dModel::Anisotropic {
                 sigma_uu_0,
                 sigma_vv_0,
+                sigma_xy_0,
                 poles_u,
                 poles_v,
                 frequency_unit,
@@ -785,6 +855,10 @@ impl Sheet2d {
                 t.insert("sigma_uu_im".into(), toml::Value::Float(sigma_uu_0[1]));
                 t.insert("sigma_vv_re".into(), toml::Value::Float(sigma_vv_0[0]));
                 t.insert("sigma_vv_im".into(), toml::Value::Float(sigma_vv_0[1]));
+                if sigma_xy_0[0] != 0.0 || sigma_xy_0[1] != 0.0 {
+                    t.insert("sigma_xy_re".into(), toml::Value::Float(sigma_xy_0[0]));
+                    t.insert("sigma_xy_im".into(), toml::Value::Float(sigma_xy_0[1]));
+                }
                 if !poles_u.is_empty() {
                     let rows = poles_u
                         .iter()
@@ -818,21 +892,31 @@ impl Sheet2d {
                 sigma_uu_im,
                 sigma_vv_re,
                 sigma_vv_im,
+                sigma_xy_re,
+                sigma_xy_im,
                 frequency_unit,
             } => {
                 t.insert("model".into(), "tabulated".into());
                 t.insert("sigma_unit".into(), "S".into());
                 t.insert("frequency_unit".into(), frequency_unit.clone().into());
                 let f_scale = units::to_si(1.0, frequency_unit, Dim::Frequency).unwrap_or(1.0);
+                let has_xy = sigma_xy_re.len() == omega.len()
+                    && sigma_xy_im.len() == omega.len()
+                    && sigma_xy_re.iter().chain(sigma_xy_im).any(|&v| v != 0.0);
                 let rows = (0..omega.len())
                     .map(|k| {
-                        toml::Value::Array(vec![
+                        let mut cols = vec![
                             toml::Value::Float(omega[k] / f_scale),
                             toml::Value::Float(sigma_uu_re[k]),
                             toml::Value::Float(sigma_uu_im[k]),
                             toml::Value::Float(sigma_vv_re[k]),
                             toml::Value::Float(sigma_vv_im[k]),
-                        ])
+                        ];
+                        if has_xy {
+                            cols.push(toml::Value::Float(sigma_xy_re[k]));
+                            cols.push(toml::Value::Float(sigma_xy_im[k]));
+                        }
+                        toml::Value::Array(cols)
                     })
                     .collect();
                 t.insert("data".into(), toml::Value::Array(rows));
@@ -841,11 +925,18 @@ impl Sheet2d {
     }
 
     /// Whether this 2D sheet exhibits a non-symmetric conductivity tensor ($\sigma_{xy} \neq \sigma_{yx}$),
-    /// e.g. under a non-zero out-of-plane magnetic field bias $B_0 \neq 0$.
+    /// e.g. under a non-zero out-of-plane magnetic field bias $B_0 \neq 0$ or tabulated Hall $\sigma_{xy} \neq 0$.
     pub fn is_non_symmetric(&self) -> bool {
         match &self.model {
             Sheet2dModel::KuboGraphene { b_0, .. } => b_0.abs() > 0.0,
-            Sheet2dModel::Anisotropic { .. } | Sheet2dModel::Tabulated { .. } => false,
+            Sheet2dModel::Anisotropic { sigma_xy_0, .. } => {
+                sigma_xy_0[0] != 0.0 || sigma_xy_0[1] != 0.0
+            }
+            Sheet2dModel::Tabulated {
+                sigma_xy_re,
+                sigma_xy_im,
+                ..
+            } => sigma_xy_re.iter().chain(sigma_xy_im).any(|&v| v != 0.0),
         }
     }
 
@@ -919,6 +1010,7 @@ impl Sheet2d {
             Sheet2dModel::Anisotropic {
                 sigma_uu_0,
                 sigma_vv_0,
+                sigma_xy_0,
                 poles_u,
                 poles_v,
                 ..
@@ -931,7 +1023,7 @@ impl Sheet2d {
                 for p in poles_v {
                     sv += p.eval(omega);
                 }
-                (su, sv, Complex64::new(0.0, 0.0))
+                (su, sv, Complex64::new(sigma_xy_0[0], sigma_xy_0[1]))
             }
             Sheet2dModel::Tabulated {
                 omega: w_grid,
@@ -939,6 +1031,8 @@ impl Sheet2d {
                 sigma_uu_im,
                 sigma_vv_re,
                 sigma_vv_im,
+                sigma_xy_re,
+                sigma_xy_im,
                 ..
             } => {
                 let su = Complex64::new(
@@ -949,7 +1043,16 @@ impl Sheet2d {
                     pchip_eval_sheet(w_grid, sigma_vv_re, omega),
                     pchip_eval_sheet(w_grid, sigma_vv_im, omega),
                 );
-                (su, sv, Complex64::new(0.0, 0.0))
+                let sxy = if sigma_xy_re.len() == w_grid.len() && sigma_xy_im.len() == w_grid.len()
+                {
+                    Complex64::new(
+                        pchip_eval_sheet(w_grid, sigma_xy_re, omega),
+                        pchip_eval_sheet(w_grid, sigma_xy_im, omega),
+                    )
+                } else {
+                    Complex64::new(0.0, 0.0)
+                };
+                (su, sv, sxy)
             }
         };
 
@@ -975,6 +1078,46 @@ impl Sheet2d {
         }
         Ok([[t00, t01], [t10, t11]])
     }
+
+    /// Evaluates the full `[sheet_2d]` conductivity summary at `freq_hz` (`Hz`) for material read-back (`G-A2-4`).
+    pub fn evaluate(
+        &self,
+        freq_hz: f64,
+        temp_k_override: Option<f64>,
+        mu_c_j_override: Option<f64>,
+        b_0_t_override: Option<f64>,
+    ) -> Result<Sheet2dEval, String> {
+        if !freq_hz.is_finite() || freq_hz <= 0.0 {
+            return Err(format!(
+                "sheet_2d evaluation frequency must be positive and finite (got {freq_hz})"
+            ));
+        }
+        let omega = 2.0 * PI * freq_hz;
+        let t = self.eval_tensor(omega, temp_k_override, mu_c_j_override, b_0_t_override)?;
+        Ok(Sheet2dEval {
+            freq_hz,
+            omega,
+            sigma_xx: [t[0][0].re, t[0][0].im],
+            sigma_xy: [t[0][1].re, t[0][1].im],
+            sigma_yx: [t[1][0].re, t[1][0].im],
+            sigma_yy: [t[1][1].re, t[1][1].im],
+            is_non_symmetric: (t[0][1] - t[1][0]).norm() > 1e-18,
+            is_frequency_dependent: self.is_frequency_dependent(),
+        })
+    }
+}
+
+/// Structured read-back result for `[sheet_2d]` tensor evaluation (`G-A2-4`, `exp(+i omega t)` convention, Siemens).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Sheet2dEval {
+    pub freq_hz: f64,
+    pub omega: f64,
+    pub sigma_xx: [f64; 2],
+    pub sigma_xy: [f64; 2],
+    pub sigma_yx: [f64; 2],
+    pub sigma_yy: [f64; 2],
+    pub is_non_symmetric: bool,
+    pub is_frequency_dependent: bool,
 }
 
 /// Evaluates the analytical Kubo monolayer graphene conductivity components $(\sigma_{xx}, \sigma_{xy})$
@@ -1427,5 +1570,45 @@ poles_v = [[0.0, 2.0, 1.0]]
                 "Hermitian dissipation part must stay passive at T={temp_k} K"
             );
         }
+    }
+
+    #[test]
+    fn tabulated_hall_tensor_eval_roundtrip_and_readback() {
+        let toml_txt = r#"
+format = 2
+name = "qhe_tab"
+[sheet_2d]
+model = "tabulated"
+frequency_unit = "THz"
+sigma_unit = "S"
+theta_deg = 25.0
+data = [
+  [1.0, 2.0e-5, -1.0e-5, 2.0e-5, -1.0e-5, 7.7e-5, 0.2e-5],
+  [2.0, 1.5e-5, -2.0e-5, 1.5e-5, -2.0e-5, 7.7e-5, 0.4e-5],
+  [4.0, 1.0e-5, -2.5e-5, 1.0e-5, -2.5e-5, 7.7e-5, 0.8e-5],
+]
+"#;
+        let spec =
+            crate::material::MaterialSpec::from_toml(toml_txt).expect("parse tabulated Hall");
+        let sh = spec.sheet_2d.as_ref().expect("[sheet_2d] parsed");
+        assert!(
+            sh.is_non_symmetric(),
+            "tabulated sheet with sigma_xy != 0 must be non-symmetric"
+        );
+        let ev = spec
+            .evaluate_sheet2d(2.0e12, None, None, None)
+            .expect("evaluate_sheet2d");
+        assert!(ev.is_non_symmetric);
+        assert!((ev.sigma_xx[0] - 1.5e-5).abs() < 1e-18);
+        assert!((ev.sigma_xy[0] - 7.7e-5).abs() < 1e-18);
+        assert!((ev.sigma_yx[0] + 7.7e-5).abs() < 1e-18);
+        assert!((ev.sigma_xy[1] - 0.4e-5).abs() < 1e-18);
+        assert!((ev.sigma_yx[1] + 0.4e-5).abs() < 1e-18);
+
+        // Round-trip TOML serialization preserves 7-column Hall data
+        let mut tbl = toml::Table::new();
+        sh.write(&mut tbl);
+        let data = tbl["data"].as_array().unwrap();
+        assert_eq!(data[0].as_array().unwrap().len(), 7);
     }
 }

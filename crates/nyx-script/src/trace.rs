@@ -92,7 +92,13 @@ pub fn prelude(engine: &Engine) -> String {
             "    def {n}(self, *a, **kw):\n        return _nyx_host.aio.{n}(*a, **kw)\n\n"
         ));
     }
-    s.push_str("\nclass _Nyx:\n    def __init__(self):\n        self.aio = _NyxAio()\n\n");
+    s.push_str("class _NyxSpecial:\n");
+    for n in crate::special::FUNCTIONS {
+        s.push_str(&format!(
+            "    def {n}(self, *a, **kw):\n        return _nyx_host.special.{n}(*a, **kw)\n\n"
+        ));
+    }
+    s.push_str("\nclass _Nyx:\n    def __init__(self):\n        self.aio = _NyxAio()\n        self.special = _NyxSpecial()\n\n");
     s.push_str("    def call(self, *a, **kw):\n        if len(a) == 0:\n            return _nyx_host.call(**_nyx_kw(kw))\n        return _nyx_host.call(a[0], *_nyx_pos(a[1:]), **_nyx_kw(kw))\n\n");
     for c in engine.catalog() {
         let takes_formula = c
@@ -420,7 +426,7 @@ fn roots<'a>(body: &'a [Stmt], defs: &HashMap<String, Vec<&'a StmtFunctionDef>>)
                     Expr::Attribute(a) => match &*a.value {
                         Expr::Name(n) => n.id.as_str() == "nyx",
                         Expr::Attribute(inner) => {
-                            inner.attr.as_str() == "aio"
+                            matches!(inner.attr.as_str(), "aio" | "special")
                                 && matches!(&*inner.value, Expr::Name(n) if n.id.as_str() == "nyx")
                         }
                         _ => false,

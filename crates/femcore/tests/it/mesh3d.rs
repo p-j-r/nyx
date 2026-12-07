@@ -309,3 +309,80 @@ fn the_adaptive_mesher_and_structured_pml_work_in_3d_and_the_2d_only_options_are
         plain.mesh.n_cells()
     );
 }
+
+#[test]
+fn cdt3d_refine_capped_triggers_warning_and_scales_with_max_cells() {
+    use femcore::meshing::cdt3d::{
+        plc_input_from_tagged_filtered, tetrahedralize_plc, Cdt3dOptions,
+    };
+    use femcore::meshing::geomdrive::evaluate;
+
+    let def_opts = Cdt3dOptions::default();
+    assert_eq!(def_opts.max_refine_points, 50_000);
+    assert_eq!(def_opts.max_steiner_points, 250_000);
+
+    let mut m = Model::new_3d();
+    let cx = m.cylinder_along("cx", geom::model::Axis::X, (-1.0, 0.0, 0.0), 0.4, 2.0);
+    let cz = m.cylinder_along("cz", geom::model::Axis::Z, (0.0, 2.0, -1.0), 0.4, 2.0);
+    m.overlay(&[("cx", cx), ("cz", cz)]);
+    let ev = evaluate(&m.list).unwrap();
+    let labels = ev.label_map().unwrap();
+    let plc = ev
+        .tagged_plc()
+        .expect("Mixed-axis cylinder model should have TaggedPlc");
+    let region_h = vec![0.1; ev.regions().len()];
+    let skip = vec![false; ev.regions().len()];
+    let plc_in = plc_input_from_tagged_filtered(
+        plc,
+        &ev,
+        &labels,
+        &region_h,
+        &std::collections::BTreeMap::new(),
+        &skip,
+    );
+
+    let capped_opts = Cdt3dOptions {
+        max_edge_len: Some(0.1),
+        max_refine_points: 2,
+        ..Cdt3dOptions::default()
+    };
+    let capped_out = tetrahedralize_plc(&plc_in, &capped_opts).unwrap();
+    assert!(
+        capped_out.report.refine_capped,
+        "expected refine_capped=true when hitting max_refine_points=2 on coarse PLC"
+    );
+
+    let un_capped = mesh_model(&m.list, &MeshPlan::simple(0.2)).unwrap();
+    assert!(
+        !un_capped
+            .warnings
+            .iter()
+            .any(|w| w.contains("Steiner point cap")),
+        "unexpected Steiner cap warning on moderate mesh: {:?}",
+        un_capped.warnings
+    );
+}
+
+#[test]
+fn cdt3d_refined_port_face_diagnostic_warns_when_under_resolved() {
+    let mut m = Model::new_3d();
+    let cav = m.box_("cav", (-2.0, -2.0, -2.0), (2.0, 2.0, 2.0));
+    let cx = m.cylinder_along("cx", geom::model::Axis::X, (-1.0, 0.0, 0.0), 0.3, 2.0);
+    let cz = m.cylinder_along("cz", geom::model::Axis::Z, (0.0, 1.0, -1.0), 0.3, 2.0);
+    m.overlay(&[("cav", cav), ("cx", cx), ("cz", cz)]);
+    m.size(
+        "coarse_port",
+        Selector::Name("cav.ymin".into()),
+        Some(5.0.into()),
+        None,
+        None,
+    );
+    let g = mesh_model(&m.list, &MeshPlan::simple(5.0)).unwrap();
+    assert!(
+        g.warnings
+            .iter()
+            .any(|w| w.contains("produced only") && w.contains("cav.ymin")),
+        "expected under-resolved refined face diagnostic warning, got {:?}",
+        g.warnings
+    );
+}

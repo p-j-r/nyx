@@ -866,6 +866,40 @@ pub(crate) fn assemble_maxwell_mixed_split_ref(
     )
 }
 
+/// Assembles a reduced Nédélec mass matrix over `include_cell(ci)` on a native 3D `MixedDiscretisation`.
+pub(crate) fn assemble_cell_subset_mass_mixed_red(
+    mesh: &MixedDiscretisation,
+    ned: &NedMixed,
+    pmat: &CCsr,
+    eps_proj: C3,
+    include_cell: &(dyn Fn(usize) -> bool + Sync),
+) -> CCsr {
+    let nc = mesh.n_cells();
+    let n = ned.n_dofs;
+    let zero_c3 = [[c(0.0, 0.0); 3]; 3];
+    let (ptrs, flat, max_nb) = flatten_usize_cell_dofs(nc, |ci| ned.cell_dofs(ci));
+    let [m_full] = assemble_static_multi::<1, _, _, _, _, _>(
+        n,
+        nc,
+        max_nb,
+        |ci| &flat[ptrs[ci]..ptrs[ci + 1]],
+        include_cell,
+        || (NedEvalScratch::new(), Vec::new(), Vec::new()),
+        |ci, mats, (scratch, w, cu)| {
+            let iso = IsoparametricCell::from_mesh(mesh, ci);
+            let deg = mixed_cell_quad_degree(mesh, ci, iso.curved, false);
+            let rule = quad_rule_mixed(iso.cell_type, deg);
+            let nb = nedelec_nloc(iso.cell_type, ned.order);
+            for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
+                let jac = eval_cell_basis_3d(mesh, ned, ci, &iso, xi, scratch, w, cu);
+                let wq = w_ref * jac.det.abs();
+                add_maxwell_point_c3(1, nb, mats[0], w, cu, wq, &eps_proj, &zero_c3);
+            }
+        },
+    );
+    femcore::periodic::congruence(pmat, &m_full)
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn add_bloch_point_c3(
@@ -1606,7 +1640,20 @@ pub fn assemble_ibc_and_jj_3d_mixed(
     jj_bcs: &[LumpedJjBc],
     f_ref: f64,
 ) -> Result<(IbcJjAssembly3D, Vec<usize>, Vec<usize>, Vec<Vec<usize>>), String> {
-    assemble_ibc_and_jj_3d_mixed_with_mode(mesh, ned, pec_labels, ibc_bcs, jj_bcs, f_ref, false)
+    assemble_ibc_and_jj_3d_mixed_with_mode(mesh, ned, pec_labels, ibc_bcs, jj_bcs, f_ref, false, false)
+}
+
+/// Like [`assemble_ibc_and_jj_3d_mixed`], splitting dispersive (`f_ref <= 0`) surface-impedance Gramians
+/// into `dispersive_ibc_grams` for multi-frequency `driven` evaluation.
+pub fn assemble_ibc_and_jj_3d_mixed_driven(
+    mesh: &MixedDiscretisation,
+    ned: &NedMixed,
+    pec_labels: &[i32],
+    ibc_bcs: &[SurfaceImpedanceBc],
+    jj_bcs: &[LumpedJjBc],
+    f_ref: f64,
+) -> Result<(IbcJjAssembly3D, Vec<usize>, Vec<usize>, Vec<Vec<usize>>), String> {
+    assemble_ibc_and_jj_3d_mixed_with_mode(mesh, ned, pec_labels, ibc_bcs, jj_bcs, f_ref, false, true)
 }
 
 /// Like [`assemble_ibc_and_jj_3d_mixed`], supporting `ibc_mode` (`"direct" | "perturbative" | "auto"`) for `cavity`.
@@ -1618,9 +1665,10 @@ pub fn assemble_ibc_and_jj_3d_mixed_cavity(
     jj_bcs: &[LumpedJjBc],
     f_ref: f64,
 ) -> Result<(IbcJjAssembly3D, Vec<usize>, Vec<usize>, Vec<Vec<usize>>), String> {
-    assemble_ibc_and_jj_3d_mixed_with_mode(mesh, ned, pec_labels, ibc_bcs, jj_bcs, f_ref, true)
+    assemble_ibc_and_jj_3d_mixed_with_mode(mesh, ned, pec_labels, ibc_bcs, jj_bcs, f_ref, true, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_ibc_and_jj_3d_mixed_with_mode(
     mesh: &MixedDiscretisation,
     ned: &NedMixed,
@@ -1629,6 +1677,7 @@ fn assemble_ibc_and_jj_3d_mixed_with_mode(
     jj_bcs: &[LumpedJjBc],
     f_ref: f64,
     allow_perturbative: bool,
+    split_dispersive: bool,
 ) -> Result<(IbcJjAssembly3D, Vec<usize>, Vec<usize>, Vec<Vec<usize>>), String> {
     let n = ned.n_dofs;
     let face_to_cell = build_face_to_cell_3d_mixed(mesh);
@@ -1650,6 +1699,7 @@ fn assemble_ibc_and_jj_3d_mixed_with_mode(
 
     let mut k_ibc_coo = Coo::new(n, n);
     let mut c_ibc_coo = Coo::new(n, n);
+    let mut dispersive_ibc_grams: Vec<(usize, RCsr)> = Vec::new();
     let mut ibc_seen = BTreeSet::new();
     let mut ibc_facets = Vec::new();
     let mut ibc_tris = Vec::new();
@@ -1663,7 +1713,7 @@ fn assemble_ibc_and_jj_3d_mixed_with_mode(
         cell_sheet[ci] = Some(SheetCellKind::Pec { n_hat: n_out });
     }
 
-    for bc in ibc_bcs {
+    for (bc_idx, bc) in ibc_bcs.iter().enumerate() {
         let f_bc = if bc.f_ref > 0.0 { bc.f_ref } else { f_ref };
         let omega_bc = (2.0 * PI * f_bc).max(1e-30);
         let (r_s, l_k_sq) = bc.eval_zs_at(f_bc);
@@ -1765,6 +1815,8 @@ fn assemble_ibc_and_jj_3d_mixed_with_mode(
             ));
         }
 
+        let is_dispersive_split = split_dispersive && bc.f_ref <= 0.0 && bc.is_dispersive_eval();
+        let mut g_disp_coo = is_dispersive_split.then(|| Coo::new(n, n));
         for f in bc_facets {
             ibc_facets.push(f);
             ibc_tris.extend(facet_tri_decomposition(mesh.facet(f)));
@@ -1780,13 +1832,23 @@ fn assemble_ibc_and_jj_3d_mixed_with_mode(
                     }
                 }
             }
-            if k_scale > 0.0 {
-                let kb: Vec<f64> = m_loc.iter().map(|&v| v * k_scale).collect();
-                k_ibc_coo.push_block(&bnd_dofs, &bnd_dofs, &kb);
+            if let Some(ref mut g_coo) = g_disp_coo {
+                g_coo.push_block(&bnd_dofs, &bnd_dofs, &m_loc);
+            } else {
+                if k_scale > 0.0 {
+                    let kb: Vec<f64> = m_loc.iter().map(|&v| v * k_scale).collect();
+                    k_ibc_coo.push_block(&bnd_dofs, &bnd_dofs, &kb);
+                }
+                if c_scale > 0.0 {
+                    let cb: Vec<f64> = m_loc.iter().map(|&v| v * c_scale).collect();
+                    c_ibc_coo.push_block(&bnd_dofs, &bnd_dofs, &cb);
+                }
             }
-            if c_scale > 0.0 {
-                let cb: Vec<f64> = m_loc.iter().map(|&v| v * c_scale).collect();
-                c_ibc_coo.push_block(&bnd_dofs, &bnd_dofs, &cb);
+        }
+        if let Some(g_coo) = g_disp_coo {
+            let g_csr = g_coo.to_csr();
+            if g_csr.nnz() > 0 {
+                dispersive_ibc_grams.push((bc_idx, g_csr));
             }
         }
     }
@@ -1898,6 +1960,7 @@ fn assemble_ibc_and_jj_3d_mixed_with_mode(
             jj_ports,
             cell_sheet,
             warnings,
+            dispersive_ibc_grams,
         },
         pec_facets,
         ibc_facets,

@@ -244,10 +244,12 @@ mod tests {
                     MaterialAssign::Props(map) => {
                         map.get("eps_r_im").is_some_and(|&v| v > 0.0)
                             || map.get("loss_tangent").is_some_and(|&v| v > 0.0)
+                            || map.get("tan_delta").is_some_and(|&v| v > 0.0)
                     }
                     MaterialAssign::PropsTensor(map) | MaterialAssign::Override { overrides: map, .. } => {
                         matches!(map.get("eps_r_im"), Some(crate::spec::PropValue::Scalar(v)) if *v > 0.0)
                             || matches!(map.get("loss_tangent"), Some(crate::spec::PropValue::Scalar(v)) if *v > 0.0)
+                            || matches!(map.get("tan_delta"), Some(crate::spec::PropValue::Scalar(v)) if *v > 0.0)
                     }
                     _ => false,
                 }));

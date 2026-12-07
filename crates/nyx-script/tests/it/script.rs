@@ -678,3 +678,68 @@ fn on_print_streams_fragments_and_run_with_params_seeds_initial_params() {
     );
     let _ = std::fs::remove_dir_all(&r);
 }
+
+#[test]
+fn ux_e3_4_allows_mixed_dict_indexing_and_sorted_reverse_while_keeping_real_errors() {
+    let mut e = Engine::new();
+    let r = root("ux-e3-4");
+    let o = opts(&r);
+
+    let dynamic_src = r#"
+meta = {"a": [1.0, 4.0], "b": (0.5, 1.5)}
+diff = meta["a"][1] - meta["b"][1]
+rows = [{"val": 3.0}, {"val": 1.0}, {"val": 2.0}]
+vals = sorted([r["val"] for r in rows], reverse=True)
+{"diff": diff, "vals": vals}
+"#;
+    host::check(&mut e, "e3_4.nys", dynamic_src, &Limits::default(), &o)
+        .expect("UX-E3-4 dynamic dict indexing and sorted(reverse=True) must pass check");
+    let out = host::run(&mut e, "e3_4.nys", dynamic_src, &Limits::default(), &o).unwrap();
+    assert_eq!(out.value, json!({ "diff": 2.5, "vals": [3.0, 2.0, 1.0] }));
+
+    for bad in [
+        "nyx.nope()",
+        "nyx.set_param(value=1)",
+        "undefined_symbol_xyz + 1",
+    ] {
+        assert!(
+            host::check(&mut e, "bad.nys", bad, &Limits::default(), &o).is_err(),
+            "hard static error must still be rejected: {bad}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+#[test]
+fn ax_13_nyx_special_bessel_and_batch_mode() {
+    let mut e = Engine::new();
+    let r = root("ax-13-special");
+    let o = opts(&r);
+
+    let src = r#"
+j0 = nyx.special.sph_jn(0, 1.5)
+y0 = nyx.special.sph_yn(0, 1.5)
+j1 = nyx.special.sph_jn(1, 1.5)
+y1 = nyx.special.sph_yn(1, 1.5)
+wronsk_sph = j0 * y1 - j1 * y0
+j_all = nyx.special.sph_jn_all(3, 2.5)
+y_all = nyx.special.sph_yn_all(3, 2.5)
+bj0 = nyx.special.bessel_j(0, 2.404825557695773)
+by1 = nyx.special.bessel_y(1, 2.0)
+batch = nyx.special.sph_jn(2, [0.5 + 0.001 * k for k in range(5000)])
+{"wronsk_err": abs(wronsk_sph + 1.0 / (1.5 * 1.5)), "j_len": len(j_all), "y_len": len(y_all), "bj0": bj0, "by1": by1, "batch_len": len(batch), "batch_0": batch[0]}
+"#;
+    host::check(&mut e, "ax13.nys", src, &Limits::default(), &o).unwrap();
+    let out = host::run(&mut e, "ax13.nys", src, &Limits::default(), &o).unwrap();
+    assert_eq!(
+        out.calls, 0,
+        "nyx.special must not count against engine command call limit"
+    );
+    assert!(out.value["wronsk_err"].as_f64().unwrap() < 1.0e-13);
+    assert_eq!(out.value["j_len"], 4);
+    assert_eq!(out.value["y_len"], 4);
+    assert!(out.value["bj0"].as_f64().unwrap().abs() < 1.0e-13);
+    assert!(out.value["by1"].as_f64().unwrap().is_finite());
+    assert_eq!(out.value["batch_len"], 5000);
+    let _ = std::fs::remove_dir_all(&r);
+}

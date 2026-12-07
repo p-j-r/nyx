@@ -47,8 +47,8 @@ pub use cqed::{
     CELL_ERROR_KEY, CIRCUIT_ROM_KEY, DRIVEN_PORT_KEY, ELECTRO_AMR_KEY, INDUCTANCE_KEY, TLS_META_KEY,
 };
 pub use decode::{
-    audit_active_materials, materials_by_label_checked, tls_interface_from_material_name, tls_interfaces_from_spec,
-    MaterialAudit, MaterialClampEvent,
+    append_permittivity_provenance, audit_active_materials, describe_permittivity_choices, materials_by_label_checked,
+    tls_interface_from_material_name, tls_interfaces_from_spec, MaterialAudit, MaterialClampEvent, PermittivityChoice,
 };
 pub use desc::*;
 pub use diag::DiagBuilder;

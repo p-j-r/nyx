@@ -20,6 +20,9 @@ use std::f64::consts::PI;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FdtdWaveform {
     /// Smoothly windowed broadband Gaussian-modulated carrier pulse centered at `f0_hz` with 1/e spectral half-width `fwidth_hz`.
+    ///
+    /// Note: when `f0_hz / fwidth_hz < ~3.7`, the residual DC component `exp(-0.5 * (f0_hz / fwidth_hz)^2) > 1e-3`
+    /// injects a static charge offset into PEC enclosures; prefer [`FdtdWaveform::Ricker`] for zero-DC broadband excitation.
     GaussianPulse {
         f0_hz: f64,
         fwidth_hz: f64,
@@ -72,6 +75,18 @@ impl FdtdWaveform {
         }
     }
 
+    /// Returns the Gaussian-pulse DC spectral fraction `exp(-0.5 * (f0_hz / fwidth_hz)^2)` when `self` is
+    /// [`FdtdWaveform::GaussianPulse`], or `None` for zero-DC [`FdtdWaveform::Ricker`] and CW carriers.
+    pub fn gaussian_dc_fraction(&self) -> Option<f64> {
+        match *self {
+            Self::GaussianPulse { f0_hz, fwidth_hz, .. } if f0_hz > 0.0 && fwidth_hz > 0.0 => {
+                let r = f0_hz / fwidth_hz;
+                Some((-0.5 * r * r).exp())
+            }
+            _ => None,
+        }
+    }
+
     /// Time `t_end_pulse` (s) after which a finite pulse has decayed below `1e-8` of its peak (`0.0` for CW).
     pub fn pulse_end_time_s(&self) -> f64 {
         match *self {
@@ -79,7 +94,7 @@ impl FdtdWaveform {
                 let sigma_t = 1.0 / (2.0 * PI * fwidth_hz.max(1.0));
                 2.0 * peak_offset_sigma.max(4.5) * sigma_t
             }
-            Self::Ricker { f0_hz, .. } => 2.5 / f0_hz.max(1.0),
+            Self::Ricker { f0_hz, .. } => 2.7 / f0_hz.max(1.0),
             Self::ContinuousWave { .. } => 0.0,
         }
     }
@@ -191,8 +206,19 @@ impl FdtdWaveform {
 // ------------------------------------------------------------------ Source Specifications
 
 /// Source specification in `Study::Fdtd`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+///
+/// ## Point-Dipole Amplitude Convention (`PCBC-8`)
+/// For [`FdtdSourceSpec::PointDipole`], `waveform.amplitude` directly specifies the physical dipole
+/// moment independent of Yee cell volume `dV`:
+/// - `magnetic = false` (electric Hertzian dipole): current moment `I * l` in `A * m`
+///   (`amplitude = 1.0` means `I * l = 1 A * m`).
+/// - `magnetic = true` (magnetic dipole): magnetic current moment `I_m * l` in `V * m`
+///   (`amplitude = 1.0` means `I_m * l = 1 V * m`).
+///
+/// When `current_a` and/or `length_m` are provided (via JSON `"current_a"` / `"length_m"` on
+/// `"kind": "point_dipole"`, [`FdtdSourceSpec::PointDipoleWithMoment`], or [`FdtdSourceSpec::point_dipole`]),
+/// the injected dipole moment scales by `current_a.unwrap_or(1.0) * length_m.unwrap_or(1.0)`.
+#[derive(Clone, Debug, PartialEq)]
 pub enum FdtdSourceSpec {
     /// Unidirectional waveguide mode injector seeded by `nyx-ems::modes` / `modes_complex`.
     ModeSource {
@@ -202,6 +228,84 @@ pub enum FdtdSourceSpec {
         /// Coordinate along `axis` (m) of the injection plane.
         position_m: f64,
         /// `+1.0` for `+axis` injection, `-1.0` for `-axis` injection.
+        direction: f64,
+        mode_index: usize,
+        n_eff_guess: Option<f64>,
+        window_lo: Option<[f64; 2]>,
+        window_hi: Option<[f64; 2]>,
+        waveform: FdtdWaveform,
+    },
+    /// Planar TF/SF plane-wave source propagating along `direction * e_axis` in homogeneous background `(eps_bg, mu_bg)`.
+    PlaneWave {
+        name: String,
+        axis: usize,
+        position_m: f64,
+        direction: f64,
+        /// Polarization angle (rad) in the right-handed transverse `(u, v)` plane (`0` -> `E_u`, `pi/2` -> `E_v`).
+        pol_angle_rad: f64,
+        eps_bg: f64,
+        mu_bg: f64,
+        waveform: FdtdWaveform,
+    },
+    /// Focused Gaussian beam injected across a transverse TF/SF plane at `position_m`.
+    GaussianBeam {
+        name: String,
+        axis: usize,
+        position_m: f64,
+        direction: f64,
+        focus: [f64; 3],
+        waist_m: f64,
+        pol_angle_rad: f64,
+        eps_bg: f64,
+        mu_bg: f64,
+        waveform: FdtdWaveform,
+    },
+    /// Closed 2D/3D Total-Field / Scattered-Field (`TFSF`) box backed by a dispersion-matched 1D auxiliary Yee line!
+    Tfsf {
+        name: String,
+        lo: [f64; 3],
+        hi: [f64; 3],
+        /// Incident propagation axis (`0 = x`, `1 = y`, `2 = z`).
+        axis: usize,
+        /// `+1.0` (`+axis`) or `-1.0` (`-axis`).
+        direction: f64,
+        /// Polarization angle (rad) in `(u, v)` (`0` -> `E_u`, `pi/2` -> `E_v`).
+        pol_angle_rad: f64,
+        eps_bg: f64,
+        mu_bg: f64,
+        waveform: FdtdWaveform,
+    },
+    /// Soft electric or magnetic Hertzian point dipole at `position` (`amplitude = 1.0` -> `I*l = 1 A*m` or `1 V*m`).
+    PointDipole {
+        name: String,
+        position: [f64; 3],
+        /// Dipole component (`0 = x`, `1 = y`, `2 = z`).
+        component: usize,
+        magnetic: bool,
+        waveform: FdtdWaveform,
+    },
+    /// Soft electric or magnetic Hertzian point dipole with explicit physical `current_a` (A or V) and `length_m` (m).
+    ///
+    /// Serializes identically to `"kind": "point_dipole"` with `"current_a"` and `"length_m"` optional fields.
+    PointDipoleWithMoment {
+        name: String,
+        position: [f64; 3],
+        /// Dipole component (`0 = x`, `1 = y`, `2 = z`).
+        component: usize,
+        magnetic: bool,
+        current_a: Option<f64>,
+        length_m: Option<f64>,
+        waveform: FdtdWaveform,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum FdtdSourceSpecWire {
+    ModeSource {
+        name: String,
+        axis: usize,
+        position_m: f64,
         #[serde(default = "default_one")]
         direction: f64,
         #[serde(default = "default_mode_one")]
@@ -214,14 +318,12 @@ pub enum FdtdSourceSpec {
         window_hi: Option<[f64; 2]>,
         waveform: FdtdWaveform,
     },
-    /// Planar TF/SF plane-wave source propagating along `direction * e_axis` in homogeneous background `(eps_bg, mu_bg)`.
     PlaneWave {
         name: String,
         axis: usize,
         position_m: f64,
         #[serde(default = "default_one")]
         direction: f64,
-        /// Polarization angle (rad) in the right-handed transverse `(u, v)` plane (`0` -> `E_u`, `pi/2` -> `E_v`).
         #[serde(default)]
         pol_angle_rad: f64,
         #[serde(default = "default_one")]
@@ -230,7 +332,6 @@ pub enum FdtdSourceSpec {
         mu_bg: f64,
         waveform: FdtdWaveform,
     },
-    /// Focused Gaussian beam injected across a transverse TF/SF plane at `position_m`.
     GaussianBeam {
         name: String,
         axis: usize,
@@ -247,17 +348,13 @@ pub enum FdtdSourceSpec {
         mu_bg: f64,
         waveform: FdtdWaveform,
     },
-    /// Closed 2D/3D Total-Field / Scattered-Field (`TFSF`) box backed by a dispersion-matched 1D auxiliary Yee line!
     Tfsf {
         name: String,
         lo: [f64; 3],
         hi: [f64; 3],
-        /// Incident propagation axis (`0 = x`, `1 = y`, `2 = z`).
         axis: usize,
-        /// `+1.0` (`+axis`) or `-1.0` (`-axis`).
         #[serde(default = "default_one")]
         direction: f64,
-        /// Polarization angle (rad) in `(u, v)` (`0` -> `E_u`, `pi/2` -> `E_v`).
         #[serde(default)]
         pol_angle_rad: f64,
         #[serde(default = "default_one")]
@@ -266,16 +363,187 @@ pub enum FdtdSourceSpec {
         mu_bg: f64,
         waveform: FdtdWaveform,
     },
-    /// Soft electric or magnetic Hertzian point dipole at `position`.
     PointDipole {
         name: String,
         position: [f64; 3],
-        /// Dipole component (`0 = x`, `1 = y`, `2 = z`).
         component: usize,
         #[serde(default)]
         magnetic: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current_a: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        length_m: Option<f64>,
         waveform: FdtdWaveform,
     },
+}
+
+impl Serialize for FdtdSourceSpec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = match self {
+            Self::ModeSource {
+                name,
+                axis,
+                position_m,
+                direction,
+                mode_index,
+                n_eff_guess,
+                window_lo,
+                window_hi,
+                waveform,
+            } => FdtdSourceSpecWire::ModeSource {
+                name: name.clone(),
+                axis: *axis,
+                position_m: *position_m,
+                direction: *direction,
+                mode_index: *mode_index,
+                n_eff_guess: *n_eff_guess,
+                window_lo: *window_lo,
+                window_hi: *window_hi,
+                waveform: waveform.clone(),
+            },
+            Self::PlaneWave { name, axis, position_m, direction, pol_angle_rad, eps_bg, mu_bg, waveform } => {
+                FdtdSourceSpecWire::PlaneWave {
+                    name: name.clone(),
+                    axis: *axis,
+                    position_m: *position_m,
+                    direction: *direction,
+                    pol_angle_rad: *pol_angle_rad,
+                    eps_bg: *eps_bg,
+                    mu_bg: *mu_bg,
+                    waveform: waveform.clone(),
+                }
+            }
+            Self::GaussianBeam {
+                name,
+                axis,
+                position_m,
+                direction,
+                focus,
+                waist_m,
+                pol_angle_rad,
+                eps_bg,
+                mu_bg,
+                waveform,
+            } => FdtdSourceSpecWire::GaussianBeam {
+                name: name.clone(),
+                axis: *axis,
+                position_m: *position_m,
+                direction: *direction,
+                focus: *focus,
+                waist_m: *waist_m,
+                pol_angle_rad: *pol_angle_rad,
+                eps_bg: *eps_bg,
+                mu_bg: *mu_bg,
+                waveform: waveform.clone(),
+            },
+            Self::Tfsf { name, lo, hi, axis, direction, pol_angle_rad, eps_bg, mu_bg, waveform } => {
+                FdtdSourceSpecWire::Tfsf {
+                    name: name.clone(),
+                    lo: *lo,
+                    hi: *hi,
+                    axis: *axis,
+                    direction: *direction,
+                    pol_angle_rad: *pol_angle_rad,
+                    eps_bg: *eps_bg,
+                    mu_bg: *mu_bg,
+                    waveform: waveform.clone(),
+                }
+            }
+            Self::PointDipole { name, position, component, magnetic, waveform } => FdtdSourceSpecWire::PointDipole {
+                name: name.clone(),
+                position: *position,
+                component: *component,
+                magnetic: *magnetic,
+                current_a: None,
+                length_m: None,
+                waveform: waveform.clone(),
+            },
+            Self::PointDipoleWithMoment { name, position, component, magnetic, current_a, length_m, waveform } => {
+                FdtdSourceSpecWire::PointDipole {
+                    name: name.clone(),
+                    position: *position,
+                    component: *component,
+                    magnetic: *magnetic,
+                    current_a: *current_a,
+                    length_m: *length_m,
+                    waveform: waveform.clone(),
+                }
+            }
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for FdtdSourceSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = FdtdSourceSpecWire::deserialize(deserializer)?;
+        Ok(match wire {
+            FdtdSourceSpecWire::ModeSource {
+                name,
+                axis,
+                position_m,
+                direction,
+                mode_index,
+                n_eff_guess,
+                window_lo,
+                window_hi,
+                waveform,
+            } => Self::ModeSource {
+                name,
+                axis,
+                position_m,
+                direction,
+                mode_index,
+                n_eff_guess,
+                window_lo,
+                window_hi,
+                waveform,
+            },
+            FdtdSourceSpecWire::PlaneWave {
+                name,
+                axis,
+                position_m,
+                direction,
+                pol_angle_rad,
+                eps_bg,
+                mu_bg,
+                waveform,
+            } => Self::PlaneWave { name, axis, position_m, direction, pol_angle_rad, eps_bg, mu_bg, waveform },
+            FdtdSourceSpecWire::GaussianBeam {
+                name,
+                axis,
+                position_m,
+                direction,
+                focus,
+                waist_m,
+                pol_angle_rad,
+                eps_bg,
+                mu_bg,
+                waveform,
+            } => Self::GaussianBeam {
+                name,
+                axis,
+                position_m,
+                direction,
+                focus,
+                waist_m,
+                pol_angle_rad,
+                eps_bg,
+                mu_bg,
+                waveform,
+            },
+            FdtdSourceSpecWire::Tfsf { name, lo, hi, axis, direction, pol_angle_rad, eps_bg, mu_bg, waveform } => {
+                Self::Tfsf { name, lo, hi, axis, direction, pol_angle_rad, eps_bg, mu_bg, waveform }
+            }
+            FdtdSourceSpecWire::PointDipole { name, position, component, magnetic, current_a, length_m, waveform } => {
+                if current_a.is_some() || length_m.is_some() {
+                    Self::PointDipoleWithMoment { name, position, component, magnetic, current_a, length_m, waveform }
+                } else {
+                    Self::PointDipole { name, position, component, magnetic, waveform }
+                }
+            }
+        })
+    }
 }
 
 fn default_mode_one() -> usize {
@@ -283,13 +551,49 @@ fn default_mode_one() -> usize {
 }
 
 impl FdtdSourceSpec {
+    /// Constructs a calibrated Hertzian point dipole parameterized explicitly by drive current `current_a`
+    /// and effective element length `length_m` (physical moment = `waveform.amplitude * current_a * length_m`).
+    pub fn point_dipole(
+        name: impl Into<String>,
+        position: [f64; 3],
+        component: usize,
+        magnetic: bool,
+        current_a: f64,
+        length_m: f64,
+        waveform: FdtdWaveform,
+    ) -> Self {
+        Self::PointDipoleWithMoment {
+            name: name.into(),
+            position,
+            component,
+            magnetic,
+            current_a: Some(current_a),
+            length_m: Some(length_m),
+            waveform,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        spec_name(self)
+    }
+
+    pub fn dipole_moment_scale(&self) -> f64 {
+        match self {
+            Self::PointDipoleWithMoment { current_a, length_m, .. } => {
+                current_a.unwrap_or(1.0) * length_m.unwrap_or(1.0)
+            }
+            _ => 1.0,
+        }
+    }
+
     pub fn waveform(&self) -> &FdtdWaveform {
         match self {
             Self::ModeSource { waveform, .. }
             | Self::PlaneWave { waveform, .. }
             | Self::GaussianBeam { waveform, .. }
             | Self::Tfsf { waveform, .. }
-            | Self::PointDipole { waveform, .. } => waveform,
+            | Self::PointDipole { waveform, .. }
+            | Self::PointDipoleWithMoment { waveform, .. } => waveform,
         }
     }
 
@@ -348,6 +652,15 @@ impl FdtdSourceSpec {
             Self::PointDipole { position, component, .. } => {
                 if *component > 2 || position.iter().any(|v| !v.is_finite()) {
                     return Err("PointDipole source has invalid or non-finite parameters".into());
+                }
+            }
+            Self::PointDipoleWithMoment { position, component, current_a, length_m, .. } => {
+                if *component > 2
+                    || position.iter().any(|v| !v.is_finite())
+                    || current_a.is_some_and(|v| !v.is_finite())
+                    || length_m.is_some_and(|v| !v.is_finite() || v <= 0.0)
+                {
+                    return Err("PointDipoleWithMoment source has invalid or non-finite parameters".into());
                 }
             }
         }
@@ -901,6 +1214,36 @@ impl CompiledSource {
                     waveform: waveform.clone(),
                 })
             }
+            FdtdSourceSpec::PointDipoleWithMoment {
+                name,
+                position,
+                component,
+                magnetic,
+                current_a,
+                length_m,
+                waveform,
+            } => {
+                let is_center = match (*magnetic, *component) {
+                    (false, 0) => [true, false, false],
+                    (false, 1) => [false, true, false],
+                    (false, _) => [false, false, true],
+                    (true, 0) => [false, true, true],
+                    (true, 1) => [true, false, true],
+                    (true, _) => [true, true, false],
+                };
+                let scale = current_a.unwrap_or(1.0) * length_m.unwrap_or(1.0);
+                let mut weights = trilinear_dipole_weights(grid, is_center, *position);
+                for w in &mut weights {
+                    w.1 *= scale;
+                }
+                Ok(Self::Dipole {
+                    name: name.clone(),
+                    component: *component,
+                    magnetic: *magnetic,
+                    weights,
+                    waveform: waveform.clone(),
+                })
+            }
         }
     }
 }
@@ -911,7 +1254,8 @@ fn spec_name(s: &FdtdSourceSpec) -> &str {
         | FdtdSourceSpec::PlaneWave { name, .. }
         | FdtdSourceSpec::GaussianBeam { name, .. }
         | FdtdSourceSpec::Tfsf { name, .. }
-        | FdtdSourceSpec::PointDipole { name, .. } => name,
+        | FdtdSourceSpec::PointDipole { name, .. }
+        | FdtdSourceSpec::PointDipoleWithMoment { name, .. } => name,
     }
 }
 
@@ -964,11 +1308,195 @@ fn trilinear_dipole_weights(grid: &YeeGrid, is_center: [bool; 3], p: [f64; 3]) -
 
 // ------------------------------------------------------------------ Monitor Specifications & Results
 
+#[inline]
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+pub(crate) fn validate_resonance_method(kind: &str) -> Result<(), String> {
+    if matches!(kind, "prony" | "fdm" | "prony_stacked") {
+        Ok(())
+    } else {
+        Err(format!("FDTD resonance_finder method must be 'prony', 'fdm', or 'prony_stacked', got '{kind}'"))
+    }
+}
+
+pub(crate) fn validate_window_kind(kind: &str) -> Result<(), String> {
+    if matches!(kind, "none" | "rect" | "rectangular" | "tukey" | "hann" | "hamming" | "blackman") {
+        Ok(())
+    } else {
+        Err(format!(
+            "FDTD resonance window must be 'none', 'rect', 'tukey', 'hann', 'hamming', or 'blackman', got '{kind}'"
+        ))
+    }
+}
+
+/// Global resonance-extraction configuration on [`super::FdtdStudyConfig`] (`PCBC-6`).
+///
+/// Controls model order, ringdown time window bounds/taper, multi-order stability filtering,
+/// and stacked multi-probe Matrix-Pencil fitting across all `FieldTimeMonitor` probes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResonanceFinderConfig {
+    /// Extraction algorithm (`"prony"` default, `"fdm"`, or `"prony_stacked"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Global search frequency window `[f_min_hz, f_max_hz]`. Used by stacked fits and as default for probes without an explicit range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freq_range_hz: Option<[f64; 2]>,
+    /// Maximum number of modes retained per fit (defaults to `8` when unset; supports `130+` for dense cavities).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_modes: Option<usize>,
+    /// Matrix-Pencil Hankel subspace order `L` (`>= 2 * max_modes + 16` recommended for dense spectra).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<usize>,
+    /// Optional ringdown analysis start time (s). Defaults to `1.15 * pulse_end_s` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time_s: Option<f64>,
+    /// Optional ringdown analysis end time (s) truncating the time trace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time_s: Option<f64>,
+    /// Optional time window function applied to the ringdown segment (`"none"`/`"rect"` default, `"tukey"`, `"hann"`, `"hamming"`, `"blackman"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    /// When `true`, filters poles via two-order stabilization diagram consistency (`freq` and decay consistency).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stability_filter: bool,
+    /// When `true`, computes a joint vertically stacked Hankel Matrix-Pencil fit across all `FieldTimeMonitor` probes (`FdtdMonitorData::stacked_resonances`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stacked: bool,
+    /// Minimum amplitude threshold relative to strongest extracted mode (defaults to `0.02` for `<= 16` modes, `1e-4` for high-order/stacked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_amplitude_ratio: Option<f64>,
+}
+
+impl ResonanceFinderConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn check_finite(&self) -> Result<(), String> {
+        if let Some(ref m) = self.method {
+            validate_resonance_method(m)?;
+        }
+        if self.freq_range_hz.is_some_and(|r| !r[0].is_finite() || !r[1].is_finite() || r[0] <= 0.0 || r[1] <= r[0]) {
+            return Err("ResonanceFinderConfig freq_range_hz must satisfy 0 < f_min < f_max".into());
+        }
+        if self.max_modes == Some(0) {
+            return Err("ResonanceFinderConfig max_modes must be >= 1".into());
+        }
+        if self.order.is_some_and(|o| o < 4) {
+            return Err("ResonanceFinderConfig order must be >= 4".into());
+        }
+        if self.start_time_s.is_some_and(|t| !t.is_finite() || t < 0.0)
+            || self.end_time_s.is_some_and(|t| !t.is_finite() || t <= 0.0)
+        {
+            return Err("ResonanceFinderConfig start_time_s / end_time_s must be finite and valid".into());
+        }
+        if self.start_time_s.zip(self.end_time_s).is_some_and(|(ts, te)| te <= ts) {
+            return Err("ResonanceFinderConfig end_time_s must exceed start_time_s".into());
+        }
+        if let Some(ref w) = self.window {
+            validate_window_kind(w)?;
+        }
+        if self.min_amplitude_ratio.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v)) {
+            return Err("ResonanceFinderConfig min_amplitude_ratio must lie in [0, 1]".into());
+        }
+        Ok(())
+    }
+}
+
+/// Parameters controlling low-level Matrix-Pencil / Prony harmonic inversion.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResonanceExtractionOpts {
+    pub max_modes: usize,
+    pub order: Option<usize>,
+    pub window: Option<String>,
+    pub stability_filter: bool,
+    pub min_amplitude_ratio: Option<f64>,
+}
+
 /// Monitor specification in `Study::Fdtd`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FdtdMonitorSpec {
     /// On-the-fly complex DFT field monitor over `[lo, hi]` (`None` = entire simulation domain).
+    ///
+    /// When `lo == hi` (`Some(p), Some(p)`), evaluated directly at point `p` on the staggered Yee grid via
+    /// [`StaggeredStencil8`] without geometry-mesh interpolation, and returned in [`FdtdMonitorData::field_monitors`].
+    FieldMonitor { name: String, lo: Option<[f64; 3]>, hi: Option<[f64; 3]>, freqs_hz: Vec<f64> },
+    /// Planar Poynting-flux spectrum monitor `P(omega) = 0.5 Re int (E x H^*) . (normal_sign * e_axis) dS`.
+    FluxMonitor {
+        name: String,
+        axis: usize,
+        position_m: f64,
+        normal_sign: f64,
+        window_lo: Option<[f64; 2]>,
+        window_hi: Option<[f64; 2]>,
+        freqs_hz: Vec<f64>,
+    },
+    /// Cross-sectional FEM-seeded (`nyx-ems::modes`) modal wave monitor decomposing forward/backward amplitudes `(a_+, b_-)`.
+    ModeMonitor {
+        name: String,
+        axis: usize,
+        position_m: f64,
+        /// Inward forward wave direction (`+1.0` along `+axis`, `-1.0` along `-axis`).
+        forward_sign: f64,
+        mode_index: usize,
+        n_eff_guess: Option<f64>,
+        window_lo: Option<[f64; 2]>,
+        window_hi: Option<[f64; 2]>,
+        freqs_hz: Vec<f64>,
+    },
+    /// Planar Rayleigh-Floquet grating diffraction monitor over periodic transverse unit cell.
+    DiffractionMonitor {
+        name: String,
+        axis: usize,
+        position_m: f64,
+        /// Outward propagation sign (`+1.0` for `+axis`, `-1.0` for `-axis`).
+        normal_sign: f64,
+        eps_bg: f64,
+        mu_bg: f64,
+        /// Maximum Rayleigh order `|m| <= m_max`, `|n| <= n_max` (`3` by default).
+        max_order: i32,
+        freqs_hz: Vec<f64>,
+    },
+    /// Time-domain point probe with optional SVD Matrix-Pencil / Prony `ResonanceFinder`.
+    FieldTimeMonitor {
+        name: String,
+        position: [f64; 3],
+        /// `0 = Ex, 1 = Ey, 2 = Ez, 3 = Hx, 4 = Hy, 5 = Hz`.
+        component: usize,
+        sample_stride: usize,
+        /// Optional frequency search window `[f_min_hz, f_max_hz]` enabling Prony/Matrix-Pencil `(f_0, Q)` extraction.
+        prony_freq_range_hz: Option<[f64; 2]>,
+        /// Optional start time (s) for ringdown fitting (`None` automatically starts after all finite source pulses end!).
+        prony_start_time_s: Option<f64>,
+        /// Optional resonance extractor (`None` or `"prony"` uses Matrix-Pencil Prony; `"fdm"` uses Mandelshtam–Taylor Filter Diagonalization).
+        resonance_finder: Option<String>,
+    },
+    /// Time-domain point probe with full per-probe resonance order, end-time, windowing, and stability controls (`PCBC-6`).
+    ///
+    /// Serializes/deserializes seamlessly as `"kind": "field_time_monitor"`.
+    FieldTimeMonitorConfigured {
+        name: String,
+        position: [f64; 3],
+        component: usize,
+        sample_stride: usize,
+        prony_freq_range_hz: Option<[f64; 2]>,
+        prony_start_time_s: Option<f64>,
+        prony_end_time_s: Option<f64>,
+        resonance_finder: Option<String>,
+        max_modes: Option<usize>,
+        order: Option<usize>,
+        window: Option<String>,
+        stability_filter: bool,
+        min_amplitude_ratio: Option<f64>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)] // Serde snake_case tag names require `*_monitor`.
+enum FdtdMonitorSpecWire {
     FieldMonitor {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -977,7 +1505,6 @@ pub enum FdtdMonitorSpec {
         hi: Option<[f64; 3]>,
         freqs_hz: Vec<f64>,
     },
-    /// Planar Poynting-flux spectrum monitor `P(omega) = 0.5 Re int (E x H^*) . (normal_sign * e_axis) dS`.
     FluxMonitor {
         name: String,
         axis: usize,
@@ -990,12 +1517,10 @@ pub enum FdtdMonitorSpec {
         window_hi: Option<[f64; 2]>,
         freqs_hz: Vec<f64>,
     },
-    /// Cross-sectional FEM-seeded (`nyx-ems::modes`) modal wave monitor decomposing forward/backward amplitudes `(a_+, b_-)`.
     ModeMonitor {
         name: String,
         axis: usize,
         position_m: f64,
-        /// Inward forward wave direction (`+1.0` along `+axis`, `-1.0` along `-axis`).
         #[serde(default = "default_one")]
         forward_sign: f64,
         #[serde(default = "default_mode_one")]
@@ -1008,42 +1533,253 @@ pub enum FdtdMonitorSpec {
         window_hi: Option<[f64; 2]>,
         freqs_hz: Vec<f64>,
     },
-    /// Planar Rayleigh-Floquet grating diffraction monitor over periodic transverse unit cell.
     DiffractionMonitor {
         name: String,
         axis: usize,
         position_m: f64,
-        /// Outward propagation sign (`+1.0` for `+axis`, `-1.0` for `-axis`).
         #[serde(default = "default_one")]
         normal_sign: f64,
         #[serde(default = "default_one")]
         eps_bg: f64,
         #[serde(default = "default_one")]
         mu_bg: f64,
-        /// Maximum Rayleigh order `|m| <= m_max`, `|n| <= n_max` (`3` by default).
         #[serde(default = "default_max_order")]
         max_order: i32,
         freqs_hz: Vec<f64>,
     },
-    /// Time-domain point probe with optional SVD Matrix-Pencil / Prony `ResonanceFinder`.
     FieldTimeMonitor {
         name: String,
         position: [f64; 3],
-        /// `0 = Ex, 1 = Ey, 2 = Ez, 3 = Hx, 4 = Hy, 5 = Hz`.
         #[serde(default)]
         component: usize,
         #[serde(default = "default_stride_one")]
         sample_stride: usize,
-        /// Optional frequency search window `[f_min_hz, f_max_hz]` enabling Prony/Matrix-Pencil `(f_0, Q)` extraction.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prony_freq_range_hz: Option<[f64; 2]>,
-        /// Optional start time (s) for ringdown fitting (`None` automatically starts after all finite source pulses end!).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "start_time_s")]
         prony_start_time_s: Option<f64>,
-        /// Optional resonance extractor (`None` or `"prony"` uses Matrix-Pencil Prony; `"fdm"` uses Mandelshtam–Taylor Filter Diagonalization).
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "end_time_s")]
+        prony_end_time_s: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resonance_finder: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_modes: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        stability_filter: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_amplitude_ratio: Option<f64>,
     },
+}
+
+impl Serialize for FdtdMonitorSpec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = match self {
+            Self::FieldMonitor { name, lo, hi, freqs_hz } => {
+                FdtdMonitorSpecWire::FieldMonitor { name: name.clone(), lo: *lo, hi: *hi, freqs_hz: freqs_hz.clone() }
+            }
+            Self::FluxMonitor { name, axis, position_m, normal_sign, window_lo, window_hi, freqs_hz } => {
+                FdtdMonitorSpecWire::FluxMonitor {
+                    name: name.clone(),
+                    axis: *axis,
+                    position_m: *position_m,
+                    normal_sign: *normal_sign,
+                    window_lo: *window_lo,
+                    window_hi: *window_hi,
+                    freqs_hz: freqs_hz.clone(),
+                }
+            }
+            Self::ModeMonitor {
+                name,
+                axis,
+                position_m,
+                forward_sign,
+                mode_index,
+                n_eff_guess,
+                window_lo,
+                window_hi,
+                freqs_hz,
+            } => FdtdMonitorSpecWire::ModeMonitor {
+                name: name.clone(),
+                axis: *axis,
+                position_m: *position_m,
+                forward_sign: *forward_sign,
+                mode_index: *mode_index,
+                n_eff_guess: *n_eff_guess,
+                window_lo: *window_lo,
+                window_hi: *window_hi,
+                freqs_hz: freqs_hz.clone(),
+            },
+            Self::DiffractionMonitor { name, axis, position_m, normal_sign, eps_bg, mu_bg, max_order, freqs_hz } => {
+                FdtdMonitorSpecWire::DiffractionMonitor {
+                    name: name.clone(),
+                    axis: *axis,
+                    position_m: *position_m,
+                    normal_sign: *normal_sign,
+                    eps_bg: *eps_bg,
+                    mu_bg: *mu_bg,
+                    max_order: *max_order,
+                    freqs_hz: freqs_hz.clone(),
+                }
+            }
+            Self::FieldTimeMonitor {
+                name,
+                position,
+                component,
+                sample_stride,
+                prony_freq_range_hz,
+                prony_start_time_s,
+                resonance_finder,
+            } => FdtdMonitorSpecWire::FieldTimeMonitor {
+                name: name.clone(),
+                position: *position,
+                component: *component,
+                sample_stride: *sample_stride,
+                prony_freq_range_hz: *prony_freq_range_hz,
+                prony_start_time_s: *prony_start_time_s,
+                prony_end_time_s: None,
+                resonance_finder: resonance_finder.clone(),
+                max_modes: None,
+                order: None,
+                window: None,
+                stability_filter: false,
+                min_amplitude_ratio: None,
+            },
+            Self::FieldTimeMonitorConfigured {
+                name,
+                position,
+                component,
+                sample_stride,
+                prony_freq_range_hz,
+                prony_start_time_s,
+                prony_end_time_s,
+                resonance_finder,
+                max_modes,
+                order,
+                window,
+                stability_filter,
+                min_amplitude_ratio,
+            } => FdtdMonitorSpecWire::FieldTimeMonitor {
+                name: name.clone(),
+                position: *position,
+                component: *component,
+                sample_stride: *sample_stride,
+                prony_freq_range_hz: *prony_freq_range_hz,
+                prony_start_time_s: *prony_start_time_s,
+                prony_end_time_s: *prony_end_time_s,
+                resonance_finder: resonance_finder.clone(),
+                max_modes: *max_modes,
+                order: *order,
+                window: window.clone(),
+                stability_filter: *stability_filter,
+                min_amplitude_ratio: *min_amplitude_ratio,
+            },
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for FdtdMonitorSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = FdtdMonitorSpecWire::deserialize(deserializer)?;
+        Ok(match wire {
+            FdtdMonitorSpecWire::FieldMonitor { name, lo, hi, freqs_hz } => {
+                Self::FieldMonitor { name, lo, hi, freqs_hz }
+            }
+            FdtdMonitorSpecWire::FluxMonitor {
+                name,
+                axis,
+                position_m,
+                normal_sign,
+                window_lo,
+                window_hi,
+                freqs_hz,
+            } => Self::FluxMonitor { name, axis, position_m, normal_sign, window_lo, window_hi, freqs_hz },
+            FdtdMonitorSpecWire::ModeMonitor {
+                name,
+                axis,
+                position_m,
+                forward_sign,
+                mode_index,
+                n_eff_guess,
+                window_lo,
+                window_hi,
+                freqs_hz,
+            } => Self::ModeMonitor {
+                name,
+                axis,
+                position_m,
+                forward_sign,
+                mode_index,
+                n_eff_guess,
+                window_lo,
+                window_hi,
+                freqs_hz,
+            },
+            FdtdMonitorSpecWire::DiffractionMonitor {
+                name,
+                axis,
+                position_m,
+                normal_sign,
+                eps_bg,
+                mu_bg,
+                max_order,
+                freqs_hz,
+            } => Self::DiffractionMonitor { name, axis, position_m, normal_sign, eps_bg, mu_bg, max_order, freqs_hz },
+            FdtdMonitorSpecWire::FieldTimeMonitor {
+                name,
+                position,
+                component,
+                sample_stride,
+                prony_freq_range_hz,
+                prony_start_time_s,
+                prony_end_time_s,
+                resonance_finder,
+                max_modes,
+                order,
+                window,
+                stability_filter,
+                min_amplitude_ratio,
+            } => {
+                if prony_end_time_s.is_some()
+                    || max_modes.is_some()
+                    || order.is_some()
+                    || window.is_some()
+                    || stability_filter
+                    || min_amplitude_ratio.is_some()
+                {
+                    Self::FieldTimeMonitorConfigured {
+                        name,
+                        position,
+                        component,
+                        sample_stride,
+                        prony_freq_range_hz,
+                        prony_start_time_s,
+                        prony_end_time_s,
+                        resonance_finder,
+                        max_modes,
+                        order,
+                        window,
+                        stability_filter,
+                        min_amplitude_ratio,
+                    }
+                } else {
+                    Self::FieldTimeMonitor {
+                        name,
+                        position,
+                        component,
+                        sample_stride,
+                        prony_freq_range_hz,
+                        prony_start_time_s,
+                        resonance_finder,
+                    }
+                }
+            }
+        })
+    }
 }
 
 fn default_max_order() -> i32 {
@@ -1053,11 +1789,90 @@ fn default_stride_one() -> usize {
     1
 }
 
+/// Returns `true` when `lo` and `hi` both specify the exact same wafer point `[x, y, z]` (`PCBC-9`).
+#[inline]
+pub fn is_point_field_monitor(lo: Option<[f64; 3]>, hi: Option<[f64; 3]>) -> bool {
+    let (Some(a), Some(b)) = (lo, hi) else {
+        return false;
+    };
+    (0..3).all(|k| {
+        let scale = a[k].abs().max(b[k].abs()).max(1e-12);
+        (a[k] - b[k]).abs() <= 1e-12 * scale
+    })
+}
+
 impl FdtdMonitorSpec {
+    /// Constructs a `FieldTimeMonitor` with full resonance-finder controls (`max_modes`, `order`, `end_time_s`, `window`, `stability_filter`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn field_time_monitor_configured(
+        name: impl Into<String>,
+        position: [f64; 3],
+        component: usize,
+        sample_stride: usize,
+        prony_freq_range_hz: Option<[f64; 2]>,
+        prony_start_time_s: Option<f64>,
+        prony_end_time_s: Option<f64>,
+        resonance_finder: Option<String>,
+        max_modes: Option<usize>,
+        order: Option<usize>,
+        window: Option<String>,
+        stability_filter: bool,
+        min_amplitude_ratio: Option<f64>,
+    ) -> Self {
+        Self::FieldTimeMonitorConfigured {
+            name: name.into(),
+            position,
+            component,
+            sample_stride,
+            prony_freq_range_hz,
+            prony_start_time_s,
+            prony_end_time_s,
+            resonance_finder,
+            max_modes,
+            order,
+            window,
+            stability_filter,
+            min_amplitude_ratio,
+        }
+    }
+
     pub fn check_finite(&self) -> Result<(), String> {
         let check_freqs = |fs: &[f64]| -> Result<(), String> {
             if fs.is_empty() || fs.iter().any(|&f| !f.is_finite() || f <= 0.0) {
                 return Err("FDTD monitor freqs_hz must be non-empty positive finite numbers".into());
+            }
+            Ok(())
+        };
+        let check_time_common = |position: &[f64; 3],
+                                 component: usize,
+                                 frange: Option<[f64; 2]>,
+                                 t_start: Option<f64>,
+                                 t_end: Option<f64>,
+                                 finder: Option<&str>,
+                                 max_modes: Option<usize>,
+                                 order: Option<usize>,
+                                 window: Option<&str>,
+                                 min_amp: Option<f64>|
+         -> Result<(), String> {
+            if component > 5
+                || position.iter().any(|v| !v.is_finite())
+                || frange.is_some_and(|r| !r[0].is_finite() || !r[1].is_finite() || r[1] <= r[0] || r[0] <= 0.0)
+                || t_start.is_some_and(|t| !t.is_finite() || t < 0.0)
+                || t_end.is_some_and(|t| !t.is_finite() || t <= 0.0)
+                || max_modes == Some(0)
+                || order.is_some_and(|o| o < 4)
+                || min_amp.is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+            {
+                return Err("FieldTimeMonitor parameters must be finite and valid".into());
+            }
+            if t_start.zip(t_end).is_some_and(|(ts, te)| te <= ts) {
+                return Err("FieldTimeMonitor prony_end_time_s must exceed prony_start_time_s".into());
+            }
+            if let Some(kind) = finder {
+                validate_resonance_method(kind)?;
+            }
+            if let Some(w) = window {
+                validate_window_kind(w)?;
             }
             Ok(())
         };
@@ -1114,21 +1929,44 @@ impl FdtdMonitorSpec {
                 resonance_finder,
                 ..
             } => {
-                if *component > 5
-                    || position.iter().any(|v| !v.is_finite())
-                    || prony_freq_range_hz
-                        .is_some_and(|r| !r[0].is_finite() || !r[1].is_finite() || r[1] <= r[0] || r[0] <= 0.0)
-                    || prony_start_time_s.is_some_and(|t| !t.is_finite() || t < 0.0)
-                {
-                    return Err("FieldTimeMonitor parameters must be finite and valid".into());
-                }
-                if let Some(kind) = resonance_finder.as_deref() {
-                    if !matches!(kind, "prony" | "fdm") {
-                        return Err(format!(
-                            "FieldTimeMonitor resonance_finder must be 'prony' or 'fdm', got '{kind}'"
-                        ));
-                    }
-                }
+                check_time_common(
+                    position,
+                    *component,
+                    *prony_freq_range_hz,
+                    *prony_start_time_s,
+                    None,
+                    resonance_finder.as_deref(),
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+            }
+            Self::FieldTimeMonitorConfigured {
+                position,
+                component,
+                prony_freq_range_hz,
+                prony_start_time_s,
+                prony_end_time_s,
+                resonance_finder,
+                max_modes,
+                order,
+                window,
+                min_amplitude_ratio,
+                ..
+            } => {
+                check_time_common(
+                    position,
+                    *component,
+                    *prony_freq_range_hz,
+                    *prony_start_time_s,
+                    *prony_end_time_s,
+                    resonance_finder.as_deref(),
+                    *max_modes,
+                    *order,
+                    window.as_deref(),
+                    *min_amplitude_ratio,
+                )?;
             }
         }
         Ok(())
@@ -1197,6 +2035,35 @@ pub struct TimeMonitorResult {
     pub resonances: Vec<PronyResonance>,
 }
 
+/// Exact Yee-grid complex phasor output of a point `FieldMonitor` (`lo == hi`) (`PCBC-9`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FieldMonitorResult {
+    pub name: String,
+    pub position: [f64; 3],
+    pub freqs_hz: Vec<f64>,
+    /// Source-normalized complex phasor `[re, im]` of `Ex` (`V/m`), interpolated via `StaggeredStencil8`.
+    pub ex: Vec<[f64; 2]>,
+    pub ey: Vec<[f64; 2]>,
+    pub ez: Vec<[f64; 2]>,
+    pub hx: Vec<[f64; 2]>,
+    pub hy: Vec<[f64; 2]>,
+    pub hz: Vec<[f64; 2]>,
+}
+
+/// Frequency-domain DFT evaluation of a recorded `FieldTimeMonitor` trace (`PCBC-7`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TimeMonitorDftResult {
+    pub name: String,
+    pub component: usize,
+    pub freqs_hz: Vec<f64>,
+    /// Unnormalized trace DFT `sum y(t_k) w(t_k) exp(-j 2 pi f t_k) dt_sample` (`[re, im]`).
+    pub raw_dft: Vec<[f64; 2]>,
+    /// Source-spectrum-normalized complex phasor (`raw_dft / s_hat(f)`) matching `FieldMonitor` units (`[re, im]`).
+    pub normalized: Vec<[f64; 2]>,
+    /// Complex source spectrum `s_hat(f)` used for normalization (`[re, im]`).
+    pub source_spectrum: Vec<[f64; 2]>,
+}
+
 /// Serialized FDTD monitor summary stored under `FDTD_DATA_KEY` in `SolveResult::scalars`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FdtdMonitorData {
@@ -1207,6 +2074,18 @@ pub struct FdtdMonitorData {
     pub mode_monitors: Vec<ModeMonitorResult>,
     pub diffraction_monitors: Vec<DiffractionMonitorResult>,
     pub time_monitors: Vec<TimeMonitorResult>,
+    /// Exact Yee-grid point DFT monitors (`FieldMonitor` with `lo == hi`, `PCBC-9`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub field_monitors: Vec<FieldMonitorResult>,
+    /// Joint stacked multi-probe resonance fit results when `ResonanceFinderConfig::stacked == true` (`PCBC-6`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stacked_resonances: Vec<PronyResonance>,
+    /// Primary excitation waveform recorded for post-solve source-spectrum DFT normalization (`PCBC-7`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_waveform: Option<FdtdWaveform>,
+    /// Optional incident field trace for `PlaneWave`/`TFSF` post-solve source-spectrum normalization (`PCBC-7`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_trace_e: Vec<f64>,
 }
 
 /// Scalar key carrying `FdtdMonitorData` on `Study::Fdtd` results.
@@ -1219,6 +2098,132 @@ impl FdtdMonitorData {
             (FDTD_DATA_KEY, nyx_physics::Scalar::Text(txt)) => serde_json::from_str(txt).ok(),
             _ => None,
         })
+    }
+
+    /// Looks up a recorded `FieldTimeMonitor` by name.
+    pub fn time_monitor(&self, name: &str) -> Option<&TimeMonitorResult> {
+        self.time_monitors.iter().find(|m| m.name == name)
+    }
+
+    /// Looks up an exact Yee-grid point `FieldMonitor` (`lo == hi`) by name.
+    pub fn field_monitor(&self, name: &str) -> Option<&FieldMonitorResult> {
+        self.field_monitors.iter().find(|m| m.name == name)
+    }
+
+    /// Evaluates the primary source spectrum `s_hat(f)` at arbitrary frequencies `freqs_hz` (`PCBC-7`).
+    pub fn source_spectrum(&self, freqs_hz: &[f64]) -> Vec<C> {
+        if !self.source_trace_e.is_empty() && self.dt_s > 0.0 {
+            spectrum_from_e_trace(&self.source_trace_e, freqs_hz, self.dt_s)
+        } else if let Some(ref wf) = self.primary_waveform {
+            wf.spectrum(freqs_hz, self.dt_s, self.n_steps_run)
+        } else {
+            vec![c(1.0, 0.0); freqs_hz.len()]
+        }
+    }
+
+    /// Computes DFT of named `FieldTimeMonitor` at `freqs_hz` with optional source-spectrum normalization and windowing (`PCBC-7`).
+    pub fn dft_time_monitor(
+        &self,
+        name: &str,
+        freqs_hz: &[f64],
+        normalize_by_source: bool,
+        start_time_s: Option<f64>,
+        end_time_s: Option<f64>,
+        window: Option<&str>,
+    ) -> Result<TimeMonitorDftResult, String> {
+        if freqs_hz.is_empty() || freqs_hz.iter().any(|f| !f.is_finite() || *f <= 0.0) {
+            return Err("freqs_hz must be non-empty positive finite frequencies".into());
+        }
+        if let Some(w) = window {
+            validate_window_kind(w)?;
+        }
+        let tm = self.time_monitor(name).ok_or_else(|| format!("FDTD time monitor '{name}' not found"))?;
+        let src = if normalize_by_source { Some(self.source_spectrum(freqs_hz)) } else { None };
+        let mut out = dft_trace_at_freqs(
+            &tm.times_s,
+            &tm.values,
+            tm.dt_sample_s,
+            freqs_hz,
+            src.as_deref(),
+            start_time_s,
+            end_time_s,
+            window,
+        );
+        out.name = tm.name.clone();
+        out.component = tm.component;
+        Ok(out)
+    }
+}
+
+/// Evaluates the discrete Fourier transform `sum y(t_k) w(t_k) exp(-j 2 pi f t_k) dt` of a recorded time trace
+/// at arbitrary `freqs_hz`, optionally normalizing by `src_spec` (`PCBC-7`).
+#[allow(clippy::too_many_arguments)]
+pub fn dft_trace_at_freqs(
+    times_s: &[f64],
+    values: &[f64],
+    dt_sample_s: f64,
+    freqs_hz: &[f64],
+    src_spec: Option<&[C]>,
+    start_time_s: Option<f64>,
+    end_time_s: Option<f64>,
+    window: Option<&str>,
+) -> TimeMonitorDftResult {
+    let n = times_s.len().min(values.len());
+    let (start_idx, end_idx) = time_slice_bounds(&times_s[..n], start_time_s, end_time_s);
+    let ts = &times_s[start_idx..end_idx];
+    let vs = &values[start_idx..end_idx];
+    let mut windowed = vs.to_vec();
+    apply_window_in_place(&mut windowed, window);
+
+    let dt_eff = if dt_sample_s > 0.0 && dt_sample_s.is_finite() {
+        dt_sample_s
+    } else if ts.len() >= 2 {
+        (ts[1] - ts[0]).abs().max(1e-30)
+    } else {
+        1.0
+    };
+
+    let s_peak = src_spec.map_or(1.0, |ss| ss.iter().map(|z| z.norm()).fold(0.0_f64, f64::max));
+    let s_floor = 1e-6 * s_peak;
+
+    let mut raw_dft = Vec::with_capacity(freqs_hz.len());
+    let mut normalized = Vec::with_capacity(freqs_hz.len());
+    let mut src_out = Vec::with_capacity(freqs_hz.len());
+
+    for (fi, &freq) in freqs_hz.iter().enumerate() {
+        let w = 2.0 * PI * freq;
+        let mut acc = c(0.0, 0.0);
+        for (&t, &v) in ts.iter().zip(&windowed) {
+            if v != 0.0 {
+                let (sn, cs) = (w * t).sin_cos();
+                acc += c(cs, -sn) * (v * dt_eff);
+            }
+        }
+        raw_dft.push([acc.re, acc.im]);
+        let s_hat = src_spec.and_then(|ss| ss.get(fi).copied()).unwrap_or(c(1.0, 0.0));
+        src_out.push([s_hat.re, s_hat.im]);
+        let denom = if src_spec.is_some() {
+            if s_hat.norm() >= s_floor && s_hat.norm() > 1e-30 {
+                s_hat
+            } else if s_peak > 1e-30 {
+                c(s_peak, 0.0)
+            } else {
+                c(1.0, 0.0)
+            }
+        } else {
+            c(1.0, 0.0)
+        };
+        let norm_v = acc / denom;
+        normalized.push([norm_v.re, norm_v.im]);
+    }
+
+    TimeMonitorDftResult {
+        name: String::new(),
+        component: 0,
+        freqs_hz: freqs_hz.to_vec(),
+        raw_dft,
+        normalized,
+        source_spectrum: src_out,
     }
 }
 
@@ -1727,6 +2732,116 @@ impl VolumeFieldDft {
     }
 }
 
+/// Exact staggered Yee-grid complex DFT point monitor (`FieldMonitor` with `lo == hi`, `PCBC-9`).
+///
+/// Unlike [`VolumeFieldDft`], evaluates all 6 components `(Ex, Ey, Ez, Hx, Hy, Hz)` directly at the
+/// requested wafer point `p` using exact staggered trilinear [`StaggeredStencil8`] weights rather than
+/// cell-center averaging followed by geometry-mesh projection.
+#[derive(Clone, Debug)]
+pub struct PointFieldDft {
+    pub name: String,
+    pub position: [f64; 3],
+    pub freqs_hz: Vec<f64>,
+    stencils: [StaggeredStencil8; 6],
+    /// `n_freqs` complex `[Ex, Ey, Ez, Hx, Hy, Hz]` DFT sums.
+    pub eh_dft: Vec<[C; 6]>,
+}
+
+impl PointFieldDft {
+    pub fn new(name: String, grid: &YeeGrid, position: [f64; 3], freqs_hz: Vec<f64>) -> Self {
+        let stencils = [
+            StaggeredStencil8::build(grid, [true, false, false], position),
+            StaggeredStencil8::build(grid, [false, true, false], position),
+            StaggeredStencil8::build(grid, [false, false, true], position),
+            StaggeredStencil8::build(grid, [false, true, true], position),
+            StaggeredStencil8::build(grid, [true, false, true], position),
+            StaggeredStencil8::build(grid, [true, true, false], position),
+        ];
+        let eh_dft = vec![[c(0.0, 0.0); 6]; freqs_hz.len()];
+        Self { name, position, freqs_hz, stencils, eh_dft }
+    }
+
+    pub fn accumulate(&mut self, fields_re: &YeeFields, fields_im: Option<&YeeFields>, t_e: f64, t_h: f64, dt: f64) {
+        if self.freqs_hz.is_empty() {
+            return;
+        }
+        let ex_r = self.stencils[0].eval(fields_re.ex.as_slice());
+        let ey_r = self.stencils[1].eval(fields_re.ey.as_slice());
+        let ez_r = self.stencils[2].eval(fields_re.ez.as_slice());
+        let hx_r = self.stencils[3].eval(fields_re.hx.as_slice());
+        let hy_r = self.stencils[4].eval(fields_re.hy.as_slice());
+        let hz_r = self.stencils[5].eval(fields_re.hz.as_slice());
+
+        let vals = if let Some(fim) = fields_im {
+            [
+                c(ex_r, self.stencils[0].eval(fim.ex.as_slice())),
+                c(ey_r, self.stencils[1].eval(fim.ey.as_slice())),
+                c(ez_r, self.stencils[2].eval(fim.ez.as_slice())),
+                c(hx_r, self.stencils[3].eval(fim.hx.as_slice())),
+                c(hy_r, self.stencils[4].eval(fim.hy.as_slice())),
+                c(hz_r, self.stencils[5].eval(fim.hz.as_slice())),
+            ]
+        } else {
+            [c(ex_r, 0.0), c(ey_r, 0.0), c(ez_r, 0.0), c(hx_r, 0.0), c(hy_r, 0.0), c(hz_r, 0.0)]
+        };
+
+        for (fi, &f) in self.freqs_hz.iter().enumerate() {
+            let w = 2.0 * PI * f;
+            let (sne, cse) = (w * t_e).sin_cos();
+            let (snh, csh) = (w * t_h).sin_cos();
+            let we = c(cse, -sne) * dt;
+            let wh = c(csh, -snh) * dt;
+            let slot = &mut self.eh_dft[fi];
+            slot[0] += vals[0] * we;
+            slot[1] += vals[1] * we;
+            slot[2] += vals[2] * we;
+            slot[3] += vals[3] * wh;
+            slot[4] += vals[4] * wh;
+            slot[5] += vals[5] * wh;
+        }
+    }
+
+    pub fn to_result(&self, src_spec: &[C], peak_fallback: f64) -> FieldMonitorResult {
+        let s_peak = src_spec.iter().map(|z| z.norm()).fold(peak_fallback, f64::max);
+        let floor = 1e-4 * s_peak;
+        let nf = self.freqs_hz.len();
+        let mut ex = Vec::with_capacity(nf);
+        let mut ey = Vec::with_capacity(nf);
+        let mut ez = Vec::with_capacity(nf);
+        let mut hx = Vec::with_capacity(nf);
+        let mut hy = Vec::with_capacity(nf);
+        let mut hz = Vec::with_capacity(nf);
+        for (fi, eh) in self.eh_dft.iter().enumerate() {
+            let s_hat = src_spec.get(fi).copied().unwrap_or(c(1.0, 0.0));
+            let denom = if s_hat.norm() >= floor && s_hat.norm() > 1e-30 {
+                s_hat
+            } else if s_peak > 1e-30 {
+                c(s_peak, 0.0)
+            } else {
+                c(1.0, 0.0)
+            };
+            let norm = [0, 1, 2, 3, 4, 5].map(|k| eh[k] / denom);
+            ex.push([norm[0].re, norm[0].im]);
+            ey.push([norm[1].re, norm[1].im]);
+            ez.push([norm[2].re, norm[2].im]);
+            hx.push([norm[3].re, norm[3].im]);
+            hy.push([norm[4].re, norm[4].im]);
+            hz.push([norm[5].re, norm[5].im]);
+        }
+        FieldMonitorResult {
+            name: self.name.clone(),
+            position: self.position,
+            freqs_hz: self.freqs_hz.clone(),
+            ex,
+            ey,
+            ez,
+            hx,
+            hy,
+            hz,
+        }
+    }
+}
+
 ///Evaluates Rayleigh-Floquet orders from a completed `PlanarDftAccumulator`.
 pub fn evaluate_diffraction_orders(
     grid: &YeeGrid,
@@ -1864,76 +2979,288 @@ pub fn evaluate_diffraction_orders(
     }
 }
 
-// ------------------------------------------------------------------ SVD Matrix-Pencil / Prony `ResonanceFinder`
+// ------------------------------------------------------------------ Time-Windowing & SVD Matrix-Pencil / Prony `ResonanceFinder`
+
+/// Returns half-open sample slice `[start_idx, end_idx)` matching `start_s <= t <= end_s` on non-decreasing `times_s`.
+pub(crate) fn time_slice_bounds(times_s: &[f64], start_s: Option<f64>, end_s: Option<f64>) -> (usize, usize) {
+    if times_s.is_empty() {
+        return (0, 0);
+    }
+    let start_idx = match start_s {
+        Some(ts) => times_s.partition_point(|&t| t < ts),
+        None => 0,
+    };
+    let end_idx = match end_s {
+        Some(te) => times_s.partition_point(|&t| t <= te).max(start_idx),
+        None => times_s.len(),
+    };
+    (start_idx, end_idx)
+}
+
+/// Applies optional taper window (`"none"`/`"rect"`, `"tukey"`, `"hann"`, `"hamming"`, `"blackman"`) in place.
+pub(crate) fn apply_window_in_place(vals: &mut [f64], window: Option<&str>) {
+    let n = vals.len();
+    if n <= 2 {
+        return;
+    }
+    match window.map(str::trim) {
+        None | Some("" | "none" | "rect" | "rectangular") => {}
+        Some("hann") => {
+            let denom = (n - 1) as f64;
+            for (k, v) in vals.iter_mut().enumerate() {
+                *v *= 0.5 * (1.0 - (2.0 * PI * (k as f64) / denom).cos());
+            }
+        }
+        Some("hamming") => {
+            let denom = (n - 1) as f64;
+            for (k, v) in vals.iter_mut().enumerate() {
+                *v *= 0.54 - 0.46 * (2.0 * PI * (k as f64) / denom).cos();
+            }
+        }
+        Some("blackman") => {
+            let denom = (n - 1) as f64;
+            for (k, v) in vals.iter_mut().enumerate() {
+                let th = 2.0 * PI * (k as f64) / denom;
+                *v *= 0.42 - 0.5 * th.cos() + 0.08 * (2.0 * th).cos();
+            }
+        }
+        Some("tukey") => {
+            // Cosine taper on outer 10% (`alpha = 0.2`), leaving inner 80% unattenuated to preserve Q.
+            let taper = ((0.1 * (n as f64)).floor() as usize).max(1);
+            for (k, v) in vals.iter_mut().enumerate() {
+                if k < taper {
+                    let w = 0.5 * (1.0 - (PI * (k as f64) / (taper as f64)).cos());
+                    *v *= w;
+                } else if k >= n - taper {
+                    let rem = n - 1 - k;
+                    let w = 0.5 * (1.0 - (PI * (rem as f64) / (taper as f64)).cos());
+                    *v *= w;
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
 /// Extracts damped complex exponential modes `y(t_k) = sum_m Re(c_m exp((-alpha_m + j 2 pi f_m) k dt))`
 /// from a real cavity ringdown time series using the SVD-filtered Matrix-Pencil method (Hua & Sarkar 1990).
-///
-/// Decimates oversampled FDTD traces automatically so `2 pi f_max * dt_eff` sits near `[0.3, 1.2]` rad/sample,
-/// maximizing conditioning of the Hankel singular values and achieving `< 0.1%` accuracy in `(f_0, Q)` from short ringdowns!
 pub fn find_resonances_prony(
     signal: &[f64],
     dt: f64,
     freq_range_hz: [f64; 2],
     max_modes: usize,
 ) -> Vec<PronyResonance> {
-    let (f_min, f_max) = (freq_range_hz[0], freq_range_hz[1]);
-    if signal.len() < 16 || !(dt > 0.0 && dt.is_finite() && f_max > f_min && f_min > 0.0) {
-        return Vec::new();
-    }
-
-    // Decimate signal so `omega_max * dt_eff ~ 0.6` rad/sample while keeping `N_dec >= 60` and `<= 320`
-    let target_dt = 0.6 / (2.0 * PI * f_max);
-    let max_stride = (signal.len() / 64).max(1);
-    let stride = ((target_dt / dt).floor() as usize).clamp(1, max_stride);
-    let mut y: Vec<f64> = signal.iter().step_by(stride).copied().collect();
-    if y.len() > 360 {
-        let extra = y.len().div_ceil(320);
-        y = y.into_iter().step_by(extra).collect();
-        return find_resonances_prony_decimated(&y, dt * (stride * extra) as f64, f_min, f_max, max_modes);
-    }
-    find_resonances_prony_decimated(&y, dt * (stride as f64), f_min, f_max, max_modes)
+    let opts = ResonanceExtractionOpts { max_modes: max_modes.max(1), ..Default::default() };
+    find_resonances_prony_with_opts(signal, dt, freq_range_hz, &opts)
 }
 
-fn find_resonances_prony_decimated(
-    y: &[f64],
+/// Extracts damped modes from a single probe trace with full model-order, windowing, and stability filtering controls (`PCBC-6`).
+pub fn find_resonances_prony_with_opts(
+    signal: &[f64],
     dt: f64,
-    f_min: f64,
-    f_max: f64,
-    max_modes: usize,
+    freq_range_hz: [f64; 2],
+    opts: &ResonanceExtractionOpts,
 ) -> Vec<PronyResonance> {
-    let n = y.len();
-    let y_peak = y.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-    if !(y_peak > 1e-30 && y_peak.is_finite()) || n < 12 {
+    find_resonances_prony_stacked(&[signal], dt, freq_range_hz, opts)
+}
+
+/// Joint vertically stacked Hankel Matrix-Pencil extraction across multiple synchronized probe traces (`PCBC-6`).
+///
+/// Stacking $Y_0 = [Y_0^{(1)}; \dots; Y_0^{(M)}]$ enforces a shared physical pole spectrum `(f_k, Q_k)`
+/// across all probes while retaining modes even where individual probes lie near spatial field nodes.
+pub fn find_resonances_prony_stacked(
+    signals: &[&[f64]],
+    dt: f64,
+    freq_range_hz: [f64; 2],
+    opts: &ResonanceExtractionOpts,
+) -> Vec<PronyResonance> {
+    let (f_min, f_max) = (freq_range_hz[0], freq_range_hz[1]);
+    if signals.is_empty() || !(dt > 0.0 && dt.is_finite() && f_max > f_min && f_min > 0.0) {
         return Vec::new();
     }
-    let y_norm: Vec<f64> = y.iter().map(|&v| v / y_peak).collect();
+    let min_len = signals.iter().map(|s| s.len()).min().unwrap_or(0);
+    if min_len < 16 {
+        return Vec::new();
+    }
 
-    // Pencil parameter L ~ N / 3 (capped at 72 so pure-Rust Jacobi SVD + Francis QR runs in < 2 ms)
-    let l_pen = (n / 3).clamp(4, 72).min(n - 4);
-    let n_rows = n - l_pen;
+    let max_modes = opts.max_modes.max(1);
+    let high_order = max_modes > 8 || opts.order.is_some();
 
-    // Build Y0 and Y1 (row-major n_rows x l_pen)
-    let mut y0 = vec![0.0; n_rows * l_pen];
-    let mut y1 = vec![0.0; n_rows * l_pen];
-    for r in 0..n_rows {
-        for col in 0..l_pen {
-            y0[r * l_pen + col] = y_norm[r + col];
-            y1[r * l_pen + col] = y_norm[r + col + 1];
+    // Decimate oversampled FDTD traces while guaranteeing Nyquist margin (`2 pi f_max dt_eff <= 2.51`)
+    let target_dt = 0.6 / (2.0 * PI * f_max);
+    let nyq_dt = 1.0 / (2.5 * f_max);
+    let stride_cap = if high_order {
+        ((nyq_dt / dt).floor() as usize).clamp(1, (min_len / 64).max(1))
+    } else {
+        (min_len / 64).max(1)
+    };
+    let stride = ((target_dt / dt).floor() as usize).clamp(1, stride_cap);
+
+    let mut traces: Vec<Vec<f64>> = Vec::with_capacity(signals.len());
+    for &sig in signals {
+        let mut y: Vec<f64> = sig[..min_len].iter().step_by(stride).copied().collect();
+        apply_window_in_place(&mut y, opts.window.as_deref());
+        traces.push(y);
+    }
+    let mut dt_eff = dt * (stride as f64);
+
+    if !high_order {
+        if traces[0].len() > 360 {
+            let extra = traces[0].len().div_ceil(320);
+            for y in &mut traces {
+                *y = y.iter().step_by(extra).copied().collect();
+            }
+            dt_eff *= extra as f64;
+        }
+    } else {
+        let band_scale_in = (0.5 / dt_eff / (f_max - f_min).max(1.0)).clamp(1.0, 3.0);
+        let want_l =
+            opts.order.unwrap_or_else(|| (((2 * max_modes) as f64) * band_scale_in).ceil() as usize + 32).max(4);
+        let max_samples = (3 * want_l + 60).clamp(400, 2400);
+        if traces[0].len() > max_samples {
+            // Maximum decimation factor before hitting Nyquist at `f_max`
+            let max_extra = ((nyq_dt / dt_eff).floor() as usize).max(1);
+            let want_extra = traces[0].len().div_ceil(max_samples).max(1);
+            let extra = want_extra.min(max_extra);
+            if extra > 1 {
+                for y in &mut traces {
+                    *y = y.iter().step_by(extra).copied().collect();
+                }
+                dt_eff *= extra as f64;
+            }
+            if traces[0].len() > max_samples {
+                for y in &mut traces {
+                    y.truncate(max_samples);
+                }
+            }
         }
     }
 
-    let (u_cols, s_diag, v_cols) = one_sided_jacobi_svd(&y0, n_rows, l_pen);
+    find_resonances_prony_stacked_decimated(&traces, dt_eff, f_min, f_max, opts)
+}
+
+fn find_resonances_prony_stacked_decimated(
+    traces: &[Vec<f64>],
+    dt: f64,
+    f_min: f64,
+    f_max: f64,
+    opts: &ResonanceExtractionOpts,
+) -> Vec<PronyResonance> {
+    let mut active_norm: Vec<Vec<f64>> = Vec::new();
+    let mut active_peaks: Vec<f64> = Vec::new();
+    for tr in traces {
+        if tr.len() < 12 {
+            continue;
+        }
+        let peak = tr.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
+        if peak > 1e-30 && peak.is_finite() {
+            active_norm.push(tr.iter().map(|&v| v / peak).collect());
+            active_peaks.push(peak);
+        }
+    }
+    if active_norm.is_empty() {
+        return Vec::new();
+    }
+    let n = active_norm.iter().map(|v| v.len()).min().unwrap_or(0);
+    if n < 12 {
+        return Vec::new();
+    }
+    for v in &mut active_norm {
+        v.truncate(n);
+    }
+
+    let max_modes = opts.max_modes.max(1);
+    let multi_probe = active_norm.len() > 1;
+    let l1 = if let Some(ord) = opts.order {
+        ord.clamp(4, n - 4)
+    } else if max_modes <= 8 {
+        (n / 3).clamp(4, 72).min(n - 4)
+    } else {
+        let band_scale = (0.5 / dt / (f_max - f_min).max(1.0)).clamp(1.0, 3.0);
+        let want_l = (((2 * max_modes) as f64) * band_scale).ceil() as usize + 32;
+        want_l.clamp(4, (n / 2).max(4)).min(n - 4)
+    };
+
+    let rank_cap = if let Some(ord) = opts.order {
+        (2 * max_modes.max(4) + 16).max(ord).min(l1)
+    } else if max_modes <= 8 {
+        (2 * max_modes.max(4) + 8).min(l1)
+    } else {
+        (2 * max_modes + 24).min(l1)
+    };
+
+    let sv_tol = if max_modes > 16 || multi_probe { 1e-10 } else { 1e-7 };
+    let amp_ratio = opts.min_amplitude_ratio.unwrap_or(if max_modes > 16 || multi_probe { 1e-4 } else { 0.02 });
+
+    let mut primary = run_stacked_pencil_order(&active_norm, &active_peaks, n, dt, f_min, f_max, l1, rank_cap, sv_tol);
+
+    if opts.stability_filter && l1 >= 10 && n > l1 + 6 {
+        let l2 = (l1 * 5 / 6).clamp(4, l1 - 2);
+        let aux =
+            run_stacked_pencil_order(&active_norm, &active_peaks, n, dt, f_min, f_max, l2, rank_cap.min(l2), sv_tol);
+        if !aux.is_empty() {
+            primary.retain(|m1| {
+                let omega1 = 2.0 * PI * m1.freq_hz;
+                m1.q_factor >= 0.5
+                    && aux.iter().any(|m2| {
+                        let df = (m1.freq_hz - m2.freq_hz).abs() / m1.freq_hz.max(1.0);
+                        let d_alpha = (m1.decay_rate_rad_s - m2.decay_rate_rad_s).abs();
+                        let alpha_tol = 0.5 * (m1.decay_rate_rad_s + m2.decay_rate_rad_s) + 0.01 * omega1;
+                        df <= 0.015 && d_alpha <= alpha_tol
+                    })
+            });
+        }
+    }
+
+    let max_amp = primary.iter().map(|m| m.amplitude).fold(0.0_f64, f64::max);
+    if max_amp > 0.0 {
+        primary.retain(|m| m.amplitude >= amp_ratio * max_amp);
+    }
+    primary.sort_by(|a, b| b.amplitude.total_cmp(&a.amplitude));
+    primary.truncate(max_modes);
+    primary.sort_by(|a, b| a.freq_hz.total_cmp(&b.freq_hz));
+    primary
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_stacked_pencil_order(
+    active_norm: &[Vec<f64>],
+    active_peaks: &[f64],
+    n: usize,
+    dt: f64,
+    f_min: f64,
+    f_max: f64,
+    l_pen: usize,
+    rank_cap: usize,
+    sv_tol: f64,
+) -> Vec<PronyResonance> {
+    let m_probes = active_norm.len();
+    let n_rows_per = n - l_pen;
+    let m_total = m_probes * n_rows_per;
+
+    // Build vertically stacked Hankel blocks Y0 and Y1 (row-major m_total x l_pen)
+    let mut y0 = vec![0.0; m_total * l_pen];
+    let mut y1 = vec![0.0; m_total * l_pen];
+    for (p_idx, y_norm) in active_norm.iter().enumerate() {
+        let r_base = p_idx * n_rows_per;
+        for r in 0..n_rows_per {
+            let dst0 = &mut y0[(r_base + r) * l_pen..(r_base + r + 1) * l_pen];
+            let dst1 = &mut y1[(r_base + r) * l_pen..(r_base + r + 1) * l_pen];
+            dst0.copy_from_slice(&y_norm[r..r + l_pen]);
+            dst1.copy_from_slice(&y_norm[r + 1..r + 1 + l_pen]);
+        }
+    }
+
+    let (u_cols, s_diag, v_cols) = thin_qr_svd(&y0, m_total, l_pen);
     let s0 = s_diag.first().copied().unwrap_or(0.0);
     if s0 <= 1e-30 {
         return Vec::new();
     }
 
-    // Keep significant singular values up to `2 * max_modes + 8`
-    let rank_cap = (2 * max_modes.max(4) + 8).min(s_diag.len());
+    let r_lim = rank_cap.min(s_diag.len());
     let mut m_rank = 0usize;
-    for k in 0..rank_cap {
-        if s_diag[k] > 1e-7 * s0 {
+    for k in 0..r_lim {
+        if s_diag[k] > sv_tol * s0 {
             m_rank += 1;
         } else {
             break;
@@ -1944,39 +3271,38 @@ fn find_resonances_prony_decimated(
     }
 
     // Filtered shift matrix Z = Sigma_m^-1 * U_m^T * Y1 * V_m  (m_rank x m_rank)
-    // First compute W = Y1 * V_m (n_rows x m_rank)
-    let mut w_mat = vec![0.0; n_rows * m_rank];
-    for r in 0..n_rows {
+    let mut w_mat = vec![0.0; m_total * m_rank];
+    for r in 0..m_total {
         let y1_row = &y1[r * l_pen..(r + 1) * l_pen];
+        let w_row = &mut w_mat[r * m_rank..(r + 1) * m_rank];
         for j in 0..m_rank {
             let vj = &v_cols[j];
             let mut sum = 0.0;
             for col in 0..l_pen {
                 sum += y1_row[col] * vj[col];
             }
-            w_mat[r * m_rank + j] = sum;
+            w_row[j] = sum;
         }
     }
     let mut z_mat = vec![0.0; m_rank * m_rank];
     for i in 0..m_rank {
         let inv_si = 1.0 / s_diag[i];
         let ui = &u_cols[i];
-        for j in 0..m_rank {
-            let mut sum = 0.0;
-            for r in 0..n_rows {
-                sum += ui[r] * w_mat[r * m_rank + j];
+        for r in 0..m_total {
+            let uir = ui[r] * inv_si;
+            let w_row = &w_mat[r * m_rank..(r + 1) * m_rank];
+            let z_row = &mut z_mat[i * m_rank..(i + 1) * m_rank];
+            for j in 0..m_rank {
+                z_row[j] += uir * w_row[j];
             }
-            z_mat[i * m_rank + j] = sum * inv_si;
         }
     }
 
     let eigs = real_matrix_eigenvalues(&z_mat, m_rank);
-
-    // Filter candidate complex poles `z_k = exp((-alpha + j omega) dt)` inside `[f_min, f_max]`
     let mut poles: Vec<C> = Vec::new();
     for zc in eigs {
         let mag = zc.norm();
-        if !(0.2..=1.05).contains(&mag) {
+        if !(0.2..=1.02).contains(&mag) {
             continue;
         }
         let arg = zc.im.atan2(zc.re);
@@ -1992,327 +3318,164 @@ fn find_resonances_prony_decimated(
         return Vec::new();
     }
 
-    // Solve Vandermonde least squares `y_norm[k] ~ sum_p (2 Re(c_p) Re(z_p^k) - 2 Im(c_p) Im(z_p^k))`
+    // Solve shared Vandermonde least squares simultaneously across all active probes (`m_probes` columns)
     let np = poles.len();
     let ncols = 2 * np;
     let mut a_ls = vec![0.0; n * ncols];
     for (p, &zp) in poles.iter().enumerate() {
+        let mag = zp.norm();
+        let zp_ls = if mag > 1.0005 { zp * (1.0005 / mag) } else { zp };
         let mut zk = c(1.0, 0.0);
         for k in 0..n {
             a_ls[k * ncols + 2 * p] = 2.0 * zk.re;
             a_ls[k * ncols + 2 * p + 1] = -2.0 * zk.im;
-            zk *= zp;
+            zk *= zp_ls;
         }
     }
 
-    let sol = householder_lstsq(&a_ls, &y_norm, n, ncols);
-    let mut err2 = 0.0;
-    let mut norm2 = 0.0;
-    for k in 0..n {
-        let mut rk = 0.0;
-        for c_idx in 0..ncols {
-            rk += a_ls[k * ncols + c_idx] * sol[c_idx];
+    let sols = householder_lstsq_multi(&a_ls, active_norm, n, ncols);
+    let mut err2_tot = 0.0;
+    let mut norm2_tot = 0.0;
+    for (p_idx, y_norm) in active_norm.iter().enumerate() {
+        let sol = &sols[p_idx];
+        for k in 0..n {
+            let mut rk = 0.0;
+            let row = &a_ls[k * ncols..(k + 1) * ncols];
+            for c_idx in 0..ncols {
+                rk += row[c_idx] * sol[c_idx];
+            }
+            let diff = y_norm[k] - rk;
+            err2_tot += diff * diff;
+            norm2_tot += y_norm[k] * y_norm[k];
         }
-        let diff = y_norm[k] - rk;
-        err2 += diff * diff;
-        norm2 += y_norm[k] * y_norm[k];
     }
-    let fit_rel_err = (err2 / norm2.max(1e-30)).sqrt();
+    let fit_rel_err = (err2_tot / norm2_tot.max(1e-30)).sqrt();
 
-    let mut raw_modes = Vec::new();
-    let mut max_amp = 0.0_f64;
+    let mut out = Vec::new();
     for (p, &zp) in poles.iter().enumerate() {
-        let cp = c(sol[2 * p], sol[2 * p + 1]);
-        let amp = 2.0 * cp.norm() * y_peak;
-        max_amp = max_amp.max(amp);
         let omega = zp.im.atan2(zp.re) / dt;
         let freq = omega / (2.0 * PI);
+        if freq < f_min || freq > f_max {
+            continue;
+        }
         let alpha = (-zp.norm().ln() / dt).max(0.0);
         let q = if alpha > 1e-12 * omega { omega / (2.0 * alpha) } else { 1.0e12 };
-        let phase = cp.im.atan2(cp.re);
-        if freq >= f_min && freq <= f_max {
-            raw_modes.push(PronyResonance {
-                freq_hz: freq,
-                q_factor: q,
-                decay_rate_rad_s: alpha,
-                amplitude: amp,
-                phase_rad: phase,
-                rel_error: fit_rel_err,
-            });
-        }
-    }
-
-    // Filter spurious low-amplitude noise poles (< 2% of dominant mode) and sort by ascending frequency
-    raw_modes.retain(|m| m.amplitude >= 0.02 * max_amp);
-    raw_modes.sort_by(|a, b| b.amplitude.total_cmp(&a.amplitude));
-    raw_modes.truncate(max_modes.max(1));
-    raw_modes.sort_by(|a, b| a.freq_hz.total_cmp(&b.freq_hz));
-    raw_modes
-}
-
-/// Deterministic one-sided Hestenes–Jacobi thin SVD of row-major `a` (`m x n`, `m >= n`),
-/// returning `(u_cols, sigma, v_cols)` sorted by descending singular value.
-fn one_sided_jacobi_svd(a: &[f64], m: usize, n: usize) -> (Vec<Vec<f64>>, Vec<f64>, Vec<Vec<f64>>) {
-    let mut u_cols: Vec<Vec<f64>> = (0..n).map(|j| (0..m).map(|i| a[i * n + j]).collect()).collect();
-    let mut v_cols: Vec<Vec<f64>> = (0..n)
-        .map(|j| {
-            let mut col = vec![0.0; n];
-            col[j] = 1.0;
-            col
-        })
-        .collect();
-
-    for _sweep in 0..45 {
-        let mut converged = true;
-        for p in 0..n {
-            for q in (p + 1)..n {
-                let (mut app, mut aqq, mut apq) = (0.0, 0.0, 0.0);
-                for i in 0..m {
-                    let up = u_cols[p][i];
-                    let uq = u_cols[q][i];
-                    app += up * up;
-                    aqq += uq * uq;
-                    apq += up * uq;
-                }
-                if apq.abs() <= 1e-14 * (app * aqq).sqrt().max(1e-300) {
-                    continue;
-                }
-                converged = false;
-                let tau = (aqq - app) / (2.0 * apq);
-                let t = if tau >= 0.0 {
-                    1.0 / (tau + (1.0 + tau * tau).sqrt())
-                } else {
-                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-                };
-                let cs = 1.0 / (1.0 + t * t).sqrt();
-                let sn = t * cs;
-                for i in 0..m {
-                    let up = u_cols[p][i];
-                    let uq = u_cols[q][i];
-                    u_cols[p][i] = cs * up - sn * uq;
-                    u_cols[q][i] = sn * up + cs * uq;
-                }
-                for i in 0..n {
-                    let vp = v_cols[p][i];
-                    let vq = v_cols[q][i];
-                    v_cols[p][i] = cs * vp - sn * vq;
-                    v_cols[q][i] = sn * vp + cs * vq;
-                }
+        let mut amp_sq_sum = 0.0;
+        let mut best_amp = -1.0_f64;
+        let mut best_phase = 0.0;
+        for (p_idx, &peak) in active_peaks.iter().enumerate() {
+            let sol = &sols[p_idx];
+            let cp = c(sol[2 * p], sol[2 * p + 1]);
+            let a_p = 2.0 * cp.norm() * peak;
+            amp_sq_sum += a_p * a_p;
+            if a_p > best_amp {
+                best_amp = a_p;
+                best_phase = cp.im.atan2(cp.re);
             }
         }
-        if converged {
-            break;
-        }
+        let amp_rms = (amp_sq_sum / (active_peaks.len() as f64)).sqrt();
+        out.push(PronyResonance {
+            freq_hz: freq,
+            q_factor: q,
+            decay_rate_rad_s: alpha,
+            amplitude: amp_rms,
+            phase_rad: best_phase,
+            rel_error: fit_rel_err,
+        });
     }
-
-    let mut sigmas: Vec<(usize, f64)> = (0..n)
-        .map(|j| {
-            let norm = u_cols[j].iter().map(|x| x * x).sum::<f64>().sqrt();
-            if norm > 1e-300 {
-                for x in &mut u_cols[j] {
-                    *x /= norm;
-                }
-            }
-            (j, norm)
-        })
-        .collect();
-    sigmas.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-    let u_sorted = sigmas.iter().map(|&(j, _)| u_cols[j].clone()).collect();
-    let v_sorted = sigmas.iter().map(|&(j, _)| v_cols[j].clone()).collect();
-    let s_sorted = sigmas.iter().map(|&(_, s)| s).collect();
-    (u_sorted, s_sorted, v_sorted)
+    out
 }
 
-/// Computes all complex eigenvalues of a real `n x n` row-major matrix via Householder upper-Hessenberg
-/// reduction followed by Francis double-shift implicit QR iterations.
-fn real_matrix_eigenvalues(a_in: &[f64], n: usize) -> Vec<C> {
-    if n == 0 {
+/// Thin SVD via `femcore::linalg::driver::thin_svd_f64` (`faer`), returning `(u_cols, sigma, v_cols)`.
+fn thin_qr_svd(a: &[f64], m: usize, n: usize) -> (Vec<Vec<f64>>, Vec<f64>, Vec<Vec<f64>>) {
+    let k = m.min(n);
+    if k == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let Ok((s_diag, u_row, vt_row)) = femcore::linalg::driver::thin_svd_f64(a, m, n) else {
+        return (vec![vec![0.0; m]; k], vec![0.0; k], vec![vec![0.0; n]; k]);
+    };
+    let u_cols = (0..k).map(|c_idx| (0..m).map(|i| u_row[i * k + c_idx]).collect()).collect();
+    let v_cols = (0..k).map(|c_idx| (0..n).map(|j| vt_row[c_idx * n + j]).collect()).collect();
+    (u_cols, s_diag, v_cols)
+}
+
+/// Solves overdetermined real linear least squares simultaneously for multiple right-hand sides `b_cols`.
+fn householder_lstsq_multi(a_in: &[f64], b_cols: &[Vec<f64>], m: usize, n: usize) -> Vec<Vec<f64>> {
+    if b_cols.is_empty() {
         return Vec::new();
     }
-    if n == 1 {
-        return vec![c(a_in[0], 0.0)];
+    if n == 0 || m == 0 {
+        return vec![Vec::new(); b_cols.len()];
     }
-    let mut h = a_in.to_vec();
+    if m < n {
+        return b_cols.iter().map(|b| householder_lstsq(a_in, b, m, n)).collect();
+    }
 
-    // 1. Reduce `h` to upper Hessenberg form via Householder reflections
-    for k in 0..n.saturating_sub(2) {
-        let m = n - (k + 1);
-        let mut x = vec![0.0; m];
-        for i in 0..m {
-            x[i] = h[(k + 1 + i) * n + k];
+    let mut r_mat = a_in.to_vec();
+    let mut qt_bs: Vec<Vec<f64>> = b_cols.iter().map(|b| b[..m].to_vec()).collect();
+
+    for k in 0..n {
+        let len = m - k;
+        let mut v = vec![0.0; len];
+        for i in 0..len {
+            v[i] = r_mat[(k + i) * n + k];
         }
-        let norm_x = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let norm_x = v.iter().map(|x| x * x).sum::<f64>().sqrt();
         if norm_x <= 1e-300 {
             continue;
         }
-        let alpha = if x[0] >= 0.0 { -norm_x } else { norm_x };
-        x[0] -= alpha;
-        let norm_v = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let alpha = if v[0] >= 0.0 { -norm_x } else { norm_x };
+        v[0] -= alpha;
+        let norm_v = v.iter().map(|x| x * x).sum::<f64>().sqrt();
         if norm_v <= 1e-300 {
             continue;
         }
-        for v in &mut x {
-            *v /= norm_v;
+        for vi in &mut v {
+            *vi /= norm_v;
         }
-        // Left: H[k+1.., k..] -= 2 v (v^T H[k+1.., k..])
         for col in k..n {
             let mut dot = 0.0;
-            for i in 0..m {
-                dot += x[i] * h[(k + 1 + i) * n + col];
+            for i in 0..len {
+                dot += v[i] * r_mat[(k + i) * n + col];
             }
-            for i in 0..m {
-                h[(k + 1 + i) * n + col] -= 2.0 * x[i] * dot;
-            }
-        }
-        // Right: H[0.., k+1..] -= 2 (H[0.., k+1..] v) v^T
-        for row in 0..n {
-            let mut dot = 0.0;
-            for i in 0..m {
-                dot += h[row * n + (k + 1 + i)] * x[i];
-            }
-            for i in 0..m {
-                h[row * n + (k + 1 + i)] -= 2.0 * dot * x[i];
+            for i in 0..len {
+                r_mat[(k + i) * n + col] -= 2.0 * v[i] * dot;
             }
         }
-    }
-
-    // 2. Francis double-shift QR loop on upper Hessenberg `h`
-    let mut out = Vec::with_capacity(n);
-    let mut p = n;
-    let mut iter_count = 0usize;
-    let max_iters = 80 * n;
-
-    let eig_2x2 = |a11: f64, a12: f64, a21: f64, a22: f64| -> (C, C) {
-        let tr = a11 + a22;
-        let det = a11 * a22 - a12 * a21;
-        let disc = tr * tr - 4.0 * det;
-        if disc >= 0.0 {
-            let sq = disc.sqrt();
-            let r1 = 0.5 * (tr + if tr >= 0.0 { sq } else { -sq });
-            let r2 = if r1.abs() > 1e-300 { det / r1 } else { 0.0 };
-            (c(r1, 0.0), c(r2, 0.0))
-        } else {
-            let im = 0.5 * (-disc).sqrt();
-            (c(0.5 * tr, im), c(0.5 * tr, -im))
-        }
-    };
-
-    while p > 2 && iter_count < max_iters {
-        // Deflate converged 1x1 or 2x2 trailing blocks
-        let eps = 1e-13;
-        let sub1 = h[(p - 1) * n + (p - 2)].abs();
-        let diag1 = (h[(p - 2) * n + (p - 2)].abs() + h[(p - 1) * n + (p - 1)].abs()).max(1e-300);
-        if sub1 <= eps * diag1 {
-            out.push(c(h[(p - 1) * n + (p - 1)], 0.0));
-            p -= 1;
-            continue;
-        }
-        let sub2 = h[(p - 2) * n + (p - 3)].abs();
-        let diag2 = (h[(p - 3) * n + (p - 3)].abs() + h[(p - 2) * n + (p - 2)].abs()).max(1e-300);
-        if sub2 <= eps * diag2 {
-            let (e1, e2) = eig_2x2(
-                h[(p - 2) * n + (p - 2)],
-                h[(p - 2) * n + (p - 1)],
-                h[(p - 1) * n + (p - 2)],
-                h[(p - 1) * n + (p - 1)],
-            );
-            out.push(e1);
-            out.push(e2);
-            p -= 2;
-            continue;
-        }
-
-        // Find active unreduced submatrix `q..p`
-        let mut q = p - 2;
-        while q > 0 {
-            let s_val = h[q * n + (q - 1)].abs();
-            let d_val = (h[(q - 1) * n + (q - 1)].abs() + h[q * n + q].abs()).max(1e-300);
-            if s_val <= eps * d_val {
-                h[q * n + (q - 1)] = 0.0;
-                break;
+        for qt_b in &mut qt_bs {
+            let mut dot_b = 0.0;
+            for i in 0..len {
+                dot_b += v[i] * qt_b[k + i];
             }
-            q -= 1;
-        }
-
-        iter_count += 1;
-        // Exceptional Wilkinson shift every 15 steps to break symmetry cycles
-        let (tr, det) = if iter_count.is_multiple_of(15) {
-            let w = h[(p - 1) * n + (p - 2)].abs() + h[(p - 2) * n + (p - 3)].abs();
-            (1.5 * w, 0.5625 * w * w)
-        } else {
-            let a = h[(p - 2) * n + (p - 2)];
-            let b = h[(p - 2) * n + (p - 1)];
-            let c_v = h[(p - 1) * n + (p - 2)];
-            let d = h[(p - 1) * n + (p - 1)];
-            (a + d, a * d - b * c_v)
-        };
-
-        let h00 = h[q * n + q];
-        let h01 = h[q * n + q + 1];
-        let h10 = h[(q + 1) * n + q];
-        let h11 = h[(q + 1) * n + q + 1];
-        let h21 = if q + 2 < p { h[(q + 2) * n + q + 1] } else { 0.0 };
-
-        let mut x = h00 * h00 + h01 * h10 - tr * h00 + det;
-        let mut y = h10 * (h00 + h11 - tr);
-        let mut z = h10 * h21;
-
-        for k in q..(p - 1) {
-            let nr = (p - k).min(3);
-            let norm = (x * x + y * y + (if nr == 3 { z * z } else { 0.0 })).sqrt();
-            if norm > 1e-300 {
-                let alpha = if x >= 0.0 { -norm } else { norm };
-                let mut v = [x - alpha, y, if nr == 3 { z } else { 0.0 }];
-                let vn = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                if vn > 1e-300 {
-                    v[0] /= vn;
-                    v[1] /= vn;
-                    v[2] /= vn;
-                    let col_start = k.saturating_sub(1).max(q);
-                    for col in col_start..n {
-                        let mut dot = 0.0;
-                        for r in 0..nr {
-                            dot += v[r] * h[(k + r) * n + col];
-                        }
-                        for r in 0..nr {
-                            h[(k + r) * n + col] -= 2.0 * v[r] * dot;
-                        }
-                    }
-                    let row_end = (k + 4).min(p);
-                    for row in 0..row_end {
-                        let mut dot = 0.0;
-                        for r in 0..nr {
-                            dot += h[row * n + (k + r)] * v[r];
-                        }
-                        for r in 0..nr {
-                            h[row * n + (k + r)] -= 2.0 * dot * v[r];
-                        }
-                    }
-                }
-            }
-            if k + 2 < p {
-                x = h[(k + 1) * n + k];
-                y = h[(k + 2) * n + k];
-                z = if k + 3 < p { h[(k + 3) * n + k] } else { 0.0 };
+            for i in 0..len {
+                qt_b[k + i] -= 2.0 * v[i] * dot_b;
             }
         }
     }
 
-    if p == 1 {
-        out.push(c(h[0], 0.0));
-    } else if p >= 2 {
-        for i in (0..p).step_by(2) {
-            if i + 1 < p {
-                let (e1, e2) = eig_2x2(h[i * n + i], h[i * n + i + 1], h[(i + 1) * n + i], h[(i + 1) * n + i + 1]);
-                out.push(e1);
-                out.push(e2);
-            } else {
-                out.push(c(h[i * n + i], 0.0));
+    let mut out = Vec::with_capacity(qt_bs.len());
+    for qt_b in &qt_bs {
+        let mut x = vec![0.0; n];
+        for i in (0..n).rev() {
+            let mut sum = qt_b[i];
+            for j in (i + 1)..n {
+                sum -= r_mat[i * n + j] * x[j];
             }
+            let diag = r_mat[i * n + i];
+            x[i] = if diag.abs() > 1e-14 { sum / diag } else { 0.0 };
         }
+        out.push(x);
     }
     out
+}
+
+/// Computes all complex eigenvalues of a real `n x n` row-major matrix via `femcore::linalg::driver::dense_eig_f64`.
+fn real_matrix_eigenvalues(a_in: &[f64], n: usize) -> Vec<C> {
+    match femcore::linalg::driver::dense_eig_f64(a_in, n) {
+        Ok(vals) => vals.into_iter().map(|z| c(z.re, z.im)).collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// Solves overdetermined real linear least squares `min_x ||A x - b||_2` (`m x n`, `m >= n`) via Householder QR with Tikhonov floor.
@@ -2399,5 +3562,167 @@ pub fn sample_probe_component(grid: &YeeGrid, fields: &YeeFields, component: usi
         3 => sample_staggered(grid, fields.hx.as_slice(), [false, true, true], p),
         4 => sample_staggered(grid, fields.hy.as_slice(), [true, false, true], p),
         _ => sample_staggered(grid, fields.hz.as_slice(), [true, true, false], p),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcbc6_stacked_multiprobe_combines_nodal_modes_and_stability_filter_rejects_noise() {
+        let dt = 2.0e-11; // f_nyq = 25 GHz
+        let n = 420usize;
+        let freqs = [1.0e9, 1.85e9, 2.70e9, 3.60e9];
+        let qs = [250.0, 180.0, 400.0, 140.0];
+        // Probe 1 has node on mode 2; Probe 2 has node on mode 0
+        let amps1 = [1.0, 0.8, 0.0, 0.9];
+        let amps2 = [0.0, 0.7, 1.1, 0.6];
+
+        let mut p1 = vec![0.0; n];
+        let mut p2 = vec![0.0; n];
+        for k in 0..n {
+            let t = (k as f64) * dt;
+            for m in 0..freqs.len() {
+                let w = 2.0 * PI * freqs[m];
+                let alpha = w / (2.0 * qs[m]);
+                let env = (-alpha * t).exp();
+                p1[k] += amps1[m] * env * (w * t).cos();
+                p2[k] += amps2[m] * env * (w * t + 0.3).cos();
+            }
+            // Inject tiny deterministic numerical perturbation
+            let noise = 1e-4 * (((k * 37 + 13) % 101) as f64 / 50.0 - 1.0);
+            p1[k] += noise;
+            p2[k] -= noise;
+        }
+
+        // Single probe 1 alone misses mode 2 (`2.70 GHz`)
+        let opts_single = ResonanceExtractionOpts {
+            max_modes: 12,
+            order: Some(64),
+            window: Some("tukey".into()),
+            stability_filter: true,
+            min_amplitude_ratio: Some(1e-3),
+        };
+        let r1 = find_resonances_prony_with_opts(&p1, dt, [0.5e9, 4.5e9], &opts_single);
+        assert!(!r1.iter().any(|m| (m.freq_hz - freqs[2]).abs() < 5e7));
+
+        // Joint stacked fit recovers ALL 4 modes with accurate Q and rejects noise poles
+        let r_stack = find_resonances_prony_stacked(&[&p1, &p2], dt, [0.5e9, 4.5e9], &opts_single);
+        assert_eq!(r_stack.len(), freqs.len(), "expected all 4 modes from stacked fit, got {r_stack:?}");
+        for (i, &f_exp) in freqs.iter().enumerate() {
+            assert!(
+                (r_stack[i].freq_hz - f_exp).abs() / f_exp < 2e-3,
+                "mode {i} freq mismatch: got {} expected {f_exp}",
+                r_stack[i].freq_hz
+            );
+            assert!(
+                (r_stack[i].q_factor - qs[i]).abs() / qs[i] < 0.08,
+                "mode {i} Q mismatch: got {} expected {}",
+                r_stack[i].q_factor,
+                qs[i]
+            );
+        }
+    }
+
+    #[test]
+    fn pcbc6_high_order_extracts_over_130_poles_below_5ghz() {
+        let dt = 8.0e-11; // 6.25 GHz Nyquist; omega_max * dt = 2 * pi * 5e9 * 8e-11 = 2.51 rad/sample
+        let n = 1100usize; // 88.0 ns -> 11.4 MHz resolution; Slepian 2*B*T_col > 270
+        let n_modes = 135usize;
+        let mut p1 = vec![0.0; n];
+        let mut p2 = vec![0.0; n];
+        let f_start = 0.55e9;
+        let f_step = (4.85e9 - f_start) / ((n_modes - 1) as f64); // ~ 31.8 MHz spacing
+
+        for m in 0..n_modes {
+            let f = f_start + (m as f64) * f_step;
+            let w = 2.0 * PI * f;
+            let alpha = w / 2000.0;
+            let a1 = 0.6 + 0.4 * ((m as f64) * 1.37).sin().abs();
+            let a2 = 0.6 + 0.4 * ((m as f64) * 2.19).cos().abs();
+            for k in 0..n {
+                let t = (k as f64) * dt;
+                let env = (-alpha * t).exp();
+                p1[k] += a1 * env * (w * t).cos();
+                p2[k] += a2 * env * (w * t + 0.4).cos();
+            }
+        }
+
+        let opts = ResonanceExtractionOpts {
+            max_modes: 145,
+            order: Some(440),
+            window: None,
+            stability_filter: false,
+            min_amplitude_ratio: Some(1e-4),
+        };
+        let modes = find_resonances_prony_stacked(&[&p1, &p2], dt, [0.4e9, 5.0e9], &opts);
+        assert!(modes.len() >= 130, "expected >= 130 extracted poles below 5 GHz, got {}", modes.len());
+    }
+
+    #[test]
+    fn pcbc7_dft_trace_at_freqs_normalizes_by_source_spectrum() {
+        let wf = FdtdWaveform::Ricker { f0_hz: 5.0e9, amplitude: 1.0 };
+        let dt = 2.0e-12;
+        let n_steps = 600usize;
+        let f_test = [3.0e9, 5.0e9, 7.0e9];
+        // Synthetic linear response with constant transfer factor 2.5 * exp(+j*0) -> E(t) = 2.5 * s(t)
+        let times_s: Vec<f64> = (0..n_steps).map(|k| (k as f64) * dt).collect();
+        let values: Vec<f64> = times_s.iter().map(|&t| 2.5 * wf.eval(t)).collect();
+        let mdata = FdtdMonitorData {
+            n_steps_run: n_steps,
+            dt_s: dt,
+            grid_shape: [4, 4, 4],
+            time_monitors: vec![TimeMonitorResult {
+                name: "probe".into(),
+                position: [0.0; 3],
+                component: 2,
+                dt_sample_s: dt,
+                times_s,
+                values,
+                resonances: Vec::new(),
+            }],
+            primary_waveform: Some(wf),
+            ..Default::default()
+        };
+        let dft = mdata.dft_time_monitor("probe", &f_test, true, None, None, None).unwrap();
+        for (fi, val) in dft.normalized.iter().enumerate() {
+            let mag = val[0].hypot(val[1]);
+            assert!((mag - 2.5).abs() < 1e-6, "freq[{fi}] transfer magnitude {mag} != 2.5");
+        }
+    }
+
+    #[test]
+    fn pcbc8_and_pcbc10_dipole_json_and_gaussian_dc_fraction() {
+        let js = r#"{
+            "kind": "point_dipole",
+            "name": "dip",
+            "position": [0.0, 0.0, 0.0],
+            "component": 2,
+            "current_a": 2.5,
+            "length_m": 0.004,
+            "waveform": { "kind": "ricker", "f0_hz": 5e9, "amplitude": 1.0 }
+        }"#;
+        let src: FdtdSourceSpec = serde_json::from_str(js).unwrap();
+        assert!((src.dipole_moment_scale() - 0.01).abs() < 1e-12);
+        let round = serde_json::to_string(&src).unwrap();
+        assert!(round.contains("current_a") && round.contains("length_m"));
+
+        let wf_bad = FdtdWaveform::GaussianPulse {
+            f0_hz: 1.0e9,
+            fwidth_hz: 0.5e9,
+            amplitude: 1.0,
+            phase_rad: 0.0,
+            peak_offset_sigma: 5.0,
+        };
+        assert!(wf_bad.gaussian_dc_fraction().unwrap() > 1e-3);
+        let wf_ok = FdtdWaveform::GaussianPulse {
+            f0_hz: 5.0e9,
+            fwidth_hz: 1.0e9,
+            amplitude: 1.0,
+            phase_rad: 0.0,
+            peak_offset_sigma: 5.0,
+        };
+        assert!(wf_ok.gaussian_dc_fraction().unwrap() < 1e-3);
     }
 }

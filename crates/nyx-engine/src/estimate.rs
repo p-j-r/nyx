@@ -285,6 +285,239 @@ fn gb(b: u64) -> String {
     format!("{:.1} GB", b as f64 / 1e9)
 }
 
+fn fmt_mem(b: u64) -> String {
+    if b >= 1_000_000_000 {
+        format!("{:.1} GB", b as f64 / 1e9)
+    } else {
+        format!("{:.0} MB", (b as f64 / 1e6).max(1.0))
+    }
+}
+
+/// Analytical cold-start memory estimate when calibration history has fewer than two run sizes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColdStartEstimate {
+    pub dofs: usize,
+    pub solver_path: String,
+    pub is_direct_lu: bool,
+    pub conservative_bytes: u64,
+    pub typical_bytes: u64,
+    pub bytes_per_dof_typical: u64,
+}
+
+fn target_str_param<'a>(spec: &'a nyx_physics::ProblemSpec, key: &str) -> Option<&'a str> {
+    spec.study
+        .params
+        .get(key)
+        .and_then(|v| v.as_str())
+        .or_else(|| spec.params.get(key).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn target_has_periodic_or_floquet(spec: &nyx_physics::ProblemSpec) -> bool {
+    spec.bcs
+        .iter()
+        .any(|bc| matches!(bc.kind.as_str(), "periodic" | "bloch" | "floquet" | "diffraction_port" | "floquet_port"))
+}
+
+fn estimate_target_cold_start(
+    spec: &nyx_physics::ProblemSpec,
+    dim: usize,
+    n_v: usize,
+    n_c: usize,
+    is_simplex: bool,
+) -> ColdStartEstimate {
+    let ord = (spec.order.max(1) as usize).clamp(1, 6);
+    let scalar_dofs = if ord <= 1 {
+        n_v
+    } else if ord == 2 {
+        if dim <= 2 {
+            if is_simplex {
+                n_v.saturating_add(n_c.saturating_mul(3) / 2)
+            } else {
+                n_v.saturating_mul(2).saturating_add(n_c)
+            }
+        } else if is_simplex {
+            n_v.saturating_add(n_c.saturating_mul(7) / 5)
+        } else {
+            n_v.saturating_add(n_c.saturating_mul(3))
+        }
+    } else {
+        n_v.saturating_add(ord.saturating_mul(ord).saturating_mul(n_c))
+    };
+
+    let (dofs, solver_path, is_direct_lu, conservative_per_dof, typical_per_dof): (usize, String, bool, u64, u64) =
+        match spec.physics.as_str() {
+            "dfs" => {
+                let study = spec.study.kind.as_str();
+                let solver = target_str_param(spec, "solver").unwrap_or("auto");
+                if dim <= 2 {
+                    (scalar_dofs, format!("2D scalar FEM ({study})"), true, 2_000, 8_000)
+                } else if matches!(study, "modes" | "eigenfrequency") && scalar_dofs >= 80_000 && solver != "direct" {
+                    (scalar_dofs, format!("3D scalar {study} (amg_lobpcg iterative)"), false, 10_000, 24_000)
+                } else if solver == "direct" || matches!(study, "conduction" | "driven") {
+                    (scalar_dofs, format!("3D scalar FEM ({study}, sparse direct)"), true, 24_000, 64_000)
+                } else {
+                    (scalar_dofs, format!("3D scalar FEM ({study}, AMG-CG / direct)"), false, 10_000, 28_000)
+                }
+            }
+            "sms" => {
+                let dofs = dim.saturating_mul(scalar_dofs);
+                let study = spec.study.kind.as_str();
+                let solver = target_str_param(spec, "solver").unwrap_or("auto");
+                if dim <= 2 {
+                    (dofs, format!("2D mechanics ({study})"), true, 2_000, 8_000)
+                } else if matches!(study, "modes" | "eigenfrequency") && dofs >= 80_000 && solver != "direct" {
+                    (dofs, "3D mechanical modes (amg_lobpcg iterative)".into(), false, 16_000, 40_000)
+                } else if study == "driven" {
+                    (dofs, format!("3D driven mechanics ({solver}, complex sparse direct)"), true, 36_000, 80_000)
+                } else {
+                    (dofs, format!("3D mechanics ({study}, sparse direct)"), true, 28_000, 64_000)
+                }
+            }
+            "ems" => {
+                let study = spec.study.kind.as_str();
+                let solver = target_str_param(spec, "solver")
+                    .or_else(|| target_str_param(spec, "cavity_solver"))
+                    .unwrap_or("auto");
+                if matches!(study, "fdtd" | "dgtd") {
+                    let dofs =
+                        if is_simplex { n_c.saturating_mul(6).max(n_v) } else { n_c.saturating_mul(12).max(n_v) };
+                    (dofs, format!("{}D EM explicit time-domain ({study})", dim), false, 1_500, 4_000)
+                } else {
+                    let dofs = if dim <= 2 {
+                        if ord <= 1 {
+                            if is_simplex {
+                                (n_c.saturating_mul(3) / 2).max(n_v)
+                            } else {
+                                n_c.saturating_mul(3).saturating_add(n_v)
+                            }
+                        } else if is_simplex {
+                            n_c.saturating_mul(4).saturating_add(n_v)
+                        } else {
+                            n_c.saturating_mul(10).saturating_add(n_v)
+                        }
+                    } else if ord <= 1 {
+                        if is_simplex {
+                            (n_c.saturating_mul(3) / 2).max(n_v)
+                        } else {
+                            n_c.saturating_mul(3).saturating_add(n_v)
+                        }
+                    } else if is_simplex {
+                        n_c.saturating_mul(7).saturating_add(n_v)
+                    } else {
+                        n_c.saturating_mul(14).saturating_add(n_v)
+                    };
+
+                    match study {
+                        "driven" if dim >= 3 => match solver {
+                            "ams_fgmres" => (dofs, "3D driven EM (ams_fgmres iterative)".into(), false, 8_000, 24_000),
+                            "blr" => (dofs, "3D driven EM (BLR sparse LU)".into(), false, 16_000, 36_000),
+                            "lblt" | "mixed" | "mixed_fp32" => {
+                                (dofs, format!("3D driven EM ({solver} sparse direct)"), false, 24_000, 48_000)
+                            }
+                            "direct" => (dofs, "3D driven EM (direct sparse LU)".into(), true, 48_000, 96_000),
+                            _ => {
+                                if target_has_periodic_or_floquet(spec) {
+                                    (dofs, "3D driven EM (periodic direct sparse LU)".into(), true, 45_000, 90_000)
+                                } else {
+                                    (
+                                        dofs,
+                                        "3D driven EM (auto; direct sparse LU / ams_fgmres if compact)".into(),
+                                        true,
+                                        32_000,
+                                        80_000,
+                                    )
+                                }
+                            }
+                        },
+                        "cavity" if dim >= 3 => {
+                            let is_dispersive = spec.params.get("dispersive_qnm").is_some()
+                                || spec.study.params.get("dispersive").is_some()
+                                || solver == "nleigs";
+                            if is_dispersive {
+                                (dofs, "3D dispersive QNM (NLEIGS complex LU)".into(), true, 60_000, 120_000)
+                            } else if solver == "ams_jd" {
+                                (dofs, "3D cavity EM (ams_jd iterative)".into(), false, 10_000, 28_000)
+                            } else if solver == "mixed_fp32" {
+                                (dofs, "3D cavity EM (mixed_fp32 sparse direct)".into(), false, 24_000, 48_000)
+                            } else {
+                                (dofs, "3D cavity EM (direct sparse LU)".into(), true, 40_000, 80_000)
+                            }
+                        }
+                        "bloch" | "bloch_bands" if dim >= 3 => {
+                            (dofs, format!("3D EM {study} (complex sparse LU)"), true, 45_000, 90_000)
+                        }
+                        _ if dim <= 2 => (dofs, format!("2D EM ({study}, sparse direct)"), true, 4_000, 14_000),
+                        _ => (dofs, format!("3D EM ({study}, sparse direct)"), true, 40_000, 80_000),
+                    }
+                }
+            }
+            _ => (scalar_dofs, format!("{dim}D {} ({})", spec.physics, spec.study.kind), true, 8_000, 32_000),
+        };
+
+    let d_u64 = (dofs as u64).max(1);
+    ColdStartEstimate {
+        dofs,
+        solver_path,
+        is_direct_lu,
+        conservative_bytes: d_u64.saturating_mul(conservative_per_dof),
+        typical_bytes: d_u64.saturating_mul(typical_per_dof),
+        bytes_per_dof_typical: typical_per_dof,
+    }
+}
+
+/// Computes an analytical cold-start memory estimate across `targets` for an actual built `mesh`.
+pub fn analytical_cold_start_estimate(
+    project: &crate::project::Project,
+    targets: &[String],
+    mesh: &nyx_physics::Mesh,
+) -> Option<ColdStartEstimate> {
+    if targets.is_empty() {
+        return None;
+    }
+    let dim = mesh.dim().max(1);
+    let n_v = mesh.n_points();
+    let n_c = mesh.n_cells();
+    let is_simplex = mesh.is_pure_simplex();
+    let mut worst: Option<ColdStartEstimate> = None;
+    for code in targets {
+        let spec = project.spec(code)?;
+        let est = estimate_target_cold_start(spec, dim, n_v, n_c, is_simplex);
+        let replace = worst.as_ref().is_none_or(|cur| est.typical_bytes > cur.typical_bytes);
+        if replace {
+            worst = Some(est);
+        }
+    }
+    worst
+}
+
+/// Computes an analytical cold-start memory estimate when only dimension and projected cell count are known
+/// (e.g. before refining a convergence-check comparison mesh).
+pub fn analytical_cold_start_estimate_for_cells(
+    project: &crate::project::Project,
+    targets: &[String],
+    dim: u8,
+    cells: u64,
+) -> Option<ColdStartEstimate> {
+    if targets.is_empty() || cells == 0 {
+        return None;
+    }
+    let dim_u = (dim as usize).max(1);
+    let n_c = cells as usize;
+    let n_v = if dim_u >= 3 { (n_c / 5).max(1) } else { (n_c / 2).max(1) };
+    let mut worst: Option<ColdStartEstimate> = None;
+    for code in targets {
+        let spec = project.spec(code)?;
+        let est = estimate_target_cold_start(spec, dim_u, n_v, n_c, true);
+        let replace = worst.as_ref().is_none_or(|cur| est.typical_bytes > cur.typical_bytes);
+        if replace {
+            worst = Some(est);
+        }
+    }
+    worst
+}
+
 /// Validates a memory-wait timeout in seconds (`finite` and `>= 0.0`).
 pub fn validate_memory_wait_timeout(timeout_s: f64, source: &str) -> Result<f64, nyx_physics::Error> {
     if !(timeout_s.is_finite() && timeout_s >= 0.0) {
@@ -330,11 +563,12 @@ pub fn resolve_memory_wait_timeout(
     Ok(caller_default)
 }
 
-/// Lets a solve start only when its estimate fits. Above `REFUSE_ABOVE` of the physical memory it fails at once, unless `force`: it cannot be
-/// waited for. When it fits the machine but not what is free now (another program, another solve), it waits, shows "waiting for memory:
-/// needs about 9.0 GB, 6.0 GB free" as its stage and re-asks every quarter second (clamped to any remaining timeout), until it fits, times out,
-/// or is cancelled. Priority of timeout: explicit `timeout_s` > `NYX_MEMORY_WAIT_TIMEOUT_S` > infinite wait (`None`). A machine that does not
-/// say how much memory it has admits everything.
+/// Lets a solve start only when its estimate fits. Above `REFUSE_ABOVE` of the physical memory (or above an explicit
+/// `memory_ceiling` from `--memory MB`) it fails at once, unless `force`: it cannot be waited for. When it fits the machine but not
+/// what is free now (another program, another solve), it waits, shows "waiting for memory: needs about 9.0 GB, 6.0 GB free" as its stage
+/// and re-asks every quarter second (clamped to any remaining timeout), until it fits, times out, or is cancelled. Priority of timeout:
+/// explicit `timeout_s` > `NYX_MEMORY_WAIT_TIMEOUT_S` > infinite wait (`None`). A machine that does not say how much memory it has admits
+/// everything (unless an explicit `memory_ceiling` is exceeded).
 pub fn admit(
     est: &Estimate,
     force: bool,
@@ -342,12 +576,36 @@ pub fn admit(
     progress: &std::sync::Arc<femcore::progress::Progress>,
     timeout_s: Option<f64>,
 ) -> Result<(), nyx_physics::Error> {
+    admit_with_ceiling(est, force, probe, progress, timeout_s, None)
+}
+
+/// Like [`admit`], while also enforcing an explicit caller memory ceiling (`--memory MB`, in bytes) if provided.
+pub fn admit_with_ceiling(
+    est: &Estimate,
+    force: bool,
+    probe: &MemoryProbe,
+    progress: &std::sync::Arc<femcore::progress::Progress>,
+    timeout_s: Option<f64>,
+    memory_ceiling: Option<u64>,
+) -> Result<(), nyx_physics::Error> {
     let effective_timeout = resolve_memory_wait_timeout(timeout_s, None)?;
     if force {
         return Ok(());
     }
-    let Some((total, _)) = probe() else { return Ok(()) };
     let need = est.bytes_with_margin;
+    if let Some(ceiling) = memory_ceiling {
+        if need > ceiling {
+            return Err(nyx_physics::Error::invalid(format!(
+                "this solve needs about {} (from {} earlier run{}{}), which exceeds the configured memory limit ({}); use a coarser mesh, raise `--memory`, or pass `force: true`",
+                gb(need),
+                est.runs,
+                if est.runs == 1 { "" } else { "s" },
+                if est.extrapolated { ", extrapolated" } else { "" },
+                fmt_mem(ceiling)
+            )));
+        }
+    }
+    let Some((total, _)) = probe() else { return Ok(()) };
     if need as f64 > total as f64 * REFUSE_ABOVE {
         return Err(nyx_physics::Error::invalid(format!(
             "this solve needs about {} (from {} earlier run{}{}), more than this machine can hold ({} of memory in all), so it was not started; use a coarser mesh, or `force: true` to try anyway",
@@ -400,6 +658,56 @@ pub fn admit(
             std::thread::sleep(sleep_dur);
         }
     }
+}
+
+/// Analytical cold-start admission guard when calibration history has fewer than two sizes (`PCBD-12(1)` / `AX-5`).
+///
+/// Logs the DOF count, classified solver path, and analytical RAM range via [`femcore::progress::note`], refuses
+/// solves whose conservative floor exceeds `REFUSE_ABOVE * total_ram`, and enforces any explicit `memory_ceiling`
+/// (`--memory MB`) against `typical_bytes`, unless `force` is true.
+pub fn admit_cold_start(
+    cold: &ColdStartEstimate,
+    force: bool,
+    probe: &MemoryProbe,
+    progress: &std::sync::Arc<femcore::progress::Progress>,
+    memory_ceiling: Option<u64>,
+) -> Result<(), nyx_physics::Error> {
+    let _installed = femcore::progress::install(progress);
+    femcore::progress::note(format!(
+        "analytical estimate: ~{} DOFs via {}; expected RAM ~{} (floor ~{})",
+        cold.dofs,
+        cold.solver_path,
+        fmt_mem(cold.typical_bytes),
+        fmt_mem(cold.conservative_bytes)
+    ));
+    if force {
+        return Ok(());
+    }
+    if let Some(ceiling) = memory_ceiling {
+        if cold.typical_bytes > ceiling {
+            return Err(nyx_physics::Error::invalid(format!(
+                "cold-start estimate: ~{} DOFs via {} typically needs about {} (floor {}), exceeding the configured memory limit ({}); use a coarser mesh, lower element order, an iterative solver (ams_fgmres / ams_jd / blr), raise `--memory`, or pass `force: true`",
+                cold.dofs,
+                cold.solver_path,
+                fmt_mem(cold.typical_bytes),
+                fmt_mem(cold.conservative_bytes),
+                fmt_mem(ceiling)
+            )));
+        }
+    }
+    if let Some((total, _)) = probe() {
+        if cold.conservative_bytes as f64 > total as f64 * REFUSE_ABOVE {
+            return Err(nyx_physics::Error::invalid(format!(
+                "cold-start estimate: ~{} DOFs via {} is expected to need at least {} (typically {}), more than this machine can hold ({} of physical memory in all), so it was not started; use a coarser mesh, lower element order, an iterative solver (ams_fgmres / ams_jd / blr), or pass `force: true` to try anyway",
+                cold.dofs,
+                cold.solver_path,
+                fmt_mem(cold.conservative_bytes),
+                fmt_mem(cold.typical_bytes),
+                gb(total)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The chain's key: codes sorted and joined.
@@ -599,5 +907,36 @@ mod tests {
         // Outside 0.85..=1.25 band rejects single-point estimation
         assert!(estimate_same_band(std::slice::from_ref(&r1), "ems", 3, 20_000).is_none());
         assert!(estimate_same_band(&[r1], "ems", 3, 6_000).is_none());
+    }
+
+    #[test]
+    fn analytical_cold_start_differentiates_solvers_and_enforces_ceiling() {
+        let mut p = crate::project::Project::new("ColdStart", 3);
+        let mut direct_spec = nyx_physics::ProblemSpec::new("ems", 2, "driven");
+        direct_spec.study.params = json!({ "f_min": 5e9, "f_max": 10e9, "solver": "direct" });
+        p.physics.push(direct_spec);
+        let c_direct = analytical_cold_start_estimate_for_cells(&p, &["ems".into()], 3, 200_000).unwrap();
+        assert!(c_direct.is_direct_lu);
+
+        p.physics[0].study.params = json!({ "f_min": 5e9, "f_max": 10e9, "solver": "ams_fgmres" });
+        let c_ams = analytical_cold_start_estimate_for_cells(&p, &["ems".into()], 3, 200_000).unwrap();
+        assert!(!c_ams.is_direct_lu);
+        assert!(c_ams.typical_bytes < c_direct.typical_bytes);
+
+        p.physics[0] = nyx_physics::ProblemSpec::new("ems", 1, "fdtd");
+        let c_fdtd = analytical_cold_start_estimate_for_cells(&p, &["ems".into()], 3, 200_000).unwrap();
+        assert!(!c_fdtd.is_direct_lu);
+        assert!(c_fdtd.typical_bytes < c_ams.typical_bytes);
+
+        let prog = femcore::progress::Progress::new();
+        let probe_big: MemoryProbe = std::sync::Arc::new(|| Some((256_000_000_000, 256_000_000_000)));
+        let probe_small: MemoryProbe = std::sync::Arc::new(|| Some((64_000_000_000, 64_000_000_000)));
+        assert!(admit_cold_start(&c_direct, false, &probe_big, &prog, None).is_ok());
+        assert!(admit_cold_start(&c_direct, false, &probe_small, &prog, None).is_err());
+        assert!(admit_cold_start(&c_direct, false, &probe_big, &prog, Some(1_000_000_000)).is_err());
+        assert!(admit_cold_start(&c_direct, true, &probe_big, &prog, Some(1_000_000_000)).is_ok());
+
+        let log = prog.log();
+        assert!(log.iter().any(|l| l.contains("analytical estimate") && l.contains("DOFs")));
     }
 }

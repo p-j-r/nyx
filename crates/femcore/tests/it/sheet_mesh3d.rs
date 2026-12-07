@@ -659,3 +659,82 @@ fn circular_disk_sheet3d_curved_mid_edge_projection_populates_valid_curved_tets(
         assert_eq!(m1.edge_node_list(), m8.edge_node_list());
     }
 }
+
+#[test]
+fn narrow_pec_strip_and_thin_layer_and_dof_multiplier_and_order1_qp_emit_diagnostics() {
+    use femcore::meshing::request::WavesRequest;
+    use femcore::meshing::Sizing;
+    use std::collections::BTreeMap;
+
+    // 1. Narrow PEC microstrip width (2 um < 0.5 * 30 um) + thin substrate (1.5 um < 0.25 * 30 um)
+    let mut m = Model::new_3d();
+    let sub = m.box_("sub", (-50e-6, -50e-6, -1.5e-6), (50e-6, 50e-6, 0.0));
+    let air = m.box_("air", (-50e-6, -50e-6, 0.0), (50e-6, 50e-6, 50e-6));
+    let trace = m.rect("trace_r", (-40e-6, -1e-6), (40e-6, 1e-6));
+    m.sheet("trace", trace, 0.0);
+    m.overlay(&[("substrate", sub), ("air", air)]);
+
+    let g = mesh_model(&m.list, &MeshPlan::simple(30e-6)).unwrap();
+    assert!(
+        g.warnings
+            .iter()
+            .any(|w| w.contains("narrow strip/trace width") && w.contains("trace")),
+        "expected narrow-strip warning (PCBD-6), got {:?}",
+        g.warnings
+    );
+    assert!(
+        g.warnings
+            .iter()
+            .any(|w| w.contains("adjoins a thin layer")),
+        "expected thin-layer aspect warning (PCB-A-6), got {:?}",
+        g.warnings
+    );
+
+    // 2. Order < 2 + singular_edges="quarter_point" emits explicit skip warning (PG-5)
+    let mut wl = BTreeMap::new();
+    wl.insert("air".to_string(), 1e-3);
+    wl.insert("substrate".to_string(), 5e-4);
+    let qp_order1_req = MeshRequest {
+        h: 30e-6,
+        singular_edges: Some("quarter_point".to_string()),
+        waves: Some(WavesRequest {
+            sizing: Sizing {
+                order: 1,
+                headroom: 1.5,
+                wavelengths: wl,
+            },
+            points_per_wavelength: None,
+            pml_relax: 1.5,
+            eigen_headroom: 1.5,
+        }),
+        ..MeshRequest::default()
+    };
+    let (g_qp, _) = mesh_request(&m.list, &qp_order1_req).unwrap();
+    assert!(
+        g_qp.warnings.iter().any(|w| w.contains("order >= 2")),
+        "expected quarter-point order < 2 warning (PG-5), got {:?}",
+        g_qp.warnings
+    );
+
+    // 3. Coplanar gap_cells near max_cells budget emits DOF-multiplier warning (FR-B-5)
+    let mut m_gap = Model::new_3d();
+    let sub_g = m_gap.box_("sub", (-30e-6, -30e-6, -15e-6), (30e-6, 30e-6, 0.0));
+    let air_g = m_gap.box_("air", (-30e-6, -30e-6, 0.0), (30e-6, 30e-6, 25e-6));
+    let p0 = m_gap.rect("p0", (-25e-6, -15e-6), (-1e-6, 15e-6));
+    let p1 = m_gap.rect("p1", (1e-6, -15e-6), (25e-6, 15e-6));
+    m_gap.sheet("left_pad", p0, 0.0);
+    m_gap.sheet("right_pad", p1, 0.0);
+    m_gap.overlay(&[("sub", sub_g), ("air", air_g)]);
+    let mut plan_gap = MeshPlan::simple(15e-6);
+    plan_gap.opts.gap_cells = Some(3.0);
+    plan_gap.opts.max_cells = Some(100_000);
+    let g_gap = mesh_model(&m_gap.list, &plan_gap).unwrap();
+    assert!(
+        g_gap
+            .warnings
+            .iter()
+            .any(|w| w.contains("gap_cells=") && w.contains("z_coarsen")),
+        "expected gap_cells DOF-multiplier warning (FR-B-5), got {:?}",
+        g_gap.warnings
+    );
+}

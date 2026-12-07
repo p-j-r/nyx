@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! nyx check FILE [--json] [--sandbox] [--help]
-//! nyx run FILE [--workspace DIR] [--no-store] [--isolate] [--param KEY=VAL] [--params JSON] [--sandbox] [--no-check] [--full] [--json] [--seconds N] [--memory MB] [--calls N] [--help]
+//! nyx run FILE [--workspace DIR] [--no-store] [--isolate] [--param KEY=VAL] [--params JSON] [--progress] [--sandbox] [--no-check] [--full] [--json] [--seconds N] [--memory MB] [--calls N] [--help]
 //! ```
 //!
 //! FILE is a JSON-lines list of engine commands (`{"cmd": ..., "args": {...}}`, see `nyx_engine::commandlist`). `check` reads it, checks every
@@ -27,7 +27,7 @@ pub type Exit = (i32, String);
 const USAGE_BODY: &str = "\
 usage: nyx check FILE [--json] [--sandbox] [--help]
        nyx run FILE [--workspace DIR] [--no-store] [--isolate] [--param KEY=VAL] [--params JSON]
-                    [--sandbox] [--strict-paths] [--no-check] [--full] [--json]
+                    [--progress] [--sandbox] [--strict-paths] [--no-check] [--full] [--json]
                     [--seconds N] [--memory MB] [--calls N] [--help]
        (FILE.nys is a Python script, any other file a JSON-lines command list)";
 
@@ -41,12 +41,13 @@ fn help_text(is_run: bool) -> String {
                --isolate         Run solver jobs in isolated worker subprocesses\n  \
                --param KEY=VAL   Set script `params[KEY]` (parsed as JSON, falling back to string; repeatable)\n  \
                --params JSON     Merge a JSON object into script `params`\n  \
+               --progress        Stream live solver stages and progress notes to stderr\n  \
                --sandbox         Enforce path-guard sandboxing on JSON-lines command lists\n  \
                --no-check        Skip static pre-check on JSON-lines command lists\n  \
                --full            Print untruncated command replies\n  \
                --json            Emit machine-readable JSON output\n  \
                --seconds N       Script CPU time limit in seconds (excluding engine solve time)\n  \
-               --memory MB       Script worker memory limit in MiB\n  \
+               --memory MB       Script worker and solver memory limit in MiB\n  \
                --calls N         Maximum engine commands allowed in the script run\n  \
                -h, --help        Show this help message and exit"
         )
@@ -73,6 +74,7 @@ struct Opts {
     workspace: Option<String>,
     no_store: bool,
     isolate: bool,
+    progress: bool,
     sandbox: bool,
     no_check: bool,
     full: bool,
@@ -80,6 +82,7 @@ struct Opts {
     has_param_flags: bool,
     params: serde_json::Map<String, Value>,
     limits: nyx_script::Limits,
+    explicit_memory_bytes: Option<u64>,
 }
 
 fn parse_param_kv(kv: &str, out: &mut serde_json::Map<String, Value>) -> Result<(), Exit> {
@@ -113,6 +116,7 @@ fn options(args: &[String]) -> Result<Opts, Exit> {
         workspace: None,
         no_store: false,
         isolate: false,
+        progress: false,
         sandbox: false,
         no_check: false,
         full: false,
@@ -120,6 +124,7 @@ fn options(args: &[String]) -> Result<Opts, Exit> {
         has_param_flags: false,
         params: serde_json::Map::new(),
         limits: nyx_script::Limits::default(),
+        explicit_memory_bytes: None,
     };
     let mut i = 0;
     while i < args.len() {
@@ -138,10 +143,14 @@ fn options(args: &[String]) -> Result<Opts, Exit> {
         } else if let Some(v) = arg.strip_prefix("--seconds=") {
             o.limits.seconds = v.parse().map_err(|_| usage("--seconds needs a number"))?;
         } else if let Some(v) = arg.strip_prefix("--memory=") {
-            o.limits.memory_bytes = v
+            let mb = v
                 .parse::<usize>()
-                .map_err(|_| usage("--memory needs a number of megabytes"))?
-                << 20;
+                .map_err(|_| usage("--memory needs a number of megabytes"))?;
+            let bytes = mb
+                .checked_shl(20)
+                .ok_or_else(|| usage("--memory is too large"))?;
+            o.limits.memory_bytes = bytes;
+            o.explicit_memory_bytes = Some((mb as u64) << 20);
         } else if let Some(v) = arg.strip_prefix("--calls=") {
             o.limits.calls = v
                 .parse()
@@ -158,6 +167,7 @@ fn options(args: &[String]) -> Result<Opts, Exit> {
                 }
                 "--no-store" => o.no_store = true,
                 "--isolate" => o.isolate = true,
+                "--progress" => o.progress = true,
                 "--param" => {
                     i += 1;
                     o.has_param_flags = true;
@@ -186,10 +196,14 @@ fn options(args: &[String]) -> Result<Opts, Exit> {
                     let v = args
                         .get(i)
                         .ok_or_else(|| usage("--memory needs a number"))?;
-                    o.limits.memory_bytes = v
+                    let mb = v
                         .parse::<usize>()
-                        .map_err(|_| usage("--memory needs a number of megabytes"))?
-                        << 20;
+                        .map_err(|_| usage("--memory needs a number of megabytes"))?;
+                    let bytes = mb
+                        .checked_shl(20)
+                        .ok_or_else(|| usage("--memory is too large"))?;
+                    o.limits.memory_bytes = bytes;
+                    o.explicit_memory_bytes = Some((mb as u64) << 20);
                 }
                 "--calls" => {
                     i += 1;
@@ -260,10 +274,24 @@ fn check_script(o: &Opts, text: &str) -> Result<(), Exit> {
     Ok(())
 }
 
+fn configure_engine_runtime(o: &Opts, engine: &mut Engine) {
+    if let Some(limit) = o.explicit_memory_bytes {
+        engine.set_memory_ceiling(Some(limit));
+    }
+    if o.progress {
+        engine.set_progress_sink(Some(std::sync::Arc::new(|line: &str| {
+            use std::io::Write as _;
+            eprintln!("[progress] {line}");
+            let _ = std::io::stderr().flush();
+        })));
+    }
+}
+
 fn run_script(o: &Opts, text: &str) -> Result<(), Exit> {
     let mut engine = Engine::new();
     engine.set_self_as_worker(o.isolate);
     engine.set_memory_wait_timeout(Some(30.0));
+    configure_engine_runtime(o, &mut engine);
     for n in &engine.library_notes {
         eprintln!("library: {n}");
     }
@@ -403,6 +431,7 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
     let mut engine = Engine::new();
     engine.set_self_as_worker(o.isolate);
     engine.set_memory_wait_timeout(Some(30.0));
+    configure_engine_runtime(&o, &mut engine);
     if o.sandbox {
         let root = script_root(&o);
         if root.exists() {
@@ -647,5 +676,18 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn options_parses_progress_and_wires_memory_ceiling_and_sink() {
+        let o = options(&vec_s(&["job.nys", "--progress", "--memory", "256"])).unwrap();
+        assert!(o.progress);
+        assert_eq!(o.explicit_memory_bytes, Some(256 << 20));
+        assert!(help_text(true).contains("--progress"));
+
+        let mut engine = Engine::new();
+        configure_engine_runtime(&o, &mut engine);
+        assert_eq!(engine.memory_ceiling(), Some(256 << 20));
+        assert!(engine.has_progress_sink());
     }
 }

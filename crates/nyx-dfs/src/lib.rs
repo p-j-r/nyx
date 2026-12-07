@@ -297,13 +297,13 @@ impl Physics for Dfs {
             b(
                 "open",
                 "Open boundary",
-                "Spherical 1/r asymptotic Robin open boundary (3D electrostatics).",
+                "Asymptotic open-boundary Robin condition (3D spherical 1/r or 2D / axisymmetric cylindrical decay in electrostatics).",
                 vec![ParamDesc::vector(
                     "origin",
                     "Far-field origin",
                     "m",
                     3,
-                    "Origin r0 for spherical 1/r open-boundary Robin condition; defaults to mesh bounding-box centroid",
+                    "Origin r0 for spherical / cylindrical open-boundary Robin condition; defaults to mesh bounding-box centroid",
                 )],
             ),
             b(
