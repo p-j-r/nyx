@@ -326,7 +326,7 @@ pub fn cellmesh_quality<const D: usize>(m: &CellMesh<D>) -> QualityStats {
     QualityStats::from_samples((0..m.n_cells()).map(|c| cell_scaled_jacobian_min(m, c)))
 }
 
-fn cell_dihedral_range_deg_pts(ct: CellType, pts: &[[f64; 3]]) -> (f64, f64) {
+pub(crate) fn cell_dihedral_range_deg_pts(ct: CellType, pts: &[[f64; 3]]) -> (f64, f64) {
     let pt = |local: u8| pts[local as usize];
     if ct == CellType::Tet {
         let p = [pt(0), pt(1), pt(2), pt(3)];

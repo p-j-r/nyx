@@ -12,7 +12,8 @@ use crate::adapt::metric::{identity, Sym};
 use crate::mesh::cells::{simplex_signed_measure, split_quad, CellMesh, CellType};
 use crate::mesh::mixed::MixedDiscretisation;
 use crate::mesh::quality::{
-    cell_scaled_jacobian_min, orthonormal_frame_from_normal, prism_wall_normal_metric,
+    cell_dihedral_range_deg_pts, cell_scaled_jacobian_min, orthonormal_frame_from_normal,
+    prism_wall_normal_metric, DIHEDRAL_SLIVER_MAX_DEG, DIHEDRAL_SLIVER_MIN_DEG,
 };
 use crate::meshing::bvh3::{Aabb3, Bvh3};
 use crate::meshing::geomdrive::GeomMeshOpts;
@@ -1134,13 +1135,41 @@ pub fn inflate_boundary_layers(
                         continue;
                     }
                     let v_orig = orig_tets[ti].2;
-                    let v_new = simplex_signed_measure::<3>(&[
+                    let p_new = [
                         shifted_pos(t[0]),
                         shifted_pos(t[1]),
                         shifted_pos(t[2]),
                         shifted_pos(t[3]),
-                    ]);
-                    if !(v_new.is_finite() && v_new >= 0.05 * v_orig) {
+                    ];
+                    let v_new = simplex_signed_measure::<3>(&p_new);
+                    let mut tet_bad = !(v_new.is_finite() && v_new >= 0.05 * v_orig);
+                    if !tet_bad {
+                        let (orig_min, orig_max) = cell_dihedral_range_deg_pts(
+                            CellType::Tet,
+                            &[
+                                orig_pts[t[0] as usize],
+                                orig_pts[t[1] as usize],
+                                orig_pts[t[2] as usize],
+                                orig_pts[t[3] as usize],
+                            ],
+                        );
+                        if orig_min >= DIHEDRAL_SLIVER_MIN_DEG
+                            && orig_max <= DIHEDRAL_SLIVER_MAX_DEG
+                        {
+                            let (new_min, new_max) =
+                                cell_dihedral_range_deg_pts(CellType::Tet, &p_new);
+                            let req_min = orig_min.min(DIHEDRAL_SLIVER_MIN_DEG + 0.5);
+                            let req_max = orig_max.max(DIHEDRAL_SLIVER_MAX_DEG - 0.5);
+                            if !(new_min.is_finite()
+                                && new_max.is_finite()
+                                && new_min >= req_min
+                                && new_max <= req_max)
+                            {
+                                tet_bad = true;
+                            }
+                        }
+                    }
+                    if tet_bad {
                         let _ = c;
                         for &u in &t {
                             if v_h_final.contains_key(&u) {

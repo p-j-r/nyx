@@ -423,6 +423,14 @@ pub fn elen(w: &Work3, a: u32, b: u32) -> f64 {
     )
 }
 
+/// Quantized positive edge-length key (~2.3e-10 relative resolution) so 1-ULP `libm`
+/// differences across platforms do not scramble symmetric tie-break ordering.
+#[inline]
+fn quantized_len_bits(l: f64) -> u64 {
+    const MASK: u64 = !((1u64 << 20) - 1);
+    l.max(0.0).to_bits().saturating_add(1u64 << 19) & MASK
+}
+
 /// Mean-ratio quality in the metric of the tetrahedron `t` with the points and metrics of `w`.
 pub fn tet_q(w: &Work3, t: &[u32; 4]) -> f64 {
     let p: [[f64; 3]; 4] = std::array::from_fn(|i| w.pts[t[i] as usize]);
@@ -615,7 +623,7 @@ pub fn split_pass_with_topo(
             }
         }
         Some(SplitPlan {
-            l_neg_bits: !l.to_bits(),
+            l_neg_bits: !quantized_len_bits(l),
             morton: morton3_63(m, lo, inv_span),
             e,
             m,
@@ -1156,7 +1164,7 @@ pub fn collapse_pass_with_topo(
     if cand.is_empty() {
         return 0;
     }
-    par_sort_by_unique_key(&mut cand, 256, |&(l, e)| (l.to_bits(), e));
+    par_sort_by_unique_key(&mut cand, 256, |&(l, e)| (quantized_len_bits(l), e));
 
     let (lo, inv_span) = world_bounds(&w.pts);
     let mut lock = vec![false; w.tets.len()];
@@ -1259,7 +1267,7 @@ pub fn collapse_pass_with_topo(
             sv.sort_unstable();
             sv.dedup();
             Some(CollapsePlan {
-                l_bits: l.to_bits(),
+                l_bits: quantized_len_bits(l),
                 morton: morton3_63(mid3(w.pts[a as usize], w.pts[b as usize]), lo, inv_span),
                 e,
                 a,
@@ -1361,6 +1369,92 @@ pub fn flip_pass_with_topo(w: &mut Work3, topo: &mut LocalTopo3) -> usize {
                     .is_some_and(|ts| ts.len() == 3 && !locked(&lock, ts))
         })
         .collect();
+    let eval32 = |w: &Work3, topo: &LocalTopo3, lock: &[bool], e: Edge| -> Option<Flip32Plan> {
+        if w.curve_of.contains_key(&e) {
+            return None;
+        }
+        let ts_ref = topo.edge_tets.get(&e)?;
+        if ts_ref.len() != 3 || locked(lock, ts_ref) {
+            return None;
+        }
+        let ts = [ts_ref[0], ts_ref[1], ts_ref[2]];
+        let label = w.tlabel[ts[0] as usize];
+        if ts.iter().any(|&t| w.tlabel[t as usize] != label) {
+            return None;
+        }
+        if ts.iter().any(|&t| {
+            tet_faces(&w.tets[t as usize])
+                .iter()
+                .any(|(f, _)| f.contains(&e[0]) && f.contains(&e[1]) && w.patch_of.contains_key(f))
+        }) {
+            return None;
+        }
+        let mut ring: Vec<u32> = ts
+            .iter()
+            .flat_map(|&t| {
+                w.tets[t as usize]
+                    .iter()
+                    .copied()
+                    .filter(|&x| x != e[0] && x != e[1])
+            })
+            .collect();
+        ring.sort_unstable();
+        ring.dedup();
+        if ring.len() != 3 {
+            return None;
+        }
+        let edge_scale = max_edge_len_of_verts(&w.pts, &[e[0], e[1], ring[0], ring[1], ring[2]]);
+        let vol_tol = 1e-12 * edge_scale.powi(3);
+        let sides = [e[0], e[1]].map(|apex| tet_volume(&w.pts, &[ring[0], ring[1], ring[2], apex]));
+        if !sides[0].is_finite()
+            || !sides[1].is_finite()
+            || sides[0].abs() <= vol_tol
+            || sides[1].abs() <= vol_tol
+            || (sides[0] > 0.0) == (sides[1] > 0.0)
+        {
+            return None;
+        }
+        let rf = fkey(ring[0], ring[1], ring[2]);
+        if w.patch_of.contains_key(&rf) || topo.has_face_excluding(w, rf, &ts) {
+            return None;
+        }
+        let new = [e[0], e[1]].map(|apex| orient(w, [ring[0], ring[1], ring[2], apex]));
+        let old_min = qmin_iter(ts.iter().map(|&t| tet_q(w, &w.tets[t as usize])));
+        let new_min = qmin_iter(new.iter().map(|t| tet_q(w, t)));
+        if !(new_min > old_min + Q_HYST) {
+            return None;
+        }
+        Some(Flip32Plan {
+            morton: morton3_63(
+                mid3(w.pts[e[0] as usize], w.pts[e[1] as usize]),
+                lo,
+                inv_span,
+            ),
+            e,
+            ts,
+            new,
+            label,
+            stencil_verts: [e[0], e[1], ring[0], ring[1], ring[2]],
+        })
+    };
+    let commit32 = |w: &mut Work3, topo: &mut LocalTopo3, lock: &mut Vec<bool>, pl: &Flip32Plan| {
+        for t in pl.ts {
+            let old_tt = w.tets[t as usize];
+            topo.remove_tet(t, old_tt);
+            w.talive[t as usize] = false;
+            lock[t as usize] = true;
+        }
+        for t in pl.new {
+            let tid = w.tets.len() as u32;
+            w.tets.push(t);
+            w.tlabel.push(pl.label);
+            w.talive.push(true);
+            lock.push(true);
+            topo.insert_tet(tid, t);
+        }
+        topo.n_tets = w.tets.len();
+    };
+
     for _wave in 0..4 {
         if cancelled() {
             return n;
@@ -1368,79 +1462,11 @@ pub fn flip_pass_with_topo(w: &mut Work3, topo: &mut LocalTopo3) -> usize {
         if wave32.is_empty() {
             break;
         }
-        let evals: Vec<Option<Flip32Plan>> = par_map(&wave32, 32, |&e| {
-            if w.curve_of.contains_key(&e) {
-                return None;
-            }
-            let ts_ref = topo.edge_tets.get(&e)?;
-            if ts_ref.len() != 3 || locked(&lock, ts_ref) {
-                return None;
-            }
-            let ts = [ts_ref[0], ts_ref[1], ts_ref[2]];
-            let label = w.tlabel[ts[0] as usize];
-            if ts.iter().any(|&t| w.tlabel[t as usize] != label) {
-                return None;
-            }
-            if ts.iter().any(|&t| {
-                tet_faces(&w.tets[t as usize]).iter().any(|(f, _)| {
-                    f.contains(&e[0]) && f.contains(&e[1]) && w.patch_of.contains_key(f)
-                })
-            }) {
-                return None;
-            }
-            let mut ring: Vec<u32> = ts
-                .iter()
-                .flat_map(|&t| {
-                    w.tets[t as usize]
-                        .iter()
-                        .copied()
-                        .filter(|&x| x != e[0] && x != e[1])
-                })
-                .collect();
-            ring.sort_unstable();
-            ring.dedup();
-            if ring.len() != 3 {
-                return None;
-            }
-            let edge_scale =
-                max_edge_len_of_verts(&w.pts, &[e[0], e[1], ring[0], ring[1], ring[2]]);
-            let vol_tol = 1e-12 * edge_scale.powi(3);
-            let sides =
-                [e[0], e[1]].map(|apex| tet_volume(&w.pts, &[ring[0], ring[1], ring[2], apex]));
-            if !sides[0].is_finite()
-                || !sides[1].is_finite()
-                || sides[0].abs() <= vol_tol
-                || sides[1].abs() <= vol_tol
-                || (sides[0] > 0.0) == (sides[1] > 0.0)
-            {
-                return None;
-            }
-            let rf = fkey(ring[0], ring[1], ring[2]);
-            if w.patch_of.contains_key(&rf) || topo.has_face_excluding(w, rf, &ts) {
-                return None;
-            }
-            let new = [e[0], e[1]].map(|apex| orient(w, [ring[0], ring[1], ring[2], apex]));
-            let old_min = qmin_iter(ts.iter().map(|&t| tet_q(w, &w.tets[t as usize])));
-            let new_min = qmin_iter(new.iter().map(|t| tet_q(w, t)));
-            if !(new_min > old_min + Q_HYST) {
-                return None;
-            }
-            Some(Flip32Plan {
-                morton: morton3_63(
-                    mid3(w.pts[e[0] as usize], w.pts[e[1] as usize]),
-                    lo,
-                    inv_span,
-                ),
-                e,
-                ts,
-                new,
-                label,
-                stencil_verts: [e[0], e[1], ring[0], ring[1], ring[2]],
-            })
-        });
+        let evals: Vec<Option<Flip32Plan>> = par_map(&wave32, 32, |&e| eval32(w, topo, &lock, e));
 
         let mut plans: Vec<Flip32Plan> = evals.into_iter().flatten().collect();
         if plans.is_empty() {
+            wave32.clear();
             break;
         }
         par_sort_by_unique_key(&mut plans, 128, |p| (p.morton, p.e));
@@ -1448,6 +1474,7 @@ pub fn flip_pass_with_topo(w: &mut Work3, topo: &mut LocalTopo3) -> usize {
         let (sel_idx, def_idx) =
             mis_ws.extract_independent_ordered(&ordered, w.pts.len(), |i| &plans[i].stencil_verts);
         if sel_idx.is_empty() {
+            wave32 = def_idx.into_iter().map(|i| plans[i].e).collect();
             break;
         }
         let add_tets = sel_idx.len() * 2;
@@ -1456,24 +1483,9 @@ pub fn flip_pass_with_topo(w: &mut Work3, topo: &mut LocalTopo3) -> usize {
         w.talive.reserve(add_tets);
         lock.reserve(add_tets);
         for i in sel_idx {
-            let pl = &plans[i];
-            for t in pl.ts {
-                let old_tt = w.tets[t as usize];
-                topo.remove_tet(t, old_tt);
-                w.talive[t as usize] = false;
-                lock[t as usize] = true;
-            }
-            for t in pl.new {
-                let tid = w.tets.len() as u32;
-                w.tets.push(t);
-                w.tlabel.push(pl.label);
-                w.talive.push(true);
-                lock.push(true);
-                topo.insert_tet(tid, t);
-            }
+            commit32(w, topo, &mut lock, &plans[i]);
             n += 1;
         }
-        topo.n_tets = w.tets.len();
 
         wave32 = def_idx
             .into_iter()
@@ -1487,6 +1499,16 @@ pub fn flip_pass_with_topo(w: &mut Work3, topo: &mut LocalTopo3) -> usize {
                 .then_some(e)
             })
             .collect();
+    }
+
+    for (step, e) in wave32.into_iter().enumerate() {
+        if (step & 63) == 0 && cancelled() {
+            return n;
+        }
+        if let Some(pl) = eval32(w, topo, &lock, e) {
+            commit32(w, topo, &mut lock, &pl);
+            n += 1;
+        }
     }
 
     // 2-3: interior faces shared by two unlocked tetrahedra of one label, in Morton MIS waves.
@@ -1533,68 +1555,94 @@ pub fn flip_pass_with_topo(w: &mut Work3, topo: &mut LocalTopo3) -> usize {
         stencil_verts: [u32; 5],
     }
 
+    let eval23 = |w: &Work3,
+                  topo: &LocalTopo3,
+                  lock: &[bool],
+                  f: [u32; 3],
+                  [t1, t2]: [u32; 2]|
+     -> Option<Flip23Plan> {
+        if lock[t1 as usize]
+            || lock[t2 as usize]
+            || !w.talive[t1 as usize]
+            || !w.talive[t2 as usize]
+        {
+            return None;
+        }
+        let opp = |t: u32| *w.tets[t as usize].iter().find(|x| !f.contains(x)).unwrap();
+        let (p, q) = (opp(t1), opp(t2));
+        if p == q
+            || topo.edge_tets.contains_key(&ekey(p, q))
+            || w.curve_of.contains_key(&ekey(p, q))
+        {
+            return None;
+        }
+        let edge_scale = max_edge_len_of_verts(&w.pts, &[p, q, f[0], f[1], f[2]]);
+        let vol_tol = 1e-12 * edge_scale.powi(3);
+        let raw = [[p, q, f[0], f[1]], [p, q, f[1], f[2]], [p, q, f[2], f[0]]];
+        let vols = raw.map(|t| tet_volume(&w.pts, &t));
+        if vols.iter().any(|v| !v.is_finite() || v.abs() <= vol_tol) {
+            return None;
+        }
+        let pos = vols[0] > 0.0;
+        if vols.iter().any(|&v| (v > 0.0) != pos) {
+            return None;
+        }
+        let new = raw.map(|t| if pos { t } else { [t[1], t[0], t[2], t[3]] });
+        let old_min = qmin2(
+            tet_q(w, &w.tets[t1 as usize]),
+            tet_q(w, &w.tets[t2 as usize]),
+        );
+        let new_min = qmin_iter(new.iter().map(|t| tet_q(w, t)));
+        if !(new_min > old_min + Q_HYST) {
+            return None;
+        }
+        let (p0, p1, p2) = (
+            w.pts[f[0] as usize],
+            w.pts[f[1] as usize],
+            w.pts[f[2] as usize],
+        );
+        let fcen = [
+            (p0[0] + p1[0] + p2[0]) / 3.0,
+            (p0[1] + p1[1] + p2[1]) / 3.0,
+            (p0[2] + p1[2] + p2[2]) / 3.0,
+        ];
+        Some(Flip23Plan {
+            morton: morton3_63(fcen, lo, inv_span),
+            f,
+            old: [t1, t2],
+            new,
+            label: w.tlabel[t1 as usize],
+            stencil_verts: [p, q, f[0], f[1], f[2]],
+        })
+    };
+    let commit23 = |w: &mut Work3, topo: &mut LocalTopo3, lock: &mut Vec<bool>, pl: &Flip23Plan| {
+        for t in pl.old {
+            let old_tt = w.tets[t as usize];
+            topo.remove_tet(t, old_tt);
+            w.talive[t as usize] = false;
+            lock[t as usize] = true;
+        }
+        for t in pl.new {
+            let tid = w.tets.len() as u32;
+            w.tets.push(t);
+            w.tlabel.push(pl.label);
+            w.talive.push(true);
+            lock.push(true);
+            topo.insert_tet(tid, t);
+        }
+        topo.n_tets = w.tets.len();
+    };
+
     for _wave in 0..4 {
         if cancelled() || wave23.is_empty() {
             break;
         }
-        let evals: Vec<Option<Flip23Plan>> = par_map(&wave23, 32, |&(f, [t1, t2])| {
-            if lock[t1 as usize]
-                || lock[t2 as usize]
-                || !w.talive[t1 as usize]
-                || !w.talive[t2 as usize]
-            {
-                return None;
-            }
-            let opp = |t: u32| *w.tets[t as usize].iter().find(|x| !f.contains(x)).unwrap();
-            let (p, q) = (opp(t1), opp(t2));
-            if p == q
-                || topo.edge_tets.contains_key(&ekey(p, q))
-                || w.curve_of.contains_key(&ekey(p, q))
-            {
-                return None;
-            }
-            let edge_scale = max_edge_len_of_verts(&w.pts, &[p, q, f[0], f[1], f[2]]);
-            let vol_tol = 1e-12 * edge_scale.powi(3);
-            let raw = [[p, q, f[0], f[1]], [p, q, f[1], f[2]], [p, q, f[2], f[0]]];
-            let vols = raw.map(|t| tet_volume(&w.pts, &t));
-            if vols.iter().any(|v| !v.is_finite() || v.abs() <= vol_tol) {
-                return None;
-            }
-            let pos = vols[0] > 0.0;
-            if vols.iter().any(|&v| (v > 0.0) != pos) {
-                return None;
-            }
-            let new = raw.map(|t| if pos { t } else { [t[1], t[0], t[2], t[3]] });
-            let old_min = qmin2(
-                tet_q(w, &w.tets[t1 as usize]),
-                tet_q(w, &w.tets[t2 as usize]),
-            );
-            let new_min = qmin_iter(new.iter().map(|t| tet_q(w, t)));
-            if !(new_min > old_min + Q_HYST) {
-                return None;
-            }
-            let (p0, p1, p2) = (
-                w.pts[f[0] as usize],
-                w.pts[f[1] as usize],
-                w.pts[f[2] as usize],
-            );
-            let fcen = [
-                (p0[0] + p1[0] + p2[0]) / 3.0,
-                (p0[1] + p1[1] + p2[1]) / 3.0,
-                (p0[2] + p1[2] + p2[2]) / 3.0,
-            ];
-            Some(Flip23Plan {
-                morton: morton3_63(fcen, lo, inv_span),
-                f,
-                old: [t1, t2],
-                new,
-                label: w.tlabel[t1 as usize],
-                stencil_verts: [p, q, f[0], f[1], f[2]],
-            })
-        });
+        let evals: Vec<Option<Flip23Plan>> =
+            par_map(&wave23, 32, |&(f, old)| eval23(w, topo, &lock, f, old));
 
         let mut plans: Vec<Flip23Plan> = evals.into_iter().flatten().collect();
         if plans.is_empty() {
+            wave23.clear();
             break;
         }
         par_sort_by_unique_key(&mut plans, 128, |p| (p.morton, p.f));
@@ -1602,6 +1650,10 @@ pub fn flip_pass_with_topo(w: &mut Work3, topo: &mut LocalTopo3) -> usize {
         let (sel_idx, def_idx) =
             mis_ws.extract_independent_ordered(&ordered, w.pts.len(), |i| &plans[i].stencil_verts);
         if sel_idx.is_empty() {
+            wave23 = def_idx
+                .into_iter()
+                .map(|i| (plans[i].f, plans[i].old))
+                .collect();
             break;
         }
         let add_tets = sel_idx.len() * 3;
@@ -1610,24 +1662,9 @@ pub fn flip_pass_with_topo(w: &mut Work3, topo: &mut LocalTopo3) -> usize {
         w.talive.reserve(add_tets);
         lock.reserve(add_tets);
         for i in sel_idx {
-            let pl = &plans[i];
-            for t in pl.old {
-                let old_tt = w.tets[t as usize];
-                topo.remove_tet(t, old_tt);
-                w.talive[t as usize] = false;
-                lock[t as usize] = true;
-            }
-            for t in pl.new {
-                let tid = w.tets.len() as u32;
-                w.tets.push(t);
-                w.tlabel.push(pl.label);
-                w.talive.push(true);
-                lock.push(true);
-                topo.insert_tet(tid, t);
-            }
+            commit23(w, topo, &mut lock, &plans[i]);
             n += 1;
         }
-        topo.n_tets = w.tets.len();
 
         wave23 = def_idx
             .into_iter()
@@ -1641,6 +1678,16 @@ pub fn flip_pass_with_topo(w: &mut Work3, topo: &mut LocalTopo3) -> usize {
                     .then_some((pl.f, pl.old))
             })
             .collect();
+    }
+
+    for (step, (f, old)) in wave23.into_iter().enumerate() {
+        if (step & 63) == 0 && cancelled() {
+            break;
+        }
+        if let Some(pl) = eval23(w, topo, &lock, f, old) {
+            commit23(w, topo, &mut lock, &pl);
+            n += 1;
+        }
     }
     n
 }
@@ -2164,17 +2211,14 @@ pub fn edge_removal_pass_with_topo(
         })
         .collect();
 
-    for _wave in 0..4 {
-        if cancelled() || wave_edges.is_empty() {
-            break;
-        }
-        let evals: Vec<Option<EdgeRemovalPlan>> = par_map(&wave_edges, 32, |&e| {
+    let eval_er =
+        |w: &Work3, topo: &LocalTopo3, lock: &[bool], e: Edge| -> Option<EdgeRemovalPlan> {
             if w.curve_of.contains_key(&e) {
                 return None;
             }
             let ts_ref = topo.edge_tets.get(&e)?;
             let n = ts_ref.len();
-            if !(2..=7).contains(&n) || locked(&lock, ts_ref) {
+            if !(2..=7).contains(&n) || locked(lock, ts_ref) {
                 return None;
             }
             let ts = ts_ref.clone();
@@ -2401,39 +2445,17 @@ pub fn edge_removal_pass_with_topo(
                     )
                 }
             }
-        });
-
-        let mut plans: Vec<EdgeRemovalPlan> = evals.into_iter().flatten().collect();
-        if plans.is_empty() {
-            break;
-        }
-        par_sort_by_unique_key(&mut plans, 128, |p| (p.morton, p.e));
-        let ordered: Vec<usize> = (0..plans.len()).collect();
-        let (sel_idx, def_idx) =
-            mis_ws.extract_independent_ordered(&ordered, w.pts.len(), |i| &plans[i].stencil_verts);
-        if sel_idx.is_empty() {
-            break;
-        }
-        let counts: Vec<usize> = sel_idx.iter().map(|&i| plans[i].new_tets.len()).collect();
-        let (offsets, total_new) = prefix_sum_offsets(&counts);
-        let base_t = w.tets.len() as u32;
-        w.tets.reserve(total_new);
-        w.tlabel.reserve(total_new);
-        w.talive.reserve(total_new);
-        lock.reserve(total_new);
-
-        for (local_i, &pi) in sel_idx.iter().enumerate() {
-            let pl = &plans[pi];
+        };
+    let commit_er =
+        |w: &mut Work3, topo: &mut LocalTopo3, lock: &mut Vec<bool>, pl: &EdgeRemovalPlan| {
             for &t in &pl.old_tets {
                 let old_tt = w.tets[t as usize];
                 topo.remove_tet(t, old_tt);
                 w.talive[t as usize] = false;
                 lock[t as usize] = true;
             }
-            let first_t = base_t + offsets[local_i] as u32;
-            for (k, &(nt, lab)) in pl.new_tets.iter().enumerate() {
-                let tid = first_t + k as u32;
-                debug_assert_eq!(tid as usize, w.tets.len());
+            for &(nt, lab) in &pl.new_tets {
+                let tid = w.tets.len() as u32;
                 w.tets.push(nt);
                 w.tlabel.push(lab);
                 w.talive.push(true);
@@ -2446,9 +2468,39 @@ pub fn edge_removal_pass_with_topo(
                 w.patch_of.insert(f0_new, patch);
                 w.patch_of.insert(f1_new, patch);
             }
+            topo.n_tets = w.tets.len();
+        };
+
+    for _wave in 0..4 {
+        if cancelled() || wave_edges.is_empty() {
+            break;
+        }
+        let evals: Vec<Option<EdgeRemovalPlan>> =
+            par_map(&wave_edges, 32, |&e| eval_er(w, topo, &lock, e));
+
+        let mut plans: Vec<EdgeRemovalPlan> = evals.into_iter().flatten().collect();
+        if plans.is_empty() {
+            wave_edges.clear();
+            break;
+        }
+        par_sort_by_unique_key(&mut plans, 128, |p| (p.morton, p.e));
+        let ordered: Vec<usize> = (0..plans.len()).collect();
+        let (sel_idx, def_idx) =
+            mis_ws.extract_independent_ordered(&ordered, w.pts.len(), |i| &plans[i].stencil_verts);
+        if sel_idx.is_empty() {
+            wave_edges = def_idx.into_iter().map(|i| plans[i].e).collect();
+            break;
+        }
+        let total_new: usize = sel_idx.iter().map(|&i| plans[i].new_tets.len()).sum();
+        w.tets.reserve(total_new);
+        w.tlabel.reserve(total_new);
+        w.talive.reserve(total_new);
+        lock.reserve(total_new);
+
+        for pi in sel_idx {
+            commit_er(w, topo, &mut lock, &plans[pi]);
             n_done += 1;
         }
-        topo.n_tets = w.tets.len();
 
         wave_edges = def_idx
             .into_iter()
@@ -2462,6 +2514,16 @@ pub fn edge_removal_pass_with_topo(
                 .then_some(e)
             })
             .collect();
+    }
+
+    for (step, e) in wave_edges.into_iter().enumerate() {
+        if (step & 63) == 0 && cancelled() {
+            break;
+        }
+        if let Some(pl) = eval_er(w, topo, &lock, e) {
+            commit_er(w, topo, &mut lock, &pl);
+            n_done += 1;
+        }
     }
     n_done
 }
@@ -2646,261 +2708,237 @@ pub fn surface_flip_pass_with_topo(
         })
         .collect();
 
-    for _wave in 0..4 {
-        if cancelled() || wave_edges.is_empty() {
-            break;
-        }
-        let evals: Vec<Option<SurfaceFlipPlan>> =
-            par_map(&wave_edges, 32, |&e| {
-                if w.curve_of.contains_key(&e) {
-                    return None;
-                }
-                let ts_ref = topo.edge_tets.get(&e)?;
-                let n_ts = ts_ref.len();
-                if (n_ts != 2 && n_ts != 4) || locked(&lock, ts_ref) {
-                    return None;
-                }
-                let ts = ts_ref.clone();
-                let sf = surface_faces_on(w, topo, &e);
-                if sf.len() != 2 || sf[0].1 != sf[1].1 {
-                    return None;
-                }
-                let p = sf[0].1;
-                let p_info = w.patches[p as usize];
-                if p_info.frozen {
-                    return None;
-                }
-                let c = *sf[0].0.iter().find(|&&x| x != e[0] && x != e[1]).unwrap();
-                let d = *sf[1].0.iter().find(|&&x| x != e[0] && x != e[1]).unwrap();
-                if !surface_quad_flip_ok(w, p, e, c, d, geom) {
-                    return None;
-                }
-                let morton = morton3_63(
-                    mid3(w.pts[e[0] as usize], w.pts[e[1] as usize]),
-                    lo,
-                    inv_span,
-                );
+    let eval_sf =
+        |w: &Work3, topo: &LocalTopo3, lock: &[bool], e: Edge| -> Option<SurfaceFlipPlan> {
+            if w.curve_of.contains_key(&e) {
+                return None;
+            }
+            let ts_ref = topo.edge_tets.get(&e)?;
+            let n_ts = ts_ref.len();
+            if (n_ts != 2 && n_ts != 4) || locked(lock, ts_ref) {
+                return None;
+            }
+            let ts = ts_ref.clone();
+            let sf = surface_faces_on(w, topo, &e);
+            if sf.len() != 2 || sf[0].1 != sf[1].1 {
+                return None;
+            }
+            let p = sf[0].1;
+            let p_info = w.patches[p as usize];
+            if p_info.frozen {
+                return None;
+            }
+            let c = *sf[0].0.iter().find(|&&x| x != e[0] && x != e[1]).unwrap();
+            let d = *sf[1].0.iter().find(|&&x| x != e[0] && x != e[1]).unwrap();
+            if !surface_quad_flip_ok(w, p, e, c, d, geom) {
+                return None;
+            }
+            let morton = morton3_63(
+                mid3(w.pts[e[0] as usize], w.pts[e[1] as usize]),
+                lo,
+                inv_span,
+            );
 
-                match p_info.sig {
-                    Sig::Bnd(_) => {
-                        if n_ts != 2 || w.tlabel[ts[0] as usize] != w.tlabel[ts[1] as usize] {
+            match p_info.sig {
+                Sig::Bnd(_) => {
+                    if n_ts != 2 || w.tlabel[ts[0] as usize] != w.tlabel[ts[1] as usize] {
+                        return None;
+                    }
+                    let others = |t: u32| -> Vec<u32> {
+                        w.tets[t as usize]
+                            .iter()
+                            .copied()
+                            .filter(|&y| y != e[0] && y != e[1])
+                            .collect()
+                    };
+                    let (o0, o1) = (others(ts[0]), others(ts[1]));
+                    let &xv = o0.iter().find(|y| o1.contains(y))?;
+                    if xv == c || xv == d || w.patch_of.contains_key(&fkey(e[0], e[1], xv)) {
+                        return None;
+                    }
+                    let cand_faces = [fkey(c, d, xv), fkey(c, d, e[0]), fkey(c, d, e[1])];
+                    if cand_faces
+                        .iter()
+                        .any(|&f| w.patch_of.contains_key(&f) || topo.has_face_excluding(w, f, &ts))
+                    {
+                        return None;
+                    }
+                    let mut stencil_verts = vec![e[0], e[1], c, d, xv];
+                    stencil_verts.sort_unstable();
+                    stencil_verts.dedup();
+                    let vol_tol = 1e-12 * max_edge_len_of_verts(&w.pts, &stencil_verts).powi(3);
+                    let (va, vb) = (
+                        tet_volume(&w.pts, &[c, xv, d, e[0]]),
+                        tet_volume(&w.pts, &[c, xv, d, e[1]]),
+                    );
+                    if !va.is_finite()
+                        || !vb.is_finite()
+                        || va.abs() <= vol_tol
+                        || vb.abs() <= vol_tol
+                        || (va > 0.0) == (vb > 0.0)
+                    {
+                        return None;
+                    }
+                    let v_old0 = tet_volume(&w.pts, &[e[0], e[1], c, xv]);
+                    let v_old1 = tet_volume(&w.pts, &[e[0], e[1], xv, d]);
+                    if !v_old0.is_finite()
+                        || !v_old1.is_finite()
+                        || (v_old0 > 0.0) != (v_old1 > 0.0)
+                        || (vb > 0.0) != (v_old0 > 0.0)
+                    {
+                        return None;
+                    }
+                    let new = [orient(w, [c, xv, d, e[0]]), orient(w, [c, xv, d, e[1]])];
+                    let old_min = qmin_iter(ts.iter().map(|&t| tet_q(w, &w.tets[t as usize])));
+                    let new_min = qmin_iter(new.iter().map(|t| tet_q(w, t)));
+                    if !(new_min > old_min + Q_HYST) {
+                        return None;
+                    }
+                    let label = w.tlabel[ts[0] as usize];
+                    Some(SurfaceFlipPlan {
+                        morton,
+                        e,
+                        old_tets: ts,
+                        new_tets: vec![(new[0], label), (new[1], label)],
+                        patch: p,
+                        f0_old: sf[0].0,
+                        f1_old: sf[1].0,
+                        f0_new: fkey(c, d, e[0]),
+                        f1_new: fkey(c, d, e[1]),
+                        stencil_verts,
+                    })
+                }
+                Sig::Iface(_, _) | Sig::Sheet(_) => {
+                    if n_ts != 4 {
+                        return None;
+                    }
+                    let tc: Vec<u32> = ts
+                        .iter()
+                        .copied()
+                        .filter(|&t| sf[0].0.iter().all(|v| w.tets[t as usize].contains(v)))
+                        .collect();
+                    if tc.len() != 2 {
+                        return None;
+                    }
+                    let apex_of_f0 = |t: u32| {
+                        *w.tets[t as usize]
+                            .iter()
+                            .find(|v| !sf[0].0.contains(v))
+                            .unwrap()
+                    };
+                    let (x0, x1) = (apex_of_f0(tc[0]), apex_of_f0(tc[1]));
+                    if x0 == x1 || x0 == d || x1 == d {
+                        return None;
+                    }
+                    let find_td = |x: u32| -> Option<u32> {
+                        ts.iter().copied().find(|&t| {
+                            t != tc[0]
+                                && t != tc[1]
+                                && sf[1].0.iter().all(|v| w.tets[t as usize].contains(v))
+                                && w.tets[t as usize].contains(&x)
+                        })
+                    };
+                    let (td0, td1) = (find_td(x0)?, find_td(x1)?);
+                    let (lab0, lab1) = (w.tlabel[tc[0] as usize], w.tlabel[tc[1] as usize]);
+                    if w.tlabel[td0 as usize] != lab0 || w.tlabel[td1 as usize] != lab1 {
+                        return None;
+                    }
+                    if let Sig::Iface(l_lo, l_hi) = p_info.sig {
+                        if !(lab0.min(lab1) == l_lo && lab0.max(lab1) == l_hi && lab0 != lab1) {
                             return None;
                         }
-                        let others = |t: u32| -> Vec<u32> {
-                            w.tets[t as usize]
-                                .iter()
-                                .copied()
-                                .filter(|&y| y != e[0] && y != e[1])
-                                .collect()
-                        };
-                        let (o0, o1) = (others(ts[0]), others(ts[1]));
-                        let &xv = o0.iter().find(|y| o1.contains(y))?;
-                        if xv == c || xv == d || w.patch_of.contains_key(&fkey(e[0], e[1], xv)) {
-                            return None;
-                        }
-                        let cand_faces = [fkey(c, d, xv), fkey(c, d, e[0]), fkey(c, d, e[1])];
-                        if cand_faces.iter().any(|&f| {
-                            w.patch_of.contains_key(&f) || topo.has_face_excluding(w, f, &ts)
-                        }) {
-                            return None;
-                        }
-                        let mut stencil_verts = vec![e[0], e[1], c, d, xv];
-                        stencil_verts.sort_unstable();
-                        stencil_verts.dedup();
-                        let vol_tol = 1e-12 * max_edge_len_of_verts(&w.pts, &stencil_verts).powi(3);
-                        let (va, vb) = (
-                            tet_volume(&w.pts, &[c, xv, d, e[0]]),
-                            tet_volume(&w.pts, &[c, xv, d, e[1]]),
-                        );
+                    }
+                    if w.patch_of.contains_key(&fkey(e[0], e[1], x0))
+                        || w.patch_of.contains_key(&fkey(e[0], e[1], x1))
+                    {
+                        return None;
+                    }
+                    let cand_faces = [
+                        fkey(c, d, x0),
+                        fkey(c, d, x1),
+                        fkey(c, d, e[0]),
+                        fkey(c, d, e[1]),
+                    ];
+                    if cand_faces
+                        .iter()
+                        .any(|&f| w.patch_of.contains_key(&f) || topo.has_face_excluding(w, f, &ts))
+                    {
+                        return None;
+                    }
+                    let mut stencil_verts = vec![e[0], e[1], c, d, x0, x1];
+                    stencil_verts.sort_unstable();
+                    stencil_verts.dedup();
+                    let vol_tol = 1e-12 * max_edge_len_of_verts(&w.pts, &stencil_verts).powi(3);
+                    for x in [x0, x1] {
+                        let va = tet_volume(&w.pts, &[c, x, d, e[0]]);
+                        let vb = tet_volume(&w.pts, &[c, x, d, e[1]]);
+                        let vo0 = tet_volume(&w.pts, &[e[0], e[1], c, x]);
+                        let vo1 = tet_volume(&w.pts, &[e[0], e[1], x, d]);
                         if !va.is_finite()
                             || !vb.is_finite()
+                            || !vo0.is_finite()
+                            || !vo1.is_finite()
                             || va.abs() <= vol_tol
                             || vb.abs() <= vol_tol
                             || (va > 0.0) == (vb > 0.0)
+                            || (vo0 > 0.0) != (vo1 > 0.0)
+                            || (vb > 0.0) != (vo0 > 0.0)
                         {
                             return None;
                         }
-                        let v_old0 = tet_volume(&w.pts, &[e[0], e[1], c, xv]);
-                        let v_old1 = tet_volume(&w.pts, &[e[0], e[1], xv, d]);
-                        if !v_old0.is_finite()
-                            || !v_old1.is_finite()
-                            || (v_old0 > 0.0) != (v_old1 > 0.0)
-                            || (vb > 0.0) != (v_old0 > 0.0)
-                        {
-                            return None;
-                        }
-                        let new = [orient(w, [c, xv, d, e[0]]), orient(w, [c, xv, d, e[1]])];
-                        let old_min = qmin_iter(ts.iter().map(|&t| tet_q(w, &w.tets[t as usize])));
-                        let new_min = qmin_iter(new.iter().map(|t| tet_q(w, t)));
-                        if !(new_min > old_min + Q_HYST) {
-                            return None;
-                        }
-                        let label = w.tlabel[ts[0] as usize];
-                        Some(SurfaceFlipPlan {
-                            morton,
-                            e,
-                            old_tets: ts,
-                            new_tets: vec![(new[0], label), (new[1], label)],
-                            patch: p,
-                            f0_old: sf[0].0,
-                            f1_old: sf[1].0,
-                            f0_new: fkey(c, d, e[0]),
-                            f1_new: fkey(c, d, e[1]),
-                            stencil_verts,
-                        })
                     }
-                    Sig::Iface(_, _) | Sig::Sheet(_) => {
-                        if n_ts != 4 {
-                            return None;
-                        }
-                        let tc: Vec<u32> = ts
-                            .iter()
-                            .copied()
-                            .filter(|&t| sf[0].0.iter().all(|v| w.tets[t as usize].contains(v)))
-                            .collect();
-                        if tc.len() != 2 {
-                            return None;
-                        }
-                        let apex_of_f0 = |t: u32| {
-                            *w.tets[t as usize]
-                                .iter()
-                                .find(|v| !sf[0].0.contains(v))
-                                .unwrap()
-                        };
-                        let (x0, x1) = (apex_of_f0(tc[0]), apex_of_f0(tc[1]));
-                        if x0 == x1 || x0 == d || x1 == d {
-                            return None;
-                        }
-                        let find_td = |x: u32| -> Option<u32> {
-                            ts.iter().copied().find(|&t| {
-                                t != tc[0]
-                                    && t != tc[1]
-                                    && sf[1].0.iter().all(|v| w.tets[t as usize].contains(v))
-                                    && w.tets[t as usize].contains(&x)
-                            })
-                        };
-                        let (td0, td1) = (find_td(x0)?, find_td(x1)?);
-                        let (lab0, lab1) = (w.tlabel[tc[0] as usize], w.tlabel[tc[1] as usize]);
-                        if w.tlabel[td0 as usize] != lab0 || w.tlabel[td1 as usize] != lab1 {
-                            return None;
-                        }
-                        if let Sig::Iface(l_lo, l_hi) = p_info.sig {
-                            if !(lab0.min(lab1) == l_lo && lab0.max(lab1) == l_hi && lab0 != lab1) {
-                                return None;
-                            }
-                        }
-                        if w.patch_of.contains_key(&fkey(e[0], e[1], x0))
-                            || w.patch_of.contains_key(&fkey(e[0], e[1], x1))
+                    for apex in [e[0], e[1]] {
+                        let s0 = tet_volume(&w.pts, &[c, d, apex, x0]);
+                        let s1 = tet_volume(&w.pts, &[c, d, apex, x1]);
+                        if !s0.is_finite()
+                            || !s1.is_finite()
+                            || s0.abs() <= vol_tol
+                            || s1.abs() <= vol_tol
+                            || (s0 > 0.0) == (s1 > 0.0)
                         {
                             return None;
                         }
-                        let cand_faces = [
-                            fkey(c, d, x0),
-                            fkey(c, d, x1),
-                            fkey(c, d, e[0]),
-                            fkey(c, d, e[1]),
-                        ];
-                        if cand_faces.iter().any(|&f| {
-                            w.patch_of.contains_key(&f) || topo.has_face_excluding(w, f, &ts)
-                        }) {
-                            return None;
-                        }
-                        let mut stencil_verts = vec![e[0], e[1], c, d, x0, x1];
-                        stencil_verts.sort_unstable();
-                        stencil_verts.dedup();
-                        let vol_tol = 1e-12 * max_edge_len_of_verts(&w.pts, &stencil_verts).powi(3);
-                        for x in [x0, x1] {
-                            let va = tet_volume(&w.pts, &[c, x, d, e[0]]);
-                            let vb = tet_volume(&w.pts, &[c, x, d, e[1]]);
-                            let vo0 = tet_volume(&w.pts, &[e[0], e[1], c, x]);
-                            let vo1 = tet_volume(&w.pts, &[e[0], e[1], x, d]);
-                            if !va.is_finite()
-                                || !vb.is_finite()
-                                || !vo0.is_finite()
-                                || !vo1.is_finite()
-                                || va.abs() <= vol_tol
-                                || vb.abs() <= vol_tol
-                                || (va > 0.0) == (vb > 0.0)
-                                || (vo0 > 0.0) != (vo1 > 0.0)
-                                || (vb > 0.0) != (vo0 > 0.0)
-                            {
-                                return None;
-                            }
-                        }
-                        for apex in [e[0], e[1]] {
-                            let s0 = tet_volume(&w.pts, &[c, d, apex, x0]);
-                            let s1 = tet_volume(&w.pts, &[c, d, apex, x1]);
-                            if !s0.is_finite()
-                                || !s1.is_finite()
-                                || s0.abs() <= vol_tol
-                                || s1.abs() <= vol_tol
-                                || (s0 > 0.0) == (s1 > 0.0)
-                            {
-                                return None;
-                            }
-                        }
-                        let new0 = [orient(w, [c, x0, d, e[0]]), orient(w, [c, x0, d, e[1]])];
-                        let new1 = [orient(w, [c, x1, d, e[0]]), orient(w, [c, x1, d, e[1]])];
-                        let old_min = qmin_iter(ts.iter().map(|&t| tet_q(w, &w.tets[t as usize])));
-                        let new_min = qmin2(
-                            qmin_iter(new0.iter().map(|t| tet_q(w, t))),
-                            qmin_iter(new1.iter().map(|t| tet_q(w, t))),
-                        );
-                        if !(new_min > old_min + Q_HYST) {
-                            return None;
-                        }
-                        Some(SurfaceFlipPlan {
-                            morton,
-                            e,
-                            old_tets: ts,
-                            new_tets: vec![
-                                (new0[0], lab0),
-                                (new0[1], lab0),
-                                (new1[0], lab1),
-                                (new1[1], lab1),
-                            ],
-                            patch: p,
-                            f0_old: sf[0].0,
-                            f1_old: sf[1].0,
-                            f0_new: fkey(c, d, e[0]),
-                            f1_new: fkey(c, d, e[1]),
-                            stencil_verts,
-                        })
                     }
+                    let new0 = [orient(w, [c, x0, d, e[0]]), orient(w, [c, x0, d, e[1]])];
+                    let new1 = [orient(w, [c, x1, d, e[0]]), orient(w, [c, x1, d, e[1]])];
+                    let old_min = qmin_iter(ts.iter().map(|&t| tet_q(w, &w.tets[t as usize])));
+                    let new_min = qmin2(
+                        qmin_iter(new0.iter().map(|t| tet_q(w, t))),
+                        qmin_iter(new1.iter().map(|t| tet_q(w, t))),
+                    );
+                    if !(new_min > old_min + Q_HYST) {
+                        return None;
+                    }
+                    Some(SurfaceFlipPlan {
+                        morton,
+                        e,
+                        old_tets: ts,
+                        new_tets: vec![
+                            (new0[0], lab0),
+                            (new0[1], lab0),
+                            (new1[0], lab1),
+                            (new1[1], lab1),
+                        ],
+                        patch: p,
+                        f0_old: sf[0].0,
+                        f1_old: sf[1].0,
+                        f0_new: fkey(c, d, e[0]),
+                        f1_new: fkey(c, d, e[1]),
+                        stencil_verts,
+                    })
                 }
-            });
-
-        let mut plans: Vec<SurfaceFlipPlan> = evals.into_iter().flatten().collect();
-        if plans.is_empty() {
-            break;
-        }
-        par_sort_by_unique_key(&mut plans, 128, |p| (p.morton, p.e));
-        let ordered: Vec<usize> = (0..plans.len()).collect();
-        let (sel_idx, def_idx) =
-            mis_ws.extract_independent_ordered(&ordered, w.pts.len(), |i| &plans[i].stencil_verts);
-        if sel_idx.is_empty() {
-            break;
-        }
-        let counts: Vec<usize> = sel_idx.iter().map(|&i| plans[i].new_tets.len()).collect();
-        let (offsets, total_new) = prefix_sum_offsets(&counts);
-        let base_t = w.tets.len() as u32;
-        w.tets.reserve(total_new);
-        w.tlabel.reserve(total_new);
-        w.talive.reserve(total_new);
-        lock.reserve(total_new);
-
-        for (local_i, &pi) in sel_idx.iter().enumerate() {
-            let pl = &plans[pi];
+            }
+        };
+    let commit_sf =
+        |w: &mut Work3, topo: &mut LocalTopo3, lock: &mut Vec<bool>, pl: &SurfaceFlipPlan| {
             for &t in &pl.old_tets {
                 let old_tt = w.tets[t as usize];
                 topo.remove_tet(t, old_tt);
                 w.talive[t as usize] = false;
                 lock[t as usize] = true;
             }
-            let first_t = base_t + offsets[local_i] as u32;
-            for (k, &(t, lab)) in pl.new_tets.iter().enumerate() {
-                let tid = first_t + k as u32;
-                debug_assert_eq!(tid as usize, w.tets.len());
+            for &(t, lab) in &pl.new_tets {
+                let tid = w.tets.len() as u32;
                 w.tets.push(t);
                 w.tlabel.push(lab);
                 w.talive.push(true);
@@ -2911,9 +2949,39 @@ pub fn surface_flip_pass_with_topo(
             w.patch_of.remove(&pl.f1_old);
             w.patch_of.insert(pl.f0_new, pl.patch);
             w.patch_of.insert(pl.f1_new, pl.patch);
+            topo.n_tets = w.tets.len();
+        };
+
+    for _wave in 0..4 {
+        if cancelled() || wave_edges.is_empty() {
+            break;
+        }
+        let evals: Vec<Option<SurfaceFlipPlan>> =
+            par_map(&wave_edges, 32, |&e| eval_sf(w, topo, &lock, e));
+
+        let mut plans: Vec<SurfaceFlipPlan> = evals.into_iter().flatten().collect();
+        if plans.is_empty() {
+            wave_edges.clear();
+            break;
+        }
+        par_sort_by_unique_key(&mut plans, 128, |p| (p.morton, p.e));
+        let ordered: Vec<usize> = (0..plans.len()).collect();
+        let (sel_idx, def_idx) =
+            mis_ws.extract_independent_ordered(&ordered, w.pts.len(), |i| &plans[i].stencil_verts);
+        if sel_idx.is_empty() {
+            wave_edges = def_idx.into_iter().map(|i| plans[i].e).collect();
+            break;
+        }
+        let total_new: usize = sel_idx.iter().map(|&i| plans[i].new_tets.len()).sum();
+        w.tets.reserve(total_new);
+        w.tlabel.reserve(total_new);
+        w.talive.reserve(total_new);
+        lock.reserve(total_new);
+
+        for pi in sel_idx {
+            commit_sf(w, topo, &mut lock, &plans[pi]);
             n_done += 1;
         }
-        topo.n_tets = w.tets.len();
 
         wave_edges = def_idx
             .into_iter()
@@ -2928,6 +2996,17 @@ pub fn surface_flip_pass_with_topo(
             })
             .collect();
     }
+
+    for (step, e) in wave_edges.into_iter().enumerate() {
+        if (step & 63) == 0 && cancelled() {
+            break;
+        }
+        if let Some(pl) = eval_sf(w, topo, &lock, e) {
+            commit_sf(w, topo, &mut lock, &pl);
+            n_done += 1;
+        }
+    }
+
     n_done
 }
 
