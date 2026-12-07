@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-const EXPECTED_COMMAND_COUNT: usize = 141;
-const EXPECTED_CATALOG_HASH: &str = "b3:682bf277cd86d4ce38a9f8fcfac72498";
+const EXPECTED_COMMAND_COUNT: usize = 144;
+const EXPECTED_CATALOG_HASH: &str = "b3:91e9f0564b7a5882ed41fac945e1bdad";
 
 #[derive(Debug, Serialize)]
 pub struct ApiArgument {
@@ -254,6 +254,7 @@ fn categorize_command(name: &str) -> &'static str {
         "add_absorbing_layer"
         | "add_box"
         | "add_chamfer2d"
+        | "add_chamfer3d"
         | "add_chip_stack"
         | "add_circle"
         | "add_cone"
@@ -264,6 +265,7 @@ fn categorize_command(name: &str) -> &'static str {
         | "add_ellipse"
         | "add_extrude"
         | "add_fillet2d"
+        | "add_fillet3d"
         | "add_imprint"
         | "add_intersect"
         | "add_offset2d"
@@ -276,6 +278,7 @@ fn categorize_command(name: &str) -> &'static str {
         | "add_rect"
         | "add_revolve"
         | "add_rounded_rect"
+        | "add_shell"
         | "add_sheet"
         | "add_size"
         | "add_sphere"

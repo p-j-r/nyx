@@ -832,6 +832,10 @@ fn mesh_3d_physical_interior(
                         Some(&g.labels),
                     );
                     if let Some(Mesh::D3(ref mut cm)) = g.cells {
+                        for vi in 0..cm.points.len().min(g.mesh.n_points()) {
+                            let p = g.mesh.point(vi);
+                            cm.points[vi] = [p[0], p[1], p[2]];
+                        }
                         cm.set_edge_nodes(g.mesh.edge_node_list());
                     }
                 }
@@ -920,6 +924,10 @@ fn mesh_3d_physical_interior(
             Some(&g.labels),
         );
         if let Some(Mesh::D3(ref mut cm)) = g.cells {
+            for vi in 0..cm.points.len().min(g.mesh.n_points()) {
+                let p = g.mesh.point(vi);
+                cm.points[vi] = [p[0], p[1], p[2]];
+            }
             cm.set_edge_nodes(g.mesh.edge_node_list());
         }
     }

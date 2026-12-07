@@ -861,6 +861,7 @@ fn effective_solid_delta(p: &Prim3, delta_global: f64, explicit_delta: bool) -> 
                 None
             }
         }
+        SolidGeom::Brep(b) => b.min_curvature_radius.map(|r| p.pose.scale * r),
     };
     match min_r {
         Some(r) if r > 0.0 => delta_global.min(2e-3 * r).max(1e-30),
@@ -1431,6 +1432,10 @@ fn decompose_prim3(
         }
         SolidGeom::Lofted(loft) => {
             let ds = loft.discretize(&p.pose, delta)?;
+            emit_discretized_solid(p, ds, solid_idx, surfaces, surf_solid, surf_bbox, weld, init_tris);
+        }
+        SolidGeom::Brep(brep) => {
+            let ds = brep.discretize(&p.pose, delta)?;
             emit_discretized_solid(p, ds, solid_idx, surfaces, surf_solid, surf_bbox, weld, init_tris);
         }
     }
@@ -4496,6 +4501,158 @@ fn snap_outward_pml_outer_vertices(
     let _ = vert_tris;
 }
 
+/// Reconstructs an exact `Circle3` `CreaseGeom::Analytic` for coaxial/orthogonal rim pairs or sphere/cylinder seams.
+fn fit_exact_circular_crease(
+    sa: &Arc<dyn Surface3>,
+    sb: &Arc<dyn Surface3>,
+    pts_init: &[V3],
+    chain_verts: &mut Vec<u32>,
+    plc_verts: &[V3],
+    end_guard: f64,
+    diag: f64,
+) -> Option<CreaseGeom> {
+    if pts_init.len() < 3 {
+        return None;
+    }
+    let p_mid = pts_init[pts_init.len() / 2];
+    let circle: Option<Circle3> = (|| {
+        let a_any = sa.as_any();
+        let b_any = sb.as_any();
+        let pair_pl = match (a_any.downcast_ref::<Plane3>(), b_any) {
+            (Some(pl), other) => Some((pl, other)),
+            (None, _) => b_any.downcast_ref::<Plane3>().map(|pl| (pl, a_any)),
+        };
+        if let Some((pl, other)) = pair_pl {
+            if let Some(cyl) = other.downcast_ref::<Cylinder3>() {
+                if cyl.is_circular() {
+                    let ax = unit3(cyl.pose.axes[2]);
+                    let d = dot3(ax, pl.n);
+                    if d.abs() >= 1.0 - 1e-6 {
+                        let t = (pl.d - dot3(pl.n, cyl.pose.origin)) / d;
+                        let center = add3(cyl.pose.origin, mul3(ax, t));
+                        let r = cyl.pose.scale * cyl.rx;
+                        return Some(Circle3::new(center, pl.u, pl.v, r));
+                    }
+                }
+            }
+            if let Some(cone) = other.downcast_ref::<Cone3>() {
+                let ax = unit3(cone.pose.axes[2]);
+                let d = dot3(ax, pl.n);
+                if d.abs() >= 1.0 - 1e-6 {
+                    let t = (pl.d - dot3(pl.n, cone.pose.origin)) / d;
+                    let center = add3(cone.pose.origin, mul3(ax, t));
+                    let r = norm3(sub3(p_mid, center));
+                    if r > 1e-12 * diag {
+                        return Some(Circle3::new(center, pl.u, pl.v, r));
+                    }
+                }
+            }
+            if let Some(tor) = other.downcast_ref::<Torus3>() {
+                let ax = unit3(tor.pose.axes[2]);
+                let d = dot3(ax, pl.n);
+                if d.abs() >= 1.0 - 1e-6 {
+                    let t = (pl.d - dot3(pl.n, tor.pose.origin)) / d;
+                    let center = add3(tor.pose.origin, mul3(ax, t));
+                    let r = norm3(sub3(p_mid, center));
+                    if r > 1e-12 * diag {
+                        return Some(Circle3::new(center, pl.u, pl.v, r));
+                    }
+                }
+            }
+            if let Some(sph) = other.downcast_ref::<Sphere3>() {
+                let h = pl.d - dot3(pl.n, sph.center);
+                let r2 = sph.r * sph.r - h * h;
+                if r2 > 1e-24 * diag * diag {
+                    let center = add3(sph.center, mul3(pl.n, h));
+                    return Some(Circle3::new(center, pl.u, pl.v, r2.sqrt()));
+                }
+            }
+        }
+        let pair_cyl_tor = match (a_any.downcast_ref::<Cylinder3>(), b_any.downcast_ref::<Torus3>()) {
+            (Some(c), Some(t)) => Some((c, t)),
+            _ => match (b_any.downcast_ref::<Cylinder3>(), a_any.downcast_ref::<Torus3>()) {
+                (Some(c), Some(t)) => Some((c, t)),
+                _ => None,
+            },
+        };
+        if let Some((cyl, tor)) = pair_cyl_tor {
+            let ac = unit3(cyl.pose.axes[2]);
+            let at = unit3(tor.pose.axes[2]);
+            if cyl.is_circular() && dot3(ac, at).abs() >= 1.0 - 1e-6 {
+                let rel = sub3(tor.pose.origin, cyl.pose.origin);
+                if norm3(sub3(rel, mul3(ac, dot3(rel, ac)))) <= 1e-6 * diag {
+                    let z = dot3(sub3(p_mid, cyl.pose.origin), ac);
+                    let center = add3(cyl.pose.origin, mul3(ac, z));
+                    let r = cyl.pose.scale * cyl.rx;
+                    return Some(Circle3::new(center, cyl.pose.axes[0], cyl.pose.axes[1], r));
+                }
+            }
+        }
+        let pair_cyl_sph = match (a_any.downcast_ref::<Cylinder3>(), b_any.downcast_ref::<Sphere3>()) {
+            (Some(c), Some(s)) => Some((c, s)),
+            _ => match (b_any.downcast_ref::<Cylinder3>(), a_any.downcast_ref::<Sphere3>()) {
+                (Some(c), Some(s)) => Some((c, s)),
+                _ => None,
+            },
+        };
+        if let Some((cyl, sph)) = pair_cyl_sph {
+            let ac = unit3(cyl.pose.axes[2]);
+            let rel = sub3(sph.center, cyl.pose.origin);
+            let axis_pt = add3(cyl.pose.origin, mul3(ac, dot3(rel, ac)));
+            if cyl.is_circular() && norm3(sub3(sph.center, axis_pt)) <= 1e-6 * diag {
+                let rc = cyl.pose.scale * cyl.rx;
+                let rs = sph.r;
+                if rs >= rc - 1e-6 * diag {
+                    let dz = (rs * rs - rc * rc).max(0.0).sqrt();
+                    let sgn = if dot3(sub3(p_mid, sph.center), ac) >= 0.0 { 1.0 } else { -1.0 };
+                    let center = add3(sph.center, mul3(ac, sgn * dz));
+                    return Some(Circle3::new(center, cyl.pose.axes[0], cyl.pose.axes[1], rc));
+                }
+            }
+        }
+        None
+    })();
+    let circle = circle?;
+
+    let tau = std::f64::consts::TAU;
+    let curve: Arc<dyn crate::curve3::Curve3> = Arc::new(circle);
+    let fit_tol = 1e-5 * diag;
+    if pts_init.iter().any(|&pt| curve.project(pt, (0.0, tau)).dist > fit_tol) {
+        return None;
+    }
+    let mut th = curve.project(pts_init[0], (0.0, tau)).t.rem_euclid(tau);
+    let th_start = th;
+    for &pt in &pts_init[1..] {
+        let tk = curve.project(pt, (0.0, tau)).t.rem_euclid(tau);
+        let mut d = (tk - th).rem_euclid(tau);
+        if d > PI {
+            d -= tau;
+        }
+        th += d;
+    }
+    let endpoints_ok = |cr: &CreaseGeom, cverts: &[u32]| -> bool {
+        let a = plc_verts[cverts[0] as usize];
+        let b = plc_verts[*cverts.last().unwrap() as usize];
+        let (ea, eb) = cr.endpoints();
+        norm3(sub3(ea, a)) <= end_guard && norm3(sub3(eb, b)) <= end_guard
+    };
+    if th >= th_start {
+        let cr = CreaseGeom::Analytic { curve: curve.clone(), t0: th_start, t1: th };
+        if endpoints_ok(&cr, chain_verts) {
+            return Some(cr);
+        }
+    } else {
+        let mut rev = chain_verts.clone();
+        rev.reverse();
+        let cr = CreaseGeom::Analytic { curve, t0: th, t1: th_start };
+        if endpoints_ok(&cr, &rev) {
+            *chain_verts = rev;
+            return Some(cr);
+        }
+    }
+    None
+}
+
 /// Builds an oriented `CreaseGeom` for an open 1-manifold crease vertex chain `chain_verts` (`len >= 2`),
 /// flipping `chain_verts` in-place when needed so `CreaseGeom::Analytic` always has `t0 <= t1`
 /// with `eval(0.0) == verts[chain_verts[0]]` and `eval(1.0) == verts[*chain_verts.last()]`.
@@ -4615,6 +4772,17 @@ fn build_crease_geom_for_chain(
             if len > 0.0 {
                 return CreaseGeom::Analytic { curve: Arc::new(Line3::new(p_a, d)), t0: 0.0, t1: len };
             }
+        }
+        if let Some(cr) = fit_exact_circular_crease(
+            &surfaces[s0.0 as usize],
+            &surfaces[s1.0 as usize],
+            &pts_init,
+            chain_verts,
+            plc_verts,
+            end_guard,
+            diag,
+        ) {
+            return cr;
         }
         let tp = CreaseGeom::TransversePair {
             surf_a: surfaces[s0.0 as usize].clone(),

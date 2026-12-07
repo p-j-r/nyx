@@ -6757,6 +6757,144 @@
   },
   {
     "access": "edit",
+    "name": "add_chamfer3d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "dist": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "symmetric chamfer setback distance [m] (> 0)"
+        },
+        "edges": {
+          "title": "selector of planar creases to chamfer (e.g. `creases(extreme(+z))`)",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 3D solid feature to chamfer"
+        }
+      },
+      "required": [
+        "target",
+        "edges",
+        "dist"
+      ],
+      "type": "object"
+    },
+    "title": "3D Chamfer"
+  },
+  {
+    "access": "edit",
+    "name": "add_fillet3d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "edges": {
+          "title": "selector of creases to round (e.g. `creases(extreme(+z))`)",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "radius": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "fillet radius [m] (> 0)"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 3D solid feature to fillet"
+        }
+      },
+      "required": [
+        "target",
+        "edges",
+        "radius"
+      ],
+      "type": "object"
+    },
+    "title": "3D Fillet"
+  },
+  {
+    "access": "edit",
+    "name": "add_shell",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "open_faces": {
+          "default": null,
+          "title": "optional selector of planar faces to open (omit or null for closed hollow shell)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the convex/analytic 3D solid feature to hollow"
+        },
+        "thickness": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "inward wall thickness [m] (> 0)"
+        }
+      },
+      "required": [
+        "target",
+        "thickness"
+      ],
+      "type": "object"
+    },
+    "title": "3D Shell"
+  },
+  {
+    "access": "edit",
     "name": "add_overlay",
     "schema": {
       "additionalProperties": false,

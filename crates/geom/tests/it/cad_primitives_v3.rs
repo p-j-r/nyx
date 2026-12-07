@@ -621,3 +621,443 @@ fn milestone4_ops_serde_and_to_rust_roundtrip() {
     ev.complex().check_topo().unwrap();
     ev.complex().complex3().unwrap().tagged_plc.as_ref().unwrap().watertight_check().unwrap();
 }
+
+fn verify_m6_plc(ev: &geom::eval::Evaluated, tag: &str) {
+    let cx = ev.complex();
+    cx.check_topo().unwrap_or_else(|e| panic!("{tag}: check_topo failed: {e}"));
+    cx.check_geom().unwrap_or_else(|e| panic!("{tag}: check_geom failed: {e}"));
+    let cx3 = cx.complex3().unwrap_or_else(|| panic!("{tag}: missing Complex3"));
+    let plc = cx3.tagged_plc.as_ref().unwrap_or_else(|| panic!("{tag}: missing TaggedPlc"));
+    plc.watertight_check().unwrap_or_else(|e| panic!("{tag}: watertight_check failed: {e}"));
+
+    let diag = ev.bounds().diagonal().max(1e-12);
+    let mut worst_proj = 0.0_f64;
+    for t in &plc.tris {
+        let surf = &cx3.surfaces[t.surface_id.0 as usize];
+        let mid = [
+            (plc.verts[t.v[0] as usize][0] + plc.verts[t.v[1] as usize][0] + plc.verts[t.v[2] as usize][0]) / 3.0,
+            (plc.verts[t.v[0] as usize][1] + plc.verts[t.v[1] as usize][1] + plc.verts[t.v[2] as usize][1]) / 3.0,
+            (plc.verts[t.v[0] as usize][2] + plc.verts[t.v[1] as usize][2] + plc.verts[t.v[2] as usize][2]) / 3.0,
+        ];
+        let h1 = surf.project(mid);
+        let h2 = surf.project(h1.p);
+        let resid = ((h2.p[0] - h1.p[0]).powi(2) + (h2.p[1] - h1.p[1]).powi(2) + (h2.p[2] - h1.p[2]).powi(2)).sqrt();
+        worst_proj = worst_proj.max(resid);
+    }
+    assert!(worst_proj <= 1e-12 * diag, "{tag}: Surface3::project residual {worst_proj:.3e} > 1e-12*diag");
+}
+
+#[test]
+fn chamfer_3d_exact_volumes_areas_and_refusals() {
+    let sel = |s: &str| Selector::parse(s).unwrap();
+
+    // 1. Single edge chamfer on Box [0,4]x[0,3]x[0,2], dist = 0.3
+    let mut m1 = Model::new_3d();
+    let b1 = m1.box_("b", (0.0, 0.0, 0.0), (4.0, 3.0, 2.0));
+    let ch1 = m1.chamfer_3d("ch", b1, sel("creases(extreme(-x)) & creases(extreme(-y))"), 0.3);
+    m1.overlay(&[("part", ch1)]);
+    let ev1 = m1.eval(Tier::Complex).expect("single-edge chamfer");
+    verify_m6_plc(&ev1, "chamfer_1edge");
+    let exact_v1 = 24.0 - 0.5 * 0.3 * 0.3 * 2.0;
+    let exact_a1 = 52.0 - 2.0 * 0.3 * 2.0 + 2.0_f64.sqrt() * 0.3 * 2.0 - 0.3 * 0.3;
+    assert!((ev1.volume(0) - exact_v1).abs() / exact_v1 < 1e-10);
+    assert!((ev1.analytic_volume(0) - exact_v1).abs() / exact_v1 < 1e-10);
+    assert!((ev1.analytic_surface_area(0) - exact_a1).abs() / exact_a1 < 1e-10);
+
+    // 2. 4-edge top perimeter chamfer on Box [0,4]x[0,3]x[0,2], dist = 0.25
+    let mut m4 = Model::new_3d();
+    let b4 = m4.box_("b", (0.0, 0.0, 0.0), (4.0, 3.0, 2.0));
+    let ch4 = m4.chamfer_3d("ch", b4, sel("creases(extreme(+z))"), 0.25);
+    m4.overlay(&[("part", ch4)]);
+    let ev4 = m4.eval(Tier::Complex).expect("4-edge top chamfer");
+    verify_m6_plc(&ev4, "chamfer_4top");
+    let d4 = 0.25_f64;
+    let exact_v4 = 24.0 - (4.0 + 3.0) * d4 * d4 + (4.0 / 3.0) * d4.powi(3);
+    let exact_a4 = 12.0
+        + (4.0 - 2.0 * d4) * (3.0 - 2.0 * d4)
+        + 2.0 * (4.0 + 3.0) * (2.0 - d4)
+        + 2.0 * 2.0_f64.sqrt() * d4 * (7.0 - 2.0 * d4);
+    assert!((ev4.volume(0) - exact_v4).abs() / exact_v4 < 1e-10);
+    assert!((ev4.analytic_volume(0) - exact_v4).abs() / exact_v4 < 1e-10);
+    assert!((ev4.analytic_surface_area(0) - exact_a4).abs() / exact_a4 < 1e-10);
+
+    // 3. All 12 edges chamfered on cube [0,3]^3, dist = 0.3
+    let mut m12 = Model::new_3d();
+    let b12 = m12.box_("b", (0.0, 0.0, 0.0), (3.0, 3.0, 3.0));
+    let ch12 = m12.chamfer_3d("ch", b12, sel("creases(outer)"), 0.3);
+    m12.overlay(&[("part", ch12)]);
+    let ev12 = m12.eval(Tier::Complex).expect("12-edge cube chamfer");
+    verify_m6_plc(&ev12, "chamfer_12");
+    let (l, d12) = (3.0_f64, 0.3_f64);
+    let exact_v12 = l.powi(3) - 6.0 * l * d12 * d12 + 6.0 * d12.powi(3);
+    assert!((ev12.volume(0) - exact_v12).abs() / exact_v12 < 1e-10);
+    assert!((ev12.analytic_volume(0) - exact_v12).abs() / exact_v12 < 1e-10);
+
+    // 4. Concave inner edge chamfer on L-bracket -> volume increases by 0.5 * d^2 * H!
+    let mut ml = Model::new_3d();
+    let lp = ml.polygon("L", &[(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)]);
+    let lex = ml.extrude_along("lex", Axis::Z, lp, 0.0, 1.5);
+    let chl = ml.chamfer_3d("chl", lex, sel("creases(plane(x = 1, 1e-4)) & creases(plane(y = 1, 1e-4))"), 0.2);
+    ml.overlay(&[("part", chl)]);
+    let evl = ml.eval(Tier::Complex).expect("concave L chamfer");
+    verify_m6_plc(&evl, "chamfer_concave_L");
+    let exact_vl = 3.0 * 1.5 + 0.5 * 0.2 * 0.2 * 1.5;
+    assert!((evl.volume(0) - exact_vl).abs() / exact_vl < 1e-10);
+
+    // 5. Refusals
+    for bad_d in [0.0, -0.1, f64::NAN] {
+        let mut mb = Model::new_3d();
+        let bx = mb.box_("b", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+        let ch = mb.chamfer_3d("ch", bx, sel("creases(extreme(+z))"), bad_d);
+        mb.overlay(&[("p", ch)]);
+        assert!(mb.eval(Tier::Complex).is_err(), "dist={bad_d} must error");
+    }
+    {
+        let mut me = Model::new_3d();
+        let bx = me.box_("b", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+        let ch = me.chamfer_3d("ch", bx, sel("creases(plane(x = 99))"), 0.1);
+        me.overlay(&[("p", ch)]);
+        assert!(me.eval(Tier::Complex).is_err(), "empty edges match must error");
+    }
+    {
+        let mut mc = Model::new_3d();
+        let cy = mc.cylinder("cy", (0.0, 0.0, 0.0), 1.0, 2.0);
+        let ch = mc.chamfer_3d("ch", cy, sel("creases(extreme(+z))"), 0.1);
+        mc.overlay(&[("p", ch)]);
+        assert_eq!(mc.eval(Tier::Complex).err().unwrap().kind(), GeomErrorKind::UnsupportedOp);
+    }
+    {
+        let mut mo = Model::new_3d();
+        let bx = mo.box_("b", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+        let ch = mo.chamfer_3d("ch", bx, sel("creases(extreme(+z))"), 0.6);
+        mo.overlay(&[("p", ch)]);
+        assert!(mo.eval(Tier::Complex).is_err(), "overflow dist=0.6 on 1x1 box must error");
+    }
+}
+
+#[test]
+fn fillet_3d_cyl_torus_sphere_exact_volumes_areas_and_refusals() {
+    let sel = |s: &str| Selector::parse(s).unwrap();
+    let (ax, ay, az, r) = (4.0_f64, 3.0_f64, 2.0_f64, 0.25_f64);
+
+    // 1. Single edge fillet -> exact Cylinder3
+    let mut m1 = Model::new_3d();
+    let b1 = m1.box_("b", (0.0, 0.0, 0.0), (ax, ay, az));
+    let f1 = m1.fillet_3d("f", b1, sel("creases(extreme(-x)) & creases(extreme(-y))"), r);
+    m1.overlay(&[("part", f1)]);
+    let ev1 = m1.eval(Tier::Complex).expect("single edge Fillet3d");
+    verify_m6_plc(&ev1, "fillet_1edge");
+    assert!(ev1.complex3().unwrap().surfaces.iter().any(|s| s.kind_name() == "cylinder"));
+    let v1_exact = ax * ay * az - (1.0 - PI / 4.0) * r * r * az;
+    let a1_exact =
+        2.0 * (ax * ay + ay * az + az * ax) - 2.0 * (1.0 - PI / 4.0) * r * r - 2.0 * r * az + 0.5 * PI * r * az;
+    let g_v1 = ev1.analytic_volume(0);
+    let g_a1 = ev1.analytic_surface_area(0);
+    assert!((g_v1 - v1_exact).abs() / v1_exact < 1e-10, "f1 vol got {g_v1:.12} vs {v1_exact:.12}");
+    assert!((g_a1 - a1_exact).abs() / a1_exact < 1e-10, "f1 area got {g_a1:.12} vs {a1_exact:.12}");
+
+    // 2. 4-edge vertical belt fillet
+    let mut m4 = Model::new_3d();
+    let b4 = m4.box_("b", (0.0, 0.0, 0.0), (ax, ay, az));
+    let f4 = m4.fillet_3d("f", b4, sel("creases(outer) - (creases(extreme(+z)) | creases(extreme(-z)))"), r);
+    m4.overlay(&[("part", f4)]);
+    let ev4 = m4.eval(Tier::Complex).expect("4-edge belt Fillet3d");
+    verify_m6_plc(&ev4, "fillet_4belt");
+    let base_area = ax * ay - (4.0 - PI) * r * r;
+    let v4_exact = base_area * az;
+    let perim = 2.0 * (ax + ay) - 8.0 * r + 2.0 * PI * r;
+    let a4_exact = 2.0 * base_area + perim * az;
+    assert!((ev4.analytic_volume(0) - v4_exact).abs() / v4_exact < 1e-10);
+    assert!((ev4.analytic_surface_area(0) - a4_exact).abs() / a4_exact < 1e-10);
+
+    // 3. 3-edge convex corner -> exact Sphere3 + 3 Cylinder3
+    let mut m3 = Model::new_3d();
+    let b3 = m3.box_("b", (0.0, 0.0, 0.0), (ax, ay, az));
+    let f3 = m3.fillet_3d(
+        "f",
+        b3,
+        sel("(creases(extreme(-x)) & creases(extreme(-y))) | (creases(extreme(-y)) & creases(extreme(-z))) | (creases(extreme(-z)) & creases(extreme(-x)))"),
+        r,
+    );
+    m3.overlay(&[("part", f3)]);
+    let ev3 = m3.eval(Tier::Complex).expect("3-edge convex Sphere3 corner Fillet3d");
+    verify_m6_plc(&ev3, "fillet_3corner_sphere");
+    assert!(ev3.complex3().unwrap().surfaces.iter().any(|s| s.kind_name() == "sphere"));
+    assert!(ev3.complex3().unwrap().surfaces.iter().any(|s| s.kind_name() == "cylinder"));
+    let v3_exact =
+        ax * ay * az - (1.0 - PI / 4.0) * r * r * ((ax - r) + (ay - r) + (az - r)) - (1.0 - PI / 6.0) * r.powi(3);
+    let a3_exact = (ax * ay + ay * az + az * ax - 3.0 * (1.0 - PI / 4.0) * r * r)
+        + (ax - r) * (ay - r)
+        + (ay - r) * (az - r)
+        + (az - r) * (ax - r)
+        + 0.5 * PI * r * ((ax - r) + (ay - r) + (az - r))
+        + 0.5 * PI * r * r;
+    assert!((ev3.analytic_volume(0) - v3_exact).abs() / v3_exact < 1e-10);
+    let g_a3 = ev3.analytic_surface_area(0);
+    assert!((g_a3 - a3_exact).abs() / a3_exact < 1e-10, "3-corner area got {g_a3:.12} vs {a3_exact:.12}");
+
+    // 4. All 12 edges of Box -> exact Steiner Minkowski formula!
+    let mut m12 = Model::new_3d();
+    let b12 = m12.box_("b", (0.0, 0.0, 0.0), (ax, ay, az));
+    let f12 = m12.fillet_3d("f", b12, sel("creases(outer)"), r);
+    m12.overlay(&[("part", f12)]);
+    let ev12 = m12.eval(Tier::Complex).expect("all-12 edges Fillet3d");
+    verify_m6_plc(&ev12, "fillet_12_steiner");
+    let (ca, cb, cc) = (ax - 2.0 * r, ay - 2.0 * r, az - 2.0 * r);
+    let v12_exact = ca * cb * cc
+        + 2.0 * (ca * cb + cb * cc + cc * ca) * r
+        + PI * (ca + cb + cc) * r * r
+        + (4.0 / 3.0) * PI * r.powi(3);
+    let a12_exact = 2.0 * (ca * cb + cb * cc + cc * ca) + 2.0 * PI * (ca + cb + cc) * r + 4.0 * PI * r * r;
+    assert!((ev12.analytic_volume(0) - v12_exact).abs() / v12_exact < 1e-10);
+    assert!((ev12.analytic_surface_area(0) - a12_exact).abs() / a12_exact < 1e-10);
+
+    // 5. 4-edge top miter loop (`|sel| == 2` Steinmetz corners)
+    let mut mtop = Model::new_3d();
+    let bt = mtop.box_("b", (0.0, 0.0, 0.0), (ax, ay, az));
+    let ft = mtop.fillet_3d("f", bt, sel("creases(extreme(+z))"), r);
+    mtop.overlay(&[("part", ft)]);
+    let ev_top = mtop.eval(Tier::Complex).expect("4-edge top miter loop Fillet3d");
+    verify_m6_plc(&ev_top, "fillet_top_loop");
+
+    // 6. Cylinder top rim -> exact Torus3!
+    let (rcyl, hcyl, rf) = (2.0_f64, 3.0_f64, 0.3_f64);
+    let mut mc = Model::new_3d();
+    let cy = mc.cylinder("cy", (0.0, 0.0, 0.0), rcyl, hcyl);
+    let fc = mc.fillet_3d("fc", cy, sel("creases(extreme(+z))"), rf);
+    mc.overlay(&[("part", fc)]);
+    let ev_c = mc.eval(Tier::Complex).expect("cylinder rim Torus3 fillet");
+    verify_m6_plc(&ev_c, "fillet_cyl_torus");
+    assert!(ev_c.complex3().unwrap().surfaces.iter().any(|s| s.kind_name() == "torus"));
+    let vc_exact =
+        PI * rcyl * rcyl * hcyl - 2.0 * PI * rf * rf * ((1.0 - PI / 4.0) * rcyl + (PI / 4.0 - 5.0 / 6.0) * rf);
+    let ac_exact = PI * (rcyl - rf).powi(2)
+        + PI * rcyl * rcyl
+        + 2.0 * PI * rcyl * (hcyl - rf)
+        + PI * PI * rf * (rcyl - rf)
+        + 2.0 * PI * rf * rf;
+    let g_vc = ev_c.analytic_volume(0);
+    let g_ac = ev_c.analytic_surface_area(0);
+    assert!((g_vc - vc_exact).abs() / vc_exact < 1e-10, "cyl_torus vol got {g_vc:.12} vs {vc_exact:.12}");
+    assert!((g_ac - ac_exact).abs() / ac_exact < 1e-10, "cyl_torus area got {g_ac:.12} vs {ac_exact:.12}");
+
+    // 7. Scoped explicit refusals
+    // (a) Radius <= 0 / NaN / empty selection
+    for bad_r in [0.0, -0.1, f64::NAN] {
+        let mut mb = Model::new_3d();
+        let bx = mb.box_("b", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+        let fl = mb.fillet_3d("f", bx, sel("creases(extreme(+z))"), bad_r);
+        mb.overlay(&[("p", fl)]);
+        assert!(mb.eval(Tier::Complex).is_err());
+    }
+    // (b) Crossed cylinder-cylinder canal intersection -> UnsupportedOp
+    {
+        let mut mcc = Model::new_3d();
+        let c1 = mcc.cylinder("c1", (0.0, 0.0, -2.0), 0.6, 4.0);
+        let c2_raw = mcc.cylinder("c2r", (0.0, 0.0, -2.0), 0.5, 4.0);
+        let c2 = mcc.transform("c2", c2_raw, vec![rot(Axis::Y, 90.0, [0.0; 3])]);
+        let u = mcc.union("u", &[c1, c2]);
+        let fl = mcc.fillet_3d("f", u, sel("creases(outer)"), 0.05);
+        mcc.overlay(&[("p", fl)]);
+        assert_eq!(mcc.eval(Tier::Complex).err().unwrap().kind(), GeomErrorKind::UnsupportedOp);
+    }
+    // (c) Concave multi-edge corner (3 concave edges meeting at step) -> UnsupportedOp
+    {
+        let mut mcv = Model::new_3d();
+        let big = mcv.box_("big", (0.0, 0.0, 0.0), (3.0, 3.0, 1.0));
+        let top = mcv.box_("top", (0.0, 0.0, 1.0), (1.0, 3.0, 2.0));
+        let side = mcv.box_("side", (1.0, 0.0, 1.0), (3.0, 1.0, 2.0));
+        let u = mcv.union("u", &[big, top, side]);
+        let fl = mcv.fillet_3d("f", u, sel("creases(plane(x = 1, 1e-4)) | creases(plane(y = 1, 1e-4))"), 0.1);
+        mcv.overlay(&[("p", fl)]);
+        assert_eq!(mcv.eval(Tier::Complex).err().unwrap().kind(), GeomErrorKind::UnsupportedOp);
+    }
+    // (d) 4-edge corner -> UnsupportedOp (exact 4-sided pyramid apex formed by intersecting X and Y triangular prisms)
+    {
+        let mut m4v = Model::new_3d();
+        let px = m4v.polygon("px", &[(0.0, -0.2), (2.0, -0.2), (1.0, 1.0)]);
+        let ex = m4v.extrude_along("ex", Axis::X, px, -0.5, 2.5);
+        let py = m4v.polygon("py", &[(0.0, 0.0), (2.0, 0.0), (1.0, 1.0)]);
+        let ey = m4v.extrude_along("ey", Axis::Y, py, -0.5, 2.5);
+        let pyr = m4v.intersect("pyr", &[ex, ey]);
+        let fl = m4v.fillet_3d("f", pyr, sel("creases(outer)"), 0.05);
+        m4v.overlay(&[("p", fl)]);
+        assert_eq!(m4v.eval(Tier::Complex).err().unwrap().kind(), GeomErrorKind::UnsupportedOp);
+    }
+    // (e) Radius overflow
+    {
+        let mut mof = Model::new_3d();
+        let bx = mof.box_("b", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+        let fl = mof.fillet_3d("f", bx, sel("creases(outer)"), 0.6);
+        mof.overlay(&[("p", fl)]);
+        assert!(mof.eval(Tier::Complex).is_err());
+    }
+}
+
+#[test]
+fn shell_analytic_closed_open_primitives_transforms_and_refusals() {
+    let sel = |s: &str| Selector::parse(s).unwrap();
+
+    // 1. Box closed & open-top
+    let mut mbc = Model::new_3d();
+    let bx = mbc.box_("b", (0.0, 0.0, 0.0), (4.0, 3.0, 2.0));
+    let shc = mbc.shell("sh", bx, 0.2, None);
+    mbc.overlay(&[("part", shc)]);
+    let ev_bc = mbc.eval(Tier::Complex).expect("Box closed shell");
+    verify_m6_plc(&ev_bc, "shell_box_closed");
+    let v_bc = 24.0 - 3.6 * 2.6 * 1.6;
+    let a_bc = 52.0 + 2.0 * (3.6 * 2.6 + 2.6 * 1.6 + 1.6 * 3.6);
+    assert!((ev_bc.volume(0) - v_bc).abs() / v_bc < 1e-10);
+    assert!((ev_bc.analytic_surface_area(0) - a_bc).abs() / a_bc < 1e-10);
+
+    let mut mbo = Model::new_3d();
+    let bxo = mbo.box_("b", (0.0, 0.0, 0.0), (4.0, 3.0, 2.0));
+    let sho = mbo.shell("sh", bxo, 0.2, Some(sel("extreme(+z)")));
+    mbo.overlay(&[("part", sho)]);
+    let ev_bo = mbo.eval(Tier::Complex).expect("Box open-top shell");
+    verify_m6_plc(&ev_bo, "shell_box_open");
+    let v_bo = 24.0 - 3.6 * 2.6 * 1.8;
+    let a_bo = 12.0 + (12.0 - 3.6 * 2.6) + 14.0 * 2.0 + 2.0 * (3.6 + 2.6) * 1.8 + 3.6 * 2.6;
+    assert!((ev_bo.volume(0) - v_bo).abs() / v_bo < 1e-10);
+    assert!((ev_bo.analytic_surface_area(0) - a_bo).abs() / a_bo < 1e-10);
+
+    // 2. Cylinder closed & open-top cup
+    let mut mcc = Model::new_3d();
+    let cy = mcc.cylinder("c", (0.0, 0.0, 0.0), 2.0, 3.0);
+    let sc = mcc.shell("sh", cy, 0.25, None);
+    mcc.overlay(&[("part", sc)]);
+    let ev_cc = mcc.eval(Tier::Complex).expect("Cylinder closed shell");
+    verify_m6_plc(&ev_cc, "shell_cyl_closed");
+    let v_cc = PI * (4.0 * 3.0 - 1.75 * 1.75 * 2.5);
+    let a_cc = 2.0 * PI * 4.0 + 2.0 * PI * 2.0 * 3.0 + 2.0 * PI * 1.75 * 1.75 + 2.0 * PI * 1.75 * 2.5;
+    let got_vcc = ev_cc.analytic_volume(0);
+    let got_acc = ev_cc.analytic_surface_area(0);
+    assert!(
+        (got_vcc - v_cc).abs() / v_cc < 1e-10,
+        "cyl_closed vol got {got_vcc:.12} vs exact {v_cc:.12} (plc vol={:.12})",
+        ev_cc.volume(0)
+    );
+    assert!((got_acc - a_cc).abs() / a_cc < 1e-10, "cyl_closed area got {got_acc:.12} vs {a_cc:.12}");
+
+    let mut mco = Model::new_3d();
+    let cyo = mco.cylinder("c", (0.0, 0.0, 0.0), 2.0, 3.0);
+    let sco = mco.shell("sh", cyo, 0.25, Some(sel("extreme(+z)")));
+    mco.overlay(&[("part", sco)]);
+    let ev_co = mco.eval(Tier::Complex).expect("Cylinder open-top cup shell");
+    verify_m6_plc(&ev_co, "shell_cyl_open");
+    let v_co = PI * (4.0 * 3.0 - 1.75 * 1.75 * 2.75);
+    let a_co = PI * 4.0 + PI * (4.0 - 1.75 * 1.75) + 2.0 * PI * 2.0 * 3.0 + PI * 1.75 * 1.75 + 2.0 * PI * 1.75 * 2.75;
+    let got_vco = ev_co.analytic_volume(0);
+    let got_aco = ev_co.analytic_surface_area(0);
+    assert!((got_vco - v_co).abs() / v_co < 1e-10, "cyl_open vol got {got_vco:.12} vs {v_co:.12}");
+    assert!((got_aco - a_co).abs() / a_co < 1e-10, "cyl_open area got {got_aco:.12} vs {a_co:.12}");
+
+    // 3. Sphere closed shell
+    let mut msp = Model::new_3d();
+    let sp = msp.sphere("s", (1.0, -1.0, 2.0), 2.0);
+    let ssp = msp.shell("sh", sp, 0.3, None);
+    msp.overlay(&[("part", ssp)]);
+    let ev_sp = msp.eval(Tier::Complex).expect("Sphere shell");
+    verify_m6_plc(&ev_sp, "shell_sphere");
+    let v_sp = (4.0 / 3.0) * PI * (8.0 - 1.7_f64.powi(3));
+    let a_sp = 4.0 * PI * (4.0 + 1.7_f64.powi(2));
+    assert!((ev_sp.analytic_volume(0) - v_sp).abs() / v_sp < 1e-10);
+    assert!((ev_sp.analytic_surface_area(0) - a_sp).abs() / a_sp < 1e-10);
+
+    // 4. Cone frustum open-top & perpendicular wall thickness shell!
+    let (r0, r1, h, tc) = (2.0_f64, 1.0_f64, 3.0_f64, 0.2_f64);
+    let mut mkn = Model::new_3d();
+    let kn = mkn.cone("k", (0.0, 0.0, 0.0), r0, r1, h);
+    let skn = mkn.shell("sh", kn, tc, Some(sel("extreme(+z)")));
+    mkn.overlay(&[("part", skn)]);
+    let ev_kn = mkn.eval(Tier::Complex).expect("Cone open-top shell");
+    verify_m6_plc(&ev_kn, "shell_cone_open");
+    let slant = (r1 - r0).hypot(h);
+    let dr_perp = tc * slant / h;
+    let r_in_bot = r0 + (r1 - r0) * (tc / h) - dr_perp;
+    let r_in_top = r1 - dr_perp;
+    let v_kn = (PI * h * (r0 * r0 + r0 * r1 + r1 * r1)
+        - PI * (h - tc) * (r_in_bot * r_in_bot + r_in_bot * r_in_top + r_in_top * r_in_top))
+        / 3.0;
+    let g_vkn = ev_kn.analytic_volume(0);
+    assert!(
+        (g_vkn - v_kn).abs() / v_kn < 1e-10,
+        "cone_open vol got {g_vkn:.12} vs {v_kn:.12} (plc={:.12})",
+        ev_kn.volume(0)
+    );
+
+    // 5. Convex Polygon Extrude (closed) + rigid rotated Transform!
+    let mut mex = Model::new_3d();
+    let sq = mex.polygon("hex", &[(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]);
+    let ex = mex.extrude_along("ex", Axis::Z, sq, 0.0, 1.5);
+    let ex_rot = mex.transform("ex_rot", ex, vec![rot(Axis::Z, 30.0, [1.0, 1.0, 0.0])]);
+    let shex = mex.shell("sh", ex_rot, 0.2, Some(sel("extreme(+z)")));
+    mex.overlay(&[("part", shex)]);
+    let ev_ex = mex.eval(Tier::Complex).expect("Rotated convex Extrude shell");
+    verify_m6_plc(&ev_ex, "shell_extrude_rot");
+    let v_ex = 2.0 * 2.0 * 1.5 - 1.6 * 1.6 * 1.3;
+    assert!((ev_ex.volume(0) - v_ex).abs() / v_ex < 1e-10);
+    let a_ex = 2.0 * 2.0 + 4.0 * 2.0 * 1.5 + 1.6 * 1.6 + 4.0 * 1.6 * 1.3 + (2.0 * 2.0 - 1.6 * 1.6);
+    assert!((ev_ex.analytic_surface_area(0) - a_ex).abs() / a_ex < 1e-10);
+
+    // 6. Refusals
+    // (a) Invalid thickness
+    for bad_t in [0.0, -0.1, f64::NAN, 1.1] {
+        let mut mb = Model::new_3d();
+        let bx = mb.box_("b", (0.0, 0.0, 0.0), (2.0, 2.0, 2.0));
+        let sh = mb.shell("sh", bx, bad_t, None);
+        mb.overlay(&[("p", sh)]);
+        assert!(mb.eval(Tier::Complex).is_err(), "thickness={bad_t} must error");
+    }
+    // (b) Concave L-polygon Extrude -> UnsupportedOp
+    {
+        let mut ml = Model::new_3d();
+        let lp = ml.polygon("L", &[(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)]);
+        let ex = ml.extrude_along("ex", Axis::Z, lp, 0.0, 1.0);
+        let sh = ml.shell("sh", ex, 0.1, None);
+        ml.overlay(&[("p", sh)]);
+        assert_eq!(ml.eval(Tier::Complex).err().unwrap().kind(), GeomErrorKind::UnsupportedOp);
+    }
+    // (c) Complex CSG Union -> UnsupportedOp
+    {
+        let mut mu = Model::new_3d();
+        let b1 = mu.box_("b1", (0.0, 0.0, 0.0), (2.0, 2.0, 2.0));
+        let b2 = mu.box_("b2", (1.0, 1.0, 0.0), (3.0, 3.0, 2.0));
+        let u = mu.union("u", &[b1, b2]);
+        let sh = mu.shell("sh", u, 0.1, None);
+        mu.overlay(&[("p", sh)]);
+        assert_eq!(mu.eval(Tier::Complex).err().unwrap().kind(), GeomErrorKind::UnsupportedOp);
+    }
+    // (d) Open curved cylinder side / sphere surface -> UnsupportedOp
+    {
+        let mut msc = Model::new_3d();
+        let cy = msc.cylinder("cy", (0.0, 0.0, 0.0), 1.0, 2.0);
+        let sh = msc.shell("sh", cy, 0.1, Some(sel("kind(cylinder)")));
+        msc.overlay(&[("p", sh)]);
+        assert_eq!(msc.eval(Tier::Complex).err().unwrap().kind(), GeomErrorKind::UnsupportedOp);
+    }
+}
+
+#[test]
+fn milestone6_cad3_serde_and_to_rust_roundtrip() {
+    let sel = |s: &str| Selector::parse(s).unwrap();
+    let mut m = Model::new_3d();
+    let bx = m.box_("bx", (0.0, 0.0, 0.0), (4.0, 4.0, 2.0));
+    let ch = m.chamfer_3d("ch", bx, sel("creases(extreme(+z))"), 0.2);
+    let bx2 = m.box_("bx2", (6.0, 0.0, 0.0), (9.0, 3.0, 2.0));
+    let fil = m.fillet_3d("fil", bx2, sel("creases(outer)"), 0.2);
+    let cy = m.cylinder("cy", (12.0, 1.5, 0.0), 1.2, 2.0);
+    let sh = m.shell("sh", cy, 0.2, Some(sel("extreme(+z)")));
+    m.overlay(&[("chamfered", ch), ("filleted", fil), ("shelled", sh)]);
+
+    let json = serde_json::to_string_pretty(&m.list).unwrap();
+    let dec: geom::model::FeatureList = serde_json::from_str(&json).unwrap();
+    assert_eq!(dec, m.list);
+
+    let rust_src = to_rust(&m.list);
+    for kw in ["chamfer_3d", "fillet_3d", "shell"] {
+        assert!(rust_src.contains(kw), "to_rust missing '{kw}':\n{rust_src}");
+    }
+    let ev = m.eval(Tier::Complex).expect("combined M6 pipeline evaluates cleanly");
+    verify_m6_plc(&ev, "m6_combined");
+}

@@ -2,13 +2,14 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:682bf277cd86d4ce38a9f8fcfac72498` · 141 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:91e9f0564b7a5882ed41fac945e1bdad` · 144 commands. `nyx api list` and `nyx api show <command>` print the same text.
 
 | Command | Access | What it does |
 |---|---|---|
 | [`add_absorbing_layer`](add_absorbing_layer.md) | edit | Add an outward absorbing layer |
 | [`add_box`](add_box.md) | edit | Box |
 | [`add_chamfer2d`](add_chamfer2d.md) | edit | 2D chamfer |
+| [`add_chamfer3d`](add_chamfer3d.md) | edit | 3D Chamfer |
 | [`add_chip_stack`](add_chip_stack.md) | edit | Add a 3D chip dielectric stack |
 | [`add_circle`](add_circle.md) | edit | Circle |
 | [`add_condition`](add_condition.md) | edit | Add a boundary or domain condition |
@@ -20,6 +21,7 @@ Catalog hash: `b3:682bf277cd86d4ce38a9f8fcfac72498` · 141 commands. `nyx api li
 | [`add_ellipse`](add_ellipse.md) | edit | Ellipse |
 | [`add_extrude`](add_extrude.md) | edit | Extrude |
 | [`add_fillet2d`](add_fillet2d.md) | edit | 2D fillet |
+| [`add_fillet3d`](add_fillet3d.md) | edit | 3D Fillet |
 | [`add_imprint`](add_imprint.md) | edit | Imprint |
 | [`add_intersect`](add_intersect.md) | edit | Intersection |
 | [`add_lattice`](add_lattice.md) | edit | Add a 2D or 3D photonic-crystal lattice |
@@ -38,6 +40,7 @@ Catalog hash: `b3:682bf277cd86d4ce38a9f8fcfac72498` · 141 commands. `nyx api li
 | [`add_revolve`](add_revolve.md) | edit | Revolve |
 | [`add_rounded_rect`](add_rounded_rect.md) | edit | Rounded rectangle |
 | [`add_sheet`](add_sheet.md) | edit | Zero-thickness sheet or conformal slab |
+| [`add_shell`](add_shell.md) | edit | 3D Shell |
 | [`add_size`](add_size.md) | edit | Mesh size |
 | [`add_sphere`](add_sphere.md) | edit | Sphere |
 | [`add_split`](add_split.md) | edit | Split |

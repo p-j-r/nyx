@@ -46,7 +46,15 @@ impl Evaluator {
     }
 
     pub fn eval(&mut self, list: &FeatureList, tier: Tier) -> GeomResult<Evaluated> {
-        let use_plc3 = list.dim == 3 && crate::scene::needs_plc3(list);
+        self.eval_inner(list, tier, false)
+    }
+
+    pub(crate) fn eval_plc3(&mut self, list: &FeatureList, tier: Tier) -> GeomResult<Evaluated> {
+        self.eval_inner(list, tier, true)
+    }
+
+    fn eval_inner(&mut self, list: &FeatureList, tier: Tier, force_plc3: bool) -> GeomResult<Evaluated> {
+        let use_plc3 = list.dim == 3 && (force_plc3 || crate::scene::needs_plc3(list));
         let use_planar = !use_plc3 && crate::planar::needs_planar(list);
         let (scene, plc3_scene) = if use_plc3 {
             let ps = crate::scene::build_plc3_scene(list, &mut self.cache)?;

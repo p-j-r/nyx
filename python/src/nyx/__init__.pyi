@@ -2047,6 +2047,45 @@ class Session:
 
         tool: the name of an earlier feature (or its id)"""
         ...
+    def add_chamfer3d(self, *, dist: Any, edges: Any, target: Any, name: Any = ...) -> Any:
+        """3D Chamfer
+
+        Applies symmetric equal-distance planar bevel chamfers along selected planar creases of a 3D solid. [build; dimensions [3]]
+
+        dist: a number in metres (or the unit of the field) or an expression over the model parameters
+
+        edges: selector text, e.g. `outer & plane(x = 0)`
+
+        name: a name for the feature; default the kind and a number (`rect1`)
+
+        target: the name of an earlier feature (or its id)"""
+        ...
+    def add_fillet3d(self, *, edges: Any, radius: Any, target: Any, name: Any = ...) -> Any:
+        """3D Fillet
+
+        Applies constant-radius rolling-ball fillets along planar creases (`Cylinder3`), coaxial cylinder-plane rims (`Torus3`), and 3-edge convex corners (`Sphere3`). [build; dimensions [3]]
+
+        edges: selector text, e.g. `outer & plane(x = 0)`
+
+        name: a name for the feature; default the kind and a number (`rect1`)
+
+        radius: a number in metres (or the unit of the field) or an expression over the model parameters
+
+        target: the name of an earlier feature (or its id)"""
+        ...
+    def add_shell(self, *, target: Any, thickness: Any, name: Any = ..., open_faces: Any = ...) -> Any:
+        """3D Shell
+
+        Hollows a convex/analytic 3D solid inward to uniform wall `thickness`, optionally leaving selected planar faces open. [build; dimensions [3]]
+
+        name: a name for the feature; default the kind and a number (`rect1`)
+
+        open_faces: optional selector text, e.g. `extreme(+z)`
+
+        target: the name of an earlier feature (or its id)
+
+        thickness: a number in metres (or the unit of the field) or an expression over the model parameters"""
+        ...
     def add_overlay(self, *, regions: Any, name: Any = ..., naming: Any = ..., pins: Any = ...) -> Any:
         """Regions (overlay)
 

@@ -76,6 +76,14 @@ impl Evaluated {
     pub fn volume(&self, region: u32) -> f64 {
         self.complex().regions[region as usize].measure
     }
+    /// High-accuracy analytic curved volume of a 3D region (using exact `Surface3` + `CreaseGeom` quadrature).
+    pub fn analytic_volume(&self, region: u32) -> f64 {
+        crate::cad3::analytic_region_volume_and_area(self, region).0
+    }
+    /// High-accuracy analytic curved boundary surface area of a 3D region.
+    pub fn analytic_surface_area(&self, region: u32) -> f64 {
+        crate::cad3::analytic_region_volume_and_area(self, region).1
+    }
     /// Measure of the interface between two regions: length of the shared edges in 2D, area in 3D.
     pub fn interface_area(&self, a: u32, b: u32) -> f64 {
         self.complex().interface_length(a, b)

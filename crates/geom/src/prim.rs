@@ -2574,6 +2574,7 @@ pub enum SolidGeom {
     Poly(Poly3),
     Swept(crate::sweep_loft::SweepSolid),
     Lofted(crate::sweep_loft::LoftedSolid),
+    Brep(crate::cad3::BrepSolid3),
 }
 
 /// Partial and/or curved solid of revolution in the canonical right-handed axis frame
@@ -2753,6 +2754,7 @@ impl SolidGeom {
             SolidGeom::Poly(q) => q.bbox(),
             SolidGeom::Swept(s) => s.local_bbox(),
             SolidGeom::Lofted(l) => l.local_bbox(),
+            SolidGeom::Brep(b) => b.bbox,
         }
     }
 
@@ -2765,6 +2767,7 @@ impl SolidGeom {
             SolidGeom::Poly(q) => q.sdf(p),
             SolidGeom::Swept(s) => s.local_sdf(p),
             SolidGeom::Lofted(l) => l.local_sdf(p),
+            SolidGeom::Brep(b) => b.local_sdf(p),
             SolidGeom::Prism { shape, xf, z, .. } => {
                 let dxy = xf.scale() * shape.sdf(xf.inverse().apply([p[0], p[1]]));
                 let (z0, z1) = (z.0.min(z.1), z.0.max(z.1));
@@ -2821,6 +2824,10 @@ impl SolidGeom {
             SolidGeom::RevolvedSolid(r) => {
                 h.u64(14);
                 r.key(h);
+            }
+            SolidGeom::Brep(b) => {
+                h.u64(15);
+                b.key(h);
             }
         }
     }

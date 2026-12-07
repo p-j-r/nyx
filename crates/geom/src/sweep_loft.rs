@@ -5,11 +5,15 @@
 //! plus `SweepSolid` / `LoftedSolid` CSG/watertight mesh discretization helpers.
 
 use crate::error::{GeomError, GeomResult};
+use crate::expr::Dual;
 use crate::math::*;
 use crate::model::{Axis, LoftInterp};
 use crate::predicates::orient2d;
 use crate::prim::{DGeom, LShape};
-use crate::surface3::{Plane3, SurfHit3, Surface3};
+use crate::surface3::{
+    dual_cross3, dual_dot3, dual_norm3, dual_unit3, DualAff3, DualPlane3, Plane3, SurfHit3, Surface3, Surface3Dual,
+};
+use std::f64::consts::PI;
 use std::sync::Arc;
 
 /// 16-point Gauss-Legendre nodes and weights on `[-1, 1]`.
@@ -3251,7 +3255,1807 @@ fn poly2_sdf(p: V2, poly: &[V2]) -> f64 {
 }
 
 // ============================================================================
-// 7. Unit Tests (Bishop Frame, Surface3 Invariants < 1e-12, Discretization)
+// 7. Cold Post-Construction AD Support (`DualSweep3`, `DualLoft3`, Collectors)
+// ============================================================================
+
+#[inline]
+fn dual_add3(a: [Dual; 3], b: [Dual; 3]) -> [Dual; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn dual_sub3(a: [Dual; 3], b: [Dual; 3]) -> [Dual; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn dual_mul3(a: [Dual; 3], s: Dual) -> [Dual; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
+fn dual_vec2_sub(a: [Dual; 2], b: [Dual; 2]) -> [Dual; 2] {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+#[inline]
+fn dual_vec2_norm(a: [Dual; 2]) -> Dual {
+    a[0].hypot(a[1])
+}
+
+/// Dual minimal-rotation parallel transport of `x` from unit tangent `a` to unit tangent `b`.
+pub fn dual_minimal_rotate(a: [Dual; 3], b: [Dual; 3], x: [Dual; 3]) -> [Dual; 3] {
+    let c = dual_dot3(a, b);
+    if c.val > 1.0 - 1e-15 {
+        return x;
+    }
+    if c.val < -1.0 + 1e-12 {
+        let ref_v = if a[0].val.abs() < 0.9 {
+            [Dual::constant(1.0), Dual::constant(0.0), Dual::constant(0.0)]
+        } else {
+            [Dual::constant(0.0), Dual::constant(1.0), Dual::constant(0.0)]
+        };
+        let k = dual_unit3(dual_cross3(a, ref_v));
+        let k2 = Dual::constant(2.0) * dual_dot3(k, x);
+        return dual_sub3(dual_mul3(k, k2), x);
+    }
+    let v = dual_cross3(a, b);
+    let vx = dual_cross3(v, x);
+    let corr = dual_dot3(v, x) / (Dual::constant(1.0) + c);
+    dual_add3(dual_add3(dual_mul3(x, c), vx), dual_mul3(v, corr))
+}
+
+/// Dual right-handed initial Bishop frame `(u0, v0, t0)` from unit tangent `t0` and optional `up`.
+pub fn dual_initial_bishop_frame(t0: [Dual; 3], up_opt: Option<[Dual; 3]>) -> ([Dual; 3], [Dual; 3], [Dual; 3]) {
+    let t = dual_unit3(t0);
+    let cands: [[Dual; 3]; 4] = [
+        up_opt.unwrap_or([Dual::constant(0.0), Dual::constant(0.0), Dual::constant(1.0)]),
+        [Dual::constant(0.0), Dual::constant(0.0), Dual::constant(1.0)],
+        [Dual::constant(0.0), Dual::constant(1.0), Dual::constant(0.0)],
+        [Dual::constant(1.0), Dual::constant(0.0), Dual::constant(0.0)],
+    ];
+    let mut v0 = [Dual::constant(0.0), Dual::constant(1.0), Dual::constant(0.0)];
+    for cand in cands {
+        let len_c = dual_norm3(cand);
+        if len_c.val <= 1e-15 {
+            continue;
+        }
+        let c_unit = dual_mul3(cand, Dual::constant(1.0) / len_c);
+        let proj = dual_sub3(c_unit, dual_mul3(t, dual_dot3(c_unit, t)));
+        let np = dual_norm3(proj);
+        if np.val > 1e-6 {
+            v0 = dual_mul3(proj, Dual::constant(1.0) / np);
+            break;
+        }
+    }
+    let u0 = dual_unit3(dual_cross3(v0, t));
+    let v0_ortho = dual_unit3(dual_cross3(t, u0));
+    (u0, v0_ortho, t)
+}
+
+/// Dual 3D spine segment aligned 1-to-1 with [`SpineSeg3`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DualSpineSeg3 {
+    Line { p0: [Dual; 3], p1: [Dual; 3] },
+    Arc { center: [Dual; 3], u0: [Dual; 3], axis: [Dual; 3], r: Dual, sweep: Dual },
+    QuadBezier { p0: [Dual; 3], p1: [Dual; 3], p2: [Dual; 3] },
+    CubicBezier { p0: [Dual; 3], p1: [Dual; 3], p2: [Dual; 3], p3: [Dual; 3] },
+}
+
+impl DualSpineSeg3 {
+    pub fn arc_from_points(center: [Dual; 3], start: [Dual; 3], axis: [Dual; 3], sweep_rad: Dual) -> Option<Self> {
+        let ax_len = dual_norm3(axis);
+        if !ax_len.is_finite() || ax_len.val <= 1e-15 {
+            return None;
+        }
+        let axis_u = dual_mul3(axis, Dual::constant(1.0) / ax_len);
+        let rel = dual_sub3(start, center);
+        let proj = dual_sub3(rel, dual_mul3(axis_u, dual_dot3(rel, axis_u)));
+        let r = dual_norm3(proj);
+        if !r.is_finite() || r.val <= 1e-15 || !sweep_rad.is_finite() || sweep_rad.val.abs() <= 1e-12 {
+            return None;
+        }
+        Some(Self::Arc { center, u0: dual_mul3(proj, Dual::constant(1.0) / r), axis: axis_u, r, sweep: sweep_rad })
+    }
+
+    pub fn primal(&self) -> SpineSeg3 {
+        let v3 = |a: [Dual; 3]| [a[0].val, a[1].val, a[2].val];
+        match *self {
+            Self::Line { p0, p1 } => SpineSeg3::Line { p0: v3(p0), p1: v3(p1) },
+            Self::Arc { center, u0, axis, r, sweep } => {
+                SpineSeg3::Arc { center: v3(center), u0: v3(u0), axis: v3(axis), r: r.val, sweep: sweep.val }
+            }
+            Self::QuadBezier { p0, p1, p2 } => SpineSeg3::QuadBezier { p0: v3(p0), p1: v3(p1), p2: v3(p2) },
+            Self::CubicBezier { p0, p1, p2, p3 } => {
+                SpineSeg3::CubicBezier { p0: v3(p0), p1: v3(p1), p2: v3(p2), p3: v3(p3) }
+            }
+        }
+    }
+
+    pub fn eval_dual(&self, t: Dual) -> [Dual; 3] {
+        match *self {
+            Self::Line { p0, p1 } => dual_add3(p0, dual_mul3(dual_sub3(p1, p0), t)),
+            Self::Arc { center, u0, axis, r, sweep } => {
+                let v0 = dual_cross3(axis, u0);
+                let (s, c) = (t * sweep).sin_cos();
+                dual_add3(center, dual_mul3(dual_add3(dual_mul3(u0, c), dual_mul3(v0, s)), r))
+            }
+            Self::QuadBezier { p0, p1, p2 } => {
+                let u = Dual::constant(1.0) - t;
+                dual_add3(
+                    dual_add3(dual_mul3(p0, u * u), dual_mul3(p1, Dual::constant(2.0) * u * t)),
+                    dual_mul3(p2, t * t),
+                )
+            }
+            Self::CubicBezier { p0, p1, p2, p3 } => {
+                let u = Dual::constant(1.0) - t;
+                let (u2, t2) = (u * u, t * t);
+                let three = Dual::constant(3.0);
+                dual_add3(
+                    dual_add3(dual_mul3(p0, u2 * u), dual_mul3(p1, three * u2 * t)),
+                    dual_add3(dual_mul3(p2, three * u * t2), dual_mul3(p3, t2 * t)),
+                )
+            }
+        }
+    }
+
+    pub fn deriv_dual(&self, t: Dual) -> [Dual; 3] {
+        match *self {
+            Self::Line { p0, p1 } => dual_sub3(p1, p0),
+            Self::Arc { u0, axis, r, sweep, .. } => {
+                let v0 = dual_cross3(axis, u0);
+                let (s, c) = (t * sweep).sin_cos();
+                dual_mul3(dual_add3(dual_mul3(u0, -s), dual_mul3(v0, c)), r * sweep)
+            }
+            Self::QuadBezier { p0, p1, p2 } => {
+                let u = Dual::constant(1.0) - t;
+                let two = Dual::constant(2.0);
+                dual_add3(dual_mul3(dual_sub3(p1, p0), two * u), dual_mul3(dual_sub3(p2, p1), two * t))
+            }
+            Self::CubicBezier { p0, p1, p2, p3 } => {
+                let u = Dual::constant(1.0) - t;
+                let three = Dual::constant(3.0);
+                let six = Dual::constant(6.0);
+                let (a0, a1, a2) = (three * u * u, six * u * t, three * t * t);
+                dual_add3(
+                    dual_add3(dual_mul3(dual_sub3(p1, p0), a0), dual_mul3(dual_sub3(p2, p1), a1)),
+                    dual_mul3(dual_sub3(p3, p2), a2),
+                )
+            }
+        }
+    }
+
+    pub fn dderiv_dual(&self, t: Dual) -> [Dual; 3] {
+        match *self {
+            Self::Line { .. } => [Dual::constant(0.0); 3],
+            Self::Arc { u0, axis, r, sweep, .. } => {
+                let v0 = dual_cross3(axis, u0);
+                let (s, c) = (t * sweep).sin_cos();
+                dual_mul3(dual_add3(dual_mul3(u0, -c), dual_mul3(v0, -s)), r * sweep * sweep)
+            }
+            Self::QuadBezier { p0, p1, p2 } => {
+                dual_mul3(dual_sub3(dual_sub3(p2, p1), dual_sub3(p1, p0)), Dual::constant(2.0))
+            }
+            Self::CubicBezier { p0, p1, p2, p3 } => {
+                let u = Dual::constant(1.0) - t;
+                let six = Dual::constant(6.0);
+                let a0 = dual_sub3(dual_sub3(p2, p1), dual_sub3(p1, p0));
+                let a1 = dual_sub3(dual_sub3(p3, p2), dual_sub3(p2, p1));
+                dual_add3(dual_mul3(a0, six * u), dual_mul3(a1, six * t))
+            }
+        }
+    }
+
+    pub fn tangent_dual(&self, t: Dual) -> [Dual; 3] {
+        let d = self.deriv_dual(t);
+        let n = dual_norm3(d);
+        if n.val > 1e-24 {
+            return dual_mul3(d, Dual::constant(1.0) / n);
+        }
+        match *self {
+            Self::QuadBezier { p0, p2, .. } => {
+                let dd = self.dderiv_dual(t);
+                let sgn = Dual::constant(if t.val > 0.5 { -1.0 } else { 1.0 });
+                let nd = dual_norm3(dd);
+                if nd.val > 1e-24 {
+                    dual_mul3(dd, sgn / nd)
+                } else {
+                    dual_unit3(dual_sub3(p2, p0))
+                }
+            }
+            Self::CubicBezier { p0, p1, p2, p3 } => {
+                let dd = self.dderiv_dual(t);
+                let sgn = Dual::constant(if t.val > 0.5 { -1.0 } else { 1.0 });
+                let nd = dual_norm3(dd);
+                if nd.val > 1e-24 {
+                    return dual_mul3(dd, sgn / nd);
+                }
+                let three = Dual::constant(3.0);
+                let d3 = dual_add3(dual_sub3(p3, dual_mul3(p2, three)), dual_sub3(dual_mul3(p1, three), p0));
+                let n3 = dual_norm3(d3);
+                if n3.val > 1e-24 {
+                    dual_mul3(d3, Dual::constant(1.0) / n3)
+                } else {
+                    dual_unit3(dual_sub3(p3, p0))
+                }
+            }
+            _ => [Dual::constant(1.0), Dual::constant(0.0), Dual::constant(0.0)],
+        }
+    }
+
+    pub fn arc_length_dual(&self, t0: Dual, t1: Dual) -> Dual {
+        if (t1.val - t0.val).abs() <= 0.0 && (t1.deriv - t0.deriv).abs() <= 0.0 {
+            return Dual::constant(0.0);
+        }
+        match *self {
+            Self::Line { p0, p1 } => dual_norm3(dual_sub3(p1, p0)) * (t1 - t0),
+            Self::Arc { r, sweep, .. } => r * Dual::constant(sweep.val.signum()) * sweep * (t1 - t0),
+            Self::QuadBezier { .. } | Self::CubicBezier { .. } => {
+                let half = Dual::constant(0.5) * (t1 - t0);
+                let mid = Dual::constant(0.5) * (t0 + t1);
+                let mut sum = Dual::constant(0.0);
+                for (node, w) in GL16 {
+                    let pt = mid + half * Dual::constant(node);
+                    sum = sum + Dual::constant(w) * dual_norm3(self.deriv_dual(pt));
+                }
+                sum * half
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DualBishopFrame {
+    c: [Dual; 3],
+    u: [Dual; 3],
+    v: [Dual; 3],
+    t: [Dual; 3],
+}
+
+#[derive(Clone, Debug)]
+enum DualSegEvaluator {
+    Line {
+        p0: [Dual; 3],
+        p1: [Dual; 3],
+        u0: [Dual; 3],
+        v0: [Dual; 3],
+        t: [Dual; 3],
+        len: Dual,
+    },
+    Arc {
+        center: [Dual; 3],
+        r_vec: [Dual; 3],
+        v_arc: [Dual; 3],
+        axis: [Dual; 3],
+        r: Dual,
+        sweep: Dual,
+        u0: [Dual; 3],
+        len: Dual,
+    },
+    Bezier {
+        seg: DualSpineSeg3,
+        s_lut: Vec<Dual>,
+        rmf_t: Vec<[Dual; 3]>,
+        rmf_u: Vec<[Dual; 3]>,
+        len: Dual,
+    },
+}
+
+impl DualSegEvaluator {
+    fn build(seg: DualSpineSeg3, u_start: [Dual; 3], v_start: [Dual; 3]) -> Self {
+        match seg {
+            DualSpineSeg3::Line { p0, p1 } => {
+                let d = dual_sub3(p1, p0);
+                let len = dual_norm3(d);
+                let t = dual_unit3(d);
+                let u0 = dual_unit3(dual_sub3(u_start, dual_mul3(t, dual_dot3(u_start, t))));
+                let v0 = dual_unit3(dual_cross3(t, u0));
+                Self::Line { p0, p1, u0, v0, t, len }
+            }
+            DualSpineSeg3::Arc { center, u0: r_vec, axis, r, sweep } => {
+                let t0 = seg.tangent_dual(Dual::constant(0.0));
+                let u0 = dual_unit3(dual_sub3(u_start, dual_mul3(t0, dual_dot3(u_start, t0))));
+                let v_arc = dual_cross3(axis, r_vec);
+                let len = r * sweep.abs();
+                Self::Arc { center, r_vec, v_arc, axis, r, sweep, u0, len }
+            }
+            DualSpineSeg3::QuadBezier { .. } | DualSpineSeg3::CubicBezier { .. } => {
+                const N_ARC: usize = 128;
+                const N_RMF: usize = 256;
+                let mut s_lut = Vec::with_capacity(N_ARC + 1);
+                s_lut.push(Dual::constant(0.0));
+                let mut acc = Dual::constant(0.0);
+                for k in 0..N_ARC {
+                    let t0 = Dual::constant((k as f64) / (N_ARC as f64));
+                    let t1 = Dual::constant(((k + 1) as f64) / (N_ARC as f64));
+                    acc = acc + seg.arc_length_dual(t0, t1);
+                    s_lut.push(acc);
+                }
+                let len = if acc.val > 1e-30 { acc } else { Dual::constant(1e-30) };
+
+                let mut rmf_t = Vec::with_capacity(N_RMF + 1);
+                let mut rmf_u = Vec::with_capacity(N_RMF + 1);
+                let t0 = seg.tangent_dual(Dual::constant(0.0));
+                let mut r_cur = dual_unit3(dual_sub3(u_start, dual_mul3(t0, dual_dot3(u_start, t0))));
+                if dual_norm3(r_cur).val <= 0.5 {
+                    let (uf, _, _) = dual_initial_bishop_frame(t0, Some(v_start));
+                    r_cur = uf;
+                }
+                let t_prime = |tp: f64| -> [Dual; 3] {
+                    let d1 = seg.deriv_dual(Dual::constant(tp));
+                    let d2 = seg.dderiv_dual(Dual::constant(tp));
+                    let spd = dual_norm3(d1);
+                    if spd.val <= 1e-24 {
+                        return [Dual::constant(0.0); 3];
+                    }
+                    let tv = dual_mul3(d1, Dual::constant(1.0) / spd);
+                    dual_mul3(dual_sub3(d2, dual_mul3(tv, dual_dot3(d2, tv))), Dual::constant(1.0) / spd)
+                };
+                let rhs = |tp: f64, uv: [Dual; 3]| -> [Dual; 3] {
+                    let tv = seg.tangent_dual(Dual::constant(tp));
+                    let dt = t_prime(tp);
+                    dual_mul3(tv, -dual_dot3(uv, dt))
+                };
+                rmf_t.push(t0);
+                rmf_u.push(r_cur);
+                let dt_step = 1.0 / (N_RMF as f64);
+                let half_dt = Dual::constant(0.5 * dt_step);
+                let full_dt = Dual::constant(dt_step);
+                let rk_scale = Dual::constant(dt_step / 6.0);
+                let two = Dual::constant(2.0);
+                for k in 0..N_RMF {
+                    let tk = (k as f64) * dt_step;
+                    let k1 = rhs(tk, r_cur);
+                    let k2 = rhs(tk + 0.5 * dt_step, dual_add3(r_cur, dual_mul3(k1, half_dt)));
+                    let k3 = rhs(tk + 0.5 * dt_step, dual_add3(r_cur, dual_mul3(k2, half_dt)));
+                    let k4 = rhs(tk + dt_step, dual_add3(r_cur, dual_mul3(k3, full_dt)));
+                    let incr = dual_mul3(dual_add3(dual_add3(k1, k4), dual_mul3(dual_add3(k2, k3), two)), rk_scale);
+                    let t_next = seg.tangent_dual(Dual::constant(tk + dt_step));
+                    let mut r_next = dual_add3(r_cur, incr);
+                    r_next = dual_unit3(dual_sub3(r_next, dual_mul3(t_next, dual_dot3(r_next, t_next))));
+                    if dual_norm3(r_next).val <= 0.5 {
+                        r_next = dual_minimal_rotate(seg.tangent_dual(Dual::constant(tk)), t_next, r_cur);
+                    }
+                    rmf_t.push(t_next);
+                    rmf_u.push(r_next);
+                    r_cur = r_next;
+                }
+                Self::Bezier { seg, s_lut, rmf_t, rmf_u, len }
+            }
+        }
+    }
+
+    fn length(&self) -> Dual {
+        match *self {
+            Self::Line { len, .. } | Self::Arc { len, .. } | Self::Bezier { len, .. } => len,
+        }
+    }
+
+    fn invert_arc_s_dual(&self, s_local: Dual) -> Dual {
+        let Self::Bezier { ref seg, ref s_lut, len, .. } = *self else {
+            return Dual::constant(0.0);
+        };
+        let target_val = s_local.val.clamp(0.0, len.val);
+        if target_val <= 0.0 {
+            return Dual { val: 0.0, deriv: 0.0 };
+        }
+        if target_val >= len.val {
+            // At t = 1: ds/dtheta = d(len)/dtheta, so (s_local.deriv - len.deriv) gives exact boundary dt/dtheta
+            let spd1 = norm3(seg.primal().deriv(1.0)).max(1e-24);
+            return Dual { val: 1.0, deriv: (s_local.deriv - len.deriv) / spd1 };
+        }
+        let n = s_lut.len() - 1;
+        let idx = match s_lut.binary_search_by(|v| v.val.total_cmp(&target_val)) {
+            Ok(i) => i.min(n - 1),
+            Err(i) => i.saturating_sub(1).min(n - 1),
+        };
+        let s0_d = s_lut[idx];
+        let t0 = (idx as f64) / (n as f64);
+        let t1 = ((idx + 1) as f64) / (n as f64);
+        let s1 = s_lut[idx + 1].val;
+        let frac = if s1 > s0_d.val { (target_val - s0_d.val) / (s1 - s0_d.val) } else { 0.0 };
+        let mut t = t0 + frac * (t1 - t0);
+        let seg_p = seg.primal();
+        for _ in 0..5 {
+            let s_cur = s0_d.val + seg_p.arc_length(t0, t);
+            let err = s_cur - target_val;
+            if err.abs() <= 1e-15 * len.val {
+                break;
+            }
+            let spd = norm3(seg_p.deriv(t));
+            if spd <= 1e-24 {
+                break;
+            }
+            t = (t - err / spd).clamp(t0, t1);
+        }
+        let s_at_t = s0_d + seg.arc_length_dual(Dual::constant(t0), Dual::constant(t));
+        let spd0 = dual_norm3(seg.deriv_dual(Dual::constant(t))).val.max(1e-24);
+        Dual { val: t, deriv: (s_local.deriv - s_at_t.deriv) / spd0 }
+    }
+
+    fn eval_at_local_s(&self, s_local: Dual, _total_len: Dual) -> DualBishopFrame {
+        match *self {
+            Self::Line { p0, p1, u0, v0, t, len } => {
+                let tau = if len.val > 0.0 {
+                    Dual { val: (s_local.val / len.val).clamp(0.0, 1.0), deriv: (s_local / len).deriv }
+                } else {
+                    Dual::constant(0.0)
+                };
+                DualBishopFrame { c: dual_add3(p0, dual_mul3(dual_sub3(p1, p0), tau)), u: u0, v: v0, t }
+            }
+            Self::Arc { center, r_vec, v_arc, axis, r, sweep, u0, len } => {
+                let tau = if len.val > 0.0 {
+                    Dual { val: (s_local.val / len.val).clamp(0.0, 1.0), deriv: (s_local / len).deriv }
+                } else {
+                    Dual::constant(0.0)
+                };
+                let ang = tau * sweep;
+                let (s, c) = ang.sin_cos();
+                let pos = dual_add3(center, dual_mul3(dual_add3(dual_mul3(r_vec, c), dual_mul3(v_arc, s)), r));
+                let omc = Dual::constant(1.0) - c;
+                let rot_dir = |v: [Dual; 3]| -> [Dual; 3] {
+                    let kxv = dual_cross3(axis, v);
+                    let kdv = dual_dot3(axis, v) * omc;
+                    dual_add3(dual_add3(dual_mul3(v, c), dual_mul3(kxv, s)), dual_mul3(axis, kdv))
+                };
+                let t0 = dual_unit3(dual_mul3(v_arc, sweep));
+                let t_cur = dual_unit3(rot_dir(t0));
+                let u_cur = dual_unit3(rot_dir(u0));
+                let v_cur = dual_unit3(dual_cross3(t_cur, u_cur));
+                DualBishopFrame { c: pos, u: u_cur, v: v_cur, t: t_cur }
+            }
+            Self::Bezier { ref seg, ref rmf_t, ref rmf_u, .. } => {
+                let t_param = self.invert_arc_s_dual(s_local);
+                let c_pos = seg.eval_dual(t_param);
+                let t_cur = seg.tangent_dual(t_param);
+                let n = rmf_u.len() - 1;
+                let f = t_param * Dual::constant(n as f64);
+                let k = (f.val.floor() as usize).min(n - 1);
+                let tau = Dual { val: (f.val - (k as f64)).clamp(0.0, 1.0), deriv: f.deriv };
+                let w = tau
+                    * tau
+                    * tau
+                    * (Dual::constant(10.0) + tau * (Dual::constant(-15.0) + Dual::constant(6.0) * tau));
+                let ua = dual_minimal_rotate(rmf_t[k], t_cur, rmf_u[k]);
+                let ub = dual_minimal_rotate(rmf_t[k + 1], t_cur, rmf_u[k + 1]);
+                let mut u_cur = dual_add3(dual_mul3(ua, Dual::constant(1.0) - w), dual_mul3(ub, w));
+                u_cur = dual_unit3(dual_sub3(u_cur, dual_mul3(t_cur, dual_dot3(u_cur, t_cur))));
+                let v_cur = dual_unit3(dual_cross3(t_cur, u_cur));
+                DualBishopFrame { c: c_pos, u: u_cur, v: v_cur, t: t_cur }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DualBishopSpine {
+    segs: Vec<DualSegEvaluator>,
+    cum_s: Vec<Dual>,
+    total_len: Dual,
+    start_frame: DualBishopFrame,
+    end_frame: DualBishopFrame,
+}
+
+impl DualBishopSpine {
+    fn from_segs(segs_in: &[DualSpineSeg3], up: Option<[Dual; 3]>) -> Option<Self> {
+        if segs_in.is_empty() {
+            return None;
+        }
+        let t0 = segs_in[0].tangent_dual(Dual::constant(0.0));
+        let (mut u_cur, mut v_cur, mut t_prev) = dual_initial_bishop_frame(t0, up);
+        let mut segs = Vec::with_capacity(segs_in.len());
+        let mut cum_s = Vec::with_capacity(segs_in.len() + 1);
+        cum_s.push(Dual::constant(0.0));
+        let mut acc = Dual::constant(0.0);
+        for (i, s) in segs_in.iter().enumerate() {
+            if i > 0 {
+                let ts = s.tangent_dual(Dual::constant(0.0));
+                u_cur = dual_unit3(dual_minimal_rotate(t_prev, ts, u_cur));
+                u_cur = dual_unit3(dual_sub3(u_cur, dual_mul3(ts, dual_dot3(u_cur, ts))));
+                v_cur = dual_unit3(dual_cross3(ts, u_cur));
+            }
+            let ev = DualSegEvaluator::build(*s, u_cur, v_cur);
+            let len = ev.length();
+            if !len.is_finite() || len.val <= 1e-15 {
+                return None;
+            }
+            let end_f = ev.eval_at_local_s(len, Dual::constant(1.0));
+            u_cur = end_f.u;
+            v_cur = end_f.v;
+            t_prev = end_f.t;
+            acc = acc + len;
+            cum_s.push(acc);
+            segs.push(ev);
+        }
+        let total_len = acc;
+        let start_frame = segs[0].eval_at_local_s(Dual::constant(0.0), total_len);
+        let end_frame = segs.last()?.eval_at_local_s(segs.last()?.length(), total_len);
+        Some(Self { segs, cum_s, total_len, start_frame, end_frame })
+    }
+
+    fn eval(&self, u: Dual) -> DualBishopFrame {
+        if u.val <= 0.0 && u.deriv == 0.0 {
+            return self.start_frame;
+        }
+        if u.val >= 1.0 && u.deriv == 0.0 {
+            return self.end_frame;
+        }
+        let uc = Dual { val: u.val.clamp(0.0, 1.0), deriv: u.deriv };
+        let s = uc * self.total_len;
+        let idx = match self.cum_s.binary_search_by(|v| v.val.total_cmp(&s.val)) {
+            Ok(i) => i.min(self.segs.len() - 1),
+            Err(i) => i.saturating_sub(1).min(self.segs.len() - 1),
+        };
+        let s_loc = s - self.cum_s[idx];
+        let seg_len = self.segs[idx].length().val;
+        let s_loc_c = Dual { val: s_loc.val.clamp(0.0, seg_len), deriv: s_loc.deriv };
+        self.segs[idx].eval_at_local_s(s_loc_c, self.total_len)
+    }
+
+    fn eval_extended(&self, u: Dual) -> DualBishopFrame {
+        if u.val < 0.0 {
+            let mut f = self.start_frame;
+            f.c = dual_add3(f.c, dual_mul3(f.t, u * self.total_len));
+            f
+        } else if u.val > 1.0 {
+            let mut f = self.end_frame;
+            f.c = dual_add3(f.c, dual_mul3(f.t, (u - Dual::constant(1.0)) * self.total_len));
+            f
+        } else {
+            self.eval(u)
+        }
+    }
+}
+
+/// Dual 2D cross-section curve segment over `v in [0, 1]` aligned with [`ProfileSeg2`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DualProfileSeg2 {
+    Line { p0: [Dual; 2], p1: [Dual; 2] },
+    Arc { c: [Dual; 2], r: Dual, a0: Dual, sweep: Dual },
+    EllArc { c: [Dual; 2], a: Dual, b: Dual, phi: Dual, t0: Dual, t1: Dual },
+    QuadBezier { p: [[Dual; 2]; 3] },
+    CubicBezier { p: [[Dual; 2]; 4] },
+}
+
+impl DualProfileSeg2 {
+    pub fn primal(&self) -> ProfileSeg2 {
+        let p2 = |a: [Dual; 2]| [a[0].val, a[1].val];
+        match *self {
+            Self::Line { p0, p1 } => ProfileSeg2::Line { p0: p2(p0), p1: p2(p1) },
+            Self::Arc { c, r, a0, sweep } => ProfileSeg2::Arc { c: p2(c), r: r.val, a0: a0.val, sweep: sweep.val },
+            Self::EllArc { c, a, b, phi, t0, t1 } => {
+                ProfileSeg2::EllArc { c: p2(c), a: a.val, b: b.val, phi: phi.val, t0: t0.val, t1: t1.val }
+            }
+            Self::QuadBezier { p } => ProfileSeg2::QuadBezier { p: p.map(p2) },
+            Self::CubicBezier { p } => ProfileSeg2::CubicBezier { p: p.map(p2) },
+        }
+    }
+
+    pub fn is_line(&self) -> bool {
+        matches!(self, Self::Line { .. })
+    }
+
+    pub fn is_periodic(&self) -> bool {
+        match *self {
+            Self::Arc { sweep, .. } => sweep.val.abs() >= TAU - 1e-12,
+            Self::EllArc { t0, t1, .. } => (t1.val - t0.val).abs() >= TAU - 1e-12,
+            _ => false,
+        }
+    }
+
+    pub fn eval_dual(&self, v: Dual) -> [Dual; 2] {
+        match *self {
+            Self::Line { p0, p1 } => [p0[0] + (p1[0] - p0[0]) * v, p0[1] + (p1[1] - p0[1]) * v],
+            Self::Arc { c, r, a0, sweep } => {
+                let (s, cs) = (a0 + v * sweep).sin_cos();
+                [c[0] + r * cs, c[1] + r * s]
+            }
+            Self::EllArc { c, a, b, phi, t0, t1 } => {
+                let th = t0 + v * (t1 - t0);
+                let (sp, cp) = phi.sin_cos();
+                let (st, ct) = th.sin_cos();
+                let (lx, ly) = (a * ct, b * st);
+                [c[0] + cp * lx - sp * ly, c[1] + sp * lx + cp * ly]
+            }
+            Self::QuadBezier { p } => {
+                let u = Dual::constant(1.0) - v;
+                let (a, b, c) = (u * u, Dual::constant(2.0) * u * v, v * v);
+                [a * p[0][0] + b * p[1][0] + c * p[2][0], a * p[0][1] + b * p[1][1] + c * p[2][1]]
+            }
+            Self::CubicBezier { p } => {
+                let u = Dual::constant(1.0) - v;
+                let (u2, v2) = (u * u, v * v);
+                let three = Dual::constant(3.0);
+                let (b0, b1, b2, b3) = (u2 * u, three * u2 * v, three * u * v2, v2 * v);
+                [
+                    b0 * p[0][0] + b1 * p[1][0] + b2 * p[2][0] + b3 * p[3][0],
+                    b0 * p[0][1] + b1 * p[1][1] + b2 * p[2][1] + b3 * p[3][1],
+                ]
+            }
+        }
+    }
+
+    pub fn deriv_dual(&self, v: Dual) -> [Dual; 2] {
+        match *self {
+            Self::Line { p0, p1 } => dual_vec2_sub(p1, p0),
+            Self::Arc { r, sweep, a0, .. } => {
+                let (s, cs) = (a0 + v * sweep).sin_cos();
+                [-r * sweep * s, r * sweep * cs]
+            }
+            Self::EllArc { a, b, phi, t0, t1, .. } => {
+                let dt = t1 - t0;
+                let th = t0 + v * dt;
+                let (sp, cp) = phi.sin_cos();
+                let (st, ct) = th.sin_cos();
+                let (lx, ly) = (-a * dt * st, b * dt * ct);
+                [cp * lx - sp * ly, sp * lx + cp * ly]
+            }
+            Self::QuadBezier { p } => {
+                let u = Dual::constant(1.0) - v;
+                let two = Dual::constant(2.0);
+                [
+                    two * u * (p[1][0] - p[0][0]) + two * v * (p[2][0] - p[1][0]),
+                    two * u * (p[1][1] - p[0][1]) + two * v * (p[2][1] - p[1][1]),
+                ]
+            }
+            Self::CubicBezier { p } => {
+                let u = Dual::constant(1.0) - v;
+                let three = Dual::constant(3.0);
+                let six = Dual::constant(6.0);
+                let (a0, a1, a2) = (three * u * u, six * u * v, three * v * v);
+                [
+                    a0 * (p[1][0] - p[0][0]) + a1 * (p[2][0] - p[1][0]) + a2 * (p[3][0] - p[2][0]),
+                    a0 * (p[1][1] - p[0][1]) + a1 * (p[2][1] - p[1][1]) + a2 * (p[3][1] - p[2][1]),
+                ]
+            }
+        }
+    }
+
+    pub fn eval_ext_dual(&self, v: Dual) -> ([Dual; 2], [Dual; 2]) {
+        if !self.is_periodic() && v.val < 0.0 {
+            let p0 = self.eval_dual(Dual::constant(0.0));
+            let d0 = self.deriv_dual(Dual::constant(0.0));
+            ([p0[0] + d0[0] * v, p0[1] + d0[1] * v], d0)
+        } else if !self.is_periodic() && v.val > 1.0 {
+            let p1 = self.eval_dual(Dual::constant(1.0));
+            let d1 = self.deriv_dual(Dual::constant(1.0));
+            let dv = v - Dual::constant(1.0);
+            ([p1[0] + d1[0] * dv, p1[1] + d1[1] * dv], d1)
+        } else {
+            (self.eval_dual(v), self.deriv_dual(v))
+        }
+    }
+
+    pub fn arc_length_dual(&self) -> Dual {
+        match *self {
+            Self::Line { p0, p1 } => dual_vec2_norm(dual_vec2_sub(p1, p0)),
+            Self::Arc { r, sweep, .. } => r * sweep.abs(),
+            _ => {
+                let mut s = Dual::constant(0.0);
+                let half = Dual::constant(0.5);
+                for (node, w) in GL16 {
+                    s = s + Dual::constant(w)
+                        * dual_vec2_norm(self.deriv_dual(half * (Dual::constant(1.0) + Dual::constant(node))));
+                }
+                s * half
+            }
+        }
+    }
+
+    pub fn scale_dual(self, k: Dual) -> Self {
+        let s2 = |q: [Dual; 2]| [q[0] * k, q[1] * k];
+        match self {
+            Self::Line { p0, p1 } => Self::Line { p0: s2(p0), p1: s2(p1) },
+            Self::Arc { c, r, a0, sweep } => Self::Arc { c: s2(c), r: r * k, a0, sweep },
+            Self::EllArc { c, a, b, phi, t0, t1 } => Self::EllArc { c: s2(c), a: a * k, b: b * k, phi, t0, t1 },
+            Self::QuadBezier { p } => Self::QuadBezier { p: p.map(s2) },
+            Self::CubicBezier { p } => Self::CubicBezier { p: p.map(s2) },
+        }
+    }
+
+    pub fn mirror_x_ccw_dual(self) -> Self {
+        let pi_d = Dual::constant(PI);
+        match self {
+            Self::Line { p0, p1 } => Self::Line { p0: [-p1[0], p1[1]], p1: [-p0[0], p0[1]] },
+            Self::Arc { c, r, a0, sweep } => Self::Arc { c: [-c[0], c[1]], r, a0: pi_d - (a0 + sweep), sweep },
+            Self::EllArc { c, a, b, phi, t0, t1 } => {
+                Self::EllArc { c: [-c[0], c[1]], a, b, phi: -phi, t0: pi_d - t1, t1: pi_d - t0 }
+            }
+            Self::QuadBezier { p } => {
+                Self::QuadBezier { p: [[-p[2][0], p[2][1]], [-p[1][0], p[1][1]], [-p[0][0], p[0][1]]] }
+            }
+            Self::CubicBezier { p } => Self::CubicBezier {
+                p: [[-p[3][0], p[3][1]], [-p[2][0], p[2][1]], [-p[1][0], p[1][1]], [-p[0][0], p[0][1]]],
+            },
+        }
+    }
+
+    pub fn trim_dual(self, f0: Dual, f1: Dual) -> Self {
+        match self {
+            Self::Line { .. } => Self::Line { p0: self.eval_dual(f0), p1: self.eval_dual(f1) },
+            Self::Arc { c, r, a0, sweep } => Self::Arc { c, r, a0: a0 + f0 * sweep, sweep: (f1 - f0) * sweep },
+            Self::EllArc { c, a, b, phi, t0, t1 } => {
+                let dt = t1 - t0;
+                Self::EllArc { c, a, b, phi, t0: t0 + f0 * dt, t1: t0 + f1 * dt }
+            }
+            Self::QuadBezier { p } => {
+                let split_q = |pts: [[Dual; 2]; 3], t: Dual| -> ([[Dual; 2]; 3], [[Dual; 2]; 3]) {
+                    let q0 = [pts[0][0] + (pts[1][0] - pts[0][0]) * t, pts[0][1] + (pts[1][1] - pts[0][1]) * t];
+                    let q1 = [pts[1][0] + (pts[2][0] - pts[1][0]) * t, pts[1][1] + (pts[2][1] - pts[1][1]) * t];
+                    let r = [q0[0] + (q1[0] - q0[0]) * t, q0[1] + (q1[1] - q0[1]) * t];
+                    ([pts[0], q0, r], [r, q1, pts[2]])
+                };
+                let (_, right) = split_q(p, f0);
+                let rel = if (1.0 - f0.val).abs() > 1e-15 {
+                    (f1 - f0) / (Dual::constant(1.0) - f0)
+                } else {
+                    Dual::constant(1.0)
+                };
+                let (mid, _) = split_q(right, rel);
+                Self::QuadBezier { p: mid }
+            }
+            Self::CubicBezier { p } => {
+                let split_c = |pts: [[Dual; 2]; 4], t: Dual| -> ([[Dual; 2]; 4], [[Dual; 2]; 4]) {
+                    let lerp = |a: [Dual; 2], b: [Dual; 2]| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+                    let (q0, q1, q2) = (lerp(pts[0], pts[1]), lerp(pts[1], pts[2]), lerp(pts[2], pts[3]));
+                    let (r0, r1) = (lerp(q0, q1), lerp(q1, q2));
+                    let s = lerp(r0, r1);
+                    ([pts[0], q0, r0, s], [s, r1, q2, pts[3]])
+                };
+                let (_, right) = split_c(p, f0);
+                let rel = if (1.0 - f0.val).abs() > 1e-15 {
+                    (f1 - f0) / (Dual::constant(1.0) - f0)
+                } else {
+                    Dual::constant(1.0)
+                };
+                let (mid, _) = split_c(right, rel);
+                Self::CubicBezier { p: mid }
+            }
+        }
+    }
+}
+
+/// Cold [`Surface3Dual`] evaluator for [`Sweep3`].
+#[derive(Clone, Debug)]
+pub struct DualSweep3 {
+    bishop: DualBishopSpine,
+    seg: DualProfileSeg2,
+    inward: bool,
+    primal: Sweep3,
+}
+
+impl Surface3Dual for DualSweep3 {
+    fn kind_name(&self) -> &'static str {
+        "sweep"
+    }
+
+    fn eval_raw_dual(&self, p: [f64; 3]) -> Option<(f64, [f64; 3], f64)> {
+        let (uv, sd) = self.project_uv_primal(p)?;
+        let uvd = [Dual::constant(uv[0]), Dual::constant(uv[1])];
+        let pd = self.eval_dual(uvd)?;
+        let nd = self.normal_dual(uvd)?;
+        let n = [nd[0].val, nd[1].val, nd[2].val];
+        let nl = norm3(n);
+        if nl <= 1e-30 {
+            return None;
+        }
+        let n_unit = mul3(n, 1.0 / nl);
+        Some((sd, n_unit, dot3([pd[0].deriv, pd[1].deriv, pd[2].deriv], n_unit)))
+    }
+
+    fn eval_dual(&self, uv: [Dual; 2]) -> Option<[Dual; 3]> {
+        let f = self.bishop.eval_extended(uv[0]);
+        let (c2, _) = self.seg.eval_ext_dual(uv[1]);
+        Some(dual_add3(f.c, dual_add3(dual_mul3(f.u, c2[0]), dual_mul3(f.v, c2[1]))))
+    }
+
+    fn normal_dual(&self, uv: [Dual; 2]) -> Option<[Dual; 3]> {
+        let f = self.bishop.eval_extended(uv[0]);
+        let (_, dc2) = self.seg.eval_ext_dual(uv[1]);
+        let len_dc = dual_vec2_norm(dc2);
+        let n2 = if len_dc.val > 1e-24 {
+            [dc2[1] / len_dc, -dc2[0] / len_dc]
+        } else {
+            [Dual::constant(1.0), Dual::constant(0.0)]
+        };
+        let sgn = Dual::constant(if self.inward { -1.0 } else { 1.0 });
+        Some(dual_unit3(dual_add3(dual_mul3(f.u, sgn * n2[0]), dual_mul3(f.v, sgn * n2[1]))))
+    }
+
+    fn project_uv_primal(&self, p: [f64; 3]) -> Option<([f64; 2], f64)> {
+        let h = self.primal.project(p);
+        let sd = dot3(sub3(p, h.p), h.n);
+        Some((h.uv, sd))
+    }
+}
+
+/// Solves a dual tridiagonal linear system via Thomas algorithm.
+fn solve_tridiag_dual(a: &[Dual], b: &[Dual], c: &[Dual], rhs: &[Dual]) -> Vec<Dual> {
+    let n = rhs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![rhs[0] / b[0]];
+    }
+    let mut cp = vec![Dual::constant(0.0); n];
+    let mut dp = vec![Dual::constant(0.0); n];
+    cp[0] = c[0] / b[0];
+    dp[0] = rhs[0] / b[0];
+    for i in 1..n {
+        let m = b[i] - a[i] * cp[i - 1];
+        cp[i] = if i + 1 < n { c[i] / m } else { Dual::constant(0.0) };
+        dp[i] = (rhs[i] - a[i] * dp[i - 1]) / m;
+    }
+    let mut x = vec![Dual::constant(0.0); n];
+    x[n - 1] = dp[n - 1];
+    for i in (0..n - 1).rev() {
+        x[i] = dp[i] - cp[i] * x[i + 1];
+    }
+    x
+}
+
+#[derive(Clone, Debug)]
+struct DualAxialSpline {
+    us: Vec<Dual>,
+    interp: LoftInterp,
+    w_mat: Vec<Vec<Dual>>,
+}
+
+impl DualAxialSpline {
+    fn new(us: Vec<Dual>, interp: LoftInterp) -> Self {
+        let k = us.len();
+        let zero = Dual::constant(0.0);
+        let one = Dual::constant(1.0);
+        let two = Dual::constant(2.0);
+        let three = Dual::constant(3.0);
+        let mut w_mat = vec![vec![zero; k]; k];
+        let safe_h = |d: Dual| if d.val > 1e-30 { d } else { Dual::constant(1e-30) };
+        match interp {
+            LoftInterp::Linear => {}
+            LoftInterp::CatmullRom => {
+                if k == 2 {
+                    let inv_h = one / safe_h(us[1] - us[0]);
+                    w_mat[0][0] = -inv_h;
+                    w_mat[0][1] = inv_h;
+                    w_mat[1][0] = -inv_h;
+                    w_mat[1][1] = inv_h;
+                } else {
+                    for i in 1..k - 1 {
+                        let hm = safe_h(us[i] - us[i - 1]);
+                        let hp = safe_h(us[i + 1] - us[i]);
+                        let denom = hm + hp;
+                        w_mat[i][i - 1] = -hp / (hm * denom);
+                        w_mat[i][i] = (hp / hm - hm / hp) / denom;
+                        w_mat[i][i + 1] = hm / (hp * denom);
+                    }
+                    let h0 = safe_h(us[1] - us[0]);
+                    let h1 = safe_h(us[2] - us[1]);
+                    w_mat[0][0] = -(two * h0 + h1) / (h0 * (h0 + h1));
+                    w_mat[0][1] = (h0 + h1) / (h0 * h1);
+                    w_mat[0][2] = -h0 / (h1 * (h0 + h1));
+                    let ha = safe_h(us[k - 2] - us[k - 3]);
+                    let hb = safe_h(us[k - 1] - us[k - 2]);
+                    w_mat[k - 1][k - 3] = hb / (ha * (ha + hb));
+                    w_mat[k - 1][k - 2] = -(ha + hb) / (ha * hb);
+                    w_mat[k - 1][k - 1] = (two * hb + ha) / (hb * (ha + hb));
+                }
+            }
+            LoftInterp::CubicSplineC2 | LoftInterp::SmoothStepC2 => {
+                let clamped = interp == LoftInterp::SmoothStepC2;
+                if k == 2 && !clamped {
+                    let inv_h = one / safe_h(us[1] - us[0]);
+                    w_mat[0][0] = -inv_h;
+                    w_mat[0][1] = inv_h;
+                    w_mat[1][0] = -inv_h;
+                    w_mat[1][1] = inv_h;
+                } else if k >= 3 {
+                    let mut a = vec![zero; k];
+                    let mut b = vec![zero; k];
+                    let mut c = vec![zero; k];
+                    if clamped {
+                        b[0] = one;
+                        b[k - 1] = one;
+                    } else {
+                        let h0 = safe_h(us[1] - us[0]);
+                        let hn = safe_h(us[k - 1] - us[k - 2]);
+                        b[0] = two / h0;
+                        c[0] = one / h0;
+                        a[k - 1] = one / hn;
+                        b[k - 1] = two / hn;
+                    }
+                    for i in 1..k - 1 {
+                        let hm = safe_h(us[i] - us[i - 1]);
+                        let hp = safe_h(us[i + 1] - us[i]);
+                        a[i] = one / hm;
+                        b[i] = two * (one / hm + one / hp);
+                        c[i] = one / hp;
+                    }
+                    for j in 0..k {
+                        let mut rhs = vec![zero; k];
+                        if !clamped {
+                            let h0 = safe_h(us[1] - us[0]);
+                            if j == 0 {
+                                rhs[0] = rhs[0] - three / (h0 * h0);
+                            } else if j == 1 {
+                                rhs[0] = rhs[0] + three / (h0 * h0);
+                            }
+                            let hn = safe_h(us[k - 1] - us[k - 2]);
+                            if j == k - 2 {
+                                rhs[k - 1] = rhs[k - 1] - three / (hn * hn);
+                            } else if j == k - 1 {
+                                rhs[k - 1] = rhs[k - 1] + three / (hn * hn);
+                            }
+                        }
+                        for i in 1..k - 1 {
+                            let hm = safe_h(us[i] - us[i - 1]);
+                            let hp = safe_h(us[i + 1] - us[i]);
+                            if j == i - 1 {
+                                rhs[i] = rhs[i] - three / (hm * hm);
+                            } else if j == i {
+                                rhs[i] = rhs[i] + three / (hm * hm) - three / (hp * hp);
+                            } else if j == i + 1 {
+                                rhs[i] = rhs[i] + three / (hp * hp);
+                            }
+                        }
+                        let col = solve_tridiag_dual(&a, &b, &c, &rhs);
+                        for (w_row, &val) in w_mat.iter_mut().zip(&col) {
+                            w_row[j] = val;
+                        }
+                    }
+                }
+            }
+        }
+        Self { us, interp, w_mat }
+    }
+
+    fn basis(&self, u: Dual, extended: bool) -> (Vec<Dual>, Vec<Dual>) {
+        let k = self.us.len();
+        if extended && u.val < 0.0 {
+            let (mut phi, dphi) = self.basis(Dual::constant(0.0), false);
+            for j in 0..k {
+                phi[j] = phi[j] + u * dphi[j];
+            }
+            return (phi, dphi);
+        }
+        if extended && u.val > 1.0 {
+            let (mut phi, dphi) = self.basis(Dual::constant(1.0), false);
+            let du = u - Dual::constant(1.0);
+            for j in 0..k {
+                phi[j] = phi[j] + du * dphi[j];
+            }
+            return (phi, dphi);
+        }
+        let u_val = u.val.clamp(0.0, 1.0);
+        let i = match self.us.binary_search_by(|v| v.val.total_cmp(&u_val)) {
+            Ok(pos) => pos.min(k - 2),
+            Err(pos) => pos.saturating_sub(1).min(k - 2),
+        };
+        let dh = self.us[i + 1] - self.us[i];
+        let h = if dh.val > 1e-30 { dh } else { Dual::constant(1e-30) };
+        let u_in = Dual { val: u_val, deriv: u.deriv };
+        let t_raw = (u_in - self.us[i]) / h;
+        let t = Dual { val: t_raw.val.clamp(0.0, 1.0), deriv: t_raw.deriv };
+
+        let zero = Dual::constant(0.0);
+        let one = Dual::constant(1.0);
+        let two = Dual::constant(2.0);
+        let three = Dual::constant(3.0);
+        let four = Dual::constant(4.0);
+        let six = Dual::constant(6.0);
+        let mut phi = vec![zero; k];
+        let mut dphi = vec![zero; k];
+
+        match self.interp {
+            LoftInterp::Linear => {
+                phi[i] = one - t;
+                phi[i + 1] = t;
+                dphi[i] = -one / h;
+                dphi[i + 1] = one / h;
+            }
+            LoftInterp::SmoothStepC2 if k == 2 => {
+                let t2 = t * t;
+                let t3 = t2 * t;
+                let w = t3 * (Dual::constant(10.0) + t * (Dual::constant(-15.0) + six * t));
+                let dw = (Dual::constant(30.0) * t2 * (one - t) * (one - t)) / h;
+                phi[0] = one - w;
+                phi[1] = w;
+                dphi[0] = -dw;
+                dphi[1] = dw;
+            }
+            LoftInterp::CatmullRom | LoftInterp::CubicSplineC2 | LoftInterp::SmoothStepC2 => {
+                let t2 = t * t;
+                let t3 = t2 * t;
+                let h00 = two * t3 - three * t2 + one;
+                let h10 = t3 - two * t2 + t;
+                let h01 = -two * t3 + three * t2;
+                let h11 = t3 - t2;
+
+                let dh00 = (six * t2 - six * t) / h;
+                let dh10 = three * t2 - four * t + one;
+                let dh01 = (-six * t2 + six * t) / h;
+                let dh11 = three * t2 - two * t;
+
+                phi[i] = phi[i] + h00;
+                phi[i + 1] = phi[i + 1] + h01;
+                dphi[i] = dphi[i] + dh00;
+                dphi[i + 1] = dphi[i + 1] + dh01;
+                for j in 0..k {
+                    let wi = self.w_mat[i][j];
+                    let wip = self.w_mat[i + 1][j];
+                    phi[j] = phi[j] + h * (h10 * wi + h11 * wip);
+                    dphi[j] = dphi[j] + dh10 * wi + dh11 * wip;
+                }
+            }
+        }
+        (phi, dphi)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DualLoftPatchStation {
+    frame: DualAff3,
+    seg: DualProfileSeg2,
+    u: Dual,
+}
+
+/// Cold [`Surface3Dual`] evaluator for [`Loft3`].
+#[derive(Clone, Debug)]
+pub struct DualLoft3 {
+    stations: Vec<DualLoftPatchStation>,
+    interp: LoftInterp,
+    inward: bool,
+    axial_xs: DualAxialSpline,
+    axial_spine: DualAxialSpline,
+    parallel_frames: bool,
+    primal: Loft3,
+}
+
+impl DualLoft3 {
+    fn new(
+        stations: Vec<DualLoftPatchStation>,
+        primal_stations: Vec<LoftPatchStation>,
+        interp: LoftInterp,
+        inward: bool,
+    ) -> Option<Self> {
+        if stations.len() < 2 {
+            return None;
+        }
+        let us: Vec<Dual> = stations.iter().map(|s| s.u).collect();
+        let parallel_frames = primal_stations[1..].iter().all(|s| {
+            norm3(sub3(s.frame.axes[0], primal_stations[0].frame.axes[0])) < 1e-12
+                && norm3(sub3(s.frame.axes[1], primal_stations[0].frame.axes[1])) < 1e-12
+        });
+        let spine_interp = match interp {
+            LoftInterp::SmoothStepC2 => {
+                if stations.len() == 2 {
+                    LoftInterp::Linear
+                } else {
+                    LoftInterp::CatmullRom
+                }
+            }
+            other => other,
+        };
+        let axial_xs = DualAxialSpline::new(us.clone(), interp);
+        let axial_spine = DualAxialSpline::new(us, spine_interp);
+        let primal = Loft3::new(primal_stations, interp, inward).ok()?;
+        Some(Self { stations, interp, inward, axial_xs, axial_spine, parallel_frames, primal })
+    }
+
+    fn eval_pos_and_normal(&self, uv: [Dual; 2], extended: bool) -> ([Dual; 3], [Dual; 3]) {
+        let k = self.stations.len();
+        let (phi_x, dphi_x) = self.axial_xs.basis(uv[0], extended);
+        let (phi_s, dphi_s) = self.axial_spine.basis(uv[0], extended);
+        let v = uv[1];
+
+        let eval_st_v = |st: &DualLoftPatchStation| -> ([Dual; 2], [Dual; 2]) {
+            if st.seg.is_periodic() {
+                (st.seg.eval_dual(v), st.seg.deriv_dual(v))
+            } else if extended {
+                st.seg.eval_ext_dual(v)
+            } else {
+                let vc = Dual { val: v.val.clamp(0.0, 1.0), deriv: v.deriv };
+                (st.seg.eval_dual(vc), st.seg.deriv_dual(vc))
+            }
+        };
+
+        let zero3 = [Dual::constant(0.0); 3];
+        let (mut p, mut su, mut sv) = (zero3, zero3, zero3);
+        if self.parallel_frames && self.interp == LoftInterp::SmoothStepC2 {
+            let f0 = self.stations[0].frame;
+            let e0 = [f0.m[0][0], f0.m[1][0], f0.m[2][0]];
+            let e1 = [f0.m[0][1], f0.m[1][1], f0.m[2][1]];
+            let mut o_pos = zero3;
+            let mut o_du = zero3;
+            let mut x2 = [Dual::constant(0.0); 2];
+            let mut x2u = [Dual::constant(0.0); 2];
+            let mut x2v = [Dual::constant(0.0); 2];
+            for j in 0..k {
+                let org = self.stations[j].frame.t;
+                o_pos = dual_add3(o_pos, dual_mul3(org, phi_s[j]));
+                o_du = dual_add3(o_du, dual_mul3(org, dphi_s[j]));
+                let (c2, dc2) = eval_st_v(&self.stations[j]);
+                x2 = [x2[0] + c2[0] * phi_x[j], x2[1] + c2[1] * phi_x[j]];
+                x2u = [x2u[0] + c2[0] * dphi_x[j], x2u[1] + c2[1] * dphi_x[j]];
+                x2v = [x2v[0] + dc2[0] * phi_x[j], x2v[1] + dc2[1] * phi_x[j]];
+            }
+            let lift = |q: [Dual; 2]| dual_add3(dual_mul3(e0, q[0]), dual_mul3(e1, q[1]));
+            p = dual_add3(o_pos, lift(x2));
+            su = dual_add3(o_du, lift(x2u));
+            sv = lift(x2v);
+        } else {
+            for j in 0..k {
+                let st = &self.stations[j];
+                let (c2, dc2) = eval_st_v(st);
+                let w_p = st.frame.apply([c2[0], c2[1], Dual::constant(0.0)]);
+                let w_dv = st.frame.apply_dir([dc2[0], dc2[1], Dual::constant(0.0)]);
+                p = dual_add3(p, dual_mul3(w_p, phi_x[j]));
+                su = dual_add3(su, dual_mul3(w_p, dphi_x[j]));
+                sv = dual_add3(sv, dual_mul3(w_dv, phi_x[j]));
+            }
+        }
+
+        let cr = dual_cross3(sv, su);
+        let mut n = if dual_norm3(cr).val > 1e-24 * self.primal.ref_scale {
+            dual_unit3(cr)
+        } else {
+            let u_probe = if uv[0].val < 0.5 {
+                Dual::constant((uv[0].val + 1e-4).min(0.99))
+            } else {
+                Dual::constant((uv[0].val - 1e-4).max(0.01))
+            };
+            let (pp, dpp) = self.axial_xs.basis(u_probe, false);
+            let (mut sv_p, mut su_p) = (zero3, zero3);
+            for j in 0..k {
+                let st = &self.stations[j];
+                let (c2, dc2) = eval_st_v(st);
+                let w_p = st.frame.apply([c2[0], c2[1], Dual::constant(0.0)]);
+                let w_dv = st.frame.apply_dir([dc2[0], dc2[1], Dual::constant(0.0)]);
+                su_p = dual_add3(su_p, dual_mul3(w_p, dpp[j]));
+                sv_p = dual_add3(sv_p, dual_mul3(w_dv, pp[j]));
+            }
+            let crp = dual_cross3(sv_p, su_p);
+            if dual_norm3(crp).val > 1e-30 {
+                dual_unit3(crp)
+            } else {
+                [self.stations[0].frame.m[0][0], self.stations[0].frame.m[1][0], self.stations[0].frame.m[2][0]]
+            }
+        };
+        if self.inward {
+            n = dual_mul3(n, Dual::constant(-1.0));
+        }
+        (p, n)
+    }
+}
+
+impl Surface3Dual for DualLoft3 {
+    fn kind_name(&self) -> &'static str {
+        "loft"
+    }
+
+    fn eval_raw_dual(&self, p: [f64; 3]) -> Option<(f64, [f64; 3], f64)> {
+        let (uv, sd) = self.project_uv_primal(p)?;
+        let uvd = [Dual::constant(uv[0]), Dual::constant(uv[1])];
+        let (pd, nd) = self.eval_pos_and_normal(uvd, false);
+        let n = [nd[0].val, nd[1].val, nd[2].val];
+        let nl = norm3(n);
+        if nl <= 1e-30 {
+            return None;
+        }
+        let n_unit = mul3(n, 1.0 / nl);
+        Some((sd, n_unit, dot3([pd[0].deriv, pd[1].deriv, pd[2].deriv], n_unit)))
+    }
+
+    fn eval_dual(&self, uv: [Dual; 2]) -> Option<[Dual; 3]> {
+        Some(self.eval_pos_and_normal(uv, false).0)
+    }
+
+    fn normal_dual(&self, uv: [Dual; 2]) -> Option<[Dual; 3]> {
+        Some(self.eval_pos_and_normal(uv, false).1)
+    }
+
+    fn project_uv_primal(&self, p: [f64; 3]) -> Option<([f64; 2], f64)> {
+        let h = self.primal.project(p);
+        let sd = dot3(sub3(p, h.p), h.n);
+        Some((h.uv, sd))
+    }
+}
+
+/// Dual loft cross-section input matching [`LoftSectionData`].
+#[derive(Clone, Debug)]
+pub struct DualLoftSectionInput {
+    pub segs: Vec<(DualProfileSeg2, String)>,
+    pub origin: [Dual; 3],
+    pub normal: Option<[Dual; 3]>,
+    pub up: Option<[Dual; 3]>,
+}
+
+/// Cold collected surface patch returned by `build_dual_sweep_patches` / `build_dual_loft_patches`.
+#[derive(Clone, Debug)]
+pub struct DualPatchSurface {
+    pub surface: Arc<dyn Surface3Dual>,
+    pub role: String,
+}
+
+/// Collection of cold `Surface3Dual` patches plus optional tangent/landmark `(p_primal, dp_dtheta)` hints.
+#[derive(Clone, Debug, Default)]
+pub struct DualSolidPatches {
+    pub patches: Vec<DualPatchSurface>,
+    pub hints: Vec<(V3, V3)>,
+}
+
+fn dual_affine_scale_and_mirror(aff: &DualAff3) -> (Dual, bool) {
+    let col0 = [aff.m[0][0], aff.m[1][0], aff.m[2][0]];
+    (dual_norm3(col0), aff.det().val < 0.0)
+}
+
+fn split_dual_spine_smooth_spans(segs: &[DualSpineSeg3]) -> Vec<Vec<DualSpineSeg3>> {
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    let mut spans = Vec::new();
+    let mut cur = vec![segs[0]];
+    for &s in &segs[1..] {
+        let t_prev = cur.last().unwrap().tangent_dual(Dual::constant(1.0));
+        let t_next = s.tangent_dual(Dual::constant(0.0));
+        if dual_dot3(t_prev, t_next).val >= 1.0 - 1e-6 {
+            cur.push(s);
+        } else {
+            spans.push(cur);
+            cur = vec![s];
+        }
+    }
+    spans.push(cur);
+    spans
+}
+
+/// Builds cold dual `Surface3Dual` patches and tangent/landmark vertex hints for an `Op::Sweep`.
+pub fn build_dual_sweep_patches(
+    spine_local: &[DualSpineSeg3],
+    up_local: Option<[Dual; 3]>,
+    profile_segs: &[(DualProfileSeg2, String)],
+    closed: bool,
+    world_aff: &DualAff3,
+) -> Option<DualSolidPatches> {
+    if spine_local.is_empty() || profile_segs.is_empty() {
+        return None;
+    }
+    let (scale_d, mirrored) = dual_affine_scale_and_mirror(world_aff);
+    let map_seg = |s: &DualSpineSeg3| -> DualSpineSeg3 {
+        match *s {
+            DualSpineSeg3::Line { p0, p1 } => DualSpineSeg3::Line { p0: world_aff.apply(p0), p1: world_aff.apply(p1) },
+            DualSpineSeg3::Arc { center, u0, axis, r, sweep } => DualSpineSeg3::Arc {
+                center: world_aff.apply(center),
+                u0: dual_unit3(world_aff.apply_dir(u0)),
+                axis: dual_mul3(
+                    dual_unit3(world_aff.apply_dir(axis)),
+                    Dual::constant(if mirrored { -1.0 } else { 1.0 }),
+                ),
+                r: r * scale_d,
+                sweep: if mirrored { -sweep } else { sweep },
+            },
+            DualSpineSeg3::QuadBezier { p0, p1, p2 } => {
+                DualSpineSeg3::QuadBezier { p0: world_aff.apply(p0), p1: world_aff.apply(p1), p2: world_aff.apply(p2) }
+            }
+            DualSpineSeg3::CubicBezier { p0, p1, p2, p3 } => DualSpineSeg3::CubicBezier {
+                p0: world_aff.apply(p0),
+                p1: world_aff.apply(p1),
+                p2: world_aff.apply(p2),
+                p3: world_aff.apply(p3),
+            },
+        }
+    };
+    let segs_world: Vec<DualSpineSeg3> = spine_local.iter().map(map_seg).collect();
+    let up_world = up_local.map(|u| dual_unit3(world_aff.apply_dir(u)));
+
+    let mut segs2: Vec<(DualProfileSeg2, String)> = profile_segs
+        .iter()
+        .map(|(s, r)| {
+            let scaled = s.scale_dual(scale_d);
+            (if mirrored { scaled.mirror_x_ccw_dual() } else { scaled }, r.clone())
+        })
+        .collect();
+    if mirrored {
+        segs2.reverse();
+    }
+
+    let smooth_spans = split_dual_spine_smooth_spans(&segs_world);
+    let all_straight = segs_world.iter().all(|s| matches!(s, DualSpineSeg3::Line { .. }));
+
+    let mut out = DualSolidPatches::default();
+    let push_pt_hint = |out: &mut DualSolidPatches, pt: [Dual; 3]| {
+        out.hints.push(([pt[0].val, pt[1].val, pt[2].val], [pt[0].deriv, pt[1].deriv, pt[2].deriv]));
+    };
+
+    if smooth_spans.len() > 1 && all_straight && !closed {
+        let n_seg = segs_world.len();
+        let mut frames: Vec<([Dual; 3], [Dual; 3], [Dual; 3])> = Vec::with_capacity(n_seg);
+        let t0 = segs_world[0].tangent_dual(Dual::constant(0.0));
+        let (mut u_cur, mut v_cur, mut t_prev) = dual_initial_bishop_frame(t0, up_world);
+        frames.push((u_cur, v_cur, t_prev));
+        for s in &segs_world[1..] {
+            let t_next = s.tangent_dual(Dual::constant(0.0));
+            u_cur = dual_unit3(dual_minimal_rotate(t_prev, t_next, u_cur));
+            u_cur = dual_unit3(dual_sub3(u_cur, dual_mul3(t_next, dual_dot3(u_cur, t_next))));
+            v_cur = dual_unit3(dual_cross3(t_next, u_cur));
+            t_prev = t_next;
+            frames.push((u_cur, v_cur, t_next));
+        }
+
+        // Compute mitered corner vertex positions for all joints & profile endpoints
+        for ji in 0..=n_seg {
+            let pt = if ji < n_seg {
+                segs_world[ji].eval_dual(Dual::constant(0.0))
+            } else {
+                segs_world[n_seg - 1].eval_dual(Dual::constant(1.0))
+            };
+            let (u, v, t) = if ji < n_seg { frames[ji] } else { frames[n_seg - 1] };
+            let n_miter =
+                if ji == 0 || ji == n_seg { t } else { dual_unit3(dual_add3(frames[ji - 1].2, frames[ji].2)) };
+            let denom = dual_dot3(t, n_miter);
+            if denom.val.abs() > 0.1 {
+                for (seg, _) in &segs2 {
+                    for vv in [0.0, 1.0] {
+                        let q = seg.eval_dual(Dual::constant(vv));
+                        let p_base = dual_add3(pt, dual_add3(dual_mul3(u, q[0]), dual_mul3(v, q[1])));
+                        let shift = -dual_dot3(dual_sub3(p_base, pt), n_miter) / denom;
+                        push_pt_hint(&mut out, dual_add3(p_base, dual_mul3(t, shift)));
+                    }
+                }
+            }
+        }
+
+        for si in 0..n_seg {
+            let p0 = segs_world[si].eval_dual(Dual::constant(0.0));
+            let p1 = segs_world[si].eval_dual(Dual::constant(1.0));
+            let span_segs_d = vec![DualSpineSeg3::Line { p0, p1 }];
+            let span_segs_p = vec![span_segs_d[0].primal()];
+            let bishop_d = DualBishopSpine::from_segs(&span_segs_d, Some(frames[si].1))?;
+            let bishop_p = BishopSpine::from_segs(
+                &span_segs_p,
+                Some([frames[si].1[0].val, frames[si].1[1].val, frames[si].1[2].val]),
+            )
+            .ok()?;
+            let spine_p = Spine3::Segs(span_segs_p);
+            for (seg, role) in &segs2 {
+                let surf: Arc<dyn Surface3Dual> = if let DualProfileSeg2::Line { p0: a, p1: b } = *seg {
+                    let d = dual_vec2_sub(b, a);
+                    let n2 = [d[1], -d[0]];
+                    let n_w = dual_unit3(dual_add3(dual_mul3(frames[si].0, n2[0]), dual_mul3(frames[si].1, n2[1])));
+                    let o_w = dual_add3(p0, dual_add3(dual_mul3(frames[si].0, a[0]), dual_mul3(frames[si].1, a[1])));
+                    Arc::new(DualPlane3::from_point_normal(o_w, n_w))
+                } else {
+                    let primal = Sweep3::from_bishop(
+                        spine_p.clone(),
+                        bishop_p.clone(),
+                        seg.primal(),
+                        Some([frames[si].1[0].val, frames[si].1[1].val, frames[si].1[2].val]),
+                        false,
+                    );
+                    Arc::new(DualSweep3 { bishop: bishop_d.clone(), seg: *seg, inward: false, primal })
+                };
+                out.patches.push(DualPatchSurface { surface: surf, role: format!("side:{role}_{si}") });
+            }
+        }
+
+        let p_start = segs_world[0].eval_dual(Dual::constant(0.0));
+        let p_end = segs_world[n_seg - 1].eval_dual(Dual::constant(1.0));
+        out.patches.push(DualPatchSurface {
+            surface: Arc::new(DualPlane3::from_point_normal(p_start, dual_mul3(frames[0].2, Dual::constant(-1.0)))),
+            role: "start".to_string(),
+        });
+        out.patches.push(DualPatchSurface {
+            surface: Arc::new(DualPlane3::from_point_normal(p_end, frames[n_seg - 1].2)),
+            role: "end".to_string(),
+        });
+        return Some(out);
+    }
+
+    let mut cur_up = up_world;
+    let mut prev_end_t: Option<[Dual; 3]> = None;
+    for (span_idx, span_segs) in smooth_spans.iter().enumerate() {
+        if let (Some(pt), Some(up_v)) = (prev_end_t, cur_up) {
+            let ts = span_segs[0].tangent_dual(Dual::constant(0.0));
+            cur_up = Some(dual_minimal_rotate(pt, ts, up_v));
+        }
+        let span_segs_p: Vec<SpineSeg3> = span_segs.iter().map(DualSpineSeg3::primal).collect();
+        let up_p = cur_up.map(|u| [u[0].val, u[1].val, u[2].val]);
+        let bishop_d = DualBishopSpine::from_segs(span_segs, cur_up)?;
+        let bishop_p = BishopSpine::from_segs(&span_segs_p, up_p).ok()?;
+        let spine_p = Spine3::Segs(span_segs_p);
+
+        let f0 = bishop_d.eval(Dual::constant(0.0));
+        let f1 = bishop_d.eval(Dual::constant(1.0));
+        let is_truly_closed = closed
+            && smooth_spans.len() == 1
+            && norm3(sub3([f0.c[0].val, f0.c[1].val, f0.c[2].val], [f1.c[0].val, f1.c[1].val, f1.c[2].val]))
+                <= 1e-8 * bishop_d.total_len.val.max(1.0)
+            && norm3(sub3([f0.t[0].val, f0.t[1].val, f0.t[2].val], [f1.t[0].val, f1.t[1].val, f1.t[2].val])) <= 1e-6
+            && norm3(sub3([f0.u[0].val, f0.u[1].val, f0.u[2].val], [f1.u[0].val, f1.u[1].val, f1.u[2].val])) <= 1e-6;
+
+        let suf = if smooth_spans.len() > 1 { format!("_{span_idx}") } else { String::new() };
+        for (seg, role) in &segs2 {
+            let primal = Sweep3::from_bishop(spine_p.clone(), bishop_p.clone(), seg.primal(), up_p, false);
+            let dual_surf = DualSweep3 { bishop: bishop_d.clone(), seg: *seg, inward: false, primal };
+            for uu in [0.0, 1.0] {
+                let fd = bishop_d.eval(Dual::constant(uu));
+                for vv in [0.0, 1.0] {
+                    let c2 = seg.eval_dual(Dual::constant(vv));
+                    push_pt_hint(&mut out, dual_add3(fd.c, dual_add3(dual_mul3(fd.u, c2[0]), dual_mul3(fd.v, c2[1]))));
+                }
+            }
+            out.patches.push(DualPatchSurface { surface: Arc::new(dual_surf), role: format!("side:{role}{suf}") });
+        }
+        if !is_truly_closed {
+            out.patches.push(DualPatchSurface {
+                surface: Arc::new(DualPlane3::from_point_normal(f0.c, dual_mul3(f0.t, Dual::constant(-1.0)))),
+                role: format!("start{suf}"),
+            });
+            out.patches.push(DualPatchSurface {
+                surface: Arc::new(DualPlane3::from_point_normal(f1.c, f1.t)),
+                role: format!("end{suf}"),
+            });
+        }
+        cur_up = Some(f1.v);
+        prev_end_t = Some(f1.t);
+    }
+    Some(out)
+}
+
+/// Builds cold dual `Surface3Dual` patches and tangent/landmark vertex hints for an `Op::Loft`.
+pub fn build_dual_loft_patches(
+    sections: &[DualLoftSectionInput],
+    axis: Option<Axis>,
+    interp: LoftInterp,
+    world_aff: &DualAff3,
+) -> Option<DualSolidPatches> {
+    let k = sections.len();
+    if k < 2 {
+        return None;
+    }
+    let (scale_d, mirrored) = dual_affine_scale_and_mirror(world_aff);
+    let origins_w: Vec<[Dual; 3]> = sections.iter().map(|s| world_aff.apply(s.origin)).collect();
+
+    let mut us = Vec::with_capacity(k);
+    us.push(Dual::constant(0.0));
+    let mut acc = Dual::constant(0.0);
+    for i in 0..k - 1 {
+        acc = acc + dual_norm3(dual_sub3(origins_w[i + 1], origins_w[i]));
+        us.push(acc);
+    }
+    if acc.val <= 1e-30 {
+        return None;
+    }
+    for u in &mut us {
+        *u = *u / acc;
+    }
+
+    let mut frames_d: Vec<DualAff3> = Vec::with_capacity(k);
+    let mut frames_p: Vec<Pose3> = Vec::with_capacity(k);
+    let mut section_segs: Vec<Vec<(DualProfileSeg2, String)>> = Vec::with_capacity(k);
+
+    if let Some(ax) = axis {
+        let ax_idx = ax.index();
+        let pm = crate::scene::axis_perm(ax_idx);
+        let zero = Dual::constant(0.0);
+        let one = Dual::constant(1.0);
+        let mut e_ax = [zero; 3];
+        e_ax[ax_idx] = one;
+        let e_ax_w = dual_unit3(world_aff.apply_dir(e_ax));
+        let dir_sgn = Dual::constant(if dual_dot3(dual_sub3(origins_w[k - 1], origins_w[0]), e_ax_w).val >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        });
+        let mut e_p0 = [zero; 3];
+        e_p0[pm[0]] = one;
+        let mut e_p1 = [zero; 3];
+        e_p1[pm[1]] = one;
+        let p0_w = dual_unit3(world_aff.apply_dir(e_p0));
+        let p1_w = dual_unit3(world_aff.apply_dir(e_p1));
+        let t_w = dual_mul3(e_ax_w, dir_sgn);
+        let rh_p0_p1 = dual_dot3(dual_cross3(p0_w, p1_w), t_w).val >= 0.0;
+        let (e0_rh, e1_rh) = if rh_p0_p1 { (p0_w, p1_w) } else { (dual_unit3(dual_cross3(p1_w, t_w)), p1_w) };
+
+        let to_v3 = |a: [Dual; 3]| [a[0].val, a[1].val, a[2].val];
+        for (&origin, sec) in origins_w.iter().zip(sections) {
+            let fd = DualAff3::from_frame(origin, e0_rh, e1_rh, t_w);
+            frames_d.push(fd);
+            frames_p.push(Pose3 { origin: to_v3(origin), axes: [to_v3(e0_rh), to_v3(e1_rh), to_v3(t_w)], scale: 1.0 });
+            let mut segs: Vec<(DualProfileSeg2, String)> = sec
+                .segs
+                .iter()
+                .map(|(s, role)| {
+                    let sc = s.scale_dual(scale_d);
+                    (if rh_p0_p1 { sc } else { sc.mirror_x_ccw_dual() }, role.clone())
+                })
+                .collect();
+            if !rh_p0_p1 {
+                segs.reverse();
+            }
+            section_segs.push(segs);
+        }
+    } else {
+        let mut tangents: Vec<[Dual; 3]> = Vec::with_capacity(k);
+        for i in 0..k {
+            let t = if let Some(n) = sections[i].normal {
+                let nw = world_aff.apply_dir(n);
+                if dual_norm3(nw).val > 1e-15 {
+                    dual_unit3(nw)
+                } else {
+                    [Dual::constant(0.0), Dual::constant(0.0), Dual::constant(1.0)]
+                }
+            } else if i == 0 {
+                dual_unit3(dual_sub3(origins_w[1], origins_w[0]))
+            } else if i + 1 == k {
+                dual_unit3(dual_sub3(origins_w[k - 1], origins_w[k - 2]))
+            } else {
+                dual_unit3(dual_add3(
+                    dual_unit3(dual_sub3(origins_w[i], origins_w[i - 1])),
+                    dual_unit3(dual_sub3(origins_w[i + 1], origins_w[i])),
+                ))
+            };
+            tangents.push(t);
+        }
+        let up0 = sections[0].up.map(|u| dual_unit3(world_aff.apply_dir(u)));
+        let (mut u_cur, mut v_cur, _) = dual_initial_bishop_frame(tangents[0], up0);
+        let to_v3 = |a: [Dual; 3]| [a[0].val, a[1].val, a[2].val];
+        for i in 0..k {
+            if i > 0 {
+                if let Some(up_i) = sections[i].up {
+                    let (un, vn, _) =
+                        dual_initial_bishop_frame(tangents[i], Some(dual_unit3(world_aff.apply_dir(up_i))));
+                    u_cur = un;
+                    v_cur = vn;
+                } else {
+                    u_cur = dual_unit3(dual_minimal_rotate(tangents[i - 1], tangents[i], u_cur));
+                    u_cur = dual_unit3(dual_sub3(u_cur, dual_mul3(tangents[i], dual_dot3(u_cur, tangents[i]))));
+                    v_cur = dual_unit3(dual_cross3(tangents[i], u_cur));
+                }
+            }
+            frames_d.push(DualAff3::from_frame(origins_w[i], u_cur, v_cur, tangents[i]));
+            frames_p.push(Pose3 {
+                origin: to_v3(origins_w[i]),
+                axes: [to_v3(u_cur), to_v3(v_cur), to_v3(tangents[i])],
+                scale: 1.0,
+            });
+            let mut segs: Vec<(DualProfileSeg2, String)> = sections[i]
+                .segs
+                .iter()
+                .map(|(s, role)| {
+                    let sc = s.scale_dual(scale_d);
+                    (if mirrored { sc.mirror_x_ccw_dual() } else { sc }, role.clone())
+                })
+                .collect();
+            if mirrored {
+                segs.reverse();
+            }
+            section_segs.push(segs);
+        }
+    }
+
+    let same_counts = section_segs.iter().all(|s| s.len() == section_segs[0].len());
+    let mut patch_specs: Vec<(Vec<DualLoftPatchStation>, Vec<LoftPatchStation>, String)> = Vec::new();
+    if same_counts && !section_segs[0].is_empty() {
+        let m = section_segs[0].len();
+        let mut aligned: Vec<Vec<(DualProfileSeg2, String)>> = Vec::with_capacity(k);
+        aligned.push(section_segs[0].clone());
+        for si in 1..k {
+            let prev = &aligned[si - 1];
+            let cur = &section_segs[si];
+            let mut best_shift = 0usize;
+            let mut best_cost = f64::INFINITY;
+            for shift in 0..m {
+                let cost: f64 = (0..m)
+                    .map(|i| {
+                        let c0 = prev[i].0.primal().eval(0.0);
+                        let pa = frames_p[si - 1].apply([c0[0], c0[1], 0.0]);
+                        let j = (i + shift) % m;
+                        let c1 = cur[j].0.primal().eval(0.0);
+                        let pb = frames_p[si].apply([c1[0], c1[1], 0.0]);
+                        dot3(sub3(pa, pb), sub3(pa, pb))
+                    })
+                    .sum();
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_shift = shift;
+                }
+            }
+            let mut rot = Vec::with_capacity(m);
+            for i in 0..m {
+                rot.push(cur[(i + best_shift) % m].clone());
+            }
+            aligned.push(rot);
+        }
+        for (ei, first_item) in aligned[0].iter().enumerate().take(m) {
+            let sd: Vec<DualLoftPatchStation> = (0..k)
+                .map(|si| DualLoftPatchStation { frame: frames_d[si], seg: aligned[si][ei].0, u: us[si] })
+                .collect();
+            let sp: Vec<LoftPatchStation> = (0..k)
+                .map(|si| LoftPatchStation { frame: frames_p[si], seg: aligned[si][ei].0.primal(), u: us[si].val })
+                .collect();
+            patch_specs.push((sd, sp, first_item.1.clone()));
+        }
+    } else {
+        let centroid_p = |segs: &[(DualProfileSeg2, String)]| -> V2 {
+            let mut sum = [0.0, 0.0];
+            let mut cnt = 0usize;
+            for (s, _) in segs {
+                let pr = s.primal();
+                for iv in 0..4 {
+                    sum = add2(sum, pr.eval((iv as f64) * 0.25));
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                mul2(sum, 1.0 / (cnt as f64))
+            } else {
+                [0.0, 0.0]
+            }
+        };
+        let c0 = centroid_p(&section_segs[0]);
+        let d0 = {
+            let v = sub2(section_segs[0][0].0.primal().eval(0.0), c0);
+            let l = norm2(v);
+            if l > 1e-30 {
+                mul2(v, 1.0 / l)
+            } else {
+                [1.0, 0.0]
+            }
+        };
+        let mut anchored: Vec<Vec<(DualProfileSeg2, String)>> = Vec::with_capacity(k);
+        anchored.push(section_segs[0].clone());
+        for cur in &section_segs[1..] {
+            let ck = centroid_p(cur);
+            if cur.len() == 1 && cur[0].0.is_periodic() {
+                let s = cur[0].0;
+                let sp = s.primal();
+                let best_f = (0..64)
+                    .map(|j| (j as f64) / 64.0)
+                    .max_by(|&a, &b| {
+                        let da = sub2(sp.eval(a), ck);
+                        let db = sub2(sp.eval(b), ck);
+                        let la = norm2(da).max(1e-30);
+                        let lb = norm2(db).max(1e-30);
+                        dot2(mul2(da, 1.0 / la), d0).total_cmp(&dot2(mul2(db, 1.0 / lb), d0))
+                    })
+                    .unwrap_or(0.0);
+                let shifted = match s {
+                    DualProfileSeg2::Arc { c, r, a0, sweep } => {
+                        DualProfileSeg2::Arc { c, r, a0: a0 + Dual::constant(best_f) * sweep, sweep }
+                    }
+                    DualProfileSeg2::EllArc { c, a, b, phi, t0, t1 } => {
+                        let dt = t1 - t0;
+                        let nt0 = t0 + Dual::constant(best_f) * dt;
+                        DualProfileSeg2::EllArc { c, a, b, phi, t0: nt0, t1: nt0 + dt }
+                    }
+                    other => other,
+                };
+                anchored.push(vec![(shifted, cur[0].1.clone())]);
+            } else {
+                let m = cur.len();
+                let best_i = (0..m)
+                    .max_by(|&a, &b| {
+                        let da = sub2(cur[a].0.primal().eval(0.0), ck);
+                        let db = sub2(cur[b].0.primal().eval(0.0), ck);
+                        let la = norm2(da).max(1e-30);
+                        let lb = norm2(db).max(1e-30);
+                        dot2(mul2(da, 1.0 / la), d0).total_cmp(&dot2(mul2(db, 1.0 / lb), d0))
+                    })
+                    .unwrap_or(0);
+                let mut rot = Vec::with_capacity(m);
+                for j in 0..m {
+                    rot.push(cur[(j + best_i) % m].clone());
+                }
+                anchored.push(rot);
+            }
+        }
+        let mut sec_ivs: Vec<Vec<(Dual, Dual, DualProfileSeg2, String)>> = Vec::with_capacity(k);
+        let mut raw_breaks: Vec<Dual> = vec![Dual::constant(0.0), Dual::constant(1.0)];
+        for segs in &anchored {
+            let lens: Vec<Dual> = segs
+                .iter()
+                .map(|(s, _)| {
+                    let l = s.arc_length_dual();
+                    if l.val > 1e-30 {
+                        l
+                    } else {
+                        Dual::constant(1e-30)
+                    }
+                })
+                .collect();
+            let mut tot_l = Dual::constant(0.0);
+            for &l in &lens {
+                tot_l = tot_l + l;
+            }
+            if tot_l.val <= 1e-30 {
+                tot_l = Dual::constant(1e-30);
+            }
+            let mut acc = Dual::constant(0.0);
+            let mut ivs = Vec::with_capacity(segs.len());
+            for (idx, ((s, r), l)) in segs.iter().zip(lens).enumerate() {
+                let a = acc / tot_l;
+                acc = acc + l;
+                let b = if idx + 1 == segs.len() { Dual::constant(1.0) } else { acc / tot_l };
+                ivs.push((a, b, *s, r.clone()));
+                raw_breaks.push(a);
+                raw_breaks.push(b);
+            }
+            sec_ivs.push(ivs);
+        }
+        raw_breaks.sort_by(|a, b| a.val.total_cmp(&b.val));
+        let mut breaks: Vec<Dual> = Vec::new();
+        for &b in &raw_breaks {
+            if breaks.last().is_none_or(|&prev| b.val - prev.val > 1e-8) {
+                breaks.push(b);
+            }
+        }
+        if let Some(last) = breaks.last_mut() {
+            *last = Dual::constant(1.0);
+        }
+        for w in breaks.windows(2) {
+            let (va, vb) = (w[0], w[1]);
+            if vb.val - va.val <= 1e-9 {
+                continue;
+            }
+            let vm = 0.5 * (va.val + vb.val);
+            let mut sd = Vec::with_capacity(k);
+            let mut sp = Vec::with_capacity(k);
+            let mut role_out = String::new();
+            for si in 0..k {
+                let (sa, sb, seg, role) = sec_ivs[si]
+                    .iter()
+                    .find(|(a, b, _, _)| vm >= a.val - 1e-12 && vm <= b.val + 1e-12)
+                    .unwrap_or(&sec_ivs[si][0]);
+                if si == 0 {
+                    role_out = role.clone();
+                }
+                let span_raw = *sb - *sa;
+                let span = if span_raw.val > 1e-30 { span_raw } else { Dual::constant(1e-30) };
+                let f0_r = (va - *sa) / span;
+                let f1_r = (vb - *sa) / span;
+                let f0 = Dual { val: f0_r.val.clamp(0.0, 1.0), deriv: f0_r.deriv };
+                let f1 = Dual { val: f1_r.val.clamp(0.0, 1.0), deriv: f1_r.deriv };
+                let trimmed = seg.trim_dual(f0, f1);
+                sd.push(DualLoftPatchStation { frame: frames_d[si], seg: trimmed, u: us[si] });
+                sp.push(LoftPatchStation { frame: frames_p[si], seg: trimmed.primal(), u: us[si].val });
+            }
+            patch_specs.push((sd, sp, role_out));
+        }
+    }
+
+    let mut out = DualSolidPatches::default();
+    for (sd, sp, role) in patch_specs {
+        let dl = DualLoft3::new(sd, sp, interp, false)?;
+        for (si, st) in dl.stations.iter().enumerate() {
+            let zero = Dual::constant(0.0);
+            if si == 0 || si + 1 == k {
+                for vv in [0.0, 1.0] {
+                    let c2 = st.seg.eval_dual(Dual::constant(vv));
+                    let wp = st.frame.apply([c2[0], c2[1], zero]);
+                    out.hints.push(([wp[0].val, wp[1].val, wp[2].val], [wp[0].deriv, wp[1].deriv, wp[2].deriv]));
+                }
+            }
+        }
+        out.patches.push(DualPatchSurface { surface: Arc::new(dl), role: format!("side:{role}") });
+    }
+    let f_start = frames_d[0];
+    let f_end = frames_d[k - 1];
+    let n_start = dual_mul3([f_start.m[0][2], f_start.m[1][2], f_start.m[2][2]], Dual::constant(-1.0));
+    let n_end = [f_end.m[0][2], f_end.m[1][2], f_end.m[2][2]];
+    out.patches.push(DualPatchSurface {
+        surface: Arc::new(DualPlane3::from_point_normal(f_start.t, n_start)),
+        role: "start".to_string(),
+    });
+    out.patches.push(DualPatchSurface {
+        surface: Arc::new(DualPlane3::from_point_normal(f_end.t, n_end)),
+        role: "end".to_string(),
+    });
+    Some(out)
+}
+
+// ============================================================================
+// 8. Unit Tests (Bishop Frame, Surface3 Invariants < 1e-12, Discretization)
 // ============================================================================
 
 #[cfg(test)]

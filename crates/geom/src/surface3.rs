@@ -5,8 +5,10 @@
 //! and world-frame curved/planar surface implementations using `Pose3`.
 
 use crate::error::{GeomError, GeomResult};
+use crate::expr::Dual;
 use crate::math::*;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SurfaceId(pub u32);
@@ -844,7 +846,7 @@ pub enum ExtrudeWall2d {
 }
 
 impl ExtrudeWall2d {
-    fn eval(&self, t: f64) -> V2 {
+    pub(crate) fn eval(&self, t: f64) -> V2 {
         match *self {
             ExtrudeWall2d::Line2 { p0, p1 } => [p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])],
             ExtrudeWall2d::Arc2 { c, r, a0, sweep } => {
@@ -937,7 +939,7 @@ impl ExtrudeWall2d {
         }
     }
 
-    fn tangent_normal_curvature(&self, t: f64) -> (V2, V2, f64) {
+    pub(crate) fn tangent_normal_curvature(&self, t: f64) -> (V2, V2, f64) {
         let d = self.deriv(t);
         let len = norm2(d);
         let tan = if len > 0.0 { [d[0] / len, d[1] / len] } else { [1.0, 0.0] };
@@ -1665,5 +1667,810 @@ mod tests {
         // Flip one triangle -> breaks watertight closure
         plc.tris[0].v = [0, 1, 2];
         assert!(plc.watertight_check().is_err());
+    }
+}
+
+// ============================================================================
+// Cold post-construction forward-mode AD (`Surface3Dual` + `DualAff3`)
+// ============================================================================
+
+#[inline]
+pub fn dual_dot3(a: [Dual; 3], b: [Dual; 3]) -> Dual {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+pub fn dual_cross3(a: [Dual; 3], b: [Dual; 3]) -> [Dual; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+#[inline]
+pub fn dual_norm3(a: [Dual; 3]) -> Dual {
+    dual_dot3(a, a).sqrt()
+}
+
+#[inline]
+pub fn dual_unit3(a: [Dual; 3]) -> [Dual; 3] {
+    let n = dual_norm3(a);
+    if n.val <= 1e-300 {
+        return [Dual::constant(0.0); 3];
+    }
+    [a[0] / n, a[1] / n, a[2] / n]
+}
+
+/// Transform a primal local gradient `g_loc` into the world frame via `M^{-T} g_loc`
+/// (exact gradient of `F(M^{-1}(p - t))` with respect to `p`).
+#[inline]
+pub(crate) fn world_grad_from_inv_aff(inv_aff: &Aff3, g_loc: V3) -> V3 {
+    [
+        g_loc[0] * inv_aff.m[0][0] + g_loc[1] * inv_aff.m[1][0] + g_loc[2] * inv_aff.m[2][0],
+        g_loc[0] * inv_aff.m[0][1] + g_loc[1] * inv_aff.m[1][1] + g_loc[2] * inv_aff.m[2][1],
+        g_loc[0] * inv_aff.m[0][2] + g_loc[1] * inv_aff.m[1][2] + g_loc[2] * inv_aff.m[2][2],
+    ]
+}
+
+/// Dual 3D affine transformation `x -> m * p + t` carrying primal matrix/translation and exact
+/// first derivatives with respect to a scalar design parameter `theta`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DualAff3 {
+    pub m: [[Dual; 3]; 3],
+    pub t: [Dual; 3],
+}
+
+impl DualAff3 {
+    pub const ID: Self = Self {
+        m: [
+            [Dual::constant(1.0), Dual::constant(0.0), Dual::constant(0.0)],
+            [Dual::constant(0.0), Dual::constant(1.0), Dual::constant(0.0)],
+            [Dual::constant(0.0), Dual::constant(0.0), Dual::constant(1.0)],
+        ],
+        t: [Dual::constant(0.0); 3],
+    };
+
+    #[inline]
+    pub fn apply(&self, p: [Dual; 3]) -> [Dual; 3] {
+        let row = |i: usize| self.m[i][0] * p[0] + self.m[i][1] * p[1] + self.m[i][2] * p[2] + self.t[i];
+        [row(0), row(1), row(2)]
+    }
+
+    #[inline]
+    pub fn apply_dir(&self, v: [Dual; 3]) -> [Dual; 3] {
+        let row = |i: usize| self.m[i][0] * v[0] + self.m[i][1] * v[1] + self.m[i][2] * v[2];
+        [row(0), row(1), row(2)]
+    }
+
+    #[inline]
+    pub fn primal_aff3(&self) -> Aff3 {
+        Aff3 {
+            m: [
+                [self.m[0][0].val, self.m[0][1].val, self.m[0][2].val],
+                [self.m[1][0].val, self.m[1][1].val, self.m[1][2].val],
+                [self.m[2][0].val, self.m[2][1].val, self.m[2][2].val],
+            ],
+            t: [self.t[0].val, self.t[1].val, self.t[2].val],
+        }
+    }
+
+    pub fn from_pose3(p: &Pose3) -> Self {
+        let s = Dual::constant(p.scale);
+        let m = [
+            [Dual::constant(p.axes[0][0]) * s, Dual::constant(p.axes[1][0]) * s, Dual::constant(p.axes[2][0]) * s],
+            [Dual::constant(p.axes[0][1]) * s, Dual::constant(p.axes[1][1]) * s, Dual::constant(p.axes[2][1]) * s],
+            [Dual::constant(p.axes[0][2]) * s, Dual::constant(p.axes[1][2]) * s, Dual::constant(p.axes[2][2]) * s],
+        ];
+        Self { m, t: [Dual::constant(p.origin[0]), Dual::constant(p.origin[1]), Dual::constant(p.origin[2])] }
+    }
+
+    pub fn from_frame(origin: [Dual; 3], u: [Dual; 3], v: [Dual; 3], w: [Dual; 3]) -> Self {
+        Self { m: [[u[0], v[0], w[0]], [u[1], v[1], w[1]], [u[2], v[2], w[2]]], t: origin }
+    }
+
+    pub fn from_aff2_xy(m: [[Dual; 2]; 2], t: [Dual; 2]) -> Self {
+        let z = Dual::constant(0.0);
+        let one = Dual::constant(1.0);
+        Self { m: [[m[0][0], m[0][1], z], [m[1][0], m[1][1], z], [z, z, one]], t: [t[0], t[1], z] }
+    }
+
+    pub fn det(&self) -> Dual {
+        let m = &self.m;
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    }
+
+    pub fn cofactor(&self) -> [[Dual; 3]; 3] {
+        let m = &self.m;
+        [
+            [
+                m[1][1] * m[2][2] - m[1][2] * m[2][1],
+                m[1][2] * m[2][0] - m[1][0] * m[2][2],
+                m[1][0] * m[2][1] - m[1][1] * m[2][0],
+            ],
+            [
+                m[0][2] * m[2][1] - m[0][1] * m[2][2],
+                m[0][0] * m[2][2] - m[0][2] * m[2][0],
+                m[0][1] * m[2][0] - m[0][0] * m[2][1],
+            ],
+            [
+                m[0][1] * m[1][2] - m[0][2] * m[1][1],
+                m[0][2] * m[1][0] - m[0][0] * m[1][2],
+                m[0][0] * m[1][1] - m[0][1] * m[1][0],
+            ],
+        ]
+    }
+
+    pub fn inverse(&self) -> Option<Self> {
+        let d = self.det();
+        if !d.is_finite() || d.val.abs() <= 1e-300 {
+            return None;
+        }
+        let inv_d = Dual::constant(1.0) / d;
+        let c = self.cofactor();
+        let m = [
+            [c[0][0] * inv_d, c[1][0] * inv_d, c[2][0] * inv_d],
+            [c[0][1] * inv_d, c[1][1] * inv_d, c[2][1] * inv_d],
+            [c[0][2] * inv_d, c[1][2] * inv_d, c[2][2] * inv_d],
+        ];
+        let inv_lin = Self { m, t: [Dual::constant(0.0); 3] };
+        let t_pos = inv_lin.apply_dir(self.t);
+        let t = [-t_pos[0], -t_pos[1], -t_pos[2]];
+        Some(Self { m, t })
+    }
+
+    /// Maps a local normal vector through `M^{-T}` (unit-normalized in `Dual` arithmetic,
+    /// preserving outward orientation under reflections via `det.val.signum()`).
+    pub fn apply_normal(&self, n: [Dual; 3]) -> [Dual; 3] {
+        let d = self.det();
+        if !d.is_finite() || d.val == 0.0 {
+            return [Dual::constant(0.0); 3];
+        }
+        let sgn = Dual::constant(d.val.signum());
+        let c = self.cofactor();
+        let v = [
+            (c[0][0] * n[0] + c[0][1] * n[1] + c[0][2] * n[2]) * sgn,
+            (c[1][0] * n[0] + c[1][1] * n[1] + c[1][2] * n[2]) * sgn,
+            (c[2][0] * n[0] + c[2][1] * n[1] + c[2][2] * n[2]) * sgn,
+        ];
+        dual_unit3(v)
+    }
+
+    /// `self` applied after `o`.
+    pub fn after(&self, o: &Self) -> Self {
+        let mut m = [[Dual::constant(0.0); 3]; 3];
+        for (i, row) in m.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                *cell = self.m[i][0] * o.m[0][j] + self.m[i][1] * o.m[1][j] + self.m[i][2] * o.m[2][j];
+            }
+        }
+        Self { m, t: self.apply(o.t) }
+    }
+
+    pub fn translate(t: [Dual; 3]) -> Self {
+        Self { t, ..Self::ID }
+    }
+
+    pub fn scaling(s: Dual, about: [Dual; 3]) -> Self {
+        let one_minus_s = Dual::constant(1.0) - s;
+        Self {
+            m: [
+                [s, Dual::constant(0.0), Dual::constant(0.0)],
+                [Dual::constant(0.0), s, Dual::constant(0.0)],
+                [Dual::constant(0.0), Dual::constant(0.0), s],
+            ],
+            t: [about[0] * one_minus_s, about[1] * one_minus_s, about[2] * one_minus_s],
+        }
+    }
+
+    pub fn scaling_aniso(f: [Dual; 3], about: [Dual; 3]) -> Self {
+        let z = Dual::constant(0.0);
+        let one = Dual::constant(1.0);
+        Self {
+            m: [[f[0], z, z], [z, f[1], z], [z, z, f[2]]],
+            t: [about[0] * (one - f[0]), about[1] * (one - f[1]), about[2] * (one - f[2])],
+        }
+    }
+
+    pub fn mirror(axis: usize, at: Dual) -> Self {
+        let mut a = Self::ID;
+        a.m[axis][axis] = Dual::constant(-1.0);
+        a.t[axis] = at * Dual::constant(2.0);
+        a
+    }
+
+    pub fn rotation(k: V3, rad: Dual, about: [Dual; 3]) -> Self {
+        let (s, c) = rad.sin_cos();
+        let omc = Dual::constant(1.0) - c;
+        let (kx, ky, kz) = (Dual::constant(k[0]), Dual::constant(k[1]), Dual::constant(k[2]));
+        let m = [
+            [c + kx * kx * omc, kx * ky * omc - kz * s, kx * kz * omc + ky * s],
+            [ky * kx * omc + kz * s, c + ky * ky * omc, ky * kz * omc - kx * s],
+            [kz * kx * omc - ky * s, kz * ky * omc + kx * s, c + kz * kz * omc],
+        ];
+        let r = Self { m, t: [Dual::constant(0.0); 3] };
+        let neg_about = [-about[0], -about[1], -about[2]];
+        Self::translate(about).after(&r).after(&Self::translate(neg_about))
+    }
+
+    /// Maps local `(u, v, w)` into world axes via `scene::axis_perm(axis)`.
+    pub fn from_axis_perm(axis: usize) -> Self {
+        let pm = crate::scene::axis_perm(axis);
+        let mut m = [[Dual::constant(0.0); 3]; 3];
+        for i in 0..3 {
+            m[pm[i]][i] = Dual::constant(1.0);
+        }
+        Self { m, t: [Dual::constant(0.0); 3] }
+    }
+
+    /// Right-handed frame matching `Pose3::from_axis(origin, axis)`.
+    pub fn from_right_handed_axis(origin: [Dual; 3], axis: usize) -> Self {
+        let a = axis % 3;
+        let b = (a + 1) % 3;
+        let c = (a + 2) % 3;
+        let mut m = [[Dual::constant(0.0); 3]; 3];
+        m[b][0] = Dual::constant(1.0);
+        m[c][1] = Dual::constant(1.0);
+        m[a][2] = Dual::constant(1.0);
+        Self { m, t: origin }
+    }
+}
+
+/// Cold post-construction dual (forward-mode AD) evaluation interface for 3D surfaces.
+///
+/// Kept completely separate from [`Surface3`] so hot-path `Surface3::project` and `f64` B-rep
+/// evaluation incur zero `Dual` overhead.
+pub trait Surface3Dual: Send + Sync + std::fmt::Debug {
+    fn kind_name(&self) -> &'static str;
+
+    /// Evaluates `(signed_dist, unit_normal, vn_along_unit_normal)` at fixed world point `p`.
+    fn eval_raw_dual(&self, p: [f64; 3]) -> Option<(f64, [f64; 3], f64)>;
+
+    /// Evaluates the dual surface point `S(uv; theta)` at `(u, v)`.
+    fn eval_dual(&self, uv: [Dual; 2]) -> Option<[Dual; 3]> {
+        let _ = uv;
+        None
+    }
+
+    /// Evaluates the unit dual surface normal `n(uv; theta)` at `(u, v)`.
+    fn normal_dual(&self, uv: [Dual; 2]) -> Option<[Dual; 3]> {
+        let _ = uv;
+        None
+    }
+
+    /// Evaluates the dual implicit residual `F(p; theta)` (`F = 0` on surface).
+    fn implicit_f_dual(&self, p: [Dual; 3]) -> Option<Dual> {
+        let _ = p;
+        None
+    }
+
+    /// Spatial gradient `grad_p F` of `implicit_f_dual` at primal point `p`.
+    fn implicit_grad_f(&self, p: [f64; 3]) -> Option<[f64; 3]> {
+        let _ = p;
+        None
+    }
+
+    /// Cold primal `(uv, signed_distance)` lookup from world point `p` for parametric surfaces.
+    fn project_uv_primal(&self, p: [f64; 3]) -> Option<([f64; 2], f64)> {
+        let _ = p;
+        None
+    }
+
+    /// Evaluates exact outward normal velocity along `outward_n` at surface point `p`.
+    fn normal_velocity_along(&self, p: [f64; 3], outward_n: [f64; 3]) -> f64 {
+        if let (Some(g), Some(f_d)) = (
+            self.implicit_grad_f(p),
+            self.implicit_f_dual([Dual::constant(p[0]), Dual::constant(p[1]), Dual::constant(p[2])]),
+        ) {
+            let denom = dot3(outward_n, g);
+            if denom.abs() > 1e-18 {
+                return -f_d.deriv / denom;
+            }
+        }
+        let Some((_, n_s, vn)) = self.eval_raw_dual(p) else {
+            return 0.0;
+        };
+        if dot3(n_s, outward_n) >= 0.0 {
+            vn
+        } else {
+            -vn
+        }
+    }
+
+    /// Evaluates full 3D parametric point velocity `dp/dtheta` at fixed surface `(u, v)`
+    /// closest to `p`, when parametric `project_uv_primal`/`eval_dual` are available.
+    fn eval_dp_at(&self, p: [f64; 3]) -> Option<[f64; 3]> {
+        let (uv, _) = self.project_uv_primal(p)?;
+        let pd = self.eval_dual([Dual::constant(uv[0]), Dual::constant(uv[1])])?;
+        Some([pd[0].deriv, pd[1].deriv, pd[2].deriv])
+    }
+}
+
+fn eval_raw_from_implicit(surf: &dyn Surface3Dual, p: [f64; 3]) -> Option<(f64, [f64; 3], f64)> {
+    let pd = [Dual::constant(p[0]), Dual::constant(p[1]), Dual::constant(p[2])];
+    let f = surf.implicit_f_dual(pd)?;
+    let g_w = surf.implicit_grad_f(p)?;
+    let gl = norm3(g_w);
+    if gl <= 1e-30 {
+        return None;
+    }
+    Some((f.val / gl, mul3(g_w, 1.0 / gl), -f.deriv / gl))
+}
+
+fn eval_raw_from_parametric(surf: &dyn Surface3Dual, p: [f64; 3]) -> Option<(f64, [f64; 3], f64)> {
+    let (uv, sd) = surf.project_uv_primal(p)?;
+    let uvd = [Dual::constant(uv[0]), Dual::constant(uv[1])];
+    let pd = surf.eval_dual(uvd)?;
+    let nd = surf.normal_dual(uvd)?;
+    let n = [nd[0].val, nd[1].val, nd[2].val];
+    let nl = norm3(n);
+    if nl <= 1e-30 {
+        return None;
+    }
+    let n_unit = mul3(n, 1.0 / nl);
+    let dp = [pd[0].deriv, pd[1].deriv, pd[2].deriv];
+    Some((sd, n_unit, dot3(dp, n_unit)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DualPlane3 {
+    pub n: [Dual; 3],
+    pub d: Dual,
+}
+
+impl DualPlane3 {
+    pub fn from_point_normal(origin: [Dual; 3], normal: [Dual; 3]) -> Self {
+        let n = dual_unit3(normal);
+        let d = dual_dot3(n, origin);
+        Self { n, d }
+    }
+
+    pub fn from_local(aff: &DualAff3, q0: [Dual; 3], n0: [Dual; 3]) -> Self {
+        let p_w = aff.apply(q0);
+        let n_w = aff.apply_normal(n0);
+        Self { n: n_w, d: dual_dot3(n_w, p_w) }
+    }
+}
+
+impl Surface3Dual for DualPlane3 {
+    fn kind_name(&self) -> &'static str {
+        "plane"
+    }
+
+    fn eval_raw_dual(&self, p: [f64; 3]) -> Option<(f64, [f64; 3], f64)> {
+        eval_raw_from_implicit(self, p)
+    }
+
+    fn implicit_f_dual(&self, p: [Dual; 3]) -> Option<Dual> {
+        Some(dual_dot3(self.n, p) - self.d)
+    }
+
+    fn implicit_grad_f(&self, _p: [f64; 3]) -> Option<[f64; 3]> {
+        Some([self.n[0].val, self.n[1].val, self.n[2].val])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DualCylinder3 {
+    pub inv_pose: DualAff3,
+    pub rx: Dual,
+    pub ry: Dual,
+}
+
+impl Surface3Dual for DualCylinder3 {
+    fn kind_name(&self) -> &'static str {
+        "cylinder"
+    }
+
+    fn eval_raw_dual(&self, p: [f64; 3]) -> Option<(f64, [f64; 3], f64)> {
+        eval_raw_from_implicit(self, p)
+    }
+
+    fn implicit_f_dual(&self, p: [Dual; 3]) -> Option<Dual> {
+        let q = self.inv_pose.apply(p);
+        let u = q[0] / self.rx;
+        let v = q[1] / self.ry;
+        Some(u * u + v * v - Dual::constant(1.0))
+    }
+
+    fn implicit_grad_f(&self, p: [f64; 3]) -> Option<[f64; 3]> {
+        let inv_p = self.inv_pose.primal_aff3();
+        let q = inv_p.apply(p);
+        let g_loc = [2.0 * q[0] / (self.rx.val * self.rx.val), 2.0 * q[1] / (self.ry.val * self.ry.val), 0.0];
+        Some(world_grad_from_inv_aff(&inv_p, g_loc))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DualCone3 {
+    pub inv_pose: DualAff3,
+    pub r0: Dual,
+    pub r1: Dual,
+    pub h: Dual,
+}
+
+impl Surface3Dual for DualCone3 {
+    fn kind_name(&self) -> &'static str {
+        "cone"
+    }
+
+    fn eval_raw_dual(&self, p: [f64; 3]) -> Option<(f64, [f64; 3], f64)> {
+        eval_raw_from_implicit(self, p)
+    }
+
+    fn implicit_f_dual(&self, p: [Dual; 3]) -> Option<Dual> {
+        let q = self.inv_pose.apply(p);
+        let rho = q[0].hypot(q[1]);
+        if rho.val <= 1e-14 * self.r0.val.max(self.r1.val).max(1.0) {
+            return None;
+        }
+        let slope = (self.r1 - self.r0) / self.h;
+        Some(rho - (self.r0 + slope * q[2]))
+    }
+
+    fn implicit_grad_f(&self, p: [f64; 3]) -> Option<[f64; 3]> {
+        let inv_p = self.inv_pose.primal_aff3();
+        let q = inv_p.apply(p);
+        let rho = q[0].hypot(q[1]);
+        if rho <= 1e-14 * self.r0.val.max(self.r1.val).max(1.0) {
+            return None;
+        }
+        let slope = (self.r1.val - self.r0.val) / self.h.val;
+        let g_loc = [q[0] / rho, q[1] / rho, -slope];
+        Some(world_grad_from_inv_aff(&inv_p, g_loc))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DualSphere3 {
+    pub inv_pose: DualAff3,
+    pub center: [Dual; 3],
+    pub r: Dual,
+}
+
+impl Surface3Dual for DualSphere3 {
+    fn kind_name(&self) -> &'static str {
+        "sphere"
+    }
+
+    fn eval_raw_dual(&self, p: [f64; 3]) -> Option<(f64, [f64; 3], f64)> {
+        eval_raw_from_implicit(self, p)
+    }
+
+    fn implicit_f_dual(&self, p: [Dual; 3]) -> Option<Dual> {
+        let q0 = self.inv_pose.apply(p);
+        let q = [q0[0] - self.center[0], q0[1] - self.center[1], q0[2] - self.center[2]];
+        Some(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] - self.r * self.r)
+    }
+
+    fn implicit_grad_f(&self, p: [f64; 3]) -> Option<[f64; 3]> {
+        let inv_p = self.inv_pose.primal_aff3();
+        let q0 = inv_p.apply(p);
+        let g_loc = [
+            2.0 * (q0[0] - self.center[0].val),
+            2.0 * (q0[1] - self.center[1].val),
+            2.0 * (q0[2] - self.center[2].val),
+        ];
+        Some(world_grad_from_inv_aff(&inv_p, g_loc))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DualTorus3 {
+    pub inv_pose: DualAff3,
+    pub major: Dual,
+    pub minor: Dual,
+}
+
+impl Surface3Dual for DualTorus3 {
+    fn kind_name(&self) -> &'static str {
+        "torus"
+    }
+
+    fn eval_raw_dual(&self, p: [f64; 3]) -> Option<(f64, [f64; 3], f64)> {
+        eval_raw_from_implicit(self, p)
+    }
+
+    fn implicit_f_dual(&self, p: [Dual; 3]) -> Option<Dual> {
+        let q = self.inv_pose.apply(p);
+        let rho = q[0].hypot(q[1]);
+        if rho.val <= 1e-14 * self.major.val.max(1.0) {
+            return None;
+        }
+        let dr = rho - self.major;
+        Some(dr * dr + q[2] * q[2] - self.minor * self.minor)
+    }
+
+    fn implicit_grad_f(&self, p: [f64; 3]) -> Option<[f64; 3]> {
+        let inv_p = self.inv_pose.primal_aff3();
+        let q = inv_p.apply(p);
+        let rho = q[0].hypot(q[1]);
+        if rho <= 1e-14 * self.major.val.max(1.0) {
+            return None;
+        }
+        let dr = rho - self.major.val;
+        let g_loc = [2.0 * dr * (q[0] / rho), 2.0 * dr * (q[1] / rho), 2.0 * q[2]];
+        Some(world_grad_from_inv_aff(&inv_p, g_loc))
+    }
+}
+
+/// Cold dual 2D curve primitive aligned 1-to-1 with [`ExtrudeWall2d`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DualExtrudeWall2d {
+    Line2 { p0: [Dual; 2], p1: [Dual; 2] },
+    Arc2 { c: [Dual; 2], r: Dual, a0: Dual, sweep: Dual },
+    Ell2 { c: [Dual; 2], a: Dual, b: Dual, phi: Dual },
+    Quad2 { p: [[Dual; 2]; 3] },
+    Cubic2 { p: [[Dual; 2]; 4] },
+}
+
+impl DualExtrudeWall2d {
+    pub fn primal(&self) -> ExtrudeWall2d {
+        match *self {
+            Self::Line2 { p0, p1 } => ExtrudeWall2d::Line2 { p0: [p0[0].val, p0[1].val], p1: [p1[0].val, p1[1].val] },
+            Self::Arc2 { c, r, a0, sweep } => {
+                ExtrudeWall2d::Arc2 { c: [c[0].val, c[1].val], r: r.val, a0: a0.val, sweep: sweep.val }
+            }
+            Self::Ell2 { c, a, b, phi } => {
+                ExtrudeWall2d::Ell2 { c: [c[0].val, c[1].val], a: a.val, b: b.val, phi: phi.val }
+            }
+            Self::Quad2 { p } => ExtrudeWall2d::Quad2 { p: p.map(|q| [q[0].val, q[1].val]) },
+            Self::Cubic2 { p } => ExtrudeWall2d::Cubic2 { p: p.map(|q| [q[0].val, q[1].val]) },
+        }
+    }
+
+    pub fn eval_dual(&self, t: Dual) -> [Dual; 2] {
+        match *self {
+            Self::Line2 { p0, p1 } => [p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t],
+            Self::Arc2 { c, r, a0, sweep } => {
+                let (s, cs) = (a0 + t * sweep).sin_cos();
+                [c[0] + r * cs, c[1] + r * s]
+            }
+            Self::Ell2 { c, a, b, phi } => {
+                let (sp, cp) = phi.sin_cos();
+                let (st, ct) = t.sin_cos();
+                let lx = a * ct;
+                let ly = b * st;
+                [c[0] + cp * lx - sp * ly, c[1] + sp * lx + cp * ly]
+            }
+            Self::Quad2 { p } => {
+                let u = Dual::constant(1.0) - t;
+                let (a, b, c) = (u * u, Dual::constant(2.0) * u * t, t * t);
+                [a * p[0][0] + b * p[1][0] + c * p[2][0], a * p[0][1] + b * p[1][1] + c * p[2][1]]
+            }
+            Self::Cubic2 { p } => {
+                let u = Dual::constant(1.0) - t;
+                let u2 = u * u;
+                let t2 = t * t;
+                let (a, b, c, d) = (u2 * u, Dual::constant(3.0) * u2 * t, Dual::constant(3.0) * u * t2, t2 * t);
+                [
+                    a * p[0][0] + b * p[1][0] + c * p[2][0] + d * p[3][0],
+                    a * p[0][1] + b * p[1][1] + c * p[2][1] + d * p[3][1],
+                ]
+            }
+        }
+    }
+
+    pub fn deriv_dual(&self, t: Dual) -> [Dual; 2] {
+        match *self {
+            Self::Line2 { p0, p1 } => [p1[0] - p0[0], p1[1] - p0[1]],
+            Self::Arc2 { r, a0, sweep, .. } => {
+                let (s, cs) = (a0 + t * sweep).sin_cos();
+                [-r * sweep * s, r * sweep * cs]
+            }
+            Self::Ell2 { a, b, phi, .. } => {
+                let (sp, cp) = phi.sin_cos();
+                let (st, ct) = t.sin_cos();
+                let lx = -a * st;
+                let ly = b * ct;
+                [cp * lx - sp * ly, sp * lx + cp * ly]
+            }
+            Self::Quad2 { p } => {
+                let u = Dual::constant(1.0) - t;
+                let two = Dual::constant(2.0);
+                [
+                    two * u * (p[1][0] - p[0][0]) + two * t * (p[2][0] - p[1][0]),
+                    two * u * (p[1][1] - p[0][1]) + two * t * (p[2][1] - p[1][1]),
+                ]
+            }
+            Self::Cubic2 { p } => {
+                let u = Dual::constant(1.0) - t;
+                let three = Dual::constant(3.0);
+                let six = Dual::constant(6.0);
+                let (a0, a1, a2) = (three * u * u, six * u * t, three * t * t);
+                [
+                    a0 * (p[1][0] - p[0][0]) + a1 * (p[2][0] - p[1][0]) + a2 * (p[3][0] - p[2][0]),
+                    a0 * (p[1][1] - p[0][1]) + a1 * (p[2][1] - p[1][1]) + a2 * (p[3][1] - p[2][1]),
+                ]
+            }
+        }
+    }
+
+    /// Outward 2D unit normal `[dy, -dx] / ||d||` for a CCW profile.
+    pub fn normal_dual(&self, t: Dual) -> [Dual; 2] {
+        let d = self.deriv_dual(t);
+        let len = d[0].hypot(d[1]);
+        if len.val <= 1e-30 {
+            return [Dual::constant(1.0), Dual::constant(0.0)];
+        }
+        [d[1] / len, -d[0] / len]
+    }
+}
+
+/// Cold dual wrapper for [`Extrude3`], supporting arbitrary `DualAff3` transforms (including anisotropic scaling).
+#[derive(Clone, Debug)]
+pub struct DualExtrude3 {
+    pub pose: DualAff3,
+    pub seg: DualExtrudeWall2d,
+    pub z0: Dual,
+    pub z1: Dual,
+    pub taper_rad: Dual,
+    pub inward: bool,
+    inv_primal_aff: Aff3,
+    local_primal: Extrude3,
+}
+
+impl DualExtrude3 {
+    pub fn new(
+        pose: DualAff3,
+        seg: DualExtrudeWall2d,
+        z0: Dual,
+        z1: Dual,
+        taper_rad: Dual,
+        inward: bool,
+    ) -> Option<Self> {
+        let inv_primal_aff = pose.primal_aff3().inverse()?;
+        let local_primal = Extrude3::new(Pose3::ID, seg.primal(), z0.val, z1.val, taper_rad.val, inward);
+        Some(Self { pose, seg, z0, z1, taper_rad, inward, inv_primal_aff, local_primal })
+    }
+}
+
+impl Surface3Dual for DualExtrude3 {
+    fn kind_name(&self) -> &'static str {
+        "extrude"
+    }
+
+    fn eval_raw_dual(&self, p: [f64; 3]) -> Option<(f64, [f64; 3], f64)> {
+        eval_raw_from_parametric(self, p)
+    }
+
+    fn eval_dual(&self, uv: [Dual; 2]) -> Option<[Dual; 3]> {
+        let c = self.seg.eval_dual(uv[0]);
+        let n2 = self.seg.normal_dual(uv[0]);
+        let off = (uv[1] - self.z0) * self.taper_rad.tan();
+        Some(self.pose.apply([c[0] - off * n2[0], c[1] - off * n2[1], uv[1]]))
+    }
+
+    fn normal_dual(&self, uv: [Dual; 2]) -> Option<[Dual; 3]> {
+        let n2 = self.seg.normal_dual(uv[0]);
+        let (sa, ca) = self.taper_rad.sin_cos();
+        let sgn = Dual::constant(if self.inward { -1.0 } else { 1.0 });
+        let n_loc = [ca * n2[0] * sgn, ca * n2[1] * sgn, sa * sgn];
+        Some(self.pose.apply_normal(n_loc))
+    }
+
+    fn project_uv_primal(&self, p: [f64; 3]) -> Option<([f64; 2], f64)> {
+        let q = self.inv_primal_aff.apply(p);
+        let h = self.local_primal.project(q);
+        let p_w = self.pose.primal_aff3().apply(h.p);
+        let n_loc = h.n;
+        let g_w = world_grad_from_inv_aff(&self.inv_primal_aff, n_loc);
+        let gl = norm3(g_w);
+        let n_w = if gl > 1e-30 { mul3(g_w, 1.0 / gl) } else { h.n };
+        let sd = dot3(sub3(p, p_w), n_w);
+        Some((h.uv, sd))
+    }
+}
+
+/// Cold dual wrapper for [`RevolvedCurve3`], supporting arbitrary `DualAff3` transforms and curved meridians.
+#[derive(Clone, Debug)]
+pub struct DualRevolvedCurve3 {
+    pub pose: DualAff3,
+    pub seg: DualExtrudeWall2d,
+    pub t_range: [f64; 2],
+    pub inward: bool,
+    inv_primal_aff: Aff3,
+    local_primal: RevolvedCurve3,
+}
+
+impl DualRevolvedCurve3 {
+    pub fn new(pose: DualAff3, seg: DualExtrudeWall2d, t_range: [f64; 2], inward: bool) -> Option<Self> {
+        let inv_primal_aff = pose.primal_aff3().inverse()?;
+        let local_primal = RevolvedCurve3::new(Pose3::ID, seg.primal(), t_range, inward);
+        Some(Self { pose, seg, t_range, inward, inv_primal_aff, local_primal })
+    }
+}
+
+impl Surface3Dual for DualRevolvedCurve3 {
+    fn kind_name(&self) -> &'static str {
+        "revolve_curve"
+    }
+
+    fn eval_raw_dual(&self, p: [f64; 3]) -> Option<(f64, [f64; 3], f64)> {
+        eval_raw_from_parametric(self, p)
+    }
+
+    fn eval_dual(&self, uv: [Dual; 2]) -> Option<[Dual; 3]> {
+        let c = self.seg.eval_dual(uv[1]);
+        let (su, cu) = uv[0].sin_cos();
+        Some(self.pose.apply([c[0] * cu, c[0] * su, c[1]]))
+    }
+
+    fn normal_dual(&self, uv: [Dual; 2]) -> Option<[Dual; 3]> {
+        let n2 = self.seg.normal_dual(uv[1]);
+        let (su, cu) = uv[0].sin_cos();
+        let sgn = Dual::constant(if self.inward { -1.0 } else { 1.0 });
+        let n_loc = [n2[0] * cu * sgn, n2[0] * su * sgn, n2[1] * sgn];
+        Some(self.pose.apply_normal(n_loc))
+    }
+
+    fn project_uv_primal(&self, p: [f64; 3]) -> Option<([f64; 2], f64)> {
+        let q = self.inv_primal_aff.apply(p);
+        let h = self.local_primal.project(q);
+        let p_w = self.pose.primal_aff3().apply(h.p);
+        let g_w = world_grad_from_inv_aff(&self.inv_primal_aff, h.n);
+        let gl = norm3(g_w);
+        let n_w = if gl > 1e-30 { mul3(g_w, 1.0 / gl) } else { h.n };
+        let sd = dot3(sub3(p, p_w), n_w);
+        Some((h.uv, sd))
+    }
+}
+
+/// Cold dual wrapper transforming any [`Surface3Dual`] through an affine [`DualAff3`].
+#[derive(Clone, Debug)]
+pub struct DualTransformedSurface3 {
+    pub inner: Arc<dyn Surface3Dual>,
+    pub aff: DualAff3,
+    pub inv_aff: DualAff3,
+    inv_primal: Aff3,
+}
+
+impl DualTransformedSurface3 {
+    pub fn new(inner: Arc<dyn Surface3Dual>, aff: DualAff3) -> Option<Self> {
+        let inv_aff = aff.inverse()?;
+        let inv_primal = inv_aff.primal_aff3();
+        Some(Self { inner, aff, inv_aff, inv_primal })
+    }
+}
+
+impl Surface3Dual for DualTransformedSurface3 {
+    fn kind_name(&self) -> &'static str {
+        self.inner.kind_name()
+    }
+
+    fn eval_raw_dual(&self, p: [f64; 3]) -> Option<(f64, [f64; 3], f64)> {
+        if let Some(res) = eval_raw_from_implicit(self, p) {
+            return Some(res);
+        }
+        eval_raw_from_parametric(self, p)
+    }
+
+    fn eval_dual(&self, uv: [Dual; 2]) -> Option<[Dual; 3]> {
+        Some(self.aff.apply(self.inner.eval_dual(uv)?))
+    }
+
+    fn normal_dual(&self, uv: [Dual; 2]) -> Option<[Dual; 3]> {
+        Some(self.aff.apply_normal(self.inner.normal_dual(uv)?))
+    }
+
+    fn implicit_f_dual(&self, p: [Dual; 3]) -> Option<Dual> {
+        let q = self.inv_aff.apply(p);
+        self.inner.implicit_f_dual(q)
+    }
+
+    fn implicit_grad_f(&self, p: [f64; 3]) -> Option<[f64; 3]> {
+        let q = self.inv_primal.apply(p);
+        let g_loc = self.inner.implicit_grad_f(q)?;
+        Some(world_grad_from_inv_aff(&self.inv_primal, g_loc))
+    }
+
+    fn project_uv_primal(&self, p: [f64; 3]) -> Option<([f64; 2], f64)> {
+        let q = self.inv_primal.apply(p);
+        let (uv, _) = self.inner.project_uv_primal(q)?;
+        let uvd = [Dual::constant(uv[0]), Dual::constant(uv[1])];
+        let pw_d = self.eval_dual(uvd)?;
+        let nw_d = self.normal_dual(uvd)?;
+        let pw = [pw_d[0].val, pw_d[1].val, pw_d[2].val];
+        let nw = [nw_d[0].val, nw_d[1].val, nw_d[2].val];
+        let nl = norm3(nw);
+        let sd = if nl > 1e-30 { dot3(sub3(p, pw), mul3(nw, 1.0 / nl)) } else { norm3(sub3(p, pw)) };
+        Some((uv, sd))
     }
 }

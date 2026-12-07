@@ -1,6 +1,6 @@
 {
-  "command_count": 141,
-  "catalog_hash": "b3:682bf277cd86d4ce38a9f8fcfac72498",
+  "command_count": 144,
+  "catalog_hash": "b3:91e9f0564b7a5882ed41fac945e1bdad",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -180,6 +180,46 @@
       ],
       "example": "{\"cmd\":\"add_chamfer2d\",\"args\":{\"dist\":0.0,\"target\":\"<target>\"}}",
       "doc_file": "docs/api/add_chamfer2d.md"
+    },
+    {
+      "name": "add_chamfer3d",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "3D Chamfer",
+      "description": "Applies symmetric equal-distance planar bevel chamfers along selected planar creases of a 3D solid. [build; dimensions [3]]",
+      "signature": "add_chamfer3d(dist: number or text, edges: text, target: text or integer, [name: text])",
+      "arguments": [
+        {
+          "name": "dist",
+          "type": "number or text",
+          "required": true,
+          "default": null,
+          "description": "symmetric chamfer setback distance [m] (> 0). a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
+        {
+          "name": "edges",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "selector of planar creases to chamfer (e.g. `creases(extreme(+z))`). selector text, e.g. `outer & plane(x = 0)`"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the 3D solid feature to chamfer. the name of an earlier feature (or its id)"
+        }
+      ],
+      "example": "{\"cmd\":\"add_chamfer3d\",\"args\":{\"dist\":0.0,\"edges\":\"<edges>\",\"target\":\"<target>\"}}",
+      "doc_file": "docs/api/add_chamfer3d.md"
     },
     {
       "name": "add_chip_stack",
@@ -725,6 +765,46 @@
       ],
       "example": "{\"cmd\":\"add_fillet2d\",\"args\":{\"radius\":0.0,\"target\":\"<target>\"}}",
       "doc_file": "docs/api/add_fillet2d.md"
+    },
+    {
+      "name": "add_fillet3d",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "3D Fillet",
+      "description": "Applies constant-radius rolling-ball fillets along planar creases (`Cylinder3`), coaxial cylinder-plane rims (`Torus3`), and 3-edge convex corners (`Sphere3`). [build; dimensions [3]]",
+      "signature": "add_fillet3d(edges: text, radius: number or text, target: text or integer, [name: text])",
+      "arguments": [
+        {
+          "name": "edges",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "selector of creases to round (e.g. `creases(extreme(+z))`). selector text, e.g. `outer & plane(x = 0)`"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "radius",
+          "type": "number or text",
+          "required": true,
+          "default": null,
+          "description": "fillet radius [m] (> 0). a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the 3D solid feature to fillet. the name of an earlier feature (or its id)"
+        }
+      ],
+      "example": "{\"cmd\":\"add_fillet3d\",\"args\":{\"edges\":\"<edges>\",\"radius\":0.0,\"target\":\"<target>\"}}",
+      "doc_file": "docs/api/add_fillet3d.md"
     },
     {
       "name": "add_imprint",
@@ -1669,6 +1749,46 @@
       ],
       "example": "{\"cmd\":\"add_sheet\",\"args\":{\"input\":\"<input>\"}}",
       "doc_file": "docs/api/add_sheet.md"
+    },
+    {
+      "name": "add_shell",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "3D Shell",
+      "description": "Hollows a convex/analytic 3D solid inward to uniform wall `thickness`, optionally leaving selected planar faces open. [build; dimensions [3]]",
+      "signature": "add_shell(target: text or integer, thickness: number or text, [name: text], [open_faces: text or null])",
+      "arguments": [
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "open_faces",
+          "type": "text or null",
+          "required": false,
+          "default": "null",
+          "description": "optional selector of planar faces to open (omit or null for closed hollow shell). optional selector text, e.g. `extreme(+z)`"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the convex/analytic 3D solid feature to hollow. the name of an earlier feature (or its id)"
+        },
+        {
+          "name": "thickness",
+          "type": "number or text",
+          "required": true,
+          "default": null,
+          "description": "inward wall thickness [m] (> 0). a number in metres (or the unit of the field) or an expression over the model parameters"
+        }
+      ],
+      "example": "{\"cmd\":\"add_shell\",\"args\":{\"target\":\"<target>\",\"thickness\":0.0}}",
+      "doc_file": "docs/api/add_shell.md"
     },
     {
       "name": "add_size",

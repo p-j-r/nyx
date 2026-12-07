@@ -242,6 +242,18 @@ pub fn to_rust(l: &FeatureList) -> String {
             Op::Intersect { ids: v } => format!("m.intersect({n}, &[{}])", ids(v)),
             Op::Imprint { target, tool } => format!("m.imprint({n}, f{target}, f{tool})"),
             Op::Split { target, tool } => format!("m.split({n}, f{target}, f{tool})"),
+            Op::Chamfer3d { target, edges, dist } => {
+                format!("m.chamfer_3d({n}, f{target}, Selector::parse({:?}).unwrap(), {})", edges.to_string(), e(dist))
+            }
+            Op::Fillet3d { target, edges, radius } => {
+                format!("m.fillet_3d({n}, f{target}, Selector::parse({:?}).unwrap(), {})", edges.to_string(), e(radius))
+            }
+            Op::Shell { target, thickness, open_faces } => {
+                let of = open_faces
+                    .as_ref()
+                    .map_or("None".to_string(), |s| format!("Some(Selector::parse({:?}).unwrap())", s.to_string()));
+                format!("m.shell({n}, f{target}, {}, {of})", e(thickness))
+            }
             Op::Difference { a, b } => format!("m.difference({n}, f{a}, &[{}])", ids(b)),
             Op::Overlay { regions, pins, .. } if f.name == "overlay" => {
                 if pins.is_empty() && regions.iter().all(|r| r.kind == RegionKind::Material && r.pinned_id.is_none()) {

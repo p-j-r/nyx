@@ -1956,6 +1956,52 @@ fn op_form(
                 .collect();
             c |= feature_combo(ui, "tool", tool, &tool_prior);
         }
+        Op::Chamfer3d {
+            target,
+            edges,
+            dist,
+        } => {
+            c |= feature_combo(ui, "target", target, prior);
+            c |= row(ui, "edges", |ui| {
+                selector_edit(ui, "chamfer3d_edges", edges, ev)
+            });
+            c |= one(ui, "dist", "[m]", dist, chk);
+        }
+        Op::Fillet3d {
+            target,
+            edges,
+            radius,
+        } => {
+            c |= feature_combo(ui, "target", target, prior);
+            c |= row(ui, "edges", |ui| {
+                selector_edit(ui, "fillet3d_edges", edges, ev)
+            });
+            c |= one(ui, "radius", "[m]", radius, chk);
+        }
+        Op::Shell {
+            target,
+            thickness,
+            open_faces,
+        } => {
+            c |= feature_combo(ui, "target", target, prior);
+            c |= one(ui, "thickness", "[m]", thickness, chk);
+            row_wrapped(ui, "open faces", |ui| {
+                let mut open = open_faces.is_some();
+                let mut ch = ui.checkbox(&mut open, "open").changed();
+                if ch {
+                    *open_faces = if open {
+                        Selector::parse("extreme(+z)").ok()
+                    } else {
+                        None
+                    };
+                }
+                if let Some(sel) = open_faces {
+                    ch |= selector_edit(ui, "shell_open_faces", sel, ev);
+                }
+                c |= ch;
+                ch
+            });
+        }
         Op::Overlay {
             regions,
             pins,
@@ -2370,8 +2416,19 @@ pub(crate) const GROUPS: [(&str, &[&str]); 5] = [
     (
         "Solids",
         &[
-            "Box", "Cylinder", "Cone", "Sphere", "Torus", "Extrude", "Revolve", "Sweep", "Loft",
+            "Box",
+            "Cylinder",
+            "Cone",
+            "Sphere",
+            "Torus",
+            "Extrude",
+            "Revolve",
+            "Sweep",
+            "Loft",
             "Sheet",
+            "Chamfer3d",
+            "Fillet3d",
+            "Shell",
         ],
     ),
     (
@@ -2779,6 +2836,21 @@ pub(crate) fn default_op(kind: &str, list: &FeatureList, ev: Option<&Evaluated>)
             target: before?,
             tool: last?,
         },
+        "Chamfer3d" => Op::Chamfer3d {
+            target: last?,
+            edges: Selector::parse("creases(extreme(+z))").ok()?,
+            dist: Expr::Num(round_clean(0.1 * scale)),
+        },
+        "Fillet3d" => Op::Fillet3d {
+            target: last?,
+            edges: Selector::parse("creases(extreme(+z))").ok()?,
+            radius: Expr::Num(round_clean(0.1 * scale)),
+        },
+        "Shell" => Op::Shell {
+            target: last?,
+            thickness: Expr::Num(round_clean(0.1 * scale)),
+            open_faces: None,
+        },
         "Transform" => Op::Transform {
             input: last?,
             steps: vec![TStep::Translate(zero3())],
@@ -2875,6 +2947,9 @@ pub(crate) fn is_3d_kind(kind: &str) -> bool {
             | "Sweep"
             | "Loft"
             | "Sheet"
+            | "Chamfer3d"
+            | "Fillet3d"
+            | "Shell"
     )
 }
 
@@ -2908,6 +2983,9 @@ pub(crate) fn kind_glyph(kind: &str) -> &'static str {
         "Intersect" => "∩",
         "Imprint" => "⊡",
         "Split" => "⊘",
+        "Chamfer3d" => "⟋",
+        "Fillet3d" => "◜",
+        "Shell" => "⌸",
         "Overlay" => "◫",
         "Pml" => "▧",
         "Size" => "◈",
@@ -2948,6 +3026,9 @@ pub(crate) fn op_glyph(op: &Op) -> &'static str {
         Op::Intersect { .. } => "∩",
         Op::Imprint { .. } => "⊡",
         Op::Split { .. } => "⊘",
+        Op::Chamfer3d { .. } => "⟋",
+        Op::Fillet3d { .. } => "◜",
+        Op::Shell { .. } => "⌸",
         Op::Overlay { .. } => "◫",
         Op::Pml { .. } => "▤",
         Op::Cut { .. } => "✂",
@@ -2957,7 +3038,7 @@ pub(crate) fn op_glyph(op: &Op) -> &'static str {
     }
 }
 
-/// Concise human-readable summary for all 33 `Op` variants.
+/// Concise human-readable summary for all 36 `Op` variants.
 fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
     let v = |e: &Expr| e.source();
     let nm = |id: FeatureId| {
@@ -3210,6 +3291,16 @@ fn summary(op: &Op, names: &HashMap<FeatureId, String>) -> String {
         }
         Op::Imprint { target, tool } => format!("{} ⊞ {}", nm(*target), nm(*tool)),
         Op::Split { target, tool } => format!("{} ÷ {}", nm(*target), nm(*tool)),
+        Op::Chamfer3d { target, dist, .. } => format!("chamfer {} d={}", nm(*target), v(dist)),
+        Op::Fillet3d { target, radius, .. } => format!("fillet {} r={}", nm(*target), v(radius)),
+        Op::Shell {
+            target,
+            thickness,
+            open_faces,
+        } => match open_faces {
+            Some(sel) => format!("shell {} t={} open({sel})", nm(*target), v(thickness)),
+            None => format!("shell {} t={}", nm(*target), v(thickness)),
+        },
         Op::Overlay { regions, .. } => {
             if regions.is_empty() {
                 "0 regions".into()
@@ -4132,6 +4223,9 @@ pub fn show_with_ext(
                             | Op::Difference { .. }
                             | Op::Imprint { .. }
                             | Op::Split { .. }
+                            | Op::Chamfer3d { .. }
+                            | Op::Fillet3d { .. }
+                            | Op::Shell { .. }
                             | Op::Fillet2d { .. }
                             | Op::Chamfer2d { .. }
                             | Op::Offset2d { .. }
@@ -5053,7 +5147,28 @@ mod tests {
         let port_s = m.sheet("port_s", port_r, 0.25);
         let imp = m.imprint("imp", sp, port_s);
         let sa = m.scale_aniso("sa", imp, (1.0, 1.0, 1.0), (0.0, 0.0, 0.0));
-        m.overlay(&[("part", sa)]);
+        let bx_ch = m.box_("bx_ch", (10.0, 0.0, 0.0), (12.0, 2.0, 2.0));
+        let ch3 = m.chamfer_3d(
+            "ch3",
+            bx_ch,
+            Selector::parse("creases(extreme(+z))").unwrap(),
+            0.1,
+        );
+        let bx_fil = m.box_("bx_fil", (20.0, 0.0, 0.0), (22.0, 2.0, 2.0));
+        let fil3 = m.fillet_3d(
+            "fil3",
+            bx_fil,
+            Selector::parse("creases(extreme(+z))").unwrap(),
+            0.1,
+        );
+        let bx_sh = m.box_("bx_sh", (30.0, 0.0, 0.0), (32.0, 2.0, 2.0));
+        let sh3 = m.shell(
+            "sh3",
+            bx_sh,
+            0.1,
+            Some(Selector::parse("extreme(+z)").unwrap()),
+        );
+        m.overlay(&[("part", sa), ("ch3", ch3), ("fil3", fil3), ("sh3", sh3)]);
 
         let mut st = State::default();
         let ctx = egui::Context::default();
@@ -5084,6 +5199,9 @@ mod tests {
             "add_revolve",
             "add_split",
             "add_imprint",
+            "add_chamfer3d",
+            "add_fillet3d",
+            "add_shell",
             "ScaleAniso",
         ] {
             assert!(nys.contains(kw), "nys missing '{kw}':\n{nys}");

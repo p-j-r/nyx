@@ -2391,6 +2391,9 @@ impl Builder<'_> {
                 let (pieces, _) = self.inst_pieces(f.id, xf, suffix)?;
                 Ok(collapse_nodes(pieces))
             }
+            Op::Chamfer3d { .. } | Op::Fillet3d { .. } | Op::Shell { .. } => {
+                Err(GeomError(format!("{} '{}' requires a 3D model", f.op.kind(), f.name)))
+            }
             op => Err(GeomError(format!("feature '{}' ({}) cannot be used as a shape", f.name, op.kind()))),
         }
     }
@@ -4142,7 +4145,11 @@ pub fn needs_plc3(list: &FeatureList) -> bool {
             | Op::Fillet2d { .. }
             | Op::Chamfer2d { .. }
             | Op::Offset2d { .. } => false,
-            Op::Imprint { target, .. } | Op::Split { target, .. } => is_3d_solid_tree(*target, by_id, depth + 1),
+            Op::Imprint { target, .. }
+            | Op::Split { target, .. }
+            | Op::Chamfer3d { target, .. }
+            | Op::Fillet3d { target, .. }
+            | Op::Shell { target, .. } => is_3d_solid_tree(*target, by_id, depth + 1),
             Op::Transform { input, .. } | Op::Pattern { input, .. } => is_3d_solid_tree(*input, by_id, depth + 1),
             Op::Union { ids } | Op::Intersect { ids } => ids.iter().all(|&c| is_3d_solid_tree(c, by_id, depth + 1)),
             Op::Difference { a, b } => {
@@ -4167,12 +4174,13 @@ pub fn needs_plc3(list: &FeatureList) -> bool {
         return true;
     }
 
-    // 0b. 3D non-destructive Imprint / Split always route through Option 1.5 plc3.
-    let has_imprint_or_split = list
-        .features
-        .iter()
-        .filter(|f| !f.suppressed && reachable.contains(&f.id))
-        .any(|f| matches!(f.op, Op::Imprint { .. } | Op::Split { .. }));
+    // 0b. 3D non-destructive Imprint / Split / Chamfer3d / Fillet3d / Shell always route through Option 1.5 plc3.
+    let has_imprint_or_split = list.features.iter().filter(|f| !f.suppressed && reachable.contains(&f.id)).any(|f| {
+        matches!(
+            f.op,
+            Op::Imprint { .. } | Op::Split { .. } | Op::Chamfer3d { .. } | Op::Fillet3d { .. } | Op::Shell { .. }
+        )
+    });
     if has_imprint_or_split {
         return true;
     }
@@ -6154,6 +6162,80 @@ impl Plc3Builder<'_> {
                 Ok(target_node)
             }
             Op::Split { .. } => Ok(collapse_nodes(self.inst_pieces(f.id, pose, suffix)?)),
+            Op::Chamfer3d { target, edges, dist } => {
+                solid_only(self)?;
+                let dist_val = self.ev(dist, f, "dist")?;
+                let target_node = self.inst(*target, pose, suffix)?;
+                if target_node == Node::Empty {
+                    return Ok(Node::Empty);
+                }
+                let (concave_wedges, convex_wedges) =
+                    crate::cad3::build_chamfer_3d_wedges(self.list, f, *target, edges, dist_val, self.env)?;
+                let mut cur = target_node;
+                if !concave_wedges.is_empty() {
+                    let mut union_list = vec![cur];
+                    for (wi, w) in concave_wedges.into_iter().enumerate() {
+                        let w_pose = Prim3::new(f.id, format!("{}{suffix}", f.name), pose, w.solid, false);
+                        let key = (f.id, Self::pose_hash(&pose), suffix.to_string(), w_pose.key, wi as u64, 0, 5);
+                        union_list.push(self.push_prim(key, w_pose, 0.0));
+                    }
+                    cur = Node::Union(union_list);
+                }
+                if !convex_wedges.is_empty() {
+                    let mut cut_list = Vec::with_capacity(convex_wedges.len());
+                    for (wi, w) in convex_wedges.into_iter().enumerate() {
+                        let w_pose = Prim3::new(f.id, format!("{}{suffix}", f.name), pose, w.solid, false);
+                        let key = (f.id, Self::pose_hash(&pose), suffix.to_string(), w_pose.key, wi as u64, 1, 5);
+                        cut_list.push(self.push_prim(key, w_pose, 0.0));
+                    }
+                    cur = Node::Diff(Box::new(cur), cut_list);
+                }
+                Ok(cur)
+            }
+            Op::Fillet3d { target, edges, radius } => {
+                solid_only(self)?;
+                let rad_val = self.ev(radius, f, "radius")?;
+                let brep = crate::cad3::build_fillet_3d_solid(self.list, f, *target, edges, rad_val, self.env)?;
+                let solid = SolidGeom::Brep(brep);
+                let mut sh = Hasher64::new();
+                solid.key(&mut sh);
+                let s_hash = sh.finish();
+                let key = (f.id, Self::pose_hash(&pose), suffix.to_string(), s_hash, 0, 0, 6);
+                let p3 = Prim3::new(f.id, format!("{}{suffix}", f.name), pose, solid, false);
+                Ok(self.push_prim(key, p3, 0.0))
+            }
+            Op::Shell { target, thickness, open_faces } => {
+                solid_only(self)?;
+                let thick_val = self.ev(thickness, f, "thickness")?;
+                match crate::cad3::build_shell_output(
+                    self.list,
+                    f,
+                    *target,
+                    thick_val,
+                    open_faces.as_ref(),
+                    &pose,
+                    self.env,
+                )? {
+                    crate::cad3::ShellOutput::DirectBrep(brep) => {
+                        let solid = SolidGeom::Brep(brep);
+                        let mut sh = Hasher64::new();
+                        solid.key(&mut sh);
+                        let s_hash = sh.finish();
+                        let key = (f.id, Self::pose_hash(&pose), suffix.to_string(), s_hash, 0, 0, 7);
+                        let p3 = Prim3::new(f.id, format!("{}{suffix}", f.name), pose, solid, false);
+                        Ok(self.push_prim(key, p3, 0.0))
+                    }
+                    crate::cad3::ShellOutput::SubtractInner(inner_prim) => {
+                        let outer_node = self.inst(*target, pose, suffix)?;
+                        if outer_node == Node::Empty {
+                            return Ok(Node::Empty);
+                        }
+                        let key = (f.id, Self::pose_hash(&pose), suffix.to_string(), inner_prim.key, 0, 0, 7);
+                        let inner_node = self.push_prim(key, *inner_prim, 0.0);
+                        Ok(Node::Diff(Box::new(outer_node), vec![inner_node]))
+                    }
+                }
+            }
             op => Err(GeomError(format!("feature '{}' ({}) cannot be used as a shape", f.name, op.kind()))),
         }
     }

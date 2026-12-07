@@ -40,6 +40,8 @@ pub enum Ty {
     TextList,
     /// a selector in its text form (`outer & plane(x = 0)`)
     Selector,
+    /// an optional selector in text form (or `null` for none)
+    OptSelector,
     /// a list of `xmin xmax ymin ymax zmin zmax`
     Sides,
     /// `"Above"` or `"Below"`
@@ -268,6 +270,21 @@ pub fn all() -> Vec<OpDesc> {
             req("target", Feature, "the feature to partition"),
             req("tool", Feature, "the cutting curve, sheet, or solid feature"),
         ]),
+        d("Chamfer3d", "3D Chamfer", "Applies symmetric equal-distance planar bevel chamfers along selected planar creases of a 3D solid.", Build, &[3], vec![
+            req("target", Feature, "the 3D solid feature to chamfer"),
+            req("edges", Selector, "selector of planar creases to chamfer (e.g. `creases(extreme(+z))`)"),
+            req("dist", Expr, "symmetric chamfer setback distance [m] (> 0)"),
+        ]),
+        d("Fillet3d", "3D Fillet", "Applies constant-radius rolling-ball fillets along planar creases (`Cylinder3`), coaxial cylinder-plane rims (`Torus3`), and 3-edge convex corners (`Sphere3`).", Build, &[3], vec![
+            req("target", Feature, "the 3D solid feature to fillet"),
+            req("edges", Selector, "selector of creases to round (e.g. `creases(extreme(+z))`)"),
+            req("radius", Expr, "fillet radius [m] (> 0)"),
+        ]),
+        d("Shell", "3D Shell", "Hollows a convex/analytic 3D solid inward to uniform wall `thickness`, optionally leaving selected planar faces open.", Build, &[3], vec![
+            req("target", Feature, "the convex/analytic 3D solid feature to hollow"),
+            req("thickness", Expr, "inward wall thickness [m] (> 0)"),
+            opt("open_faces", Ty::OptSelector, "optional selector of planar faces to open (omit or null for closed hollow shell)", Value::Null),
+        ]),
         d("Overlay", "Regions (overlay)", "The root of the model: names the regions, in painter order (a later region wins where they overlap). A list has one overlay. Pins fix the integer label of selected boundaries.", Labels, &[2, 3], vec![
             req("regions", Regions, "regions in painter order: { name, input (feature name), kind (Material | Hole | Pml | Void), pinned_id }"),
             opt("pins", Pins, "label pins: { sel (selector text), id }", json!([])),
@@ -339,6 +356,9 @@ pub fn kind_of(op: &Op) -> &'static str {
         Op::Intersect { .. } => "Intersect",
         Op::Imprint { .. } => "Imprint",
         Op::Split { .. } => "Split",
+        Op::Chamfer3d { .. } => "Chamfer3d",
+        Op::Fillet3d { .. } => "Fillet3d",
+        Op::Shell { .. } => "Shell",
         Op::Overlay { .. } => "Overlay",
         Op::Pml { .. } => "Pml",
         Op::Cut { .. } => "Cut",
@@ -392,6 +412,9 @@ fn ty_schema(t: Ty) -> Value {
         Ty::Text => json!({ "type": "string" }),
         Ty::TextList => json!({ "type": "array", "items": { "type": "string" } }),
         Ty::Selector => json!({ "type": "string", "description": "selector text, e.g. `outer & plane(x = 0)`" }),
+        Ty::OptSelector => {
+            json!({ "type": ["string", "null"], "description": "optional selector text, e.g. `extreme(+z)`" })
+        }
         Ty::Sides => json!({ "type": "array", "items": { "enum": ["XMin", "XMax", "YMin", "YMax", "ZMin", "ZMax"] } }),
         Ty::Keep => json!({ "enum": ["Above", "Below"] }),
         Ty::Naming => json!({ "enum": ["Feature", "Region", "Numbered"] }),
@@ -534,6 +557,13 @@ fn convert(list: &FeatureList, f: &FieldDesc, v: &Value, kind: &str) -> GeomResu
         Ty::Feature => feature_ref(list, v, &what)?,
         Ty::Features => Value::Array(items(v)?.iter().map(|x| feature_ref(list, x, &what)).collect::<GeomResult<_>>()?),
         Ty::Selector => selector_value(v, &what)?,
+        Ty::OptSelector => {
+            if v.is_null() {
+                Value::Null
+            } else {
+                selector_value(v, &what)?
+            }
+        }
         Ty::Regions => {
             let mut out = vec![];
             for r in items(v)? {
@@ -678,8 +708,12 @@ pub fn args_of(list: &FeatureList, op: &Op) -> Value {
         let nv = match f.ty {
             Ty::Feature => name_of(&val),
             Ty::Features => Value::Array(val.as_array().into_iter().flatten().map(&name_of).collect()),
-            Ty::Selector => {
-                serde_json::from_value::<Selector>(val.clone()).map(|s| json!(s.to_string())).unwrap_or(val)
+            Ty::Selector | Ty::OptSelector => {
+                if val.is_null() {
+                    Value::Null
+                } else {
+                    serde_json::from_value::<Selector>(val.clone()).map(|s| json!(s.to_string())).unwrap_or(val)
+                }
             }
             Ty::Regions => Value::Array(
                 val.as_array()

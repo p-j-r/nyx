@@ -493,3 +493,79 @@ fn m4_place_on_and_align_deterministic_transforms_in_2d_and_3d() {
     let mb2 = cmd(&mut e2, "mesh_build", json!({}));
     assert!(mb2["mesh"]["cells"].as_u64().unwrap() > 0, "{mb2}");
 }
+
+#[test]
+fn m6_chamfer3d_fillet3d_shell_curved_cdt3d_and_scripts() {
+    // 1. Filleted Box (all 12 edges -> Cylinder3 + Sphere3) + curved: true -> cdt3d min_scaled_jacobian > 0.2
+    let mut e_fil = Engine::new();
+    cmd(&mut e_fil, "project_new", json!({ "title": "FilletedBox", "dim": 3, "h": 0.4, "ephemeral": true }));
+    cmd(&mut e_fil, "set_mesh", json!({ "curved": true, "max_dev": 5e-3 }));
+    cmd(&mut e_fil, "add_box", json!({ "name": "blk", "min": [0.0, 0.0, 0.0], "max": [3.0, 2.0, 2.0] }));
+    cmd(
+        &mut e_fil,
+        "add_fillet3d",
+        json!({ "name": "fil", "target": "blk", "edges": "creases(outer)", "radius": 0.3 }),
+    );
+    cmd(&mut e_fil, "add_overlay", json!({ "regions": [{ "name": "part", "input": "fil" }] }));
+    let mb_fil = cmd(&mut e_fil, "mesh_build", json!({}));
+    assert_eq!(mb_fil["mesh"]["report"]["mesher_used"], json!("cdt3d"), "{mb_fil}");
+    let sj_fil = mb_fil["mesh"]["report"]["curved"]["min_scaled_jacobian"].as_f64().unwrap();
+    assert!(sj_fil > 0.2, "filleted box curved min_scaled_jacobian={sj_fil} <= 0.2: {mb_fil}");
+    e_fil.model().unwrap().solver_mesh().check().unwrap();
+    let scr_fil = cmd(&mut e_fil, "project_script", json!({}))["script"].as_str().unwrap().to_string();
+    assert!(scr_fil.contains("add_fillet3d"), "{scr_fil}");
+
+    // 2. Filleted Cylinder rim (Torus3) + curved: true -> cdt3d min_scaled_jacobian > 0.2
+    let mut e_tor = Engine::new();
+    cmd(&mut e_tor, "project_new", json!({ "title": "FilletedCyl", "dim": 3, "h": 0.4, "ephemeral": true }));
+    cmd(&mut e_tor, "set_mesh", json!({ "curved": true, "max_dev": 5e-3 }));
+    cmd(&mut e_tor, "add_cylinder", json!({ "name": "cy", "base": [0.0, 0.0, 0.0], "r": 1.5, "h": 2.0 }));
+    cmd(
+        &mut e_tor,
+        "add_fillet3d",
+        json!({ "name": "fc", "target": "cy", "edges": "creases(extreme(+z))", "radius": 0.25 }),
+    );
+    cmd(&mut e_tor, "add_overlay", json!({ "regions": [{ "name": "cyl", "input": "fc" }] }));
+    let mb_tor = cmd(&mut e_tor, "mesh_build", json!({}));
+    assert_eq!(mb_tor["mesh"]["report"]["mesher_used"], json!("cdt3d"), "{mb_tor}");
+    let sj_tor = mb_tor["mesh"]["report"]["curved"]["min_scaled_jacobian"].as_f64().unwrap();
+    assert!(sj_tor > 0.2, "filleted cyl Torus3 min_scaled_jacobian={sj_tor} <= 0.2: {mb_tor}");
+    e_tor.model().unwrap().solver_mesh().check().unwrap();
+
+    // 3. Open-top Cylinder Shell + curved: true -> cdt3d min_scaled_jacobian > 0.2
+    let mut e_sh = Engine::new();
+    cmd(&mut e_sh, "project_new", json!({ "title": "ShelledCup", "dim": 3, "h": 0.25, "ephemeral": true }));
+    cmd(&mut e_sh, "set_mesh", json!({ "curved": true, "max_dev": 5e-3 }));
+    cmd(&mut e_sh, "add_cylinder", json!({ "name": "cup", "base": [0.0, 0.0, 0.0], "r": 1.5, "h": 2.0 }));
+    cmd(
+        &mut e_sh,
+        "add_shell",
+        json!({ "name": "wall", "target": "cup", "thickness": 0.25, "open_faces": "extreme(+z)" }),
+    );
+    cmd(&mut e_sh, "add_overlay", json!({ "regions": [{ "name": "housing", "input": "wall" }] }));
+    let mb_sh = cmd(&mut e_sh, "mesh_build", json!({}));
+    assert_eq!(mb_sh["mesh"]["report"]["mesher_used"], json!("cdt3d"), "{mb_sh}");
+    let sj_sh = mb_sh["mesh"]["report"]["curved"]["min_scaled_jacobian"].as_f64().unwrap();
+    assert!(sj_sh > 0.2, "open cylinder shell curved min_scaled_jacobian={sj_sh} <= 0.2: {mb_sh}");
+    e_sh.model().unwrap().solver_mesh().check().unwrap();
+    let scr_sh = cmd(&mut e_sh, "project_script", json!({}))["script"].as_str().unwrap().to_string();
+    assert!(scr_sh.contains("add_shell"), "{scr_sh}");
+
+    // 4. Chamfered Box + closed Box Shell -> exact cdt3d polyhedral volume < 1e-10
+    let mut e_ch = Engine::new();
+    cmd(&mut e_ch, "project_new", json!({ "title": "ChamferBox", "dim": 3, "h": 0.5, "ephemeral": true }));
+    cmd(&mut e_ch, "add_box", json!({ "name": "b", "min": [0.0, 0.0, 0.0], "max": [3.0, 2.0, 2.0] }));
+    cmd(
+        &mut e_ch,
+        "add_chamfer3d",
+        json!({ "name": "ch", "target": "b", "edges": "creases(extreme(+z))", "dist": 0.25 }),
+    );
+    cmd(&mut e_ch, "add_overlay", json!({ "regions": [{ "name": "part", "input": "ch" }] }));
+    let mb_ch = cmd(&mut e_ch, "mesh_build", json!({}));
+    assert_eq!(mb_ch["mesh"]["report"]["mesher_used"], json!("cdt3d"), "{mb_ch}");
+    let exact_ch = 12.0 - (3.0 + 2.0) * 0.25 * 0.25 + (4.0 / 3.0) * 0.25_f64.powi(3);
+    let got_ch = mesh_total_measure(&e_ch.model().unwrap().solver_mesh());
+    assert!((got_ch - exact_ch).abs() / exact_ch < 1e-10, "got {got_ch} vs {exact_ch}");
+    let scr_ch = cmd(&mut e_ch, "project_script", json!({}))["script"].as_str().unwrap().to_string();
+    assert!(scr_ch.contains("add_chamfer3d"), "{scr_ch}");
+}

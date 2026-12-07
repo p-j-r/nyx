@@ -629,6 +629,25 @@ pub enum Op {
         target: FeatureId,
         tool: FeatureId,
     },
+    /// Symmetric equal-distance planar bevel chamfer along selected planar creases of a 3D solid.
+    Chamfer3d {
+        target: FeatureId,
+        edges: Selector,
+        dist: Expr,
+    },
+    /// Scoped constant-radius rolling-ball fillet along selected creases of a 3D solid (`Cylinder3`, `Torus3`, `Sphere3`).
+    Fillet3d {
+        target: FeatureId,
+        edges: Selector,
+        radius: Expr,
+    },
+    /// Hollows a convex/analytic 3D solid inward to wall thickness `thickness`, optionally opening selected planar faces.
+    Shell {
+        target: FeatureId,
+        thickness: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        open_faces: Option<Selector>,
+    },
     /// the root: region order is painter priority, later wins
     Overlay {
         regions: Vec<RegionDef>,
@@ -716,6 +735,9 @@ impl Op {
             Op::Intersect { .. } => "Intersect",
             Op::Imprint { .. } => "Imprint",
             Op::Split { .. } => "Split",
+            Op::Chamfer3d { .. } => "Chamfer3d",
+            Op::Fillet3d { .. } => "Fillet3d",
+            Op::Shell { .. } => "Shell",
             Op::Overlay { .. } => "Overlay",
             Op::Pml { .. } => "Pml",
             Op::Cut { .. } => "Cut",
@@ -851,6 +873,9 @@ impl Op {
                 v
             }
             Op::Cut { normal, offset, .. } => normal.iter().chain([offset]).collect(),
+            Op::Chamfer3d { dist, .. } => vec![dist],
+            Op::Fillet3d { radius, .. } => vec![radius],
+            Op::Shell { thickness, .. } => vec![thickness],
             Op::Periodic { translation, .. } => translation.iter().collect(),
             Op::Size { h, max_deviation, min_layers, .. } => {
                 [h, max_deviation, min_layers].into_iter().flatten().collect()
@@ -875,7 +900,10 @@ impl Op {
             | Op::Sheet { input, .. }
             | Op::Fillet2d { target: input, .. }
             | Op::Chamfer2d { target: input, .. }
-            | Op::Offset2d { target: input, .. } => vec![*input],
+            | Op::Offset2d { target: input, .. }
+            | Op::Chamfer3d { target: input, .. }
+            | Op::Fillet3d { target: input, .. }
+            | Op::Shell { target: input, .. } => vec![*input],
             Op::Extrude { profile, .. } | Op::Revolve { profile, .. } | Op::Sweep { profile, .. } => vec![*profile],
             Op::Loft { sections, .. } => sections.iter().map(|s| s.profile).collect(),
             Op::Union { ids } | Op::Intersect { ids } => ids.clone(),
@@ -1544,6 +1572,21 @@ impl Model {
     }
     pub fn split(&mut self, name: &str, target: FeatureId, tool: FeatureId) -> FeatureId {
         self.push(name, Op::Split { target, tool })
+    }
+    pub fn chamfer_3d(&mut self, name: &str, target: FeatureId, edges: Selector, dist: impl Into<Expr>) -> FeatureId {
+        self.push(name, Op::Chamfer3d { target, edges, dist: dist.into() })
+    }
+    pub fn fillet_3d(&mut self, name: &str, target: FeatureId, edges: Selector, radius: impl Into<Expr>) -> FeatureId {
+        self.push(name, Op::Fillet3d { target, edges, radius: radius.into() })
+    }
+    pub fn shell(
+        &mut self,
+        name: &str,
+        target: FeatureId,
+        thickness: impl Into<Expr>,
+        open_faces: Option<Selector>,
+    ) -> FeatureId {
+        self.push(name, Op::Shell { target, thickness: thickness.into(), open_faces })
     }
     /// Material regions in painter order (later wins).
     pub fn overlay(&mut self, regions: &[(&str, FeatureId)]) -> FeatureId {

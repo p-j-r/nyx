@@ -19,6 +19,7 @@ fn sample(t: Ty) -> Value {
         Ty::Text => json!("t"),
         Ty::TextList => json!([]),
         Ty::Selector => json!("outer"),
+        Ty::OptSelector => json!("extreme(+z)"),
         Ty::Sides => json!([]),
         Ty::Keep => json!("Above"),
         Ty::Naming => json!("Feature"),
@@ -58,7 +59,7 @@ fn every_kind_is_described_once_with_its_serde_fields() {
     let all = all();
     let kinds: BTreeSet<_> = all.iter().map(|d| d.kind).collect();
     assert_eq!(kinds.len(), all.len(), "a kind is described twice");
-    assert_eq!(all.len(), 33, "the number of Op variants");
+    assert_eq!(all.len(), 36, "the number of Op variants");
     for d in &all {
         let op = build_op(&list, d.kind, &required_args(d)).unwrap_or_else(|e| panic!("{}: {e}", d.kind));
         assert_eq!(kind_of(&op), d.kind);
