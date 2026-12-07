@@ -163,6 +163,7 @@ jobs:
           set -euo pipefail
           cargo deny check
           cargo audit
+          cargo audit --file website/site-prep/Cargo.lock
 
       - name: Workspace formatting check (all 15 crates)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
