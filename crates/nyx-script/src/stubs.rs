@@ -141,13 +141,22 @@ fn method(c: &CommandDesc) -> String {
         (false, true) => format!(", *, {}, **more: Any", params.join(", ")),
     };
     let mut s = format!("    def {}(self{sig}) -> Any:\n", c.name);
-    s.push_str(&format!("        \"\"\"{}", doc_line(&c.title)));
+    let title = doc_line(&c.title);
+    s.push_str(if title.starts_with('"') {
+        "        \"\"\" "
+    } else {
+        "        \"\"\""
+    });
+    s.push_str(&title);
     // the command's own description is what an agent that writes a script reads: when to use it, what it returns, what it refuses
     if !c.description.is_empty() {
         s.push_str(&format!("\n\n        {}", doc_line(&c.description)));
     }
     for d in layout.docs {
         s.push_str(&format!("\n\n        {d}"));
+    }
+    if s.ends_with('"') {
+        s.push(' ');
     }
     s.push_str("\"\"\"\n        ...\n");
     s

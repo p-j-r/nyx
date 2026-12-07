@@ -1407,7 +1407,7 @@ class Session:
 
         product_name: STEP PRODUCT entity identifier, default project title or "nyx"
 
-        schema: STEP application protocol schema, default "ap242""""
+        schema: STEP application protocol schema, default "ap242" """
         ...
     def export_vtu(self, *, path: Any, compressed: Any = ..., include_quality: Any = ..., p2: Any = ..., physics: Any = ..., solution: Any = ...) -> Any:
         """Export mesh and solved fields to ParaView VTU

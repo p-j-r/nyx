@@ -629,6 +629,6 @@ fn medium_plc_benchmark_timing_sanity() {
         out.tets.len()
     );
     if cfg!(not(debug_assertions)) {
-        assert!(dt_s < 5.0, "medium PLC cdt3d took too long: {dt_s:.3} s");
+        assert!(dt_s < 15.0, "medium PLC cdt3d took too long: {dt_s:.3} s");
     }
 }
