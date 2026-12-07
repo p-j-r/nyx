@@ -1524,6 +1524,7 @@ impl Model {
     ) -> FeatureId {
         self.push(name, Op::Size { sel, h, max_deviation, min_layers, region_box: None })
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn size_in_box(
         &mut self,
         name: &str,

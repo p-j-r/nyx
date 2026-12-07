@@ -1722,7 +1722,7 @@ impl Engine {
         } else if s == "ymin" || s == "ymax" {
             return Err(Error::invalid("ymin and ymax are the ends of a model swept along y; this model is not swept"));
         }
-        let named = crate::meshing::resolve_named_boundary_labels(labels, ev.complex().dim as u8, s);
+        let named = crate::meshing::resolve_named_boundary_labels(labels, ev.complex().dim, s);
         if !named.is_empty() {
             return Ok(());
         }

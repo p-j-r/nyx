@@ -142,6 +142,26 @@
             "components": [],
             "name": "Re Ez",
             "unit": "a.u."
+          },
+          {
+            "components": [],
+            "name": "|H|",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hx",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hy",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hz",
+            "unit": "A/m"
           }
         ],
         "has_eigenvalue": true,
@@ -187,6 +207,26 @@
             "components": [],
             "name": "Re Ez",
             "unit": "a.u."
+          },
+          {
+            "components": [],
+            "name": "|H|",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hx",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hy",
+            "unit": "A/m"
+          },
+          {
+            "components": [],
+            "name": "Re Hz",
+            "unit": "A/m"
           }
         ],
         "has_eigenvalue": true,

@@ -710,7 +710,7 @@ fn try_mesh_3d_via_cdt_raw(
             }
         }
     }
-    let mut box_sizes: Vec<([f64; 3], [f64; 3], Option<Vec<u32>>, f64)> = Vec::new();
+    let mut box_sizes: Vec<cdt3d::BoxSizeRule3> = Vec::new();
     for rule in ev.size_rules() {
         if let Some([b_lo, b_hi]) = rule.region_box {
             if let Some(rh) = rule.h {

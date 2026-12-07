@@ -364,7 +364,7 @@ pub(crate) fn check_boundary_selector(
             return Ok(1);
         }
     }
-    let named = resolve_named_boundary_labels(labels, eval.complex().dim as u8, s);
+    let named = resolve_named_boundary_labels(labels, eval.complex().dim, s);
     if !named.is_empty() {
         return Ok(named.len());
     }
@@ -455,7 +455,7 @@ impl LabelResolver for MeshedModel {
             return Err(Error::invalid("ymin and ymax are the ends of a model swept along y; this model is not swept"));
         }
         // a boundary name (`rib.top`, `air|rib`, or 3D box `.bottom`/`.top` alias) or a tag first
-        let named = resolve_named_boundary_labels(&self.labels, self.eval.complex().dim as u8, s);
+        let named = resolve_named_boundary_labels(&self.labels, self.eval.complex().dim, s);
         if !named.is_empty() {
             return Ok(named);
         }

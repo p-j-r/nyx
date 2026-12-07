@@ -880,7 +880,7 @@ fn shape_world_segs_2d(shape: &LShape, xf: &Xf2, style: Style, axis: usize) -> V
         LShape::Contour { segs } => segs.iter().map(|s| (s.geom.clone(), s.role.clone())).collect(),
     };
 
-    let mut segs: Vec<DSeg> = raw.into_iter().map(|(g, role)| DSeg { geom: g.map(&xf), role }).collect();
+    let mut segs: Vec<DSeg> = raw.into_iter().map(|(g, role)| DSeg { geom: g.map(xf), role }).collect();
     if xf.mirrored() {
         for s in &mut segs {
             match &mut s.geom {

@@ -368,7 +368,7 @@ pub struct GeomDomain3<'a> {
     size_vert_bvh: Bvh3,
     sized_verts: Vec<([f64; 3], f64)>,
     /// box-scoped size rules (`lo`, `hi`, optional allowed region IDs, target `h`)
-    box_rules: Vec<([f64; 3], [f64; 3], Option<Vec<u32>>, f64)>,
+    box_rules: Vec<crate::meshing::cdt3d::BoxSizeRule3>,
     /// axis-aligned periodic face pairs whose planes are aligned and enforced parent->child by the lattice mesher
     periodic_axes: Vec<PeriodicAxis3>,
 }
@@ -402,7 +402,7 @@ impl<'a> GeomDomain3<'a> {
         let mut face_h = vec![f64::INFINITY; cx.facet_count()];
         let mut edge3_h = vec![f64::INFINITY; cx.edges3.len()];
         let mut vert_h = vec![f64::INFINITY; ev.vertices().len()];
-        let mut box_rules: Vec<([f64; 3], [f64; 3], Option<Vec<u32>>, f64)> = Vec::new();
+        let mut box_rules: Vec<crate::meshing::cdt3d::BoxSizeRule3> = Vec::new();
         for rule in ev.size_rules() {
             if let Some([b_lo, b_hi]) = rule.region_box {
                 if let Some(rh) = rule.h {

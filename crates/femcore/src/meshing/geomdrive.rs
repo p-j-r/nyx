@@ -1083,7 +1083,8 @@ pub fn mesh_geom_2d_with_skip(
         let dy = (blo[1] - p[1]).max(p[1] - bhi[1]).max(0.0);
         dx.hypot(dy)
     };
-    let box_rules: Vec<([f64; 2], [f64; 2], Option<Vec<u32>>, Option<Vec<u32>>, f64)> = ev
+    type BoxRule2 = ([f64; 2], [f64; 2], Option<Vec<u32>>, Option<Vec<u32>>, f64);
+    let box_rules: Vec<BoxRule2> = ev
         .size_rules()
         .iter()
         .filter_map(|rule| {

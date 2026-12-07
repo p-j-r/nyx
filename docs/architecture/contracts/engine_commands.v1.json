@@ -932,6 +932,79 @@
   },
   {
     "access": "edit",
+    "name": "add_cpw",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "air_height": {
+          "type": "number"
+        },
+        "air_material": {},
+        "gap_mesh_size": {
+          "type": "number"
+        },
+        "ground": {
+          "enum": [
+            "outer",
+            "planes"
+          ],
+          "type": "string"
+        },
+        "half_width": {
+          "type": "number"
+        },
+        "layers": {
+          "items": {
+            "properties": {
+              "material": {},
+              "name": {
+                "type": "string"
+              },
+              "thickness": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "name",
+              "thickness"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "order": {
+          "enum": [
+            1,
+            2
+          ],
+          "type": "integer"
+        },
+        "overlay": {
+          "type": "boolean"
+        },
+        "s": {
+          "type": "number"
+        },
+        "setup_dfs": {
+          "type": "boolean"
+        },
+        "t": {
+          "type": "number"
+        },
+        "w": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "w",
+        "s"
+      ],
+      "type": "object"
+    },
+    "title": "Add a 2D CPW cross-section"
+  },
+  {
+    "access": "edit",
     "name": "set_mesh",
     "schema": {
       "additionalProperties": false,
@@ -5305,6 +5378,31 @@
   },
   {
     "access": "edit",
+    "name": "add_contour",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "segs": {
+          "items": {
+            "type": "object"
+          },
+          "minItems": 1,
+          "title": "ordered boundary segments (`Line`, `Arc`, `EllArc`, `QuadBezier`, `CubicBezier`) forming a closed loop",
+          "type": "array"
+        }
+      },
+      "required": [
+        "segs"
+      ],
+      "type": "object"
+    },
+    "title": "Curved contour"
+  },
+  {
+    "access": "edit",
     "name": "add_box",
     "schema": {
       "additionalProperties": false,
@@ -6507,6 +6605,28 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "box": {
+          "default": null,
+          "items": {
+            "items": {
+              "oneOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string"
+                }
+              ]
+            },
+            "maxItems": 3,
+            "minItems": 2,
+            "type": "array"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "title": "optional axis-aligned box `[min, max]` scoping this size rule spatially (with graded transition outside)",
+          "type": "array"
+        },
         "h": {
           "default": null,
           "oneOf": [

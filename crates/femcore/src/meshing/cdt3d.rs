@@ -577,6 +577,9 @@ pub struct RegionSeed3 {
     pub region_id: u32,
 }
 
+/// Box-scoped target edge length rule: `(lo, hi, optional region_ids, h)`.
+pub type BoxSizeRule3 = ([f64; 3], [f64; 3], Option<Vec<u32>>, f64);
+
 /// Self-contained 3D Piecewise Linear Complex input for [`tetrahedralize_plc`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlcInput3 {
@@ -591,7 +594,7 @@ pub struct PlcInput3 {
     /// Optional explicit region seeds supplementing `PlcTri3::{region_pos, region_neg}`.
     pub region_seeds: Vec<RegionSeed3>,
     /// Optional box-scoped target edge lengths: `(lo, hi, optional region_ids, h)` (`O2-1`).
-    pub box_sizes: Vec<([f64; 3], [f64; 3], Option<Vec<u32>>, f64)>,
+    pub box_sizes: Vec<BoxSizeRule3>,
 }
 
 impl From<&geom::surface3::TaggedPlc> for PlcInput3 {
