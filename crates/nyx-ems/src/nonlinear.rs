@@ -793,11 +793,11 @@ fn build_chi3_patterns(
     cells: &[ActiveCell3d],
     with_bordered: bool,
 ) -> (StaticRealPattern, Option<StaticRealPattern>) {
-    let nred = asm.nred;
-    let n_real = 2 * nred;
+    let nsys = asm.n_sys();
+    let n_real = 2 * nsys;
     let a_lin = asm.assemble_matrix_at(omega);
     let mut complex_pairs: Vec<(usize, usize)> = Vec::new();
-    for r in 0..nred {
+    for r in 0..nsys {
         complex_pairs.push((r, r));
         let (cols, _) = a_lin.row(r);
         for &col in cols {
@@ -850,7 +850,7 @@ fn build_coupled_pattern(
     let m_cnt = harmonics.len();
     let mut offsets = vec![0usize; m_cnt + 1];
     for m in 0..m_cnt {
-        offsets[m + 1] = offsets[m] + 2 * harmonics[m].nred;
+        offsets[m + 1] = offsets[m] + 2 * harmonics[m].n_sys();
     }
     let n_tot_real = offsets[m_cnt];
     let mut real_pairs = Vec::new();
@@ -858,7 +858,7 @@ fn build_coupled_pattern(
     for m in 0..m_cnt {
         let a_lin = harmonics[m].assemble_matrix_at(omegas[m]);
         let base = offsets[m];
-        for r in 0..harmonics[m].nred {
+        for r in 0..harmonics[m].n_sys() {
             let (cols, _) = a_lin.row(r);
             for &col in cols {
                 let s = col as usize;
@@ -1074,7 +1074,7 @@ pub fn eval_chi3_residual_and_jacobian(
     mut jac_vals: Option<&mut [f64]>,
 ) -> f64 {
     let h0 = &asm.harmonics[0];
-    let nred = h0.nred;
+    let nsys = h0.n_sys();
     let omega = 2.0 * PI * asm.harmonic_freqs_hz[0];
     let k0 = omega / C0;
     let k0_2 = k0 * k0;
@@ -1082,7 +1082,7 @@ pub fn eval_chi3_residual_and_jacobian(
     let y_c = join_real_to_complex(y_real);
     let a_lin = h0.assemble_matrix_at(omega);
     let ay = a_lin.matvec(&y_c);
-    for r in 0..nred {
+    for r in 0..nsys {
         let diff = ay[r] - rhs_hat[r];
         res_out[2 * r] = diff.re;
         res_out[2 * r + 1] = diff.im;
@@ -1091,7 +1091,7 @@ pub fn eval_chi3_residual_and_jacobian(
     let pat = asm.single_pattern.as_ref();
     if let (Some(jv), Some(p)) = (jac_vals.as_deref_mut(), pat) {
         jv.fill(0.0);
-        for r in 0..nred {
+        for r in 0..nsys {
             let (cols, vals) = a_lin.row(r);
             for (&col, &val) in cols.iter().zip(vals) {
                 p.add_wirtinger_2x2(jv, r, col as usize, val, c(0.0, 0.0));
@@ -1176,7 +1176,7 @@ pub(crate) fn build_harmonic_drive_rhs(
     power_scale: f64,
 ) -> (Vec<C>, Vec<C>, Vec<f64>) {
     let n_ports = h.ports.len();
-    let mut rhs_hat = vec![c(0.0, 0.0); h.nred];
+    let mut rhs_hat = vec![c(0.0, 0.0); h.n_sys()];
     let mut a_in = vec![c(0.0, 0.0); n_ports];
     let mut p_in = vec![0.0; n_ports];
     for p in 0..n_ports {
@@ -1298,10 +1298,10 @@ fn solve_chi3_power_ramp(
 ) -> Result<NonlinearDrivenSolve, String> {
     let spec = &asm.spec;
     let h0 = &asm.harmonics[0];
-    let nred = h0.nred;
-    let n_real = 2 * nred;
+    let nsys = h0.n_sys();
+    let n_real = 2 * nsys;
     let omega = 2.0 * PI * asm.harmonic_freqs_hz[0];
-    let pat = asm.single_pattern.as_ref().ok_or("missing single_pattern in chi3 solve")?;
+    let pat = asm.single_pattern.as_ref().ok_or("missing single_pattern chi3 solve")?;
 
     let (unit_port_weights, default_power_w) = build_base_port_powers_w(spec, h0.ports.len());
     let powers: Vec<f64> = if !spec.powers_w.is_empty() {
@@ -1326,7 +1326,7 @@ fn solve_chi3_power_ramp(
     let jfnk_pc = if spec.nl_solver == NonlinearSolverKind::Jfnk {
         let mut dummy_res = vec![0.0; n_real];
         let mut j0_vals = pat.zero_values();
-        eval_chi3_residual_and_jacobian(asm, &y_prev, &vec![c(0.0, 0.0); nred], &mut dummy_res, Some(&mut j0_vals));
+        eval_chi3_residual_and_jacobian(asm, &y_prev, &vec![c(0.0, 0.0); nsys], &mut dummy_res, Some(&mut j0_vals));
         let j0_csr = pat.into_csr(j0_vals);
         let mut fac = ShiftedFactorization::new(&j0_csr, None, Definiteness::General).map_err(|e| e.to_string())?;
         fac.set_shift(0.0).map_err(|e| e.to_string())?;
@@ -1454,7 +1454,7 @@ fn solve_chi3_power_ramp(
         let mut res_chk = vec![0.0; n_real];
         let max_nc = eval_chi3_residual_and_jacobian(asm, &y_prev, &rhs_hat, &mut res_chk, None);
         let y_hat_c = join_real_to_complex(&y_prev);
-        let x_red: Vec<C> = y_hat_c.iter().zip(&h0.d_ruiz).map(|(&y, &d)| y * d).collect();
+        let x_red: Vec<C> = y_hat_c.iter().take(h0.nred).zip(&h0.d_ruiz).map(|(&y, &d)| y * d).collect();
         let (b_out, p_out) = compute_port_outputs(h0, omega, &y_hat_c, &a_in);
         let u_j = compute_stored_energy_3d(mesh, h0, &x_red);
 
@@ -1492,8 +1492,8 @@ fn solve_chi3_arclength(
 ) -> Result<NonlinearDrivenSolve, String> {
     let spec = &asm.spec;
     let h0 = &asm.harmonics[0];
-    let nred = h0.nred;
-    let n_real = 2 * nred;
+    let nsys = h0.n_sys();
+    let n_real = 2 * nsys;
     let border = n_real;
     let omega = 2.0 * PI * asm.harmonic_freqs_hz[0];
     let s_pat = asm.single_pattern.as_ref().ok_or("missing single_pattern")?;
@@ -1513,7 +1513,7 @@ fn solve_chi3_arclength(
     let (rhs_ref_hat, a_in_ref, p_in_ref) =
         build_harmonic_drive_rhs(h0, omega, &unit_port_weights, &spec.port_phases_rad, p_ref);
     let mut f_alpha = vec![0.0; n_real]; // dF / d(alpha) = -b_ref_real
-    for r in 0..nred {
+    for r in 0..nsys {
         f_alpha[2 * r] = -rhs_ref_hat[r].re;
         f_alpha[2 * r + 1] = -rhs_ref_hat[r].im;
     }
@@ -1524,7 +1524,7 @@ fn solve_chi3_arclength(
     let mut alpha_cur = (spec.power_min_w.max(0.0) / p_ref).sqrt();
     let mut res_buf = vec![0.0; n_real];
     let mut j0_single = s_pat.zero_values();
-    eval_chi3_residual_and_jacobian(asm, &y_cur, &vec![c(0.0, 0.0); nred], &mut res_buf, Some(&mut j0_single));
+    eval_chi3_residual_and_jacobian(asm, &y_cur, &vec![c(0.0, 0.0); nsys], &mut res_buf, Some(&mut j0_single));
     let j0_row_scale = (j0_single.iter().map(|v| v * v).sum::<f64>() / (n_real.max(1) as f64)).sqrt().max(1.0);
 
     // Equilibrate column `border` by 1 / rhs_ref_norm (unknown = rhs_ref_norm * d_alpha) and row `border` by v0_norm
@@ -1606,7 +1606,7 @@ fn solve_chi3_arclength(
         let mut rchk = vec![0.0; n_real];
         let max_nc = eval_chi3_residual_and_jacobian(asm, y_vec, &rhs_cur, &mut rchk, None);
         let y_hat_c = join_real_to_complex(y_vec);
-        let x_red: Vec<C> = y_hat_c.iter().zip(&h0.d_ruiz).map(|(&y, &d)| y * d).collect();
+        let x_red: Vec<C> = y_hat_c.iter().take(h0.nred).zip(&h0.d_ruiz).map(|(&y, &d)| y * d).collect();
         let (b_out, p_out) = compute_port_outputs(h0, omega, &y_hat_c, &a_in_cur);
         let u_j = compute_stored_energy_3d(mesh, h0, &x_red);
         NonlinearDrivenStep {
@@ -1827,8 +1827,8 @@ pub fn eval_chi2_residual_and_jacobian(
     let mut offsets = vec![0usize; m_cnt + 1];
     let mut c_offsets = vec![0usize; m_cnt + 1];
     for m in 0..m_cnt {
-        c_offsets[m + 1] = c_offsets[m] + asm.harmonics[m].nred;
-        offsets[m + 1] = offsets[m] + 2 * asm.harmonics[m].nred;
+        c_offsets[m + 1] = c_offsets[m] + asm.harmonics[m].n_sys();
+        offsets[m + 1] = offsets[m] + 2 * asm.harmonics[m].n_sys();
     }
 
     let omegas: Vec<f64> = asm.harmonic_freqs_hz.iter().map(|&f| 2.0 * PI * f).collect();
@@ -1848,13 +1848,13 @@ pub fn eval_chi2_residual_and_jacobian(
         let ay = a_lin.matvec(&y_c[m]);
         let base_r = offsets[m];
         let base_c = c_offsets[m];
-        for r in 0..h.nred {
+        for r in 0..h.n_sys() {
             let diff = ay[r] - rhs_hats[m][r];
             res_out[base_r + 2 * r] = diff.re;
             res_out[base_r + 2 * r + 1] = diff.im;
         }
         if let (Some(jv), Some(p)) = (jac_vals.as_deref_mut(), pat) {
-            for r in 0..h.nred {
+            for r in 0..h.n_sys() {
                 let (cols, vals) = a_lin.row(r);
                 for (&col, &val) in cols.iter().zip(vals) {
                     p.add_wirtinger_2x2(jv, base_c + r, base_c + col as usize, val, c(0.0, 0.0));
@@ -2333,7 +2333,7 @@ fn solve_multi_harmonic_coupled(
 
     let mut offsets = vec![0usize; m_cnt + 1];
     for m in 0..m_cnt {
-        offsets[m + 1] = offsets[m] + 2 * asm.harmonics[m].nred;
+        offsets[m + 1] = offsets[m] + 2 * asm.harmonics[m].n_sys();
     }
     let n_tot_real = offsets[m_cnt];
 
@@ -2358,7 +2358,7 @@ fn solve_multi_harmonic_coupled(
 
     // Optional JFNK block-diagonal linear preconditioner:
     let jfnk_pc = if spec.nl_solver == NonlinearSolverKind::Jfnk {
-        let zero_rhs: Vec<Vec<C>> = asm.harmonics.iter().map(|h| vec![c(0.0, 0.0); h.nred]).collect();
+        let zero_rhs: Vec<Vec<C>> = asm.harmonics.iter().map(|h| vec![c(0.0, 0.0); h.n_sys()]).collect();
         let mut dummy = vec![0.0; n_tot_real];
         let mut j0_vals = pat.zero_values();
         eval_chi2_residual_and_jacobian(asm, &y_prev, &zero_rhs, include_backaction, &mut dummy, Some(&mut j0_vals));
@@ -2442,7 +2442,7 @@ fn solve_multi_harmonic_coupled(
             let last = m_cnt - 1;
             let mut res_nl_eval = vec![0.0_f64; n_tot_real];
             eval_chi2_residual_and_jacobian(asm, &y_seq, &rhs_hats, false, &mut res_nl_eval, None);
-            let n_last = asm.harmonics[last].nred;
+            let n_last = asm.harmonics[last].n_sys();
             let mut rhs_last: Vec<C> = (0..n_last)
                 .map(|i| c(-res_nl_eval[offsets[last] + 2 * i], -res_nl_eval[offsets[last] + 2 * i + 1]))
                 .collect();
@@ -2465,7 +2465,7 @@ fn solve_multi_harmonic_coupled(
             for m in 0..m_cnt {
                 let h = &asm.harmonics[m];
                 let ym_c = join_real_to_complex(&y_prev[offsets[m]..offsets[m + 1]]);
-                let xr: Vec<C> = ym_c.iter().zip(&h.d_ruiz).map(|(&y, &d)| y * d).collect();
+                let xr: Vec<C> = ym_c.iter().take(h.nred).zip(&h.d_ruiz).map(|(&y, &d)| y * d).collect();
                 let (bo, po) = compute_port_outputs(h, omegas[m], &ym_c, &a_ins[m]);
                 x_reds.push(xr);
                 port_b_outs.push(bo);
@@ -2570,7 +2570,7 @@ fn solve_multi_harmonic_coupled(
         for m in 0..m_cnt {
             let h = &asm.harmonics[m];
             let ym_c = join_real_to_complex(&y_prev[offsets[m]..offsets[m + 1]]);
-            let xr: Vec<C> = ym_c.iter().zip(&h.d_ruiz).map(|(&y, &d)| y * d).collect();
+            let xr: Vec<C> = ym_c.iter().take(h.nred).zip(&h.d_ruiz).map(|(&y, &d)| y * d).collect();
             let (bo, po) = compute_port_outputs(h, omegas[m], &ym_c, &a_ins[m]);
             x_reds.push(xr);
             port_b_outs.push(bo);

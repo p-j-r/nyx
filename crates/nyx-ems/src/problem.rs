@@ -47,11 +47,38 @@ pub struct BlochBandsSpec {
     pub k_path: Vec<BlochKPoint>,
 }
 
-/// Allowed values for the midplane `symmetry` parameter on `modes`, `cavity`, `bloch`, and `bloch_bands`.
-pub const SYMMETRY_CHOICES: [&str; 9] =
-    ["none", "pec_x", "pmc_x", "pec_z", "pmc_z", "pec_x_pmc_z", "pmc_x_pec_z", "pmc_x_pmc_z", "pec_x_pec_z"];
+/// Allowed values for the midplane `symmetry` parameter on `modes`, `cavity`, `bloch`, `bloch_bands`, and `driven`.
+pub const SYMMETRY_CHOICES: [&str; 27] = [
+    "none",
+    "pec_x",
+    "pmc_x",
+    "pec_y",
+    "pmc_y",
+    "pec_z",
+    "pmc_z",
+    "pec_x_pec_y",
+    "pec_x_pmc_y",
+    "pmc_x_pec_y",
+    "pmc_x_pmc_y",
+    "pec_x_pmc_z",
+    "pmc_x_pec_z",
+    "pmc_x_pmc_z",
+    "pec_x_pec_z",
+    "pec_y_pec_z",
+    "pec_y_pmc_z",
+    "pmc_y_pec_z",
+    "pmc_y_pmc_z",
+    "pec_x_pec_y_pec_z",
+    "pec_x_pec_y_pmc_z",
+    "pec_x_pmc_y_pec_z",
+    "pec_x_pmc_y_pmc_z",
+    "pmc_x_pec_y_pec_z",
+    "pmc_x_pec_y_pmc_z",
+    "pmc_x_pmc_y_pec_z",
+    "pmc_x_pmc_y_pmc_z",
+];
 
-/// Midplane PEC/PMC symmetry condition on exterior facets lying on `x = 0` and/or `z = 0`.
+/// Midplane PEC/PMC symmetry condition on exterior facets lying on `x = 0`, `y = 0`, and/or `z = 0`.
 /// On a quarter mesh `x >= 0, z >= 0`, fundamental `TE0` is `PecXPmcZ` (`pec_x_pmc_z`) and `TM0` is `PmcXPecZ` (`pmc_x_pec_z`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Symmetry {
@@ -59,116 +86,235 @@ pub enum Symmetry {
     None,
     PecX,
     PmcX,
+    PecY,
+    PmcY,
     PecZ,
     PmcZ,
+    PecXPecY,
+    PecXPmcY,
+    PmcXPecY,
+    PmcXPmcY,
     PecXPmcZ,
     PmcXPecZ,
     PmcXPmcZ,
     PecXPecZ,
+    PecYPecZ,
+    PecYPmcZ,
+    PmcYPecZ,
+    PmcYPmcZ,
+    PecXPecYPecZ,
+    PecXPecYPmcZ,
+    PecXPmcYPecZ,
+    PecXPmcYPmcZ,
+    PmcXPecYPecZ,
+    PmcXPecYPmcZ,
+    PmcXPmcYPecZ,
+    PmcXPmcYPmcZ,
 }
 
 impl Symmetry {
-    pub fn parse(s: &str) -> Result<Self, String> {
-        match s {
-            "none" | "" => Ok(Self::None),
-            "pec_x" => Ok(Self::PecX),
-            "pmc_x" => Ok(Self::PmcX),
-            "pec_z" => Ok(Self::PecZ),
-            "pmc_z" => Ok(Self::PmcZ),
-            "pec_x_pmc_z" => Ok(Self::PecXPmcZ),
-            "pmc_x_pec_z" => Ok(Self::PmcXPecZ),
-            "pmc_x_pmc_z" => Ok(Self::PmcXPmcZ),
-            "pec_x_pec_z" => Ok(Self::PecXPecZ),
-            other => Err(format!("unknown symmetry '{other}' (expected one of {SYMMETRY_CHOICES:?})")),
+    /// Constructs a [`Symmetry`] variant from per-axis flags (`Some(true)` = PEC, `Some(false)` = PMC, `None` = inactive).
+    pub const fn from_axes(x: Option<bool>, y: Option<bool>, z: Option<bool>) -> Self {
+        match (x, y, z) {
+            (None, None, None) => Self::None,
+            (Some(true), None, None) => Self::PecX,
+            (Some(false), None, None) => Self::PmcX,
+            (None, Some(true), None) => Self::PecY,
+            (None, Some(false), None) => Self::PmcY,
+            (None, None, Some(true)) => Self::PecZ,
+            (None, None, Some(false)) => Self::PmcZ,
+            (Some(true), Some(true), None) => Self::PecXPecY,
+            (Some(true), Some(false), None) => Self::PecXPmcY,
+            (Some(false), Some(true), None) => Self::PmcXPecY,
+            (Some(false), Some(false), None) => Self::PmcXPmcY,
+            (Some(true), None, Some(false)) => Self::PecXPmcZ,
+            (Some(false), None, Some(true)) => Self::PmcXPecZ,
+            (Some(false), None, Some(false)) => Self::PmcXPmcZ,
+            (Some(true), None, Some(true)) => Self::PecXPecZ,
+            (None, Some(true), Some(true)) => Self::PecYPecZ,
+            (None, Some(true), Some(false)) => Self::PecYPmcZ,
+            (None, Some(false), Some(true)) => Self::PmcYPecZ,
+            (None, Some(false), Some(false)) => Self::PmcYPmcZ,
+            (Some(true), Some(true), Some(true)) => Self::PecXPecYPecZ,
+            (Some(true), Some(true), Some(false)) => Self::PecXPecYPmcZ,
+            (Some(true), Some(false), Some(true)) => Self::PecXPmcYPecZ,
+            (Some(true), Some(false), Some(false)) => Self::PecXPmcYPmcZ,
+            (Some(false), Some(true), Some(true)) => Self::PmcXPecYPecZ,
+            (Some(false), Some(true), Some(false)) => Self::PmcXPecYPmcZ,
+            (Some(false), Some(false), Some(true)) => Self::PmcXPmcYPecZ,
+            (Some(false), Some(false), Some(false)) => Self::PmcXPmcYPmcZ,
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    /// Returns `[x, y, z]` per-axis rules (`Some(true)` = PEC, `Some(false)` = PMC, `None` = inactive).
+    pub const fn axes(self) -> [Option<bool>; 3] {
+        match self {
+            Self::None => [None, None, None],
+            Self::PecX => [Some(true), None, None],
+            Self::PmcX => [Some(false), None, None],
+            Self::PecY => [None, Some(true), None],
+            Self::PmcY => [None, Some(false), None],
+            Self::PecZ => [None, None, Some(true)],
+            Self::PmcZ => [None, None, Some(false)],
+            Self::PecXPecY => [Some(true), Some(true), None],
+            Self::PecXPmcY => [Some(true), Some(false), None],
+            Self::PmcXPecY => [Some(false), Some(true), None],
+            Self::PmcXPmcY => [Some(false), Some(false), None],
+            Self::PecXPmcZ => [Some(true), None, Some(false)],
+            Self::PmcXPecZ => [Some(false), None, Some(true)],
+            Self::PmcXPmcZ => [Some(false), None, Some(false)],
+            Self::PecXPecZ => [Some(true), None, Some(true)],
+            Self::PecYPecZ => [None, Some(true), Some(true)],
+            Self::PecYPmcZ => [None, Some(true), Some(false)],
+            Self::PmcYPecZ => [None, Some(false), Some(true)],
+            Self::PmcYPmcZ => [None, Some(false), Some(false)],
+            Self::PecXPecYPecZ => [Some(true), Some(true), Some(true)],
+            Self::PecXPecYPmcZ => [Some(true), Some(true), Some(false)],
+            Self::PecXPmcYPecZ => [Some(true), Some(false), Some(true)],
+            Self::PecXPmcYPmcZ => [Some(true), Some(false), Some(false)],
+            Self::PmcXPecYPecZ => [Some(false), Some(true), Some(true)],
+            Self::PmcXPecYPmcZ => [Some(false), Some(true), Some(false)],
+            Self::PmcXPmcYPecZ => [Some(false), Some(false), Some(true)],
+            Self::PmcXPmcYPmcZ => [Some(false), Some(false), Some(false)],
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let trimmed = s.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "none" || lower.is_empty() {
+            return Ok(Self::None);
+        }
+        let tokens: Vec<&str> = lower.split('_').collect();
+        if tokens.is_empty() || !tokens.len().is_multiple_of(2) || tokens.len() > 6 {
+            return Err(format!("unknown symmetry '{s}' (expected one of {SYMMETRY_CHOICES:?})"));
+        }
+        let mut axes: [Option<bool>; 3] = [None, None, None];
+        for pair in tokens.as_chunks::<2>().0 {
+            let is_pec = match pair[0] {
+                "pec" | "odd" => true,
+                "pmc" | "even" => false,
+                _ => return Err(format!("unknown symmetry '{s}' (expected one of {SYMMETRY_CHOICES:?})")),
+            };
+            let axis_idx = match pair[1] {
+                "x" => 0,
+                "y" => 1,
+                "z" => 2,
+                _ => return Err(format!("unknown symmetry '{s}' (expected one of {SYMMETRY_CHOICES:?})")),
+            };
+            if axes[axis_idx].is_some() {
+                return Err(format!("duplicate axis '{}' in symmetry '{s}'", pair[1]));
+            }
+            axes[axis_idx] = Some(is_pec);
+        }
+        Ok(Self::from_axes(axes[0], axes[1], axes[2]))
+    }
+
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::PecX => "pec_x",
             Self::PmcX => "pmc_x",
+            Self::PecY => "pec_y",
+            Self::PmcY => "pmc_y",
             Self::PecZ => "pec_z",
             Self::PmcZ => "pmc_z",
+            Self::PecXPecY => "pec_x_pec_y",
+            Self::PecXPmcY => "pec_x_pmc_y",
+            Self::PmcXPecY => "pmc_x_pec_y",
+            Self::PmcXPmcY => "pmc_x_pmc_y",
             Self::PecXPmcZ => "pec_x_pmc_z",
             Self::PmcXPecZ => "pmc_x_pec_z",
             Self::PmcXPmcZ => "pmc_x_pmc_z",
             Self::PecXPecZ => "pec_x_pec_z",
+            Self::PecYPecZ => "pec_y_pec_z",
+            Self::PecYPmcZ => "pec_y_pmc_z",
+            Self::PmcYPecZ => "pmc_y_pec_z",
+            Self::PmcYPmcZ => "pmc_y_pmc_z",
+            Self::PecXPecYPecZ => "pec_x_pec_y_pec_z",
+            Self::PecXPecYPmcZ => "pec_x_pec_y_pmc_z",
+            Self::PecXPmcYPecZ => "pec_x_pmc_y_pec_z",
+            Self::PecXPmcYPmcZ => "pec_x_pmc_y_pmc_z",
+            Self::PmcXPecYPecZ => "pmc_x_pec_y_pec_z",
+            Self::PmcXPecYPmcZ => "pmc_x_pec_y_pmc_z",
+            Self::PmcXPmcYPecZ => "pmc_x_pmc_y_pec_z",
+            Self::PmcXPmcYPmcZ => "pmc_x_pmc_y_pmc_z",
         }
     }
 
     /// `Some(true)` for PEC on `x = 0`, `Some(false)` for PMC on `x = 0`, `None` otherwise.
-    pub fn x_is_pec(self) -> Option<bool> {
-        match self {
-            Self::PecX | Self::PecXPmcZ | Self::PecXPecZ => Some(true),
-            Self::PmcX | Self::PmcXPecZ | Self::PmcXPmcZ => Some(false),
-            Self::None | Self::PecZ | Self::PmcZ => None,
-        }
+    pub const fn x_is_pec(self) -> Option<bool> {
+        self.axes()[0]
+    }
+
+    /// `Some(true)` for PEC on `y = 0`, `Some(false)` for PMC on `y = 0`, `None` otherwise.
+    pub const fn y_is_pec(self) -> Option<bool> {
+        self.axes()[1]
     }
 
     /// `Some(true)` for PEC on `z = 0`, `Some(false)` for PMC on `z = 0`, `None` otherwise.
-    pub fn z_is_pec(self) -> Option<bool> {
-        match self {
-            Self::PecZ | Self::PmcXPecZ | Self::PecXPecZ => Some(true),
-            Self::PmcZ | Self::PecXPmcZ | Self::PmcXPmcZ => Some(false),
-            Self::None | Self::PecX | Self::PmcX => None,
-        }
+    pub const fn z_is_pec(self) -> Option<bool> {
+        self.axes()[2]
+    }
+
+    /// Number of active symmetry planes (0..=3).
+    pub const fn plane_count(self) -> i32 {
+        let [x, y, z] = self.axes();
+        x.is_some() as i32 + y.is_some() as i32 + z.is_some() as i32
+    }
+
+    /// Domain volume / full-structure power multiplier `2^(active symmetry planes)`.
+    pub fn power_factor(self) -> f64 {
+        2f64.powi(self.plane_count())
     }
 }
 
-/// Auto-detects exterior facets lying on `x = 0` (when `|xmin| <= tol` or `|xmax| <= tol`) and/or
-/// `z = 0` (when `|zmin| <= tol` or `|zmax| <= tol`), returning `(sym_pec_facets, sym_pmc_facets)`.
-pub fn symmetry_facet_flags(mesh: &Discretisation, symmetry: Symmetry) -> Result<(Vec<bool>, Vec<bool>), String> {
-    let nf = mesh.n_facets();
+fn symmetry_flags_impl<'a>(
+    nf: usize,
+    dim: usize,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    symmetry: Symmetry,
+    is_exterior: impl Fn(usize) -> bool,
+    facet: impl Fn(usize) -> &'a [u32],
+    point: impl Fn(usize) -> [f64; 3],
+) -> Result<(Vec<bool>, Vec<bool>), String> {
     let mut sym_pec = vec![false; nf];
     let mut sym_pmc = vec![false; nf];
     if symmetry == Symmetry::None {
         return Ok((sym_pec, sym_pmc));
     }
-    let (lo, hi) = mesh.bbox();
-    let extent = (0..mesh.dim).map(|k| hi[k] - lo[k]).fold(0.0, f64::max).max(1e-300);
+    let extent = (0..dim).map(|k| hi[k] - lo[k]).fold(0.0, f64::max).max(1e-300);
     let tol = 1e-6 * extent;
-    let x_idx = 0usize;
-    let z_idx = if mesh.dim == 2 { 1usize } else { 2usize };
-    let x_rule = symmetry.x_is_pec();
-    let z_rule = symmetry.z_is_pec();
-    if x_rule.is_some() && !(lo[x_idx].abs() <= tol || hi[x_idx].abs() <= tol) {
-        return Err(format!(
-            "symmetry '{}' requires an exterior boundary on x = 0 (mesh x spans [{:.3e}, {:.3e}])",
-            symmetry.as_str(),
-            lo[x_idx],
-            hi[x_idx]
-        ));
+    let [x_rule, y_rule, z_rule] = symmetry.axes();
+    if y_rule.is_some() && dim < 3 {
+        return Err(format!("symmetry '{}' includes a y = 0 mirror plane which requires a 3D mesh", symmetry.as_str()));
     }
-    if z_rule.is_some() && !(lo[z_idx].abs() <= tol || hi[z_idx].abs() <= tol) {
-        return Err(format!(
-            "symmetry '{}' requires an exterior boundary on z = 0 (mesh z spans [{:.3e}, {:.3e}])",
-            symmetry.as_str(),
-            lo[z_idx],
-            hi[z_idx]
-        ));
+    let z_idx = if dim == 2 { 1usize } else { 2usize };
+    let rules = [(0usize, 'x', x_rule), (1usize, 'y', y_rule), (z_idx, 'z', z_rule)];
+    for &(coord_idx, axis_name, rule) in &rules {
+        if rule.is_some() && !(lo[coord_idx].abs() <= tol || hi[coord_idx].abs() <= tol) {
+            return Err(format!(
+                "symmetry '{}' requires an exterior boundary on {axis_name} = 0 (mesh {axis_name} spans [{:.3e}, {:.3e}])",
+                symmetry.as_str(),
+                lo[coord_idx],
+                hi[coord_idx]
+            ));
+        }
     }
-    let exterior = mesh.exterior_facets();
     for f in 0..nf {
-        if !exterior[f] {
+        if !is_exterior(f) {
             continue;
         }
-        let fv = mesh.facet(f);
-        if let Some(is_pec) = x_rule {
-            if fv.iter().all(|&v| mesh.point(v as usize)[x_idx].abs() <= tol) {
-                if is_pec {
-                    sym_pec[f] = true;
-                } else {
-                    sym_pmc[f] = true;
-                }
-            }
-        }
-        if let Some(is_pec) = z_rule {
-            if fv.iter().all(|&v| mesh.point(v as usize)[z_idx].abs() <= tol) {
-                if is_pec {
-                    sym_pec[f] = true;
-                } else {
-                    sym_pmc[f] = true;
+        let fv = facet(f);
+        for &(coord_idx, _, rule) in &rules {
+            if let Some(is_pec) = rule {
+                if fv.iter().all(|&v| point(v as usize)[coord_idx].abs() <= tol) {
+                    if is_pec {
+                        sym_pec[f] = true;
+                    } else {
+                        sym_pmc[f] = true;
+                    }
                 }
             }
         }
@@ -176,65 +322,44 @@ pub fn symmetry_facet_flags(mesh: &Discretisation, symmetry: Symmetry) -> Result
     Ok((sym_pec, sym_pmc))
 }
 
-/// Auto-detects exterior facets lying on `x = 0` and/or `z = 0` on a native [`MixedDiscretisation`].
+/// Auto-detects exterior facets lying on `x = 0`, `y = 0`, and/or `z = 0`, returning `(sym_pec_facets, sym_pmc_facets)`.
+pub fn symmetry_facet_flags(mesh: &Discretisation, symmetry: Symmetry) -> Result<(Vec<bool>, Vec<bool>), String> {
+    let (lo, hi) = mesh.bbox();
+    let exterior = mesh.exterior_facets();
+    symmetry_flags_impl(
+        mesh.n_facets(),
+        mesh.dim,
+        lo,
+        hi,
+        symmetry,
+        |f| exterior[f],
+        |f| mesh.facet(f),
+        |v| {
+            let p = mesh.point(v);
+            [p[0], p[1], p.get(2).copied().unwrap_or(0.0)]
+        },
+    )
+}
+
+/// Auto-detects exterior facets lying on `x = 0`, `y = 0`, and/or `z = 0` on a native [`MixedDiscretisation`].
 pub fn symmetry_facet_flags_mixed(
     mesh: &MixedDiscretisation,
     symmetry: Symmetry,
 ) -> Result<(Vec<bool>, Vec<bool>), String> {
-    let nf = mesh.n_facets();
-    let mut sym_pec = vec![false; nf];
-    let mut sym_pmc = vec![false; nf];
-    if symmetry == Symmetry::None {
-        return Ok((sym_pec, sym_pmc));
-    }
     let (lo, hi) = mesh.bbox();
-    let extent = (0..mesh.dim).map(|k| hi[k] - lo[k]).fold(0.0, f64::max).max(1e-300);
-    let tol = 1e-6 * extent;
-    let x_idx = 0usize;
-    let z_idx = if mesh.dim == 2 { 1usize } else { 2usize };
-    let x_rule = symmetry.x_is_pec();
-    let z_rule = symmetry.z_is_pec();
-    if x_rule.is_some() && !(lo[x_idx].abs() <= tol || hi[x_idx].abs() <= tol) {
-        return Err(format!(
-            "symmetry '{}' requires an exterior boundary on x = 0 (mesh x spans [{:.3e}, {:.3e}])",
-            symmetry.as_str(),
-            lo[x_idx],
-            hi[x_idx]
-        ));
-    }
-    if z_rule.is_some() && !(lo[z_idx].abs() <= tol || hi[z_idx].abs() <= tol) {
-        return Err(format!(
-            "symmetry '{}' requires an exterior boundary on z = 0 (mesh z spans [{:.3e}, {:.3e}])",
-            symmetry.as_str(),
-            lo[z_idx],
-            hi[z_idx]
-        ));
-    }
-    for f in 0..nf {
-        if !mesh.exterior_facets[f] {
-            continue;
-        }
-        let fv = mesh.facet(f);
-        if let Some(is_pec) = x_rule {
-            if fv.iter().all(|&v| mesh.point(v as usize)[x_idx].abs() <= tol) {
-                if is_pec {
-                    sym_pec[f] = true;
-                } else {
-                    sym_pmc[f] = true;
-                }
-            }
-        }
-        if let Some(is_pec) = z_rule {
-            if fv.iter().all(|&v| mesh.point(v as usize)[z_idx].abs() <= tol) {
-                if is_pec {
-                    sym_pec[f] = true;
-                } else {
-                    sym_pmc[f] = true;
-                }
-            }
-        }
-    }
-    Ok((sym_pec, sym_pmc))
+    symmetry_flags_impl(
+        mesh.n_facets(),
+        mesh.dim,
+        lo,
+        hi,
+        symmetry,
+        |f| mesh.exterior_facets[f],
+        |f| mesh.facet(f),
+        |v| {
+            let p = mesh.point(v);
+            [p[0], p[1], p.get(2).copied().unwrap_or(0.0)]
+        },
+    )
 }
 
 /// Collects PEC boundary edge indices `be` and vertex indices `bn` for a 2D mesh, honoring explicit `pec`
@@ -558,6 +683,46 @@ pub struct WavePortBc {
     pub tem: bool,
 }
 
+/// Connection topology of a lumped passive RLC sheet element.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LumpedElementTopology {
+    #[default]
+    Parallel,
+    Series,
+}
+
+/// Passive lumped RLC sheet boundary condition (`cavity` and `driven` studies, `PCBD-7`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LumpedElementBc {
+    pub labels: Vec<i32>,
+    pub name: String,
+    /// Resistance in Ohms (`0.0` means absent/not connected: open in parallel, short in series).
+    pub r_ohm: f64,
+    /// Inductance in Henries (`0.0` means absent).
+    pub l_h: f64,
+    /// Capacitance in Farads (`0.0` means absent).
+    pub c_f: f64,
+    pub topology: LumpedElementTopology,
+    pub direction: [f64; 3],
+    pub mode: String,
+}
+
+impl LumpedElementBc {
+    /// True when the passive element has a finite dissipative resistance.
+    pub fn has_loss(&self) -> bool {
+        self.r_ohm > 0.0
+    }
+}
+
+/// Optional Thevenin / Norton source excitation attached to a [`LumpedPortBc`] (`PCBD-8`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LumpedPortSource {
+    /// Complex open-circuit voltage phasor `[V_re, V_im]` (Volts).
+    pub v_source: [f64; 2],
+    /// Optional internal source impedance in Ohms (`None` uses the port `z0`; `Some(0.0)` is an ideal voltage source).
+    pub z_source: Option<f64>,
+}
+
 /// Zero-thickness 2D material sheet boundary/interface condition (`"sheet_2d"`, ADR 137).
 ///
 /// Assembles the penetrable tangential surface conductivity jump form
@@ -771,6 +936,12 @@ pub struct Problem {
     pub lumped_jj: Vec<LumpedJjBc>,
     /// lumped port boundary conditions (cavity / driven study)
     pub lumped_ports: Vec<LumpedPortBc>,
+    /// passive lumped RLC sheet elements (cavity / driven study)
+    pub lumped_elements: Vec<LumpedElementBc>,
+    /// optional Thevenin / Norton source excitations keyed by lumped port name
+    pub lumped_port_sources: BTreeMap<String, LumpedPortSource>,
+    /// first-order Silver-Müller radiation absorbing boundary face labels
+    pub radiation: Vec<i32>,
     /// waveguide port boundary conditions (driven / eme study)
     pub waveports: Vec<WavePortBc>,
     /// zero-thickness 2D material sheet boundary/interface conditions
@@ -844,6 +1015,9 @@ impl Problem {
             surface_impedance: vec![],
             lumped_jj: vec![],
             lumped_ports: vec![],
+            lumped_elements: vec![],
+            lumped_port_sources: BTreeMap::new(),
+            radiation: vec![],
             waveports: vec![],
             sheet_2d: vec![],
             imported_potential: None,
@@ -882,13 +1056,15 @@ impl Problem {
         self
     }
 
-    /// True when physical dielectric, surface-impedance, or 2D sheet electromagnetic dissipation is active.
+    /// True when physical dielectric, surface-impedance, 2D sheet, resistive lumped-element, or radiation dissipation is active.
     pub fn has_loss(&self) -> bool {
         let f_ref = self.study.reference_freq();
         self.materials.has_complex_permittivity()
             || self.surface_impedance.iter().any(SurfaceImpedanceBc::is_lossy)
             || self.thermo_optic_domains.values().any(ThermoOpticDomain::has_loss)
             || self.sheet_2d.iter().any(|s| s.has_loss(f_ref))
+            || self.lumped_elements.iter().any(LumpedElementBc::has_loss)
+            || !self.radiation.is_empty()
     }
 
     /// Returns a 1-step fixed-point modal frequency `f_mode` (Hz) when at least one dynamic
@@ -1200,7 +1376,7 @@ impl Problem {
     /// Populates domain-aware cross-mesh `cell_temperatures` and quadratic `imported_potential` from
     /// `ctx.transferred_inputs` when the exporting physics was solved on a different mesh (`ADR 135`).
     /// When `ctx.transferred_inputs` is empty or `is_same_mesh(mesh)` is true, this is a zero-cost no-op.
-    pub(crate) fn apply_transferred_inputs(&mut self, mesh: &nyx_physics::Mesh, ctx: &Ctx) -> Result<(), Error> {
+    pub fn apply_transferred_inputs(&mut self, mesh: &nyx_physics::Mesh, ctx: &Ctx) -> Result<(), Error> {
         fn with_transferred_source<R>(
             tf: &nyx_physics::TransferredField,
             ncomp: usize,
@@ -1989,6 +2165,25 @@ fn pml_dir(text: &str) -> PmlDir {
     }
 }
 
+fn decode_gap_dir_and_mode(kind: &str, name: &str, p: &Params<'_>) -> Result<([f64; 3], String), Error> {
+    let dir_vec = p.vector("direction")?;
+    if dir_vec.len() != 3 {
+        return Err(Error::invalid(format!("{kind} '{name}': direction must have 3 components")));
+    }
+    let dnorm = (dir_vec[0] * dir_vec[0] + dir_vec[1] * dir_vec[1] + dir_vec[2] * dir_vec[2]).sqrt();
+    if !(dnorm > 0.0 && dnorm.is_finite()) {
+        return Err(Error::invalid(format!("{kind} '{name}': direction vector must be non-zero")));
+    }
+    let direction = [dir_vec[0] / dnorm, dir_vec[1] / dnorm, dir_vec[2] / dnorm];
+    let mode = p.text("mode")?;
+    if mode != "single" && mode != "cpw_even" {
+        return Err(Error::invalid(format!(
+            "{kind} '{name}': unknown mode '{mode}' (expected 'single' or 'cpw_even')"
+        )));
+    }
+    Ok((direction, mode))
+}
+
 /// Reads the envelope. The structural checks against the descriptors (`validate_spec`) are the engine's job; this resolves names and
 /// selectors with `ctx.resolver` and refuses combinations that need the study (a Floquet pair outside the cavity study).
 pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
@@ -2504,6 +2699,9 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     let mut surface_impedance: Vec<SurfaceImpedanceBc> = vec![];
     let mut lumped_jj: Vec<LumpedJjBc> = vec![];
     let mut lumped_ports: Vec<LumpedPortBc> = vec![];
+    let mut lumped_elements: Vec<LumpedElementBc> = vec![];
+    let mut lumped_port_sources: BTreeMap<String, LumpedPortSource> = BTreeMap::new();
+    let mut radiation: Vec<i32> = vec![];
     let mut waveports: Vec<WavePortBc> = vec![];
     let mut sheet_2d: Vec<Sheet2dBc> = vec![];
     let imported_potential = ctx.inputs.get("potential").or_else(|| ctx.inputs.get("ems.potential")).cloned();
@@ -2559,7 +2757,15 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 let center = [center_vec[0], center_vec[1], center_vec[2]];
 
                 let coord = match resolved_coord {
-                    "cartesian" => PmlCoord::Cartesian,
+                    "cartesian" => {
+                        if x_dir == PmlDir::Off && y_dir == PmlDir::Off && z_dir == PmlDir::Off {
+                            return Err(Error::invalid(
+                                "pml: Cartesian PML has all axes (x, y, z) set to 'off'; specify at least one \
+                                 absorbing direction ('plus'/'minus'), use coord='spherical'/'cylindrical', or use add_pml_shell",
+                            ));
+                        }
+                        PmlCoord::Cartesian
+                    }
                     "cylindrical" => {
                         let axis_vec = if p.has("axis") {
                             p.vector("axis")?
@@ -2960,27 +3166,135 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 {
                     return Err(Error::invalid(format!("duplicate port name '{name}'")));
                 }
-                let z0 = p.number("Z_0")?;
-                if !(z0 > 0.0 && z0.is_finite()) {
-                    return Err(Error::invalid(format!("lumped_port '{name}': Z_0 must be positive (got {z0})")));
+                let z0 = if p.has("Z_0") && p.has("z0_ohm") {
+                    let a = p.number("Z_0")?;
+                    let b = p.number("z0_ohm")?;
+                    if !(a > 0.0 && a.is_finite() && b > 0.0 && b.is_finite()) {
+                        return Err(Error::invalid(format!(
+                            "lumped_port '{name}': Z_0 / z0_ohm must be positive (got Z_0={a}, z0_ohm={b})"
+                        )));
+                    }
+                    if (a - b).abs() > 1e-12 * a.max(b) {
+                        return Err(Error::invalid(format!(
+                            "lumped_port '{name}': Z_0 ({a}) and z0_ohm ({b}) disagree"
+                        )));
+                    }
+                    a
+                } else if p.has("z0_ohm") {
+                    let v = p.number("z0_ohm")?;
+                    if !(v > 0.0 && v.is_finite()) {
+                        return Err(Error::invalid(format!("lumped_port '{name}': z0_ohm must be positive (got {v})")));
+                    }
+                    v
+                } else {
+                    let v = p.number("Z_0")?;
+                    if !(v > 0.0 && v.is_finite()) {
+                        return Err(Error::invalid(format!("lumped_port '{name}': Z_0 must be positive (got {v})")));
+                    }
+                    v
+                };
+                if p.has("v_source") || p.has("z_source") {
+                    let v_amp = p.number("v_source")?;
+                    let phase_deg = p.number("v_source_phase_deg")?;
+                    if !v_amp.is_finite() || !phase_deg.is_finite() {
+                        return Err(Error::invalid(format!(
+                            "lumped_port '{name}': v_source and v_source_phase_deg must be finite"
+                        )));
+                    }
+                    let phase_rad = phase_deg.to_radians();
+                    let z_source = if p.has("z_source") {
+                        let zs = p.number("z_source")?;
+                        if !(zs >= 0.0 && zs.is_finite()) {
+                            return Err(Error::invalid(format!(
+                                "lumped_port '{name}': z_source must be finite and >= 0 (got {zs})"
+                            )));
+                        }
+                        Some(zs)
+                    } else {
+                        None
+                    };
+                    lumped_port_sources.insert(
+                        name.clone(),
+                        LumpedPortSource { v_source: [v_amp * phase_rad.cos(), v_amp * phase_rad.sin()], z_source },
+                    );
                 }
-                let dir_vec = p.vector("direction")?;
-                if dir_vec.len() != 3 {
-                    return Err(Error::invalid(format!("lumped_port '{name}': direction must have 3 components")));
-                }
-                let dnorm = (dir_vec[0] * dir_vec[0] + dir_vec[1] * dir_vec[1] + dir_vec[2] * dir_vec[2]).sqrt();
-                if !(dnorm > 0.0 && dnorm.is_finite()) {
-                    return Err(Error::invalid(format!("lumped_port '{name}': direction vector must be non-zero")));
-                }
-                let direction = [dir_vec[0] / dnorm, dir_vec[1] / dnorm, dir_vec[2] / dnorm];
-                let complex_damping = p.boolean("complex_damping")?;
-                let mode = p.text("mode")?;
-                if mode != "single" && mode != "cpw_even" {
+                let (direction, mode) = decode_gap_dir_and_mode("lumped_port", &name, &p)?;
+                lumped_ports.push(LumpedPortBc {
+                    labels: r.labels,
+                    name,
+                    z0,
+                    direction,
+                    complex_damping: p.boolean("complex_damping")?,
+                    mode,
+                });
+            }
+            "lumped_element" => {
+                if !matches!(
+                    study,
+                    Study::Cavity { .. } | Study::Driven { .. } | Study::NonlinearDriven(_) | Study::Dgtd(_)
+                ) {
                     return Err(Error::invalid(format!(
-                        "lumped_port '{name}': unknown mode '{mode}' (expected 'single' or 'cpw_even')"
+                        "a lumped_element condition belongs to the cavity or driven study, not to '{}'",
+                        study.kind()
                     )));
                 }
-                lumped_ports.push(LumpedPortBc { labels: r.labels, name, z0, direction, complex_damping, mode });
+                let raw_name = p.text("name")?;
+                let name = if raw_name.trim().is_empty() {
+                    format!("lumped_element_{}", lumped_elements.len() + 1)
+                } else {
+                    raw_name
+                };
+                if lumped_elements.iter().any(|le| le.name == name) {
+                    return Err(Error::invalid(format!("duplicate lumped_element name '{name}'")));
+                }
+                let r_ohm = p.number("r_ohm")?;
+                let l_h = p.number("l_h")?;
+                let c_f = p.number("c_f")?;
+                for (k, v) in [("r_ohm", r_ohm), ("l_h", l_h), ("c_f", c_f)] {
+                    if !(v >= 0.0 && v.is_finite()) {
+                        return Err(Error::invalid(format!(
+                            "lumped_element '{name}': {k} must be finite and >= 0 (got {v})"
+                        )));
+                    }
+                }
+                if r_ohm == 0.0 && l_h == 0.0 && c_f == 0.0 {
+                    return Err(Error::invalid(format!(
+                        "lumped_element '{name}' requires at least one positive R, L, or C value"
+                    )));
+                }
+                let topo_str = p.text("topology")?;
+                let topology = match topo_str.as_str() {
+                    "parallel" | "" => LumpedElementTopology::Parallel,
+                    "series" => LumpedElementTopology::Series,
+                    other => {
+                        return Err(Error::invalid(format!(
+                            "lumped_element '{name}': unknown topology '{other}' (expected 'parallel' or 'series')"
+                        )));
+                    }
+                };
+                let (direction, mode) = decode_gap_dir_and_mode("lumped_element", &name, &p)?;
+                lumped_elements.push(LumpedElementBc {
+                    labels: r.labels,
+                    name,
+                    r_ohm,
+                    l_h,
+                    c_f,
+                    topology,
+                    direction,
+                    mode,
+                });
+            }
+            "radiation" => {
+                if !matches!(
+                    study,
+                    Study::Cavity { .. } | Study::Driven { .. } | Study::NonlinearDriven(_) | Study::Dgtd(_)
+                ) {
+                    return Err(Error::invalid(format!(
+                        "a radiation condition belongs to a 3D EM study (cavity or driven), not to '{}'",
+                        study.kind()
+                    )));
+                }
+                radiation.extend(r.labels);
             }
             "waveport" => {
                 if !matches!(
@@ -3010,21 +3324,40 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 let mode = p.integer("mode")?.max(1) as usize;
                 let n_eff_guess = if p.has("n_eff_guess") {
                     let v = p.number("n_eff_guess")?;
-                    if !(v > 0.0 && v.is_finite()) {
+                    if !v.is_finite() || v < 0.0 {
                         return Err(Error::invalid(format!(
-                            "waveport '{name}': n_eff_guess must be positive (got {v})"
+                            "waveport '{name}': n_eff_guess must be non-negative (got {v})"
                         )));
                     }
-                    Some(v)
+                    (v > 0.0).then_some(v)
                 } else {
                     None
                 };
-                let z0_ohm = if p.has("z0_ohm") {
-                    let v = p.number("z0_ohm")?;
-                    if !(v > 0.0 && v.is_finite()) {
-                        return Err(Error::invalid(format!("waveport '{name}': z0_ohm must be positive (got {v})")));
+                let parse_wp_z0 = |key: &str| -> Result<Option<f64>, Error> {
+                    let v = p.number(key)?;
+                    if !v.is_finite() || v < 0.0 {
+                        return Err(Error::invalid(format!(
+                            "waveport '{name}': {key} must be finite and >= 0 (got {v})"
+                        )));
                     }
-                    Some(v)
+                    Ok((v > 0.0).then_some(v))
+                };
+                let z0_ohm = if p.has("z0_ohm") && p.has("Z_0") {
+                    let a = parse_wp_z0("z0_ohm")?;
+                    let b = parse_wp_z0("Z_0")?;
+                    match (a, b) {
+                        (Some(va), Some(vb)) if (va - vb).abs() > 1e-12 * va.max(vb) => {
+                            return Err(Error::invalid(format!(
+                                "waveport '{name}': z0_ohm ({va}) and Z_0 ({vb}) disagree"
+                            )));
+                        }
+                        (Some(v), _) | (_, Some(v)) => Some(v),
+                        (None, None) => None,
+                    }
+                } else if p.has("z0_ohm") {
+                    parse_wp_z0("z0_ohm")?
+                } else if p.has("Z_0") {
+                    parse_wp_z0("Z_0")?
                 } else {
                     None
                 };
@@ -3266,6 +3599,8 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     pmc.dedup();
     pec.sort_unstable();
     pec.dedup();
+    radiation.sort_unstable();
+    radiation.dedup();
     Ok(Problem {
         order: spec.order as usize,
         study,
@@ -3276,6 +3611,9 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         surface_impedance,
         lumped_jj,
         lumped_ports,
+        lumped_elements,
+        lumped_port_sources,
+        radiation,
         waveports,
         sheet_2d,
         imported_potential,

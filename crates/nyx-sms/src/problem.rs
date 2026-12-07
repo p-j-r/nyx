@@ -1127,26 +1127,81 @@ pub(crate) fn parse_load_params_json(params: &serde_json::Value) -> Result<BcKin
     Ok(if has_expr { BcKind::LoadExpr(comps) } else { BcKind::Load(all_const) })
 }
 
-/// Validates `"load"` formula strings in a `ProblemSpec` and replaces string entries inside `load.traction`
-/// with `0.0` in a cloned spec so `nyx_physics::validate_spec` can validate the numeric `ParamKind::Vector` schema (`O4-2`).
+/// Resolves an optional `"z0_ohm"` alias on `"terminal"` or `"conductor"` JSON parameters (`PCBF-7`).
+///
+/// Validates positivity/finiteness when supplied, overrides omitted or default `50.0` `Z_0`, and
+/// refuses mismatched custom `Z_0 != 50.0`.
+fn resolve_z0_ohm_from_json(params: &serde_json::Value, kind: &str) -> Result<Option<f64>, Error> {
+    let Some(obj) = params.as_object() else {
+        return Ok(None);
+    };
+    let Some(z0_alias_raw) = obj.get("z0_ohm").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(z0_ohm) = z0_alias_raw.as_f64().filter(|v| v.is_finite() && *v > 0.0) else {
+        return Err(Error::invalid(format!(
+            "condition '{kind}': parameter 'z0_ohm' must be a positive finite number, got {z0_alias_raw}"
+        )));
+    };
+    if let Some(z0_raw) = obj.get("Z_0").filter(|v| !v.is_null()) {
+        let Some(z0) = z0_raw.as_f64().filter(|v| v.is_finite() && *v > 0.0) else {
+            return Err(Error::invalid(format!(
+                "condition '{kind}': parameter 'Z_0' must be a positive finite number, got {z0_raw}"
+            )));
+        };
+        let is_default_z0 = (z0 - 50.0).abs() <= 1e-12;
+        if !is_default_z0 && (z0 - z0_ohm).abs() > 1e-12 {
+            return Err(Error::invalid(format!(
+                "condition '{kind}': conflicting 'Z_0' ({z0}) and 'z0_ohm' ({z0_ohm}); omit one or match them"
+            )));
+        }
+    }
+    Ok(Some(z0_ohm))
+}
+
+fn decode_terminal_z0_ohm(raw_params: &serde_json::Value, p: &Params, kind: &str) -> Result<f64, Error> {
+    let val = match resolve_z0_ohm_from_json(raw_params, kind)? {
+        Some(v) => v,
+        None => p.number("Z_0")?,
+    };
+    if !val.is_finite() || val <= 0.0 {
+        return Err(Error::invalid(format!(
+            "condition '{kind}': reference impedance must be positive and finite, got {val}"
+        )));
+    }
+    Ok(val)
+}
+
+/// Validates `"load"` formula strings and `"z0_ohm"` impedance aliases in a `ProblemSpec`, normalizing them
+/// in a cloned spec so `nyx_physics::validate_spec` checks the canonical descriptor schema (`O4-2`, `PCBF-7`).
 pub(crate) fn sanitize_spec_for_validate<'a>(
     spec: &'a ProblemSpec,
 ) -> Result<std::borrow::Cow<'a, ProblemSpec>, Error> {
     let mut cloned: Option<ProblemSpec> = None;
     for (idx, bc) in spec.bcs.iter().enumerate() {
-        if bc.kind != "load" {
-            continue;
-        }
-        parse_load_params_json(&bc.params)?;
-        if let Some(arr) = bc.params.get("traction").and_then(|v| v.as_array()) {
-            if arr.iter().any(|item| item.is_string()) {
-                let s = cloned.get_or_insert_with(|| spec.clone());
-                if let Some(target_arr) = s.bcs[idx].params.get_mut("traction").and_then(|v| v.as_array_mut()) {
-                    for item in target_arr.iter_mut() {
-                        if item.is_string() {
-                            *item = serde_json::json!(0.0);
+        if bc.kind == "load" {
+            parse_load_params_json(&bc.params)?;
+            if let Some(arr) = bc.params.get("traction").and_then(|v| v.as_array()) {
+                if arr.iter().any(|item| item.is_string()) {
+                    let s = cloned.get_or_insert_with(|| spec.clone());
+                    if let Some(target_arr) = s.bcs[idx].params.get_mut("traction").and_then(|v| v.as_array_mut()) {
+                        for item in target_arr.iter_mut() {
+                            if item.is_string() {
+                                *item = serde_json::json!(0.0);
+                            }
                         }
                     }
+                }
+            }
+        } else if matches!(bc.kind.as_str(), "terminal" | "conductor")
+            && bc.params.as_object().is_some_and(|m| m.contains_key("z0_ohm"))
+        {
+            let z0_opt = resolve_z0_ohm_from_json(&bc.params, &bc.kind)?;
+            let s = cloned.get_or_insert_with(|| spec.clone());
+            if let Some(map) = s.bcs[idx].params.as_object_mut() {
+                map.remove("z0_ohm");
+                if let Some(z0) = z0_opt {
+                    map.insert("Z_0".into(), serde_json::json!(z0));
                 }
             }
         }
@@ -1511,7 +1566,10 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             "terminal" => {
                 bcs.push(Bc {
                     labels: r.labels,
-                    kind: BcKind::Terminal { name: p.text("name")?, z0_ohm: p.number("Z_0")? },
+                    kind: BcKind::Terminal {
+                        name: p.text("name")?,
+                        z0_ohm: decode_terminal_z0_ohm(&r.params, &p, "terminal")?,
+                    },
                 });
             }
             "conductor" => {
@@ -1528,7 +1586,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                         value: p.number("value")?,
                         charge: p.number("charge")?,
                         name: p.text("name")?,
-                        z0_ohm: p.number("Z_0")?,
+                        z0_ohm: decode_terminal_z0_ohm(&r.params, &p, "conductor")?,
                     },
                 });
             }
@@ -1578,4 +1636,98 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     problem.check_modes()?;
     problem.check_static_options()?;
     Ok(problem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nyx_physics::{validate_spec, BcSpec, LabelResolver, MaterialAssign, StudySpec};
+    use serde_json::json;
+
+    struct DummyResolver;
+    impl LabelResolver for DummyResolver {
+        fn domains(&self, region: &str) -> Result<Vec<i32>, Error> {
+            match region {
+                "piezo" => Ok(vec![1]),
+                "elec" => Ok(vec![2]),
+                other => Err(Error::invalid(format!("unknown domain '{other}'"))),
+            }
+        }
+        fn boundaries(&self, selector: &str) -> Result<Vec<i32>, Error> {
+            match selector {
+                "port1" => Ok(vec![10]),
+                other => Err(Error::invalid(format!("unknown boundary '{other}'"))),
+            }
+        }
+    }
+
+    fn base_driven_spec(bcs: Vec<BcSpec>) -> ProblemSpec {
+        let mut mat = BTreeMap::new();
+        mat.insert("E".into(), 1.0e11);
+        mat.insert("nu".into(), 0.3);
+        mat.insert("rho".into(), 3000.0);
+        mat.insert("eps_r".into(), 10.0);
+        let mut spec = ProblemSpec::new("sms", 2, "driven");
+        spec.study = StudySpec { kind: "driven".into(), params: json!({ "f_min": 1.0e9, "f_max": 2.0e9 }) };
+        spec.materials.insert("piezo".into(), MaterialAssign::Props(mat.clone()));
+        spec.materials.insert("elec".into(), MaterialAssign::Props(mat));
+        spec.bcs = bcs;
+        spec
+    }
+
+    #[test]
+    fn z0_ohm_alias_works_on_terminal_and_conductor_with_validate_and_decode() {
+        let spec = base_driven_spec(vec![
+            BcSpec { on: "port1".into(), kind: "terminal".into(), params: json!({ "name": "P1", "z0_ohm": 75.0 }) },
+            BcSpec {
+                on: "elec".into(),
+                kind: "conductor".into(),
+                params: json!({ "role": "terminal", "name": "P2", "Z_0": 50.0, "z0_ohm": 100.0 }),
+            },
+        ]);
+
+        // Sanitization translates z0_ohm -> Z_0 so descriptor validate_spec succeeds.
+        let sanitized = sanitize_spec_for_validate(&spec).unwrap();
+        validate_spec(&Sms, &sanitized).unwrap();
+        assert_eq!(sanitized.bcs[0].params["Z_0"], json!(75.0));
+        assert!(sanitized.bcs[0].params.get("z0_ohm").is_none());
+        assert_eq!(sanitized.bcs[1].params["Z_0"], json!(100.0));
+
+        // Direct decode also honors z0_ohm (including overriding default Z_0 = 50.0).
+        let ctx = Ctx::new(&DummyResolver);
+        let prob = decode(&spec, &ctx).unwrap();
+        assert!(
+            matches!(prob.bcs[0].kind, BcKind::Terminal { ref name, z0_ohm } if name == "P1" && (z0_ohm - 75.0).abs() < 1e-12)
+        );
+        assert!(matches!(
+            prob.bcs[1].kind,
+            BcKind::Conductor { role: ConductorRole::Terminal, ref name, z0_ohm, .. }
+                if name == "P2" && (z0_ohm - 100.0).abs() < 1e-12
+        ));
+    }
+
+    #[test]
+    fn z0_ohm_rejects_non_positive_and_conflicting_z0() {
+        let resolver = DummyResolver;
+        let ctx = Ctx::new(&resolver);
+
+        for bad in [json!(0.0), json!(-50.0), json!("50")] {
+            let spec = base_driven_spec(vec![BcSpec {
+                on: "port1".into(),
+                kind: "terminal".into(),
+                params: json!({ "name": "P1", "z0_ohm": bad }),
+            }]);
+            assert!(sanitize_spec_for_validate(&spec).is_err());
+            assert!(decode(&spec, &ctx).is_err());
+        }
+
+        // Conflicting customized Z_0 (!= 50.0) and z0_ohm must fail.
+        let conflict = base_driven_spec(vec![BcSpec {
+            on: "elec".into(),
+            kind: "conductor".into(),
+            params: json!({ "role": "terminal", "name": "P2", "Z_0": 75.0, "z0_ohm": 100.0 }),
+        }]);
+        assert!(sanitize_spec_for_validate(&conflict).is_err());
+        assert!(decode(&conflict, &ctx).is_err());
+    }
 }

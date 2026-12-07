@@ -30,7 +30,7 @@
 //! Not done: the "GCROT"-style truncation and the optional modification that selects Ritz instead of
 //! harmonic Ritz vectors (the paper's `GCRO-DR(m,k)` with harmonic vectors is the robust default).
 
-use super::{ConvTest, ConvergedReason, SolveInfo, Tolerances};
+use super::{ConvTest, ConvergedReason, SolveInfo, StagnationMonitor, Tolerances};
 use crate::linalg::dense::Dense;
 use crate::linalg::linop::{LinearOperator, Preconditioner};
 use crate::linalg::scalar::{Scalar, C64};
@@ -273,6 +273,7 @@ impl<T: Scalar> GcroDr<T> {
         }
 
         let mut its = 0usize;
+        let mut stagnation = StagnationMonitor::new(rn0);
         'cycles: loop {
             if crate::progress::is_cancelled() {
                 info.reason = ConvergedReason::DivergedBreakdown;
@@ -319,7 +320,13 @@ impl<T: Scalar> GcroDr<T> {
             rs[0] = T::from_f64(beta);
             let mut done = 0usize;
             let mut breakdown = false;
+            let mut stagnated = false;
+            let mut cancelled = false;
             for j in 0..msteps {
+                if crate::progress::is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
                 Self::op(a, m, &v[j], &mut z, &mut w, &mut info);
                 its += 1;
                 info.iterations = its;
@@ -372,45 +379,62 @@ impl<T: Scalar> GcroDr<T> {
                 hmat.push(hcol);
                 done = j + 1;
                 let res = rs[j + 1].modulus();
+                info.residual_norm = res;
                 if opts.record_history {
                     info.history.push(res);
                 }
                 if conv.check(res).is_some() || breakdown {
                     break;
                 }
+                if stagnation.record_and_check(its, res, opts.tol.rtol) {
+                    stagnated = true;
+                    break;
+                }
             }
 
             // ---- solution update: y from the rotated triangular system ------------------------------
-            let mut y = vec![T::ZERO; done];
-            for i in (0..done).rev() {
-                let mut s = rs[i];
-                for k in i + 1..done {
-                    s -= hmat[k][i] * y[k];
-                }
-                y[i] = s / hmat[i][i];
-            }
-            // update direction  V y − U (B y)   (in the preconditioned space)
-            tmp.fill(T::ZERO);
-            for (j, &yj) in y.iter().enumerate() {
-                axpy(yj, &v[j], &mut tmp);
-            }
-            if kc > 0 {
-                let mut by = vec![T::ZERO; kc];
-                for (j, &yj) in y.iter().enumerate() {
-                    for (i, byi) in by.iter_mut().enumerate() {
-                        *byi += bmat[j][i] * yj;
+            if done > 0 {
+                let mut y = vec![T::ZERO; done];
+                for i in (0..done).rev() {
+                    let mut s = rs[i];
+                    for k in i + 1..done {
+                        s -= hmat[k][i] * y[k];
+                    }
+                    let d = hmat[i][i];
+                    if d == T::ZERO {
+                        breakdown = true;
+                    } else {
+                        y[i] = s / d;
                     }
                 }
-                for (u, &h) in self.u.iter().zip(&by) {
-                    axpy(-h, u, &mut tmp);
+                // update direction  V y − U (B y)   (in the preconditioned space)
+                tmp.fill(T::ZERO);
+                for (j, &yj) in y.iter().enumerate() {
+                    axpy(yj, &v[j], &mut tmp);
                 }
+                if kc > 0 {
+                    let mut by = vec![T::ZERO; kc];
+                    for (j, &yj) in y.iter().enumerate() {
+                        for (i, byi) in by.iter_mut().enumerate() {
+                            *byi += bmat[j][i] * yj;
+                        }
+                    }
+                    for (u, &h) in self.u.iter().zip(&by) {
+                        axpy(-h, u, &mut tmp);
+                    }
+                }
+                m.apply(&tmp, &mut z);
+                info.pc_applies += 1;
+                axpy(T::ONE, &z, x);
             }
-            m.apply(&tmp, &mut z);
-            info.pc_applies += 1;
-            axpy(T::ONE, &z, x);
+
+            if cancelled {
+                info.reason = ConvergedReason::DivergedBreakdown;
+                break 'cycles;
+            }
 
             // ---- recycling: harmonic Ritz vectors of the cycle's Ḡ ----------------------------------
-            if opts.k > 0 && !breakdown && done >= 1 {
+            if opts.k > 0 && !breakdown && !stagnated && done >= 1 {
                 self.update_recycle(&v, &bmat, &hraw, done, kc);
             }
 
@@ -421,17 +445,21 @@ impl<T: Scalar> GcroDr<T> {
                 *ri = *bi - *wi;
             }
             let rtrue = norm2(&r);
+            info.residual_norm = rtrue;
             if !rtrue.is_finite() {
                 info.reason = ConvergedReason::DivergedNanOrInf;
                 break 'cycles;
             }
-            info.residual_norm = rtrue;
             if let Some(reason) = conv.check(rtrue) {
                 info.reason = reason;
                 break;
             }
             if breakdown {
                 info.reason = ConvergedReason::DivergedBreakdown;
+                break;
+            }
+            if stagnated {
+                info.reason = ConvergedReason::DivergedStagnation;
                 break;
             }
         }
@@ -690,4 +718,86 @@ fn harmonic_ritz_coefficients<T: Scalar>(
         used.push(*mu);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linalg::linop::{FnOperator, Identity};
+    use crate::progress::{install, Progress};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn gcrodr_exits_early_on_stagnation() {
+        let n = 201;
+        let op = FnOperator::new(n, move |x: &[f64], y: &mut [f64]| {
+            y[0] = x[0] + 2.0 * x[n - 1];
+            for i in 1..n {
+                y[i] = x[i] + 2.0 * x[i - 1];
+            }
+        });
+        let mut b = vec![0.0_f64; n];
+        b[0] = 1.0;
+        let mut x = vec![0.0_f64; n];
+        let mut solver = GcroDr::new(GcroDrOptions {
+            tol: Tolerances {
+                rtol: 1e-8,
+                atol: 1e-30,
+                dtol: 1e4,
+                max_it: 800,
+            },
+            m: 20,
+            k: 5,
+            ..Default::default()
+        });
+        let info = solver.solve(&op, &Identity, &b, &mut x);
+        assert_eq!(info.reason, ConvergedReason::DivergedStagnation);
+        assert!(info.reason.is_diverged());
+        assert!(
+            info.iterations < 120,
+            "expected early stagnation exit < 120, got {}",
+            info.iterations
+        );
+        assert!(
+            info.residual_norm >= 0.8 && info.residual_norm.is_finite(),
+            "unexpected residual_norm {}",
+            info.residual_norm
+        );
+    }
+
+    #[test]
+    fn gcrodr_stops_cleanly_on_cancellation() {
+        let n = 201;
+        let p = Progress::new();
+        let _guard = install(&p);
+        let calls = AtomicUsize::new(0);
+        let p_ref = p.clone();
+        let op = FnOperator::new(n, move |x: &[f64], y: &mut [f64]| {
+            if calls.fetch_add(1, Ordering::Relaxed) + 1 >= 5 {
+                p_ref.cancel();
+            }
+            y[0] = x[0] + 2.0 * x[n - 1];
+            for i in 1..n {
+                y[i] = x[i] + 2.0 * x[i - 1];
+            }
+        });
+        let mut b = vec![0.0_f64; n];
+        b[0] = 1.0;
+        let mut x = vec![0.0_f64; n];
+        let mut solver = GcroDr::new(GcroDrOptions {
+            tol: Tolerances {
+                rtol: 1e-8,
+                atol: 1e-30,
+                dtol: 1e4,
+                max_it: 800,
+            },
+            m: 20,
+            k: 5,
+            ..Default::default()
+        });
+        let info = solver.solve(&op, &Identity, &b, &mut x);
+        assert_eq!(info.reason, ConvergedReason::DivergedBreakdown);
+        assert!(info.iterations < 20, "iterations = {}", info.iterations);
+        assert!(info.residual_norm.is_finite());
+    }
 }

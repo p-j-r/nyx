@@ -508,21 +508,41 @@ impl SparseDrivenSolver {
         Self::new_with_symmetry(requested, blr_tol, false)
     }
 
-    /// Creates a driven sparse solver, routing to general `LU` when `is_non_symmetric` is `true` (`FR-34`).
+    /// Creates a driven sparse solver with explicit backend semantics:
+    /// - `"blr"`: nested-dissection block low-rank LU (`ShiftedBlrLu`) with `blr_tol`.
+    /// - `"mixed"`: single-precision `f32` LU with `f64` GMRES-IR (`DirectSolver::new_mixed`).
+    /// - `"direct"`: forces general sparse `COLAMD` `LU` (`force_general_lu = true`, via
+    ///   [`DirectSolver::new_general_lu`]), bypassing symmetric/Hermitian `LBL^T`/`LBL^H` probes
+    ///   and trial overhead even when the matrix is symmetric.
+    /// - `"lblt"`: prefers symmetric/Hermitian `LBL^T`/`LBL^H` (`DirectSolver::new(_, false)`)
+    ///   when `!is_non_symmetric` (`force_general_lu = is_non_symmetric`), routing to general `LU`
+    ///   when `is_non_symmetric` is `true` (and falling back to `COLAMD` `LU` if symmetric pivots
+    ///   probe ill-conditioned).
+    /// - `"auto"` (and any unrecognized fallback): symmetric-aware (`force_general_lu = is_non_symmetric`),
+    ///   trying symmetric `LBL^T`/`LBL^H` when `!is_non_symmetric` and routing to general `LU`
+    ///   when `is_non_symmetric` is `true` (`FR-34`).
     pub fn new_with_symmetry(requested: &str, blr_tol: f64, is_non_symmetric: bool) -> Self {
-        if requested == "blr" {
-            Self::Blr {
+        match requested {
+            "blr" => Self::Blr {
                 solver: None,
                 tol: blr_tol,
-            }
-        } else if requested == "mixed" {
-            Self::Mixed { solver: None }
-        } else {
-            Self::Direct {
+            },
+            "mixed" => Self::Mixed { solver: None },
+            "direct" => Self::Direct {
+                solver: None,
+                requested: requested.to_string(),
+                force_general_lu: true,
+            },
+            "lblt" => Self::Direct {
                 solver: None,
                 requested: requested.to_string(),
                 force_general_lu: is_non_symmetric,
-            }
+            },
+            _ => Self::Direct {
+                solver: None,
+                requested: requested.to_string(),
+                force_general_lu: is_non_symmetric,
+            },
         }
     }
 
@@ -1698,5 +1718,89 @@ mod tests {
             "sparse driven residual = {:e}",
             chk.algebraic_residual
         );
+    }
+
+    #[test]
+    fn sparse_driven_solver_direct_vs_lblt_and_auto_semantics() {
+        let a_sym = CCsr::from_triplets(
+            3,
+            3,
+            &[
+                (0, 0, c(4.0, 0.5)),
+                (1, 1, c(5.0, -0.2)),
+                (2, 2, c(6.0, 0.1)),
+                (0, 1, c(-1.0, 0.0)),
+                (1, 0, c(-1.0, 0.0)),
+            ],
+        )
+        .unwrap();
+        let rhs = vec![vec![c(1.0, 0.0), c(0.0, 1.0), c(2.0, -1.0)]];
+
+        let mut direct_sym = SparseDrivenSolver::new_with_symmetry("direct", 0.0, false);
+        assert!(matches!(
+            direct_sym,
+            SparseDrivenSolver::Direct {
+                force_general_lu: true,
+                ..
+            }
+        ));
+        direct_sym.update_matrix(&a_sym).unwrap();
+        assert_eq!(direct_sym.backend_name(), "LuColamd");
+        let (_, chk_direct) = direct_sym.solve_many_checked(&a_sym, &rhs).unwrap();
+        assert!(chk_direct.algebraic_residual < 1e-13);
+
+        let mut lblt_sym = SparseDrivenSolver::new_with_symmetry("lblt", 0.0, false);
+        assert!(matches!(
+            lblt_sym,
+            SparseDrivenSolver::Direct {
+                force_general_lu: false,
+                ..
+            }
+        ));
+        lblt_sym.update_matrix(&a_sym).unwrap();
+        if std::env::var_os("NYX_DIRECT_BACKEND").is_none() {
+            assert!(
+                matches!(lblt_sym.backend_name().as_str(), "LbltAmd" | "LbltNd"),
+                "expected LBLT backend for 'lblt', got {}",
+                lblt_sym.backend_name()
+            );
+        }
+        let (_, chk_lblt) = lblt_sym.solve_many_checked(&a_sym, &rhs).unwrap();
+        assert!(chk_lblt.algebraic_residual < 1e-13);
+
+        let mut auto_sym = SparseDrivenSolver::new_with_symmetry("auto", 0.0, false);
+        assert!(matches!(
+            auto_sym,
+            SparseDrivenSolver::Direct {
+                force_general_lu: false,
+                ..
+            }
+        ));
+        auto_sym.update_matrix(&a_sym).unwrap();
+        if std::env::var_os("NYX_DIRECT_BACKEND").is_none() {
+            assert!(
+                matches!(auto_sym.backend_name().as_str(), "LbltAmd" | "LbltNd"),
+                "expected LBLT backend for symmetric 'auto', got {}",
+                auto_sym.backend_name()
+            );
+        }
+
+        let auto_nonsym = SparseDrivenSolver::new_with_symmetry("auto", 0.0, true);
+        assert!(matches!(
+            auto_nonsym,
+            SparseDrivenSolver::Direct {
+                force_general_lu: true,
+                ..
+            }
+        ));
+
+        let lblt_nonsym = SparseDrivenSolver::new_with_symmetry("lblt", 0.0, true);
+        assert!(matches!(
+            lblt_nonsym,
+            SparseDrivenSolver::Direct {
+                force_general_lu: true,
+                ..
+            }
+        ));
     }
 }

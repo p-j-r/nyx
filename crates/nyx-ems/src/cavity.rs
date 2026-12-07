@@ -21,14 +21,18 @@ use crate::ibc::{
     EPS0, MU0,
 };
 use crate::mixed_ops::{
-    add_maxwell_point_c3, assemble_ibc_and_jj_3d_mixed_cavity, assemble_lumped_ports_3d_mixed,
-    assemble_maxwell_mixed_ref, axes_of_3d_periodic_mixed, complex_eps_c3, eigs_mixed_curl_curl_ams,
-    gradient_mixed_full, iso_mu_inv_c3, match_vertices_mixed, mixed_cell_quad_degree, mixed_output_space,
-    nodal_relations_mixed_3d, sample_mixed_cell_nodes, scalar_nullspace_count_mixed, symmetry_facet_flags_mixed,
-    validate_port_contacts_3d_mixed, vertex_keys_mixed, EmPmlTable, MixedCellMaterials,
+    add_maxwell_point_c3, assemble_ibc_and_jj_3d_mixed_cavity, assemble_lumped_elements_3d_mixed,
+    assemble_lumped_ports_3d_mixed, assemble_maxwell_mixed_ref, assemble_radiation_abc_3d_mixed,
+    axes_of_3d_periodic_mixed, complex_eps_c3, eigs_mixed_curl_curl_ams, gradient_mixed_full, iso_mu_inv_c3,
+    match_vertices_mixed, mixed_cell_quad_degree, mixed_output_space, nodal_relations_mixed_3d,
+    sample_mixed_cell_nodes, scalar_nullspace_count_mixed, symmetry_facet_flags_mixed, validate_port_contacts_3d_mixed,
+    vertex_keys_mixed, EmPmlTable, MixedCellMaterials,
 };
 use crate::modes::C0;
-use crate::ports::{assemble_lumped_ports_3d, validate_port_contacts_3d, AssembledLumpedPort};
+use crate::ports::{
+    assemble_lumped_elements_3d, assemble_lumped_elements_cavity_kcm, assemble_lumped_ports_3d,
+    assemble_radiation_abc_3d_ref, validate_port_contacts_3d, AssembledLumpedPort,
+};
 use crate::problem::{symmetry_facet_flags, Problem, Study};
 use crate::rom::{
     build_circuit_rom_checked, build_circuit_rom_mixed_checked, build_tls_meta, build_tls_meta_mixed,
@@ -1603,6 +1607,7 @@ pub struct EmwAssembly {
     pub pec_components: usize,
     pub(crate) dc_seed_cols: Vec<Vec<C>>,
     pub has_cqed: bool,
+    pub has_lumped_elements: bool,
     pub k0_red: Csr,
     pub k_phys_red: Csr,
     pub k_ibc_red: Csr,
@@ -1852,6 +1857,12 @@ fn assemble_emw_eigen_at(
     let size = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max).max(1e-300);
     let f0 = f_eval_override.unwrap_or_else(|| if f_search > 0.0 { f_search } else { C0 / (2.0 * size) });
     let pml_table = EmPmlTable::from_simplex(mesh, &problem.materials, f0, true, false);
+    if !pml_table.inactive_domains.is_empty() {
+        return Err(format!(
+            "pml domain(s) {:?} have no active absorbing directions (set x/y/z or coord='spherical'/'cylindrical')",
+            pml_table.inactive_domains
+        ));
+    }
     let pml_cells = pml_table.pml_cells_mask();
     let mut tl = Instant::now();
     // periodic pairs
@@ -1912,9 +1923,18 @@ fn assemble_emw_eigen_at(
         None
     };
     let mut lumped_ports = assemble_lumped_ports_3d(mesh, &ned, &problem.pec, &problem.lumped_ports)?;
+    let lumped_elements = assemble_lumped_elements_3d(mesh, &ned, &problem.pec, &problem.lumped_elements)?;
+    let c_rad_full = assemble_radiation_abc_3d_ref(
+        mesh,
+        &ned,
+        &problem.pec,
+        &problem.radiation,
+        mats.eps_phys_re.as_ref(),
+        mats.mur_phys.as_ref(),
+    )?;
 
     // perfect electric conductor on the exterior boundary, except the periodic boundaries, magnetic walls (`Problem::pmc`, natural),
-    // direct `surface_impedance` sheets, `lumped_jj` sheets, and `lumped_port` sheets.
+    // direct `surface_impedance` sheets, `lumped_jj` sheets, `lumped_port`/`lumped_element` sheets, and `radiation` ABCs.
     // Perturbative `surface_impedance` sheets are treated as strong PEC during Stage 1/2 (FR-30).
     let exterior = mesh.exterior_facets();
     let periodic_labels: Vec<i32> =
@@ -1922,6 +1942,7 @@ fn assemble_emw_eigen_at(
     let direct_ibc_labels: Vec<i32> = ibc_jj.as_ref().map_or_else(Vec::new, |ij| ij.direct_ibc_labels.clone());
     let jj_labels: Vec<i32> = problem.lumped_jj.iter().flat_map(|b| b.labels.iter().copied()).collect();
     let lp_labels: Vec<i32> = problem.lumped_ports.iter().flat_map(|b| b.labels.iter().copied()).collect();
+    let le_labels: Vec<i32> = problem.lumped_elements.iter().flat_map(|b| b.labels.iter().copied()).collect();
 
     let (sym_pec_facets, sym_pmc_facets) = symmetry_facet_flags(mesh, problem.symmetry)?;
     let mut fixed_set = std::collections::BTreeSet::new();
@@ -1937,7 +1958,9 @@ fn assemble_emw_eigen_at(
                     && !sym_pmc_facets[f]
                     && !direct_ibc_labels.contains(&label)
                     && !jj_labels.contains(&label)
-                    && !lp_labels.contains(&label)));
+                    && !lp_labels.contains(&label)
+                    && !le_labels.contains(&label)
+                    && !problem.radiation.contains(&label)));
         if is_ext_pec {
             let fv = mesh.facet(f);
             for d in ned.boundary_dofs(mesh, [fv[0], fv[1], fv[2]]) {
@@ -1954,7 +1977,26 @@ fn assemble_emw_eigen_at(
     }
     let mut cond_dsu_edges: Vec<(usize, usize)> = Vec::new();
     let mut cond_vertices = std::collections::BTreeSet::new();
+    // Mirror `surface_impedance` for `radiation` ABC facets: keep Nedelec DOFs FREE in `red`,
+    // while grounding/equating scalar gradient vertices & edges on `Gamma_rad` so `C_rad * G == 0`
+    // and `G` remains a true nullspace of `(K_curl + i k0 C_rad)` during shift-invert projection.
+    if !problem.radiation.is_empty() {
+        for f in 0..mesh.n_facets() {
+            let label = mesh.facet_labels[f];
+            if problem.radiation.contains(&label) && !problem.pec.contains(&label) {
+                let fv = mesh.facet(f);
+                for &v in fv {
+                    cond_vertices.insert(v as usize);
+                }
+                for (a, b) in [(fv[0], fv[1]), (fv[1], fv[2]), (fv[0], fv[2])] {
+                    pec_edge.insert(mesh.edge_index(a, b));
+                    cond_dsu_edges.push((a as usize, b as usize));
+                }
+            }
+        }
+    }
     let need_gt_r = !lumped_ports.is_empty()
+        || !lumped_elements.is_empty()
         || ibc_jj.as_ref().is_some_and(|ij| ij.jj_ports.iter().any(|p| p.bc.formulation != "distributed_sheet"));
     let gt_r_opt = if need_gt_r { Some(gradient_full(mesh, &ned).transpose()) } else { None };
     let nv_mesh = mesh.n_points();
@@ -2078,6 +2120,16 @@ fn assemble_emw_eigen_at(
                 &mut pec_edge,
             );
         }
+        for le in &lumped_elements {
+            register_rank1_port(
+                &le.triangles,
+                &le.b_full,
+                gt_r,
+                &mut cond_vertices,
+                &mut cond_dsu_edges,
+                &mut pec_edge,
+            );
+        }
     }
 
     let fixed: Vec<usize> = fixed_set.into_iter().collect();
@@ -2123,6 +2175,15 @@ fn assemble_emw_eigen_at(
     let c_port_active_red = reduce_real_csr(&red, &pmat, &c_port_active_full);
 
     let k0_f0 = 2.0 * PI * f0 / C0;
+    let omega_f0 = 2.0 * PI * f0;
+    let (k_le_full, c_le_full, m_le_full) = assemble_lumped_elements_cavity_kcm(n, omega_f0, &lumped_elements);
+    if c_le_full.nnz() > 0 {
+        c_port_active_full = c_port_active_full.add_scaled(&c_le_full, 1.0);
+    }
+    if c_rad_full.nnz() > 0 {
+        c_port_active_full = c_port_active_full.add_scaled(&c_rad_full, 1.0);
+    }
+    let has_extra_kcm = k_le_full.nnz() > 0 || m_le_full.nnz() > 0 || c_port_active_full.nnz() > 0;
     let (kc, kc_no_damp, mc, k_ibc_red, c_ibc_red, c_damp_red, jj_ports, pert_ibc_tris, ibc_warnings, cell_sheet) =
         if let Some(ref mut ij) = ibc_jj {
             let mut k_tot_no_damp = k.clone();
@@ -2139,23 +2200,32 @@ fn assemble_emw_eigen_at(
                 k_tot_no_damp = k_tot_no_damp.add_scaled(&kjj_c, c(1.0, 0.0));
                 k_tot = k_tot.add_scaled(&kjj_c, c(1.0, 0.0));
             }
+            if k_le_full.nnz() > 0 {
+                let kle_c = to_complex(&k_le_full);
+                k_tot_no_damp = k_tot_no_damp.add_scaled(&kle_c, c(1.0, 0.0));
+                k_tot = k_tot.add_scaled(&kle_c, c(1.0, 0.0));
+            }
             if c_port_active_full.nnz() > 0 {
                 k_tot = k_tot.add_scaled(&to_complex(&c_port_active_full), c(0.0, k0_f0));
             }
             if ij.m_jj_full.nnz() > 0 {
                 m_tot = m_tot.add_scaled(&to_complex(&ij.m_jj_full), c(1.0, 0.0));
             }
-            let kc_no_damp =
-                if has_cqed { femcore::periodic::congruence(&pmat, &k_tot_no_damp) } else { k0_c_red.clone() };
-            let kc = if has_cqed { femcore::periodic::congruence(&pmat, &k_tot) } else { k0_c_red };
-            let mc = if has_cqed { femcore::periodic::congruence(&pmat, &m_tot) } else { m0_c_red };
+            if m_le_full.nnz() > 0 {
+                m_tot = m_tot.add_scaled(&to_complex(&m_le_full), c(1.0, 0.0));
+            }
+            let kc_no_damp = if has_cqed || has_extra_kcm {
+                femcore::periodic::congruence(&pmat, &k_tot_no_damp)
+            } else {
+                k0_c_red.clone()
+            };
+            let kc = if has_cqed || has_extra_kcm { femcore::periodic::congruence(&pmat, &k_tot) } else { k0_c_red };
+            let mc = if has_cqed || has_extra_kcm { femcore::periodic::congruence(&pmat, &m_tot) } else { m0_c_red };
             let k_ibc_red = reduce_real_csr(&red, &pmat, &ij.k_ibc_full);
             let c_ibc_red = reduce_real_csr(&red, &pmat, &ij.c_ibc_full);
-            let c_damp_red = if c_port_active_red.nnz() > 0 {
-                c_ibc_red.add_scaled(&c_port_active_red, 1.0)
-            } else {
-                c_ibc_red.clone()
-            };
+            let c_extra_red = reduce_real_csr(&red, &pmat, &c_port_active_full);
+            let c_damp_red =
+                if c_extra_red.nnz() > 0 { c_ibc_red.add_scaled(&c_extra_red, 1.0) } else { c_ibc_red.clone() };
             for port in &mut ij.jj_ports {
                 port.b_red = reduce_real_vec(&red, &port.b_full);
                 port.k_jj_red = reduce_real_csr(&red, &pmat, &port.k_jj_red);
@@ -2174,20 +2244,32 @@ fn assemble_emw_eigen_at(
                 std::mem::take(&mut ij.cell_sheet),
             )
         } else {
-            let kc_no_damp = k0_c_red.clone();
-            let kc = if c_port_active_full.nnz() > 0 {
-                let k_tot = k.add_scaled(&to_complex(&c_port_active_full), c(0.0, k0_f0));
-                femcore::periodic::congruence(&pmat, &k_tot)
-            } else {
-                k0_c_red
-            };
+            let mut k_tot_no_damp = k.clone();
+            let mut k_tot = k.clone();
+            let mut m_tot = m.clone();
+            if k_le_full.nnz() > 0 {
+                let kle_c = to_complex(&k_le_full);
+                k_tot_no_damp = k_tot_no_damp.add_scaled(&kle_c, c(1.0, 0.0));
+                k_tot = k_tot.add_scaled(&kle_c, c(1.0, 0.0));
+            }
+            if c_port_active_full.nnz() > 0 {
+                k_tot = k_tot.add_scaled(&to_complex(&c_port_active_full), c(0.0, k0_f0));
+            }
+            if m_le_full.nnz() > 0 {
+                m_tot = m_tot.add_scaled(&to_complex(&m_le_full), c(1.0, 0.0));
+            }
+            let kc_no_damp =
+                if has_extra_kcm { femcore::periodic::congruence(&pmat, &k_tot_no_damp) } else { k0_c_red.clone() };
+            let kc = if has_extra_kcm { femcore::periodic::congruence(&pmat, &k_tot) } else { k0_c_red };
+            let mc = if m_le_full.nnz() > 0 { femcore::periodic::congruence(&pmat, &m_tot) } else { m0_c_red };
+            let c_damp_red = reduce_real_csr(&red, &pmat, &c_port_active_full);
             (
                 kc,
                 kc_no_damp,
-                m0_c_red,
+                mc,
                 Csr::zeros(nred, nred),
                 Csr::zeros(nred, nred),
-                c_port_active_red,
+                if c_damp_red.nnz() > 0 { c_damp_red } else { c_port_active_red },
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -2262,6 +2344,7 @@ fn assemble_emw_eigen_at(
         pec_components,
         dc_seed_cols,
         has_cqed,
+        has_lumped_elements: !problem.lumped_elements.is_empty(),
         k0_red,
         k_phys_red,
         k_ibc_red,
@@ -2423,7 +2506,7 @@ fn run_emw_eigensolve(asm: &EmwAssembly, n_ask: usize) -> Result<(EmwSolve, Vec<
         bool,
     );
 
-    if asm.has_cqed {
+    if asm.has_cqed || asm.has_lumped_elements || asm.c_damp_red.nnz() > 0 {
         let (d_ruiz, kc_eq, mc_eq, g_eq, gh_eq) = ruiz_equilibrate(kc, mc, g_red, sigma);
         let n_extra_lp = asm.lumped_ports.len();
         if !asm.is_non_symmetric && is_real(&kc_eq) && is_real(&mc_eq) && is_real(&g_eq) {
@@ -3669,6 +3752,12 @@ fn assemble_emw_eigen_mixed_at(
     let sigma = (2.0 * PI * f0 / C0).powi(2);
 
     let pml_table = EmPmlTable::from_mixed(mesh, &problem.materials, f0, true, is_iterative);
+    if !pml_table.inactive_domains.is_empty() {
+        return Err(format!(
+            "pml domain(s) {:?} have no active absorbing directions (set x/y/z or coord='spherical'/'cylindrical')",
+            pml_table.inactive_domains
+        ));
+    }
     let pml_cells = pml_table.pml_cells_mask();
 
     let mut tl = Instant::now();
@@ -3728,6 +3817,9 @@ fn assemble_emw_eigen_mixed_at(
     };
     let (mut lumped_ports, lp_facets) =
         assemble_lumped_ports_3d_mixed(mesh, &ned, &problem.pec, &problem.lumped_ports)?;
+    let (lumped_elements, le_facets) =
+        assemble_lumped_elements_3d_mixed(mesh, &ned, &problem.pec, &problem.lumped_elements)?;
+    let c_rad_full = assemble_radiation_abc_3d_mixed(mesh, &ned, &problem.pec, &problem.radiation, &mats)?;
 
     let periodic_labels: Vec<i32> =
         problem.periodic.iter().flat_map(|p| p.source.iter().chain(p.dest.iter()).copied()).collect();
@@ -3735,6 +3827,7 @@ fn assemble_emw_eigen_mixed_at(
         ibc_jj.as_ref().map_or_else(Vec::new, |(ij, _, _, _)| ij.direct_ibc_labels.clone());
     let jj_labels: Vec<i32> = problem.lumped_jj.iter().flat_map(|b| b.labels.iter().copied()).collect();
     let lp_labels: Vec<i32> = problem.lumped_ports.iter().flat_map(|b| b.labels.iter().copied()).collect();
+    let le_labels: Vec<i32> = problem.lumped_elements.iter().flat_map(|b| b.labels.iter().copied()).collect();
     let (sym_pec_facets, sym_pmc_facets) = symmetry_facet_flags_mixed(mesh, problem.symmetry)?;
 
     let mut fixed_set = std::collections::BTreeSet::new();
@@ -3768,7 +3861,9 @@ fn assemble_emw_eigen_mixed_at(
                     && !sym_pmc_facets[f]
                     && !direct_ibc_labels.contains(&label)
                     && !jj_labels.contains(&label)
-                    && !lp_labels.contains(&label)));
+                    && !lp_labels.contains(&label)
+                    && !le_labels.contains(&label)
+                    && !problem.radiation.contains(&label)));
         if is_ext_pec {
             for d in ned.facet_dofs(mesh, f) {
                 fixed_set.insert(d);
@@ -3791,7 +3886,29 @@ fn assemble_emw_eigen_mixed_at(
 
     let mut cond_dsu_edges: Vec<(usize, usize)> = Vec::new();
     let mut cond_vertices = std::collections::BTreeSet::new();
+    // Mirror `surface_impedance` for `radiation` ABC facets so `C_rad * G == 0`.
+    if !problem.radiation.is_empty() {
+        for f in 0..mesh.n_facets() {
+            let label = mesh.facet_labels[f];
+            if problem.radiation.contains(&label) && !problem.pec.contains(&label) {
+                let fv = mesh.facet(f);
+                for &v in fv {
+                    cond_vertices.insert(v as usize);
+                }
+                let le: &[(usize, usize)] = match mesh.facet_type(f) {
+                    FacetType::Edge2 => &[(0, 1)],
+                    FacetType::Tri3 => &TRI_EDGES,
+                    FacetType::Quad4 => &QUAD_EDGES,
+                };
+                for &(i, j) in le {
+                    cond_dsu_edges.push((fv[i] as usize, fv[j] as usize));
+                }
+                mark_facet_topology(f, &mut pec_edge, &mut pec_quad_face);
+            }
+        }
+    }
     let need_gt_r = !lumped_ports.is_empty()
+        || !lumped_elements.is_empty()
         || ibc_jj
             .as_ref()
             .is_some_and(|(ij, _, _, _)| ij.jj_ports.iter().any(|p| p.bc.formulation != "distributed_sheet"));
@@ -3928,6 +4045,17 @@ fn assemble_emw_eigen_mixed_at(
                 &mut pec_quad_face,
             );
         }
+        for (le, le_fcs) in lumped_elements.iter().zip(&le_facets) {
+            register_rank1_port_mixed(
+                le_fcs,
+                &le.b_full,
+                gt_r,
+                &mut cond_vertices,
+                &mut cond_dsu_edges,
+                &mut pec_edge,
+                &mut pec_quad_face,
+            );
+        }
     }
 
     let fixed: Vec<usize> = fixed_set.iter().copied().collect();
@@ -3977,6 +4105,15 @@ fn assemble_emw_eigen_mixed_at(
     let c_port_active_red = reduce_real_csr(&red, &pmat, &c_port_active_full);
 
     let k0_f0 = 2.0 * PI * f0 / C0;
+    let omega_f0 = 2.0 * PI * f0;
+    let (k_le_full, c_le_full, m_le_full) = assemble_lumped_elements_cavity_kcm(n, omega_f0, &lumped_elements);
+    if c_le_full.nnz() > 0 {
+        c_port_active_full = c_port_active_full.add_scaled(&c_le_full, 1.0);
+    }
+    if c_rad_full.nnz() > 0 {
+        c_port_active_full = c_port_active_full.add_scaled(&c_rad_full, 1.0);
+    }
+    let has_extra_kcm = k_le_full.nnz() > 0 || m_le_full.nnz() > 0 || c_port_active_full.nnz() > 0;
     let (kc, kc_no_damp, mc, k_ibc_red, c_ibc_red, c_damp_red, jj_ports, pert_ibc_tris, ibc_warnings, cell_sheet) =
         if let Some((ref mut ij, _, _, _)) = ibc_jj {
             let mut k_tot_no_damp = k.clone();
@@ -3993,23 +4130,32 @@ fn assemble_emw_eigen_mixed_at(
                 k_tot_no_damp = k_tot_no_damp.add_scaled(&kjj_c, c(1.0, 0.0));
                 k_tot = k_tot.add_scaled(&kjj_c, c(1.0, 0.0));
             }
+            if k_le_full.nnz() > 0 {
+                let kle_c = to_complex(&k_le_full);
+                k_tot_no_damp = k_tot_no_damp.add_scaled(&kle_c, c(1.0, 0.0));
+                k_tot = k_tot.add_scaled(&kle_c, c(1.0, 0.0));
+            }
             if c_port_active_full.nnz() > 0 {
                 k_tot = k_tot.add_scaled(&to_complex(&c_port_active_full), c(0.0, k0_f0));
             }
             if ij.m_jj_full.nnz() > 0 {
                 m_tot = m_tot.add_scaled(&to_complex(&ij.m_jj_full), c(1.0, 0.0));
             }
-            let kc_no_damp =
-                if has_cqed { femcore::periodic::congruence(&pmat, &k_tot_no_damp) } else { k0_c_red.clone() };
-            let kc = if has_cqed { femcore::periodic::congruence(&pmat, &k_tot) } else { k0_c_red };
-            let mc = if has_cqed { femcore::periodic::congruence(&pmat, &m_tot) } else { m0_c_red };
+            if m_le_full.nnz() > 0 {
+                m_tot = m_tot.add_scaled(&to_complex(&m_le_full), c(1.0, 0.0));
+            }
+            let kc_no_damp = if has_cqed || has_extra_kcm {
+                femcore::periodic::congruence(&pmat, &k_tot_no_damp)
+            } else {
+                k0_c_red.clone()
+            };
+            let kc = if has_cqed || has_extra_kcm { femcore::periodic::congruence(&pmat, &k_tot) } else { k0_c_red };
+            let mc = if has_cqed || has_extra_kcm { femcore::periodic::congruence(&pmat, &m_tot) } else { m0_c_red };
             let k_ibc_red = reduce_real_csr(&red, &pmat, &ij.k_ibc_full);
             let c_ibc_red = reduce_real_csr(&red, &pmat, &ij.c_ibc_full);
-            let c_damp_red = if c_port_active_red.nnz() > 0 {
-                c_ibc_red.add_scaled(&c_port_active_red, 1.0)
-            } else {
-                c_ibc_red.clone()
-            };
+            let c_extra_red = reduce_real_csr(&red, &pmat, &c_port_active_full);
+            let c_damp_red =
+                if c_extra_red.nnz() > 0 { c_ibc_red.add_scaled(&c_extra_red, 1.0) } else { c_ibc_red.clone() };
             for port in &mut ij.jj_ports {
                 port.b_red = reduce_real_vec(&red, &port.b_full);
                 port.k_jj_red = reduce_real_csr(&red, &pmat, &port.k_jj_red);
@@ -4028,20 +4174,32 @@ fn assemble_emw_eigen_mixed_at(
                 std::mem::take(&mut ij.cell_sheet),
             )
         } else {
-            let kc_no_damp = k0_c_red.clone();
-            let kc = if c_port_active_full.nnz() > 0 {
-                let k_tot = k.add_scaled(&to_complex(&c_port_active_full), c(0.0, k0_f0));
-                femcore::periodic::congruence(&pmat, &k_tot)
-            } else {
-                k0_c_red
-            };
+            let mut k_tot_no_damp = k.clone();
+            let mut k_tot = k.clone();
+            let mut m_tot = m.clone();
+            if k_le_full.nnz() > 0 {
+                let kle_c = to_complex(&k_le_full);
+                k_tot_no_damp = k_tot_no_damp.add_scaled(&kle_c, c(1.0, 0.0));
+                k_tot = k_tot.add_scaled(&kle_c, c(1.0, 0.0));
+            }
+            if c_port_active_full.nnz() > 0 {
+                k_tot = k_tot.add_scaled(&to_complex(&c_port_active_full), c(0.0, k0_f0));
+            }
+            if m_le_full.nnz() > 0 {
+                m_tot = m_tot.add_scaled(&to_complex(&m_le_full), c(1.0, 0.0));
+            }
+            let kc_no_damp =
+                if has_extra_kcm { femcore::periodic::congruence(&pmat, &k_tot_no_damp) } else { k0_c_red.clone() };
+            let kc = if has_extra_kcm { femcore::periodic::congruence(&pmat, &k_tot) } else { k0_c_red };
+            let mc = if m_le_full.nnz() > 0 { femcore::periodic::congruence(&pmat, &m_tot) } else { m0_c_red };
+            let c_damp_red = reduce_real_csr(&red, &pmat, &c_port_active_full);
             (
                 kc,
                 kc_no_damp,
-                m0_c_red,
+                mc,
                 Csr::zeros(nred, nred),
                 Csr::zeros(nred, nred),
-                c_port_active_red,
+                if c_damp_red.nnz() > 0 { c_damp_red } else { c_port_active_red },
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
@@ -4232,6 +4390,7 @@ fn assemble_emw_eigen_mixed_at(
             pec_components,
             dc_seed_cols,
             has_cqed,
+            has_lumped_elements: !problem.lumped_elements.is_empty(),
             k0_red,
             k_phys_red,
             k_ibc_red,

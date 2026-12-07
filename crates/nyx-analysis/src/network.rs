@@ -25,12 +25,14 @@ use crate::epr::{
     assemble_rom_damping, is_nonlinear_port, jj_flux_scale, jj_inv_l_tot, resolve_ports_with_overrides, C0, EPS0,
     E_CHARGE, MU0, PLANCK_H,
 };
+use crate::ieee370::{compute_p370_quality, P370QualityReport};
 use crate::passivity::scaled_hermitian_eig;
 use crate::Analysis;
 use femcore::linalg::dense::{schur, solve_small, Dense};
-use femcore::linalg::driver::{dense_eigh, dense_gen_eigh};
+use femcore::linalg::driver::{dense_eigh, dense_gen_eigh, svd_c64_dense};
 use femcore::linalg::scalar::{Scalar, C64};
 use nyx_physics::{CircuitRom, DrivenPortData, Error, Mesh, RomPort, SolveResult};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_PI_4, PI};
@@ -216,6 +218,25 @@ impl WignerSmithReport {
     }
 }
 
+/// Mixed-mode (differential/common-mode) S-parameter transformation report.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MixedModeReport {
+    pub pairs: Vec<[String; 2]>,
+    pub pair_labels: Vec<String>,
+    pub single_ended_ports: Vec<String>,
+    pub diff_z0_ohm: Vec<f64>,
+    pub comm_z0_ohm: Vec<f64>,
+    pub sdd: Vec<Vec<Vec<[f64; 2]>>>,
+    pub sdc: Vec<Vec<Vec<[f64; 2]>>>,
+    pub scd: Vec<Vec<Vec<[f64; 2]>>>,
+    pub scc: Vec<Vec<Vec<[f64; 2]>>>,
+    pub s_mixed: Vec<Vec<Vec<[f64; 2]>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub touchstone_sdd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub touchstone_mixed: Option<String>,
+}
+
 /// Typed output of [`network`] and [`network_with_params`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetworkReport {
@@ -236,6 +257,8 @@ pub struct NetworkReport {
     pub bode_fano: Option<BodeFanoReport>,
     pub touchstone_snp: Option<String>,
     pub macromodel: Option<crate::macromodel::MacromodelReport>,
+    pub mixed_mode: Option<MixedModeReport>,
+    pub p370: Option<P370QualityReport>,
     pub elapsed_s: f64,
 }
 
@@ -281,6 +304,16 @@ impl NetworkReport {
         if let Some(ref mm) = self.macromodel {
             if let Ok(v) = serde_json::to_value(mm) {
                 obj["macromodel"] = v;
+            }
+        }
+        if let Some(ref mixed) = self.mixed_mode {
+            if let Ok(v) = serde_json::to_value(mixed) {
+                obj["mixed_mode"] = v;
+            }
+        }
+        if let Some(ref p370) = self.p370 {
+            if let Ok(v) = serde_json::to_value(p370) {
+                obj["p370"] = v;
             }
         }
         obj
@@ -346,6 +379,126 @@ impl TouchstoneFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TouchstoneVersion {
+    V1_1,
+    V2_0,
+}
+
+impl TouchstoneVersion {
+    fn parse(s: &str) -> Result<Self, Error> {
+        match s.trim() {
+            "1.1" | "1" | "v1.1" | "V1.1" => Ok(Self::V1_1),
+            "2.0" | "2" | "v2.0" | "V2.0" => Ok(Self::V2_0),
+            other => Err(Error::invalid(format!("touchstone_version must be '1.1' or '2.0', not '{other}'"))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreqScale {
+    Hz,
+    Khz,
+    Mhz,
+    Ghz,
+}
+
+impl FreqScale {
+    fn parse(s: &str) -> Result<Self, Error> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "HZ" => Ok(Self::Hz),
+            "KHZ" => Ok(Self::Khz),
+            "MHZ" => Ok(Self::Mhz),
+            "GHZ" => Ok(Self::Ghz),
+            other => {
+                Err(Error::invalid(format!("frequency_scale must be 'Hz', 'kHz', 'MHz', or 'GHz', not '{other}'")))
+            }
+        }
+    }
+
+    fn factor_hz(self) -> f64 {
+        match self {
+            Self::Hz => 1.0,
+            Self::Khz => 1.0e3,
+            Self::Mhz => 1.0e6,
+            Self::Ghz => 1.0e9,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Hz => "Hz",
+            Self::Khz => "kHz",
+            Self::Mhz => "MHz",
+            Self::Ghz => "GHz",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ZRefSpec {
+    Scalar(f64),
+    PerPort(Vec<f64>),
+}
+
+#[derive(Clone, Debug)]
+struct MixedModeParams {
+    pairs: Vec<[Value; 2]>,
+    touchstone: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReflectKind {
+    Open,
+    Short,
+}
+
+impl ReflectKind {
+    fn parse(s: &str) -> Result<Self, Error> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "open" => Ok(Self::Open),
+            "short" => Ok(Self::Short),
+            other => Err(Error::invalid(format!("deembed 1x_reflect kind must be 'open' or 'short', not '{other}'"))),
+        }
+    }
+
+    fn gamma(self) -> C64 {
+        match self {
+            Self::Open => C64::new(1.0, 0.0),
+            Self::Short => C64::new(-1.0, 0.0),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ThruOrReflectSource {
+    Touchstone(String),
+    DrivenJson(Value),
+}
+
+#[derive(Clone, Debug)]
+struct PlaneShiftSpec {
+    port: Value,
+    length_m: f64,
+    n_eff: Option<f64>,
+    eps_eff: Option<f64>,
+    alpha_np_per_m: f64,
+    delay_s: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+enum DeembedMethod {
+    PlaneShiftsOnly,
+    TwoXThru { thru_source: ThruOrReflectSource, pairs: Option<Vec<[Value; 2]>> },
+    OneXReflect { reflect_source: ThruOrReflectSource, kind: ReflectKind, ports: Option<Vec<Value>> },
+}
+
+#[derive(Clone, Debug)]
+struct DeembedParams {
+    method: DeembedMethod,
+    plane_shifts: Vec<PlaneShiftSpec>,
+}
+
 struct NetworkParams {
     terminations_ohm: BTreeMap<String, f64>,
     active_ports: Option<Vec<String>>,
@@ -357,41 +510,63 @@ struct NetworkParams {
     y_im: Option<Vec<f64>>,
     touchstone_input: Option<String>,
     z0_ohm_override: Option<f64>,
+    z_ref_ohm: Option<ZRefSpec>,
     e_j_hz: Option<f64>,
     l_j_h: Option<f64>,
     c_j_f: f64,
     shunt_jj: bool,
     port_name: Option<String>,
     touchstone_format: Option<TouchstoneFormat>,
+    touchstone_version: Option<TouchstoneVersion>,
+    freq_scale: Option<FreqScale>,
+    freq_multiplier: Option<f64>,
     wigner_smith: bool,
     bode_fano: Option<BodeFanoRequest>,
     macromodel: Option<crate::macromodel::MacromodelOptions>,
+    mixed_mode: Option<MixedModeParams>,
+    quality_p370: bool,
+    include_dc: bool,
+    deembed: Option<DeembedParams>,
+}
+
+impl Default for NetworkParams {
+    fn default() -> Self {
+        Self {
+            terminations_ohm: BTreeMap::new(),
+            active_ports: None,
+            s21_ports: None,
+            resonator_branch: ResonatorBranch::Hanger,
+            has_explicit_branch: false,
+            freqs_hz: None,
+            y_re: None,
+            y_im: None,
+            touchstone_input: None,
+            z0_ohm_override: None,
+            z_ref_ohm: None,
+            e_j_hz: None,
+            l_j_h: None,
+            c_j_f: 0.0,
+            shunt_jj: false,
+            port_name: None,
+            touchstone_format: None,
+            touchstone_version: None,
+            freq_scale: None,
+            freq_multiplier: None,
+            wigner_smith: false,
+            bode_fano: None,
+            macromodel: None,
+            mixed_mode: None,
+            quality_p370: false,
+            include_dc: false,
+            deembed: None,
+        }
+    }
 }
 
 impl NetworkParams {
     fn from_json(params: &Value) -> Result<Self, Error> {
         if params.is_null() {
-            return Ok(Self {
-                terminations_ohm: BTreeMap::new(),
-                active_ports: None,
-                s21_ports: None,
-                resonator_branch: ResonatorBranch::Hanger,
-                has_explicit_branch: false,
-                freqs_hz: None,
-                y_re: None,
-                y_im: None,
-                touchstone_input: None,
-                z0_ohm_override: None,
-                e_j_hz: None,
-                l_j_h: None,
-                c_j_f: 0.0,
-                shunt_jj: false,
-                port_name: None,
-                touchstone_format: None,
-                wigner_smith: false,
-                bode_fano: None,
-                macromodel: None,
-            });
+            return Ok(Self::default());
         }
         let map = params
             .as_object()
@@ -565,7 +740,7 @@ impl NetworkParams {
             return Err(Error::invalid("y_re and y_im must both be supplied together"));
         }
 
-        let touchstone_input = ["touchstone", "s1p", "touchstone_s1p"]
+        let touchstone_input = ["touchstone", "s1p", "s2p", "s3p", "s4p", "snp", "touchstone_s1p", "touchstone_snp"]
             .iter()
             .find_map(|k| map.get(*k).filter(|v| !v.is_null()))
             .map(|v| {
@@ -585,7 +760,269 @@ impl NetworkParams {
                 }
             }
         };
-        let z0_ohm_override = parse_pos_scalar("z0_ohm")?;
+        let z0_ohm_override = match map.get("z0_ohm") {
+            None | Some(Value::Null) | Some(Value::Array(_)) => None,
+            Some(v) => {
+                let x = v
+                    .as_f64()
+                    .filter(|x| x.is_finite() && *x > 0.0)
+                    .ok_or_else(|| Error::invalid("z0_ohm must be a positive finite number"))?;
+                Some(x)
+            }
+        };
+        let parse_z_ref_value = |v: &Value, key: &str| -> Result<ZRefSpec, Error> {
+            if let Some(x) = v.as_f64() {
+                if !x.is_finite() || x <= 0.0 {
+                    return Err(Error::invalid(format!("{key} must be a positive finite number")));
+                }
+                return Ok(ZRefSpec::Scalar(x));
+            }
+            if let Some(arr) = v.as_array() {
+                if arr.is_empty() {
+                    return Err(Error::invalid(format!("{key} array must not be empty")));
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    let x = item
+                        .as_f64()
+                        .filter(|x| x.is_finite() && *x > 0.0)
+                        .ok_or_else(|| Error::invalid(format!("{key}[{i}] must be a positive finite number")))?;
+                    out.push(x);
+                }
+                return Ok(ZRefSpec::PerPort(out));
+            }
+            Err(Error::invalid(format!(
+                "{key} must be a positive finite number or non-empty array of positive finite numbers"
+            )))
+        };
+        let z_ref_ohm = if let Some(v) = map.get("z_ref_ohm").filter(|v| !v.is_null()) {
+            Some(parse_z_ref_value(v, "z_ref_ohm")?)
+        } else if let Some(v) = map.get("Z_0").filter(|v| !v.is_null()) {
+            Some(parse_z_ref_value(v, "Z_0")?)
+        } else if let Some(v) = map.get("Z0_ohm").filter(|v| !v.is_null()) {
+            Some(parse_z_ref_value(v, "Z0_ohm")?)
+        } else if let Some(v) = map.get("z0_ohm").filter(|v| !v.is_null()) {
+            // Preserve legacy `{ "touchstone": ..., "z0_ohm": ... }` import behavior when no explicit `z_ref_ohm`
+            if (touchstone_input.is_none() && y_re.is_none()) || v.is_array() {
+                Some(parse_z_ref_value(v, "z0_ohm")?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let touchstone_version = match map.get("touchstone_version") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(TouchstoneVersion::parse(s)?),
+            _ => return Err(Error::invalid("touchstone_version must be '1.1' or '2.0'")),
+        };
+        let freq_scale = match map.get("frequency_scale") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(FreqScale::parse(s)?),
+            _ => return Err(Error::invalid("frequency_scale must be 'Hz', 'kHz', 'MHz', or 'GHz'")),
+        };
+        let freq_multiplier = parse_pos_scalar("frequency_multiplier")?;
+
+        let mixed_mode = match map.get("mixed_mode") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+            Some(Value::Object(mm)) => {
+                let raw_pairs =
+                    mm.get("pairs").and_then(Value::as_array).filter(|a| !a.is_empty()).ok_or_else(|| {
+                        Error::invalid("mixed_mode.pairs must be a non-empty array of [pos, neg] pairs")
+                    })?;
+                let mut pairs = Vec::with_capacity(raw_pairs.len());
+                for (i, item) in raw_pairs.iter().enumerate() {
+                    let arr = item
+                        .as_array()
+                        .filter(|a| a.len() == 2)
+                        .ok_or_else(|| Error::invalid(format!("mixed_mode.pairs[{i}] must be [pos, neg]")))?;
+                    pairs.push([arr[0].clone(), arr[1].clone()]);
+                }
+                let touchstone = match mm.get("touchstone").or_else(|| mm.get("touchstone_sdd")) {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    _ => return Err(Error::invalid("mixed_mode.touchstone must be a boolean")),
+                };
+                Some(MixedModeParams { pairs, touchstone })
+            }
+            _ => return Err(Error::invalid("mixed_mode must be a JSON object { pairs: [[p+, p-], ...] }")),
+        };
+
+        let quality_p370 = match map.get("quality") {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) => true,
+            Some(Value::String(s))
+                if s.eq_ignore_ascii_case("p370")
+                    || s.eq_ignore_ascii_case("ieee370")
+                    || s.eq_ignore_ascii_case("ieee_p370") =>
+            {
+                true
+            }
+            _ => return Err(Error::invalid("quality must be 'p370' or a boolean")),
+        };
+
+        let include_dc = match map.get("include_dc") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            _ => return Err(Error::invalid("include_dc must be a boolean")),
+        };
+
+        let deembed = match map.get("deembed") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(dm)) => {
+                let mut plane_shifts = Vec::new();
+                if let Some(ps_val) = dm.get("plane_shifts").filter(|v| !v.is_null()) {
+                    let ps_arr = ps_val
+                        .as_array()
+                        .ok_or_else(|| Error::invalid("deembed.plane_shifts must be an array of objects"))?;
+                    for (i, item) in ps_arr.iter().enumerate() {
+                        let ps_obj = item.as_object().ok_or_else(|| {
+                            Error::invalid(format!("deembed.plane_shifts[{i}] must be a JSON object"))
+                        })?;
+                        let port = ps_obj
+                            .get("port")
+                            .filter(|v| !v.is_null())
+                            .cloned()
+                            .ok_or_else(|| Error::invalid(format!("deembed.plane_shifts[{i}].port is required")))?;
+                        let length_val = ps_obj.get("length_m").filter(|v| !v.is_null());
+                        let delay_val = ps_obj.get("delay_s").filter(|v| !v.is_null());
+                        if length_val.is_none() && delay_val.is_none() {
+                            return Err(Error::invalid(format!(
+                                "deembed.plane_shifts[{i}] requires 'length_m' or 'delay_s'"
+                            )));
+                        }
+                        let length_m = match length_val {
+                            None => 0.0,
+                            Some(v) => v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                                Error::invalid(format!("deembed.plane_shifts[{i}].length_m must be finite"))
+                            })?,
+                        };
+                        let delay_s = match delay_val {
+                            None => None,
+                            Some(v) => Some(v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                                Error::invalid(format!("deembed.plane_shifts[{i}].delay_s must be finite"))
+                            })?),
+                        };
+                        let n_eff = match ps_obj.get("n_eff") {
+                            None | Some(Value::Null) => None,
+                            Some(v) => Some(v.as_f64().filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| {
+                                Error::invalid(format!("deembed.plane_shifts[{i}].n_eff must be positive finite"))
+                            })?),
+                        };
+                        let eps_eff = match ps_obj.get("eps_eff") {
+                            None | Some(Value::Null) => None,
+                            Some(v) => Some(v.as_f64().filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| {
+                                Error::invalid(format!("deembed.plane_shifts[{i}].eps_eff must be positive finite"))
+                            })?),
+                        };
+                        let alpha_np_per_m = match ps_obj.get("alpha_np_per_m") {
+                            None | Some(Value::Null) => 0.0,
+                            Some(v) => v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                                Error::invalid(format!("deembed.plane_shifts[{i}].alpha_np_per_m must be finite"))
+                            })?,
+                        };
+                        plane_shifts.push(PlaneShiftSpec { port, length_m, n_eff, eps_eff, alpha_np_per_m, delay_s });
+                    }
+                }
+
+                let method_name = match dm.get("method") {
+                    None | Some(Value::Null) => {
+                        if dm.get("thru_s2p").is_some() || dm.get("thru_driven").is_some() {
+                            "2x_thru"
+                        } else if dm.get("reflect_s1p").is_some() || dm.get("reflect_driven").is_some() {
+                            "1x_reflect"
+                        } else if !plane_shifts.is_empty() {
+                            "plane_shifts"
+                        } else {
+                            return Err(Error::invalid(
+                                "deembed requires 'plane_shifts', 'method: 2x_thru', or 'method: 1x_reflect'",
+                            ));
+                        }
+                    }
+                    Some(Value::String(s)) => s.trim(),
+                    _ => return Err(Error::invalid("deembed.method must be a string")),
+                };
+
+                let method = match method_name.to_ascii_lowercase().replace('-', "_").as_str() {
+                    "plane_shift" | "plane_shifts" => {
+                        if plane_shifts.is_empty() {
+                            return Err(Error::invalid("deembed plane_shifts must be non-empty"));
+                        }
+                        DeembedMethod::PlaneShiftsOnly
+                    }
+                    "2x_thru" | "two_x_thru" => {
+                        let thru_source = if let Some(v) = dm.get("thru_s2p").filter(|v| !v.is_null()) {
+                            let s = v
+                                .as_str()
+                                .ok_or_else(|| Error::invalid("deembed.thru_s2p must be a Touchstone string"))?;
+                            ThruOrReflectSource::Touchstone(s.to_string())
+                        } else if let Some(v) = dm.get("thru_driven").filter(|v| !v.is_null()) {
+                            ThruOrReflectSource::DrivenJson(v.clone())
+                        } else {
+                            return Err(Error::invalid(
+                                "deembed 2x_thru requires 'thru_s2p' (Touchstone) or 'thru_driven' (DrivenPortData)",
+                            ));
+                        };
+                        let pairs = if let Some(p_val) = dm.get("pairs").filter(|v| !v.is_null()) {
+                            let arr = p_val.as_array().filter(|a| !a.is_empty()).ok_or_else(|| {
+                                Error::invalid("deembed.pairs must be a non-empty array of [p_l, p_r]")
+                            })?;
+                            let mut out = Vec::with_capacity(arr.len());
+                            for (i, item) in arr.iter().enumerate() {
+                                let p2 = item.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                                    Error::invalid(format!("deembed.pairs[{i}] must be a 2-element array [p_l, p_r]"))
+                                })?;
+                                out.push([p2[0].clone(), p2[1].clone()]);
+                            }
+                            Some(out)
+                        } else if let Some(p_val) = dm.get("ports").filter(|v| !v.is_null()) {
+                            let p2 = p_val
+                                .as_array()
+                                .filter(|a| a.len() == 2)
+                                .ok_or_else(|| Error::invalid("deembed.ports for 2x_thru must be [p_l, p_r]"))?;
+                            Some(vec![[p2[0].clone(), p2[1].clone()]])
+                        } else {
+                            None
+                        };
+                        DeembedMethod::TwoXThru { thru_source, pairs }
+                    }
+                    "1x_reflect" | "one_x_reflect" => {
+                        let reflect_source = if let Some(v) = dm.get("reflect_s1p").filter(|v| !v.is_null()) {
+                            let s = v
+                                .as_str()
+                                .ok_or_else(|| Error::invalid("deembed.reflect_s1p must be a Touchstone string"))?;
+                            ThruOrReflectSource::Touchstone(s.to_string())
+                        } else if let Some(v) = dm.get("reflect_driven").filter(|v| !v.is_null()) {
+                            ThruOrReflectSource::DrivenJson(v.clone())
+                        } else {
+                            return Err(Error::invalid(
+                                "deembed 1x_reflect requires 'reflect_s1p' (Touchstone) or 'reflect_driven' (DrivenPortData)",
+                            ));
+                        };
+                        let kind = match dm.get("kind") {
+                            None | Some(Value::Null) => ReflectKind::Open,
+                            Some(Value::String(s)) => ReflectKind::parse(s)?,
+                            _ => return Err(Error::invalid("deembed 1x_reflect.kind must be 'open' or 'short'")),
+                        };
+                        let ports = match dm.get("ports") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::Array(arr)) if !arr.is_empty() => Some(arr.clone()),
+                            _ => return Err(Error::invalid("deembed 1x_reflect.ports must be a non-empty array")),
+                        };
+                        DeembedMethod::OneXReflect { reflect_source, kind, ports }
+                    }
+                    other => {
+                        return Err(Error::invalid(format!(
+                            "unknown deembed.method '{other}'; expected 'plane_shifts', '2x_thru', or '1x_reflect'"
+                        )));
+                    }
+                };
+                Some(DeembedParams { method, plane_shifts })
+            }
+            _ => return Err(Error::invalid("deembed must be a JSON object")),
+        };
+
         let e_j_hz = parse_pos_scalar("e_j_hz")?;
         let l_j_h = parse_pos_scalar("l_j_h")?;
         let c_j_f = match map.get("c_j_f") {
@@ -617,15 +1054,23 @@ impl NetworkParams {
             y_im,
             touchstone_input,
             z0_ohm_override,
+            z_ref_ohm,
             e_j_hz,
             l_j_h,
             c_j_f,
             shunt_jj,
             port_name,
             touchstone_format,
+            touchstone_version,
+            freq_scale,
+            freq_multiplier,
             wigner_smith,
             bode_fano,
             macromodel,
+            mixed_mode,
+            quality_p370,
+            include_dc,
+            deembed,
         })
     }
 }
@@ -1604,7 +2049,7 @@ pub fn parse_touchstone_s1p(text: &str, z0_override_ohm: Option<f64>) -> Result<
             continue;
         }
         let toks: Vec<&str> = no_comment.split_whitespace().collect();
-        if toks.len() < 3 {
+        if toks.len() != 3 {
             return Err(Error::invalid(format!(
                 "expected 'freq v1 v2' in 1-port Touchstone data on line {}",
                 line_no + 1
@@ -2379,7 +2824,919 @@ fn extract_terminated_sub_s(
     })
 }
 
-// ------------------------------------------------------------------ 4. Touchstone v1.1 (.sNp) Formatter
+// ------------------------------------------------------------------ 4. De-embedding, DC Extrapolation, Mixed-Mode, and Touchstone (.sNp)
+
+fn invert_complex_matrix_reg(a: &Dense<C64>) -> Result<Dense<C64>, Error> {
+    if let Ok(inv) = invert_complex_matrix(a) {
+        return Ok(inv);
+    }
+    let p = a.rows();
+    if p == 0 {
+        return Ok(Dense::zeros(0, 0));
+    }
+    let scale = a.frobenius().max(1.0);
+    for eps in [1.0e-12, 1.0e-9, 1.0e-6] {
+        let mut reg = a.clone();
+        for d in 0..p {
+            reg[(d, d)] += C64::new(eps * scale, 0.0);
+        }
+        if let Ok(inv) = invert_complex_matrix(&reg) {
+            return Ok(inv);
+        }
+    }
+    Err(Error::invalid("complex matrix inversion failed even with regularization"))
+}
+
+/// Converts scattering matrix `S` and positive real port impedances `z0_ports` into `(Z, Y)`
+/// using regularized inversions so open (`S=+I`) and short (`S=-I`) limits remain finite.
+fn s_to_z_and_y(s_mat: &Dense<C64>, z0_ports: &[f64]) -> Result<(Dense<C64>, Dense<C64>), Error> {
+    let p = s_mat.rows();
+    if p == 0 {
+        return Ok((Dense::zeros(0, 0), Dense::zeros(0, 0)));
+    }
+    if z0_ports.len() != p {
+        return Err(Error::invalid(format!(
+            "z0_ports length ({}) does not match S-matrix dimension ({p})",
+            z0_ports.len()
+        )));
+    }
+    let sqrt_z0: Vec<f64> = z0_ports.iter().map(|&z| z.max(1.0e-30).sqrt()).collect();
+    let mut i_minus_s = Dense::<C64>::zeros(p, p);
+    let mut i_plus_s = Dense::<C64>::zeros(p, p);
+    for i in 0..p {
+        for j in 0..p {
+            let eye = if i == j { C64::ONE } else { C64::ZERO };
+            i_minus_s[(i, j)] = eye - s_mat[(i, j)];
+            i_plus_s[(i, j)] = eye + s_mat[(i, j)];
+        }
+    }
+    let zn = i_plus_s.matmul(&invert_complex_matrix_reg(&i_minus_s)?);
+    let yn = i_minus_s.matmul(&invert_complex_matrix_reg(&i_plus_s)?);
+    let z_mat = Dense::from_fn(p, p, |i, j| zn[(i, j)].scale(sqrt_z0[i] * sqrt_z0[j]));
+    let y_mat = Dense::from_fn(p, p, |i, j| yn[(i, j)].scale(1.0 / (sqrt_z0[i] * sqrt_z0[j])));
+    Ok((z_mat, y_mat))
+}
+
+fn resolve_port_ref(val: &Value, ports: &[String], ctx: &str) -> Result<usize, Error> {
+    if let Some(name) = val.as_str() {
+        return ports
+            .iter()
+            .position(|p| p == name)
+            .ok_or_else(|| Error::invalid(format!("{ctx} port '{name}' does not match any port in {ports:?}")));
+    }
+    if let Some(idx_1based) = val.as_i64() {
+        if idx_1based >= 1 && (idx_1based as usize) <= ports.len() {
+            return Ok((idx_1based - 1) as usize);
+        }
+        return Err(Error::invalid(format!("{ctx} 1-based port index {idx_1based} out of range 1..={}", ports.len())));
+    }
+    Err(Error::invalid(format!("{ctx} must be a port name string or 1-based port integer")))
+}
+
+fn decode_touchstone_pair(v1: f64, v2: f64, fmt: TouchstoneFormat) -> C64 {
+    match fmt {
+        TouchstoneFormat::Ri => C64::new(v1, v2),
+        TouchstoneFormat::Ma => {
+            let (s, c) = v2.to_radians().sin_cos();
+            C64::new(v1 * c, v1 * s)
+        }
+        TouchstoneFormat::Db => {
+            let mag = 10.0_f64.powf(v1 / 20.0);
+            let (s, c) = v2.to_radians().sin_cos();
+            C64::new(mag * c, mag * s)
+        }
+    }
+}
+
+type ParsedTouchstoneNport = (usize, Vec<f64>, Vec<Dense<C64>>, Vec<f64>);
+
+/// Parses a Touchstone v1.1 or v2.0 N-port string (`.sNp` / `.yNp` / `.zNp`) into
+/// `(n_ports, freqs_hz, s_mats, ref_impedances_ohm)`.
+fn parse_touchstone_nport(text: &str, expected_n_ports: Option<usize>) -> Result<ParsedTouchstoneNport, Error> {
+    let mut freq_scale = 1.0e9_f64;
+    let mut param_kind = 'S';
+    let mut fmt = TouchstoneFormat::Ma;
+    let mut hdr_n_ports: Option<usize> = None;
+    let mut two_port_21_12 = true;
+    let mut option_r_refs: Vec<f64> = Vec::new();
+    let mut v2_ref_impedances: Vec<f64> = Vec::new();
+    let mut in_reference = false;
+    let mut first_data_line_tokens: Option<usize> = None;
+    let mut second_data_line_tokens: Option<usize> = None;
+    let mut data_floats: Vec<f64> = Vec::new();
+
+    for (line_no, raw_line) in text.lines().enumerate() {
+        let no_comment = raw_line.split('!').next().unwrap_or("").trim();
+        if no_comment.is_empty() {
+            continue;
+        }
+        if let Some(opt_rest) = no_comment.strip_prefix('#') {
+            in_reference = false;
+            let toks: Vec<&str> = opt_rest.split_whitespace().collect();
+            let mut idx = 0;
+            while idx < toks.len() {
+                match toks[idx].to_ascii_uppercase().as_str() {
+                    "HZ" => freq_scale = 1.0,
+                    "KHZ" => freq_scale = 1.0e3,
+                    "MHZ" => freq_scale = 1.0e6,
+                    "GHZ" => freq_scale = 1.0e9,
+                    "S" => param_kind = 'S',
+                    "Y" => param_kind = 'Y',
+                    "Z" => param_kind = 'Z',
+                    "RI" => fmt = TouchstoneFormat::Ri,
+                    "MA" => fmt = TouchstoneFormat::Ma,
+                    "DB" => fmt = TouchstoneFormat::Db,
+                    "R" => {
+                        idx += 1;
+                        if idx >= toks.len() {
+                            return Err(Error::invalid("Touchstone option 'R' requires reference impedance value"));
+                        }
+                        option_r_refs.clear();
+                        while idx < toks.len() {
+                            if let Ok(val) = toks[idx].parse::<f64>() {
+                                if !val.is_finite() || val <= 0.0 {
+                                    return Err(Error::invalid(format!(
+                                        "invalid Touchstone reference impedance '{}' on line {}",
+                                        toks[idx],
+                                        line_no + 1
+                                    )));
+                                }
+                                option_r_refs.push(val);
+                                idx += 1;
+                            } else {
+                                idx -= 1;
+                                break;
+                            }
+                        }
+                        if option_r_refs.is_empty() {
+                            return Err(Error::invalid("Touchstone option 'R' requires numeric impedance"));
+                        }
+                    }
+                    other => {
+                        return Err(Error::invalid(format!(
+                            "unrecognized Touchstone option token '{other}' on line {}",
+                            line_no + 1
+                        )));
+                    }
+                }
+                idx += 1;
+            }
+            continue;
+        }
+        if let Some(after_open) = no_comment.strip_prefix('[') {
+            in_reference = false;
+            let Some(close_pos) = after_open.find(']') else {
+                return Err(Error::invalid(format!("malformed Touchstone v2 keyword on line {}", line_no + 1)));
+            };
+            let kw = after_open[..close_pos].trim().to_ascii_lowercase();
+            let rest = after_open[close_pos + 1..].trim();
+            match kw.as_str() {
+                "version" | "number of frequencies" | "network data" | "matrix format" | "noise frequency" => {}
+                "end" => break,
+                "number of ports" => {
+                    let p: usize = rest.parse().map_err(|_| {
+                        Error::invalid(format!("invalid [Number of Ports] '{}' on line {}", rest, line_no + 1))
+                    })?;
+                    if p == 0 {
+                        return Err(Error::invalid("[Number of Ports] must be >= 1"));
+                    }
+                    hdr_n_ports = Some(p);
+                }
+                "two-port data order" => match rest.to_ascii_lowercase().as_str() {
+                    "21_12" => two_port_21_12 = true,
+                    "12_21" => two_port_21_12 = false,
+                    _ => {
+                        return Err(Error::invalid(format!(
+                            "unsupported [Two-Port Data Order] '{rest}' on line {}",
+                            line_no + 1
+                        )));
+                    }
+                },
+                "reference" => {
+                    in_reference = true;
+                    for tok in rest.split_whitespace() {
+                        let r = tok.parse::<f64>().ok().filter(|&v| v.is_finite() && v > 0.0).ok_or_else(|| {
+                            Error::invalid(format!("invalid [Reference] value '{tok}' on line {}", line_no + 1))
+                        })?;
+                        v2_ref_impedances.push(r);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        let toks: Vec<&str> = no_comment.split_whitespace().collect();
+        if in_reference {
+            for tok in toks {
+                let r = tok.parse::<f64>().ok().filter(|&v| v.is_finite() && v > 0.0).ok_or_else(|| {
+                    Error::invalid(format!("invalid [Reference] value '{tok}' on line {}", line_no + 1))
+                })?;
+                v2_ref_impedances.push(r);
+            }
+            continue;
+        }
+        if first_data_line_tokens.is_none() {
+            first_data_line_tokens = Some(toks.len());
+        } else if second_data_line_tokens.is_none() {
+            second_data_line_tokens = Some(toks.len());
+        }
+        for tok in toks {
+            let v = tok.parse::<f64>().ok().filter(|x| x.is_finite()).ok_or_else(|| {
+                Error::invalid(format!("invalid Touchstone numeric token '{tok}' on line {}", line_no + 1))
+            })?;
+            data_floats.push(v);
+        }
+    }
+
+    if let (Some(exp_p), Some(hp)) = (expected_n_ports, hdr_n_ports) {
+        if exp_p != hp {
+            return Err(Error::invalid(format!("Touchstone file declares {hp} ports, expected {exp_p}")));
+        }
+    }
+    let n_ports = expected_n_ports
+        .or(hdr_n_ports)
+        .or_else(|| match first_data_line_tokens {
+            Some(3) => Some(1),
+            Some(5) | Some(7) => Some(2),
+            Some(9) => {
+                if second_data_line_tokens == Some(8) {
+                    Some(4)
+                } else {
+                    Some(2)
+                }
+            }
+            _ => None,
+        })
+        .ok_or_else(|| Error::invalid("cannot determine Touchstone port count from file"))?;
+
+    let stride = 1 + 2 * n_ports * n_ports;
+    if data_floats.is_empty() || !data_floats.len().is_multiple_of(stride) {
+        return Err(Error::invalid(format!(
+            "Touchstone {n_ports}-port data length ({}) is empty or not divisible by record stride ({stride})",
+            data_floats.len()
+        )));
+    }
+
+    let r_ports: Vec<f64> = if !v2_ref_impedances.is_empty() {
+        if v2_ref_impedances.len() != n_ports {
+            return Err(Error::invalid(format!(
+                "Touchstone [Reference] count ({}) does not match {n_ports} ports",
+                v2_ref_impedances.len()
+            )));
+        }
+        v2_ref_impedances
+    } else if option_r_refs.len() == n_ports {
+        option_r_refs
+    } else if option_r_refs.len() == 1 {
+        vec![option_r_refs[0]; n_ports]
+    } else {
+        vec![50.0; n_ports]
+    };
+
+    let n_f = data_floats.len() / stride;
+    let mut freqs_hz = Vec::with_capacity(n_f);
+    let mut s_mats = Vec::with_capacity(n_f);
+    for chunk in data_floats.chunks_exact(stride) {
+        let f_hz = chunk[0] * freq_scale;
+        if !f_hz.is_finite() || f_hz < 0.0 {
+            return Err(Error::invalid(format!("Touchstone frequency must be finite non-negative, got {f_hz}")));
+        }
+        if let Some(&prev) = freqs_hz.last() {
+            if f_hz <= prev {
+                return Err(Error::invalid("Touchstone frequency points must be strictly ascending"));
+            }
+        }
+        freqs_hz.push(f_hz);
+        let mut mat = Dense::<C64>::zeros(n_ports, n_ports);
+        match n_ports {
+            1 => {
+                mat[(0, 0)] = decode_touchstone_pair(chunk[1], chunk[2], fmt);
+            }
+            2 => {
+                let s00 = decode_touchstone_pair(chunk[1], chunk[2], fmt);
+                let c_a = decode_touchstone_pair(chunk[3], chunk[4], fmt);
+                let c_b = decode_touchstone_pair(chunk[5], chunk[6], fmt);
+                let s11 = decode_touchstone_pair(chunk[7], chunk[8], fmt);
+                mat[(0, 0)] = s00;
+                if two_port_21_12 {
+                    mat[(1, 0)] = c_a;
+                    mat[(0, 1)] = c_b;
+                } else {
+                    mat[(0, 1)] = c_a;
+                    mat[(1, 0)] = c_b;
+                }
+                mat[(1, 1)] = s11;
+            }
+            _ => {
+                let mut offset = 1;
+                for i in 0..n_ports {
+                    for j in 0..n_ports {
+                        mat[(i, j)] = decode_touchstone_pair(chunk[offset], chunk[offset + 1], fmt);
+                        offset += 2;
+                    }
+                }
+            }
+        }
+        let s_mat = match param_kind {
+            'Z' => z_to_s_matrix(&mat, &r_ports)?,
+            'Y' => {
+                let zm = invert_complex_matrix_reg(&mat)?;
+                z_to_s_matrix(&zm, &r_ports)?
+            }
+            _ => mat,
+        };
+        s_mats.push(s_mat);
+    }
+
+    Ok((n_ports, freqs_hz, s_mats, r_ports))
+}
+
+fn parse_thru_or_reflect_source(
+    src: &ThruOrReflectSource,
+    expected_ports: usize,
+) -> Result<(Vec<f64>, Vec<Dense<C64>>), Error> {
+    match src {
+        ThruOrReflectSource::Touchstone(text) => {
+            let (p, freqs, s_mats, _) = parse_touchstone_nport(text, Some(expected_ports))?;
+            if p != expected_ports {
+                return Err(Error::invalid(format!(
+                    "Touchstone de-embedding source has {p} ports, expected {expected_ports}"
+                )));
+            }
+            Ok((freqs, s_mats))
+        }
+        ThruOrReflectSource::DrivenJson(val) => {
+            if let Ok(drv) = serde_json::from_value::<DrivenPortData>(val.clone()) {
+                drv.validate_finite()?;
+                if drv.ports.len() != expected_ports {
+                    return Err(Error::invalid(format!(
+                        "driven de-embedding source has {} ports, expected {expected_ports}",
+                        drv.ports.len()
+                    )));
+                }
+                if drv.freqs_hz.is_empty() || drv.s_matrix.len() != drv.freqs_hz.len() {
+                    return Err(Error::invalid("driven de-embedding source has empty or mismatched freqs_hz/s_matrix"));
+                }
+                let s_mats: Vec<Dense<C64>> = drv.s_matrix.iter().map(|m| pairs_to_dense(m)).collect();
+                return Ok((drv.freqs_hz, s_mats));
+            }
+            let obj = val.as_object().ok_or_else(|| {
+                Error::invalid(
+                    "deembed thru_driven / reflect_driven must be a DrivenPortData or {freqs_hz, s_matrix} object",
+                )
+            })?;
+            let f_val = obj
+                .get("freqs_hz")
+                .or_else(|| obj.get("freqs_Hz"))
+                .ok_or_else(|| Error::invalid("driven de-embedding source requires 'freqs_hz'"))?;
+            let s_val =
+                obj.get("s_matrix").ok_or_else(|| Error::invalid("driven de-embedding source requires 's_matrix'"))?;
+            let freqs: Vec<f64> = serde_json::from_value(f_val.clone())
+                .map_err(|e| Error::invalid(format!("invalid freqs_hz in de-embedding source: {e}")))?;
+            let s_raw: Vec<Vec<Vec<[f64; 2]>>> = serde_json::from_value(s_val.clone())
+                .map_err(|e| Error::invalid(format!("invalid s_matrix in de-embedding source: {e}")))?;
+            if freqs.is_empty() || s_raw.len() != freqs.len() {
+                return Err(Error::invalid(
+                    "de-embedding source freqs_hz and s_matrix must be non-empty of equal length",
+                ));
+            }
+            for w in freqs.windows(2) {
+                if !w[0].is_finite() || !w[1].is_finite() || w[1] <= w[0] {
+                    return Err(Error::invalid("de-embedding source freqs_hz must be finite and strictly ascending"));
+                }
+            }
+            let mut s_mats = Vec::with_capacity(s_raw.len());
+            for (k, mat) in s_raw.iter().enumerate() {
+                if mat.len() != expected_ports || mat.iter().any(|row| row.len() != expected_ports) {
+                    return Err(Error::invalid(format!(
+                        "de-embedding source s_matrix[{k}] must be {expected_ports}x{expected_ports}"
+                    )));
+                }
+                s_mats.push(pairs_to_dense(mat));
+            }
+            Ok((freqs, s_mats))
+        }
+    }
+}
+
+fn eval_s_at_freqs(src_freqs: &[f64], src_s: &[Dense<C64>], target_freqs: &[f64]) -> Result<Vec<Dense<C64>>, Error> {
+    if src_freqs.is_empty() || src_freqs.len() != src_s.len() {
+        return Err(Error::invalid("de-embedding source requires non-empty matching freqs and S-matrices"));
+    }
+    let p = src_s[0].rows();
+    if src_freqs.len() == target_freqs.len()
+        && src_freqs.iter().zip(target_freqs).all(|(&a, &b)| (a - b).abs() <= 1.0e-6 * b.abs().max(1.0))
+    {
+        return Ok(src_s.to_vec());
+    }
+    if src_freqs.len() == 1 {
+        return Ok(vec![src_s[0].clone(); target_freqs.len()]);
+    }
+
+    let mut out = Vec::with_capacity(target_freqs.len());
+    for &ft in target_freqs {
+        let lo = if ft <= src_freqs[0] {
+            0
+        } else if ft >= src_freqs[src_freqs.len() - 1] {
+            src_freqs.len() - 2
+        } else {
+            let pos = src_freqs.partition_point(|&f| f < ft);
+            pos.saturating_sub(1).min(src_freqs.len() - 2)
+        };
+        let hi = lo + 1;
+        let f_lo = src_freqs[lo];
+        let f_hi = src_freqs[hi];
+        let u = (ft - f_lo) / (f_hi - f_lo);
+        let a = &src_s[lo];
+        let b = &src_s[hi];
+        let mut interp = Dense::<C64>::zeros(p, p);
+        for i in 0..p {
+            for j in 0..p {
+                let za = a[(i, j)];
+                let zb = b[(i, j)];
+                let ma = za.norm();
+                let mb = zb.norm();
+                let min_m = ma.min(mb);
+                let max_m = ma.max(mb);
+                let dphi = if ma > 1.0e-12 && mb > 1.0e-12 {
+                    let mut dp = zb.im.atan2(zb.re) - za.im.atan2(za.re);
+                    while dp > PI {
+                        dp -= 2.0 * PI;
+                    }
+                    while dp <= -PI {
+                        dp += 2.0 * PI;
+                    }
+                    Some(dp)
+                } else {
+                    None
+                };
+                interp[(i, j)] = match dphi {
+                    Some(dp) if min_m > 1.0e-9 && min_m > 0.5 * max_m && dp.abs() < 2.2 => {
+                        let mag = ((1.0 - u) * ma + u * mb).max(0.0);
+                        let phi = za.im.atan2(za.re) + u * dp;
+                        let (s, c) = phi.sin_cos();
+                        C64::new(mag * c, mag * s)
+                    }
+                    _ => za.scale(1.0 - u) + zb.scale(u),
+                };
+            }
+        }
+        out.push(interp);
+    }
+    Ok(out)
+}
+
+fn s_to_t_2x2(s: &Dense<C64>) -> Result<[[C64; 2]; 2], Error> {
+    let s21 = s[(1, 0)];
+    if s21.norm() <= 1.0e-14 {
+        return Err(Error::invalid("2x_thru standard S21 is zero; cannot convert thru to T-matrix"));
+    }
+    let det_s = s[(0, 0)] * s[(1, 1)] - s[(0, 1)] * s21;
+    Ok([[-det_s / s21, s[(0, 0)] / s21], [-s[(1, 1)] / s21, C64::ONE / s21]])
+}
+
+fn t_to_s_2x2(t: &[[C64; 2]; 2]) -> Result<Dense<C64>, Error> {
+    let t22 = t[1][1];
+    if t22.norm() <= 1.0e-14 {
+        return Err(Error::invalid("2x_thru half-fixture T22 is zero; cannot extract S-matrix"));
+    }
+    let det_t = t[0][0] * t[1][1] - t[0][1] * t[1][0];
+    let mut s = Dense::<C64>::zeros(2, 2);
+    s[(0, 0)] = t[0][1] / t22;
+    s[(0, 1)] = det_t / t22;
+    s[(1, 0)] = C64::ONE / t22;
+    s[(1, 1)] = -t[1][0] / t22;
+    Ok(s)
+}
+
+fn sqrt_t_2x2(m: &[[C64; 2]; 2]) -> Result<[[C64; 2]; 2], Error> {
+    let tau = m[0][0] + m[1][1];
+    let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    let mut s_det = det.sqrt();
+    if s_det.re < 0.0 || (s_det.re == 0.0 && s_det.im < 0.0) {
+        s_det = -s_det;
+    }
+    let denom_sq = tau + s_det.scale(2.0);
+    if denom_sq.norm() <= 1.0e-12 * s_det.norm().max(1.0) {
+        // Half-wave `2x_thru` limit `M ~ -s_det * I`: `diag(-i * sqrt(s_det), +i * sqrt(s_det))` has
+        // `T_half^2 = -s_det * I` and preserves reciprocity `det(T_half) = s_det`.
+        let lam = s_det.sqrt();
+        let i_lam = C64::new(0.0, 1.0) * lam;
+        return Ok([[-i_lam, C64::ZERO], [C64::ZERO, i_lam]]);
+    }
+    let d = denom_sq.sqrt();
+    if d.norm() <= 1.0e-30 {
+        return Err(Error::invalid("2x_thru T-matrix square root denominator vanished"));
+    }
+    Ok([[(m[0][0] + s_det) / d, m[0][1] / d], [m[1][0] / d, (m[1][1] + s_det) / d]])
+}
+
+/// De-embeds per-port 2-port fixture error networks `(e11, e12, e21, e22)` (outer->inner convention)
+/// from measured `S_meas`:
+/// `W = E12^-1 (S_meas - E11) E21^-1`, `S_dut = (I + W E22)^-1 W`.
+fn peel_diagonal_port_fixtures(
+    s_meas: &Dense<C64>,
+    e11: &[C64],
+    e12: &[C64],
+    e21: &[C64],
+    e22: &[C64],
+) -> Result<Dense<C64>, Error> {
+    let p = s_meas.rows();
+    for i in 0..p {
+        if e12[i].norm() <= 1.0e-14 || e21[i].norm() <= 1.0e-14 {
+            return Err(Error::invalid(format!("de-embedding fixture transmission on port {} is singular", i + 1)));
+        }
+    }
+    let w = Dense::from_fn(p, p, |i, j| {
+        let num = if i == j { s_meas[(i, j)] - e11[i] } else { s_meas[(i, j)] };
+        num / (e12[i] * e21[j])
+    });
+    if e22.iter().all(|z| z.norm() <= 1.0e-15) {
+        return Ok(w);
+    }
+    let lhs = Dense::from_fn(p, p, |i, j| {
+        let eye = if i == j { C64::ONE } else { C64::ZERO };
+        eye + w[(i, j)] * e22[j]
+    });
+    let lhs_inv = invert_complex_matrix_reg(&lhs)?;
+    Ok(lhs_inv.matmul(&w))
+}
+
+fn apply_deembedding(
+    ports: &[String],
+    freqs_hz: &[f64],
+    z0_grid_re: &[Vec<f64>],
+    s_mats: &mut [Dense<C64>],
+    z_mats: &mut [Dense<C64>],
+    y_mats: &mut [Dense<C64>],
+    spec: &DeembedParams,
+) -> Result<(), Error> {
+    let p = ports.len();
+    let n_f = freqs_hz.len();
+    if n_f == 0 || p == 0 {
+        return Ok(());
+    }
+
+    match &spec.method {
+        DeembedMethod::PlaneShiftsOnly => {}
+        DeembedMethod::TwoXThru { thru_source, pairs } => {
+            let pair_indices: Vec<[usize; 2]> = if let Some(raw_pairs) = pairs {
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::with_capacity(raw_pairs.len());
+                for (pi, pair) in raw_pairs.iter().enumerate() {
+                    let l = resolve_port_ref(&pair[0], ports, &format!("deembed.pairs[{pi}][0]"))?;
+                    let r = resolve_port_ref(&pair[1], ports, &format!("deembed.pairs[{pi}][1]"))?;
+                    if l == r {
+                        return Err(Error::invalid("deembed 2x_thru pair left and right ports must differ"));
+                    }
+                    if !seen.insert(l) || !seen.insert(r) {
+                        return Err(Error::invalid("deembed 2x_thru pairs must not share ports"));
+                    }
+                    out.push([l, r]);
+                }
+                out
+            } else if p == 2 {
+                vec![[0, 1]]
+            } else {
+                return Err(Error::invalid(
+                    "deembed 2x_thru requires 'pairs' or 'ports' when DUT has more than 2 ports",
+                ));
+            };
+
+            let (thru_freqs, thru_s_src) = parse_thru_or_reflect_source(thru_source, 2)?;
+            let thru_s = eval_s_at_freqs(&thru_freqs, &thru_s_src, freqs_hz)?;
+            for k in 0..n_f {
+                let t_thru = s_to_t_2x2(&thru_s[k])?;
+                let t_half = sqrt_t_2x2(&t_thru)?;
+                let s_half = t_to_s_2x2(&t_half)?;
+                let mut e11 = vec![C64::ZERO; p];
+                let mut e12 = vec![C64::ONE; p];
+                let mut e21 = vec![C64::ONE; p];
+                let mut e22 = vec![C64::ZERO; p];
+                for &[pl, pr] in &pair_indices {
+                    // Left fixture: port 1 = external, port 2 = DUT inner
+                    e11[pl] = s_half[(0, 0)];
+                    e12[pl] = s_half[(0, 1)];
+                    e21[pl] = s_half[(1, 0)];
+                    e22[pl] = s_half[(1, 1)];
+                    // Right fixture (mirrored): port 2 = external, port 1 = DUT inner
+                    e11[pr] = s_half[(1, 1)];
+                    e12[pr] = s_half[(1, 0)];
+                    e21[pr] = s_half[(0, 1)];
+                    e22[pr] = s_half[(0, 0)];
+                }
+                s_mats[k] = peel_diagonal_port_fixtures(&s_mats[k], &e11, &e12, &e21, &e22)?;
+            }
+        }
+        DeembedMethod::OneXReflect { reflect_source, kind, ports: opt_ports } => {
+            let target_ports: Vec<usize> = if let Some(ref raw_ports) = opt_ports {
+                let mut seen = BTreeSet::new();
+                let mut out = Vec::with_capacity(raw_ports.len());
+                for (i, pv) in raw_ports.iter().enumerate() {
+                    let idx = resolve_port_ref(pv, ports, &format!("deembed.ports[{i}]"))?;
+                    if seen.insert(idx) {
+                        out.push(idx);
+                    }
+                }
+                out
+            } else {
+                (0..p).collect()
+            };
+            let (refl_freqs, refl_s_src) = parse_thru_or_reflect_source(reflect_source, 1)?;
+            let refl_s = eval_s_at_freqs(&refl_freqs, &refl_s_src, freqs_hz)?;
+            let gamma_l = kind.gamma();
+
+            let mut t_per_freq = Vec::with_capacity(n_f);
+            let mut prev_theta: Option<f64> = None;
+            for k in 0..n_f {
+                let ratio = refl_s[k][(0, 0)] / gamma_l;
+                let norm = ratio.norm();
+                if norm <= 1.0e-18 {
+                    return Err(Error::invalid(format!(
+                        "deembed 1x_reflect standard reflection is near zero at {} Hz",
+                        freqs_hz[k]
+                    )));
+                }
+                let mut theta = ratio.im.atan2(ratio.re);
+                if let Some(prev) = prev_theta {
+                    while theta - prev > PI {
+                        theta -= 2.0 * PI;
+                    }
+                    while theta - prev <= -PI {
+                        theta += 2.0 * PI;
+                    }
+                }
+                prev_theta = Some(theta);
+                let (s_half, c_half) = (0.5 * theta).sin_cos();
+                let mag_half = norm.sqrt();
+                t_per_freq.push(C64::new(mag_half * c_half, mag_half * s_half));
+            }
+            for k in 0..n_f {
+                let mut e12 = vec![C64::ONE; p];
+                for &tp in &target_ports {
+                    e12[tp] = t_per_freq[k];
+                }
+                let e11 = vec![C64::ZERO; p];
+                let e22 = vec![C64::ZERO; p];
+                s_mats[k] = peel_diagonal_port_fixtures(&s_mats[k], &e11, &e12, &e12, &e22)?;
+            }
+        }
+    }
+
+    if !spec.plane_shifts.is_empty() {
+        let mut loss_exp = vec![0.0_f64; p];
+        let mut tau_s = vec![0.0_f64; p];
+        for (i, ps) in spec.plane_shifts.iter().enumerate() {
+            let pidx = resolve_port_ref(&ps.port, ports, &format!("deembed.plane_shifts[{i}].port"))?;
+            loss_exp[pidx] += ps.alpha_np_per_m * ps.length_m;
+            let n_eff = if let Some(ne) = ps.n_eff {
+                ne
+            } else if let Some(ee) = ps.eps_eff {
+                ee.sqrt()
+            } else {
+                1.0
+            };
+            tau_s[pidx] += ps.delay_s.unwrap_or_else(|| ps.length_m * n_eff / C0);
+        }
+        for k in 0..n_f {
+            let omega = 2.0 * PI * freqs_hz[k];
+            let g: Vec<C64> = (0..p)
+                .map(|i| {
+                    let (s, c) = (omega * tau_s[i]).sin_cos();
+                    let amp = loss_exp[i].exp();
+                    C64::new(amp * c, amp * s)
+                })
+                .collect();
+            let sm = &s_mats[k];
+            s_mats[k] = Dense::from_fn(p, p, |i, j| sm[(i, j)] * g[i] * g[j]);
+        }
+    }
+
+    for k in 0..n_f {
+        let (zm, ym) = s_to_z_and_y(&s_mats[k], &z0_grid_re[k])?;
+        z_mats[k] = zm;
+        y_mats[k] = ym;
+    }
+    Ok(())
+}
+
+/// Extrapolates DC (`f = 0`) scattering matrix `S(0)` in `R^{P x P}` using Hermitian even-symmetry
+/// polynomial extrapolation in `u = f^2`, with SVD singular-value clamping (`sigma_max <= 1`).
+fn extrapolate_dc_s_matrix(freqs_hz: &[f64], s_mats: &[Dense<C64>]) -> Result<Dense<C64>, Error> {
+    if freqs_hz.is_empty() || s_mats.is_empty() {
+        return Err(Error::invalid("include_dc requires non-empty frequency points"));
+    }
+    let p = s_mats[0].rows();
+    let m = freqs_hz.len().min(3);
+    let u: Vec<f64> = freqs_hz[..m].iter().map(|&f| f * f).collect();
+    let mut s0 = Dense::<C64>::zeros(p, p);
+    for i in 0..p {
+        for j in 0..p {
+            let r: Vec<f64> = s_mats[..m].iter().map(|mat| mat[(i, j)].re).collect();
+            let r0 = match m {
+                1 => r[0],
+                2 => r[0] - u[0] * (r[1] - r[0]) / (u[1] - u[0]),
+                _ => {
+                    let r_lin = r[0] - u[0] * (r[1] - r[0]) / (u[1] - u[0]);
+                    let w0 = (u[1] * u[2]) / ((u[1] - u[0]) * (u[2] - u[0]));
+                    let w1 = -(u[0] * u[2]) / ((u[1] - u[0]) * (u[2] - u[1]));
+                    let w2 = (u[0] * u[1]) / ((u[2] - u[0]) * (u[2] - u[1]));
+                    let r_quad = w0 * r[0] + w1 * r[1] + w2 * r[2];
+                    let step = (r_lin - r[0]).abs() + (r[1] - r[0]).abs() + 1.0e-6;
+                    if r_quad.is_finite() && (r_quad - r[0]).abs() <= 2.5 * step {
+                        r_quad
+                    } else {
+                        r_lin
+                    }
+                }
+            };
+            s0[(i, j)] = C64::new(r0, 0.0);
+        }
+    }
+    if let Ok((u_mat, svs, v_mat)) = svd_c64_dense(&s0) {
+        if svs.iter().any(|&sv| sv > 1.0) {
+            let k = svs.len();
+            s0 = Dense::from_fn(p, p, |i, j| {
+                let mut sum = 0.0;
+                for r in 0..k {
+                    sum += svs[r].min(1.0) * (u_mat[(i, r)] * v_mat[(j, r)].conj()).re;
+                }
+                C64::new(sum, 0.0)
+            });
+        }
+    }
+    Ok(s0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_mixed_mode(
+    ports: &[String],
+    freqs_hz: &[f64],
+    s_mats: &[Dense<C64>],
+    z0_ports: &[f64],
+    params: &MixedModeParams,
+    ts_version: TouchstoneVersion,
+    ts_fmt: TouchstoneFormat,
+    ts_freq_scale: FreqScale,
+    ts_freq_mult: f64,
+) -> Result<MixedModeReport, Error> {
+    let p = ports.len();
+    let mut seen = BTreeSet::new();
+    let mut resolved_pairs: Vec<[usize; 2]> = Vec::with_capacity(params.pairs.len());
+    let mut pair_names: Vec<[String; 2]> = Vec::with_capacity(params.pairs.len());
+    let mut pair_labels: Vec<String> = Vec::with_capacity(params.pairs.len());
+
+    for (idx, raw_pair) in params.pairs.iter().enumerate() {
+        let pos = resolve_port_ref(&raw_pair[0], ports, &format!("mixed_mode.pairs[{idx}][0]"))?;
+        let neg = resolve_port_ref(&raw_pair[1], ports, &format!("mixed_mode.pairs[{idx}][1]"))?;
+        if pos == neg {
+            return Err(Error::invalid(format!(
+                "mixed_mode.pairs[{idx}] positive and negative ports must be distinct"
+            )));
+        }
+        if !seen.insert(pos) || !seen.insert(neg) {
+            return Err(Error::invalid(format!(
+                "mixed_mode.pairs[{idx}] references a port already assigned to another pair"
+            )));
+        }
+        resolved_pairs.push([pos, neg]);
+        pair_names.push([ports[pos].clone(), ports[neg].clone()]);
+        pair_labels.push(format!("D{}_{}_{}", idx + 1, ports[pos], ports[neg]));
+    }
+
+    let se_indices: Vec<usize> = (0..p).filter(|i| !seen.contains(i)).collect();
+    let single_ended_ports: Vec<String> = se_indices.iter().map(|&i| ports[i].clone()).collect();
+    let k_pairs = resolved_pairs.len();
+    let n_se = se_indices.len();
+    let n_mm = 2 * k_pairs + n_se;
+
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+    let mut m_mat = vec![vec![0.0_f64; p]; n_mm];
+    for (r, &[pos, neg]) in resolved_pairs.iter().enumerate() {
+        m_mat[r][pos] = inv_sqrt2;
+        m_mat[r][neg] = -inv_sqrt2;
+        m_mat[k_pairs + r][pos] = inv_sqrt2;
+        m_mat[k_pairs + r][neg] = inv_sqrt2;
+    }
+    for (s_idx, &se_port) in se_indices.iter().enumerate() {
+        m_mat[2 * k_pairs + s_idx][se_port] = 1.0;
+    }
+
+    let mut diff_z0_ohm = Vec::with_capacity(k_pairs);
+    let mut comm_z0_ohm = Vec::with_capacity(k_pairs);
+    for &[pos, neg] in &resolved_pairs {
+        let zp = z0_ports[pos];
+        let zn = z0_ports[neg];
+        diff_z0_ohm.push(zp + zn);
+        comm_z0_ohm.push((zp * zn) / (zp + zn));
+    }
+
+    let mut sdd = Vec::with_capacity(s_mats.len());
+    let mut sdc = Vec::with_capacity(s_mats.len());
+    let mut scd = Vec::with_capacity(s_mats.len());
+    let mut scc = Vec::with_capacity(s_mats.len());
+    let mut s_mixed = Vec::with_capacity(s_mats.len());
+    let mut sdd_dense = Vec::with_capacity(s_mats.len());
+    let mut s_mm_dense = Vec::with_capacity(s_mats.len());
+
+    for s_se in s_mats {
+        let mut s_mm = Dense::<C64>::zeros(n_mm, n_mm);
+        for i in 0..n_mm {
+            for j in 0..n_mm {
+                let mut acc = C64::ZERO;
+                for a in 0..p {
+                    let ma = m_mat[i][a];
+                    if ma == 0.0 {
+                        continue;
+                    }
+                    for b in 0..p {
+                        let mb = m_mat[j][b];
+                        if mb != 0.0 {
+                            acc += s_se[(a, b)].scale(ma * mb);
+                        }
+                    }
+                }
+                s_mm[(i, j)] = acc;
+            }
+        }
+        let sub_pairs = |r0: usize, c0: usize| -> Vec<Vec<[f64; 2]>> {
+            (0..k_pairs)
+                .map(|i| (0..k_pairs).map(|j| [s_mm[(r0 + i, c0 + j)].re, s_mm[(r0 + i, c0 + j)].im]).collect())
+                .collect()
+        };
+        sdd.push(sub_pairs(0, 0));
+        sdc.push(sub_pairs(0, k_pairs));
+        scd.push(sub_pairs(k_pairs, 0));
+        scc.push(sub_pairs(k_pairs, k_pairs));
+        s_mixed.push(dense_to_pairs(&s_mm));
+        if params.touchstone {
+            sdd_dense.push(Dense::from_fn(k_pairs, k_pairs, |i, j| s_mm[(i, j)]));
+            s_mm_dense.push(s_mm);
+        }
+    }
+
+    let (touchstone_sdd, touchstone_mixed) = if params.touchstone && !freqs_hz.is_empty() {
+        let ts_sdd = format_touchstone_snp_ext(
+            &pair_labels,
+            freqs_hz,
+            &sdd_dense,
+            &diff_z0_ohm,
+            ts_fmt,
+            ts_version,
+            false,
+            ts_freq_scale,
+            ts_freq_mult,
+        );
+        let mut mm_labels = Vec::with_capacity(n_mm);
+        for (idx, &[pos, neg]) in resolved_pairs.iter().enumerate() {
+            mm_labels.push(format!("D{}_{}_{}", idx + 1, ports[pos], ports[neg]));
+        }
+        for (idx, &[pos, neg]) in resolved_pairs.iter().enumerate() {
+            mm_labels.push(format!("C{}_{}_{}", idx + 1, ports[pos], ports[neg]));
+        }
+        for se in &single_ended_ports {
+            mm_labels.push(se.clone());
+        }
+        let mut mm_z0 = Vec::with_capacity(n_mm);
+        mm_z0.extend_from_slice(&diff_z0_ohm);
+        mm_z0.extend_from_slice(&comm_z0_ohm);
+        for &se_idx in &se_indices {
+            mm_z0.push(z0_ports[se_idx]);
+        }
+        let ts_mixed = format_touchstone_snp_ext(
+            &mm_labels,
+            freqs_hz,
+            &s_mm_dense,
+            &mm_z0,
+            ts_fmt,
+            ts_version,
+            false,
+            ts_freq_scale,
+            ts_freq_mult,
+        );
+        (Some(ts_sdd), Some(ts_mixed))
+    } else {
+        (None, None)
+    };
+
+    Ok(MixedModeReport {
+        pairs: pair_names,
+        pair_labels,
+        single_ended_ports,
+        diff_z0_ohm,
+        comm_z0_ohm,
+        sdd,
+        sdc,
+        scd,
+        scc,
+        s_mixed,
+        touchstone_sdd,
+        touchstone_mixed,
+    })
+}
+
+// ------------------------------------------------------------------ 4. Touchstone v1.1 / v2.0 (.sNp) Formatter
 
 fn format_touchstone_pair(z: C64, fmt: TouchstoneFormat) -> (f64, f64) {
     match fmt {
@@ -2389,6 +3746,7 @@ fn format_touchstone_pair(z: C64, fmt: TouchstoneFormat) -> (f64, f64) {
     }
 }
 
+#[allow(dead_code)]
 fn format_touchstone_snp(
     ports: &[String],
     freqs_hz: &[f64],
@@ -2396,38 +3754,92 @@ fn format_touchstone_snp(
     r_ref_ohm: f64,
     fmt: TouchstoneFormat,
 ) -> String {
+    let refs = vec![r_ref_ohm; ports.len()];
+    format_touchstone_snp_ext(ports, freqs_hz, s_mats, &refs, fmt, TouchstoneVersion::V1_1, false, FreqScale::Hz, 1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_touchstone_snp_ext(
+    ports: &[String],
+    freqs_hz: &[f64],
+    s_mats: &[Dense<C64>],
+    r_ref_ports: &[f64],
+    fmt: TouchstoneFormat,
+    version: TouchstoneVersion,
+    force_reference_kw: bool,
+    freq_scale: FreqScale,
+    freq_multiplier: f64,
+) -> String {
     let n_ports = ports.len();
+    let first_r = r_ref_ports.first().copied().unwrap_or(50.0);
+    let non_uniform = r_ref_ports.iter().any(|&r| (r - first_r).abs() > 1.0e-9 * first_r.max(1.0));
+    let emit_v2 = version == TouchstoneVersion::V2_0 || force_reference_kw || non_uniform;
+
     let mut out = String::new();
-    let _ = writeln!(out, "! Touchstone v1.1 ({}-port) generated by nyx-analysis", n_ports);
+    let _ = writeln!(
+        out,
+        "! Touchstone v{} ({}-port) generated by nyx-analysis",
+        if emit_v2 { "2.0" } else { "1.1" },
+        n_ports
+    );
     let port_labels: Vec<String> = ports.iter().enumerate().map(|(i, p)| format!("{}={p}", i + 1)).collect();
     let _ = writeln!(out, "! Ports: {}", port_labels.join(", "));
-    let _ = writeln!(out, "# Hz S {} R {:.6}", fmt.as_str(), r_ref_ohm);
+    if non_uniform {
+        let z_strs: Vec<String> = r_ref_ports.iter().map(|r| format!("{r:.6}")).collect();
+        let _ = writeln!(out, "! Reference impedance: [{}] Ohm", z_strs.join(", "));
+    } else {
+        let _ = writeln!(out, "! Reference impedance: {first_r:.6} Ohm");
+    }
+    if (freq_multiplier - 1.0).abs() > 1.0e-12 {
+        let _ = writeln!(out, "! Frequency multiplier: {freq_multiplier:.9e}");
+    }
 
+    if emit_v2 {
+        let _ = writeln!(out, "[Version] 2.0");
+        let _ = writeln!(out, "# {} S {} R {:.6}", freq_scale.as_str(), fmt.as_str(), first_r);
+        let _ = writeln!(out, "[Number of Ports] {n_ports}");
+        if n_ports == 2 {
+            let _ = writeln!(out, "[Two-Port Data Order] 21_12");
+        }
+        let _ = writeln!(out, "[Number of Frequencies] {}", freqs_hz.len());
+        let z_tokens: Vec<String> = if r_ref_ports.len() == n_ports {
+            r_ref_ports.iter().map(|r| format!("{r:.6}")).collect()
+        } else {
+            vec![format!("{first_r:.6}"); n_ports]
+        };
+        let _ = writeln!(out, "[Reference] {}", z_tokens.join(" "));
+        let _ = writeln!(out, "[Network Data]");
+    } else {
+        let _ = writeln!(out, "# {} S {} R {:.6}", freq_scale.as_str(), fmt.as_str(), first_r);
+    }
+
+    let unit_div = freq_scale.factor_hz();
     for (k, &f_hz) in freqs_hz.iter().enumerate() {
+        let f_out = f_hz * freq_multiplier / unit_div;
         let s = &s_mats[k];
         match n_ports {
             0 => {}
             1 => {
                 let (a, b) = format_touchstone_pair(s[(0, 0)], fmt);
-                let _ = writeln!(out, "{f_hz:.9e} {a:.9e} {b:.9e}");
+                let _ = writeln!(out, "{f_out:.9e} {a:.9e} {b:.9e}");
             }
             2 => {
-                // Touchstone v1.1 2-port order: S11 S21 S12 S22
+                // Touchstone 2-port 21_12 order: S11 S21 S12 S22
                 let (a11, b11) = format_touchstone_pair(s[(0, 0)], fmt);
                 let (a21, b21) = format_touchstone_pair(s[(1, 0)], fmt);
                 let (a12, b12) = format_touchstone_pair(s[(0, 1)], fmt);
                 let (a22, b22) = format_touchstone_pair(s[(1, 1)], fmt);
                 let _ = writeln!(
                     out,
-                    "{f_hz:.9e} {a11:.9e} {b11:.9e} {a21:.9e} {b21:.9e} {a12:.9e} {b12:.9e} {a22:.9e} {b22:.9e}"
+                    "{f_out:.9e} {a11:.9e} {b11:.9e} {a21:.9e} {b21:.9e} {a12:.9e} {b12:.9e} {a22:.9e} {b22:.9e}"
                 );
             }
             _ => {
-                // Touchstone v1.1 N >= 3 order: row-major (row i = 0..N, col j = 0..N), max 4 pairs per line
+                // Touchstone N >= 3 order: row-major (row i = 0..N, col j = 0..N), max 4 pairs per line
                 for i in 0..n_ports {
                     for chunk_start in (0..n_ports).step_by(4) {
                         if i == 0 && chunk_start == 0 {
-                            let _ = write!(out, "{f_hz:.9e}");
+                            let _ = write!(out, "{f_out:.9e}");
                         } else {
                             let _ = write!(out, "               ");
                         }
@@ -2441,6 +3853,9 @@ fn format_touchstone_snp(
                 }
             }
         }
+    }
+    if emit_v2 {
+        let _ = writeln!(out, "[End]");
     }
     out
 }
@@ -2459,11 +3874,57 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
     let (tabulated_ej_hz, tabulated_lj_h) = resolve_optional_jj(net_params.e_j_hz, net_params.l_j_h)?;
 
     let tabulated_driven_opt: Option<DrivenPortData> = if let Some(ref ts_text) = net_params.touchstone_input {
-        let (fs, y_re, y_im, z0) = parse_touchstone_s1p(ts_text, net_params.z0_ohm_override)?;
-        let pname = net_params.port_name.as_deref().unwrap_or("port1");
-        let lj_shunt = if net_params.shunt_jj { tabulated_lj_h } else { None };
-        let cj = if net_params.shunt_jj { net_params.c_j_f } else { 0.0 };
-        Some(driven_from_tabulated_y(pname, &fs, &y_re, &y_im, z0, lj_shunt, cj)?)
+        match parse_touchstone_s1p(ts_text, net_params.z0_ohm_override) {
+            Ok((fs, y_re, y_im, z0)) => {
+                let pname = net_params.port_name.as_deref().unwrap_or("port1");
+                let lj_shunt = if net_params.shunt_jj { tabulated_lj_h } else { None };
+                let cj = if net_params.shunt_jj { net_params.c_j_f } else { 0.0 };
+                Some(driven_from_tabulated_y(pname, &fs, &y_re, &y_im, z0, lj_shunt, cj)?)
+            }
+            Err(orig_err) => {
+                if !net_params.shunt_jj {
+                    if let Ok((n_p, fs, s_mats_ts, r_ports_ts)) = parse_touchstone_nport(ts_text, None) {
+                        if fs.len() >= 2 && (n_p >= 2 || ts_text.contains("[Version]")) {
+                            let port_names: Vec<String> = if n_p == 1 {
+                                vec![net_params.port_name.as_deref().unwrap_or("port1").to_string()]
+                            } else {
+                                (1..=n_p).map(|i| format!("P{i}")).collect()
+                            };
+                            let eff_r: Vec<f64> =
+                                if let Some(ov) = net_params.z0_ohm_override { vec![ov; n_p] } else { r_ports_ts };
+                            let z0_row: Vec<[f64; 2]> = eff_r.iter().map(|&r| [r, 0.0]).collect();
+                            let mut z_mat_out = Vec::with_capacity(fs.len());
+                            let mut y_mat_out = Vec::with_capacity(fs.len());
+                            let mut s_mat_out = Vec::with_capacity(fs.len());
+                            for sm in &s_mats_ts {
+                                let (zm, ym) = s_to_z_and_y(sm, &eff_r)?;
+                                z_mat_out.push(dense_to_pairs(&zm));
+                                y_mat_out.push(dense_to_pairs(&ym));
+                                s_mat_out.push(dense_to_pairs(sm));
+                            }
+                            Some(DrivenPortData {
+                                freqs_hz: fs.clone(),
+                                ports: port_names,
+                                z0_ohm: vec![z0_row; fs.len()],
+                                s_matrix: s_mat_out,
+                                z_matrix: z_mat_out,
+                                y_matrix: y_mat_out,
+                                hdm_solves: 0,
+                                rom_dim: 0,
+                                anchor_freqs_hz: Vec::new(),
+                                max_residual: 0.0,
+                            })
+                        } else {
+                            return Err(orig_err);
+                        }
+                    } else {
+                        return Err(orig_err);
+                    }
+                } else {
+                    return Err(orig_err);
+                }
+            }
+        }
     } else if let (Some(ref y_re), Some(ref y_im)) = (&net_params.y_re, &net_params.y_im) {
         let fs = net_params.freqs_hz.as_ref().ok_or_else(|| Error::invalid("tabulated y_re/y_im requires freqs_hz"))?;
         let z0 = net_params.z0_ohm_override.unwrap_or(50.0);
@@ -2530,7 +3991,7 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
         return Err(Error::invalid("missing DrivenPortData and CircuitRom sources"));
     };
 
-    let (ports, freqs_hz, z0_ohm, z_mats, y_mats, s_mats, analytic_ds) = match source {
+    let (ports, mut freqs_hz, mut z0_ohm, mut z_mats, mut y_mats, mut s_mats, mut analytic_ds) = match source {
         NetworkSource::Driven(drv) => {
             for k in net_params.terminations_ohm.keys() {
                 if !drv.ports.iter().any(|p| p == k) {
@@ -2593,6 +4054,14 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
             } else if net_params.active_ports.is_some()
                 || net_params.s21_ports.is_some()
                 || net_params.touchstone_format.is_some()
+                || net_params.touchstone_version.is_some()
+                || net_params.freq_scale.is_some()
+                || net_params.freq_multiplier.is_some()
+                || net_params.z_ref_ohm.is_some()
+                || net_params.mixed_mode.is_some()
+                || net_params.quality_p370
+                || net_params.include_dc
+                || net_params.deembed.is_some()
                 || net_params.wigner_smith
             {
                 if let (Some(first), Some(last)) = (qep_modes.first(), qep_modes.last()) {
@@ -2696,10 +4165,57 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
         })
         .collect();
 
-    let z0_grid_re: Vec<Vec<f64>> =
+    let mut z0_grid_re: Vec<Vec<f64>> =
         z0_ohm.iter().map(|row| row.iter().map(|pair| pair[0].max(1.0e-12)).collect()).collect();
 
-    let mut bbq_modes = if !active_idx.is_empty() && freqs_hz.len() >= 2 {
+    if let Some(ref de_spec) = net_params.deembed {
+        apply_deembedding(&ports, &freqs_hz, &z0_grid_re, &mut s_mats, &mut z_mats, &mut y_mats, de_spec)?;
+        analytic_ds = None;
+    }
+
+    let mut explicit_z_ref_ports: Option<Vec<f64>> = None;
+    if let Some(ref zref_spec) = net_params.z_ref_ohm {
+        let target_z0: Vec<f64> = match zref_spec {
+            ZRefSpec::Scalar(z) => vec![*z; ports.len()],
+            ZRefSpec::PerPort(vec) => {
+                if vec.len() != ports.len() {
+                    return Err(Error::invalid(format!(
+                        "z_ref_ohm length ({}) does not match port count ({})",
+                        vec.len(),
+                        ports.len()
+                    )));
+                }
+                vec.clone()
+            }
+        };
+        let z0_row_pairs: Vec<[f64; 2]> = target_z0.iter().map(|&z| [z, 0.0]).collect();
+        for k in 0..freqs_hz.len() {
+            s_mats[k] = z_to_s_matrix(&z_mats[k], &target_z0)?;
+            z0_ohm[k] = z0_row_pairs.clone();
+            z0_grid_re[k] = target_z0.clone();
+        }
+        explicit_z_ref_ports = Some(target_z0);
+        analytic_ds = None;
+    }
+
+    let mut dc_prepended = false;
+    if net_params.include_dc && !freqs_hz.is_empty() && freqs_hz[0] > 0.0 {
+        let s0 = extrapolate_dc_s_matrix(&freqs_hz, &s_mats)?;
+        let z0_0_re = z0_grid_re.first().cloned().unwrap_or_else(|| vec![50.0; ports.len()]);
+        let z0_0_pairs = z0_ohm.first().cloned().unwrap_or_else(|| vec![[50.0, 0.0]; ports.len()]);
+        let (z0_dc, y0_dc) = s_to_z_and_y(&s0, &z0_0_re)?;
+        freqs_hz.insert(0, 0.0);
+        s_mats.insert(0, s0);
+        z_mats.insert(0, z0_dc);
+        y_mats.insert(0, y0_dc);
+        z0_ohm.insert(0, z0_0_pairs);
+        z0_grid_re.insert(0, z0_0_re);
+        analytic_ds = None;
+        dc_prepended = true;
+    }
+    let rf_start = usize::from(dc_prepended);
+
+    let mut bbq_modes = if !active_idx.is_empty() && freqs_hz[rf_start..].len() >= 2 {
         if let NetworkSource::Rom { rom: rom_ref, rports: rports_ref } = source {
             let qep_hints: Vec<f64> = qep_modes.iter().map(|m| m.f_re_hz).collect();
             let z_loads_rom: Vec<f64> = term_idx
@@ -2714,10 +4230,10 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
             };
             extract_bbq_modes(
                 &ports,
-                &freqs_hz,
-                &y_mats,
-                &z_mats,
-                &z0_grid_re,
+                &freqs_hz[rf_start..],
+                &y_mats[rf_start..],
+                &z_mats[rf_start..],
+                &z0_grid_re[rf_start..],
                 &active_idx,
                 &term_idx,
                 &net_params.terminations_ohm,
@@ -2727,10 +4243,10 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
         } else {
             extract_bbq_modes(
                 &ports,
-                &freqs_hz,
-                &y_mats,
-                &z_mats,
-                &z0_grid_re,
+                &freqs_hz[rf_start..],
+                &y_mats[rf_start..],
+                &z_mats[rf_start..],
+                &z0_grid_re[rf_start..],
                 &active_idx,
                 &term_idx,
                 &net_params.terminations_ohm,
@@ -2758,7 +4274,7 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
     // Taubin S21 circle fit
     let resolved_s21_ports: Option<[usize; 2]> = if let Some([ref p0, ref p1]) = net_params.s21_ports {
         Some([port_index(p0, "s21_ports[0]")?, port_index(p1, "s21_ports[1]")?])
-    } else if net_params.has_explicit_branch && !freqs_hz.is_empty() {
+    } else if net_params.has_explicit_branch && !freqs_hz[rf_start..].is_empty() {
         match (net_params.resonator_branch, ports.len()) {
             (ResonatorBranch::Reflection, p) if p >= 1 => Some([0, 0]),
             (_, p) if p >= 2 => Some([0, 1]),
@@ -2769,15 +4285,15 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
     };
 
     let s21_fit = if let Some([idx_in, idx_out]) = resolved_s21_ports {
-        if freqs_hz.len() < 4 {
+        if freqs_hz[rf_start..].len() < 4 {
             return Err(Error::invalid("s21_ports circle fit requires at least 4 frequency points"));
         }
         let rom_slice = match source {
             NetworkSource::Rom { rports, .. } => Some(rports),
             NetworkSource::Driven(_) => None,
         };
-        let mut trace: Vec<[f64; 2]> = Vec::with_capacity(freqs_hz.len());
-        for k in 0..freqs_hz.len() {
+        let mut trace: Vec<[f64; 2]> = Vec::with_capacity(freqs_hz.len() - rf_start);
+        for k in rf_start..freqs_hz.len() {
             let sk = extract_terminated_sub_s(
                 &ports,
                 rom_slice,
@@ -2791,14 +4307,14 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
         Some(fit_s21_circle(
             [ports[idx_in].clone(), ports[idx_out].clone()],
             net_params.resonator_branch,
-            &freqs_hz,
+            &freqs_hz[rf_start..],
             &trace,
         )?)
     } else {
         None
     };
 
-    // Uniform-Z0 scattering representation shared by Touchstone (.sNp) and VF macromodel export
+    // Uniform-Z0 scattering representation used by macromodel and default v1.1 Touchstone export
     let uniform_z0_scattering: Option<(f64, Vec<Dense<C64>>)> = if !freqs_hz.is_empty() && !ports.is_empty() {
         let first_z0 = z0_grid_re.first().and_then(|r| r.first()).copied().unwrap_or(50.0);
         let uniform_z0 =
@@ -2819,11 +4335,64 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
         None
     };
 
-    // Touchstone v1.1 (.sNp) formatting
-    let touchstone_snp = uniform_z0_scattering.as_ref().map(|(r_ref, s_for_snp)| {
-        let fmt = net_params.touchstone_format.unwrap_or(TouchstoneFormat::Ri);
-        format_touchstone_snp(&ports, &freqs_hz, s_for_snp, *r_ref, fmt)
-    });
+    let ts_fmt = net_params.touchstone_format.unwrap_or(TouchstoneFormat::Ri);
+    let ts_version = net_params.touchstone_version.unwrap_or(TouchstoneVersion::V1_1);
+    let ts_freq_scale = net_params.freq_scale.unwrap_or(FreqScale::Hz);
+    let ts_freq_mult = net_params.freq_multiplier.unwrap_or(1.0);
+
+    // Touchstone v1.1 / v2.0 (.sNp) formatting
+    let touchstone_snp = if !freqs_hz.is_empty() && !ports.is_empty() {
+        if let Some(ref zref_ports) = explicit_z_ref_ports {
+            let first_r = zref_ports[0];
+            let non_uniform = zref_ports.iter().any(|&z| (z - first_r).abs() > 1.0e-9 * first_r.max(1.0));
+            Some(format_touchstone_snp_ext(
+                &ports,
+                &freqs_hz,
+                &s_mats,
+                zref_ports,
+                ts_fmt,
+                ts_version,
+                non_uniform,
+                ts_freq_scale,
+                ts_freq_mult,
+            ))
+        } else if ts_version == TouchstoneVersion::V2_0
+            && z0_grid_re.first().is_some_and(|row0| {
+                z0_grid_re.iter().all(|row| {
+                    row.len() == row0.len() && row.iter().zip(row0).all(|(&a, &b)| (a - b).abs() <= 1.0e-9 * b.max(1.0))
+                })
+            })
+        {
+            Some(format_touchstone_snp_ext(
+                &ports,
+                &freqs_hz,
+                &s_mats,
+                &z0_grid_re[0],
+                ts_fmt,
+                ts_version,
+                true,
+                ts_freq_scale,
+                ts_freq_mult,
+            ))
+        } else {
+            uniform_z0_scattering.as_ref().map(|(r_ref, s_for_snp)| {
+                let refs = vec![*r_ref; ports.len()];
+                format_touchstone_snp_ext(
+                    &ports,
+                    &freqs_hz,
+                    s_for_snp,
+                    &refs,
+                    ts_fmt,
+                    ts_version,
+                    false,
+                    ts_freq_scale,
+                    ts_freq_mult,
+                )
+            })
+        }
+    } else {
+        None
+    };
 
     let macromodel = if let Some(ref mm_opts) = net_params.macromodel {
         if ports.is_empty() || freqs_hz.len() < 2 {
@@ -2863,6 +4432,39 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
         None
     };
 
+    let mixed_mode = if let Some(ref mm_params) = net_params.mixed_mode {
+        if ports.len() < 2 || freqs_hz.is_empty() {
+            return Err(Error::invalid("mixed_mode requires at least 2 ports and 1 frequency point"));
+        }
+        let mm_z0 = z0_grid_re.first().cloned().unwrap_or_else(|| vec![50.0; ports.len()]);
+        Some(compute_mixed_mode(
+            &ports,
+            &freqs_hz,
+            &s_mats,
+            &mm_z0,
+            mm_params,
+            ts_version,
+            ts_fmt,
+            ts_freq_scale,
+            ts_freq_mult,
+        )?)
+    } else {
+        None
+    };
+
+    let p370 = if net_params.quality_p370 {
+        if freqs_hz.len() < 2 || ports.is_empty() {
+            return Err(Error::invalid("IEEE P370 quality check requires at least 1 port and 2 frequency points"));
+        }
+        let s_p370: Vec<Vec<Vec<C64>>> = s_mats
+            .iter()
+            .map(|sm| (0..sm.rows()).map(|i| (0..sm.cols()).map(|j| sm[(i, j)]).collect()).collect())
+            .collect();
+        Some(compute_p370_quality(&freqs_hz, &s_p370)?)
+    } else {
+        None
+    };
+
     let s_matrix = s_mats.iter().map(dense_to_pairs).collect();
     let z_matrix = z_mats.iter().map(dense_to_pairs).collect();
     let y_matrix = y_mats.iter().map(dense_to_pairs).collect();
@@ -2885,6 +4487,8 @@ pub fn network_with_params(result: &SolveResult, params: &Value) -> Result<Netwo
         bode_fano,
         touchstone_snp,
         macromodel,
+        mixed_mode,
+        p370,
         elapsed_s: t0.elapsed().as_secs_f64(),
     })
 }
@@ -3717,5 +5321,472 @@ mod tests {
         assert_eq!(rep_ts.chi_matrix_hz[1][0], chi01);
         let js = rep_ts.to_json();
         assert_eq!(js["chi_matrix_Hz"][0][1].as_f64().unwrap(), chi01);
+    }
+
+    fn driven_from_s_list(
+        ports: Vec<String>,
+        freqs_hz: Vec<f64>,
+        z0_ports: Vec<f64>,
+        s_list: Vec<Dense<C64>>,
+    ) -> DrivenPortData {
+        let z0_row: Vec<[f64; 2]> = z0_ports.iter().map(|&z| [z, 0.0]).collect();
+        let mut s_mat = Vec::with_capacity(freqs_hz.len());
+        let mut z_mat = Vec::with_capacity(freqs_hz.len());
+        let mut y_mat = Vec::with_capacity(freqs_hz.len());
+        for s in &s_list {
+            let (z, y) = s_to_z_and_y(s, &z0_ports).unwrap();
+            s_mat.push(dense_to_pairs(s));
+            z_mat.push(dense_to_pairs(&z));
+            y_mat.push(dense_to_pairs(&y));
+        }
+        DrivenPortData {
+            freqs_hz: freqs_hz.clone(),
+            ports,
+            z0_ohm: vec![z0_row; freqs_hz.len()],
+            s_matrix: s_mat,
+            z_matrix: z_mat,
+            y_matrix: y_mat,
+            hdm_solves: 0,
+            rom_dim: 0,
+            anchor_freqs_hz: Vec::new(),
+            max_residual: 0.0,
+        }
+    }
+
+    fn dense_diff_frobenius(a: &Dense<C64>, b: &Dense<C64>) -> f64 {
+        assert_eq!(a.rows(), b.rows());
+        assert_eq!(a.cols(), b.cols());
+        Dense::from_fn(a.rows(), a.cols(), |i, j| a[(i, j)] - b[(i, j)]).frobenius()
+    }
+
+    fn tline_2port_s(z0_sys: f64, zc: f64, gamma_ell: C64) -> Dense<C64> {
+        let ep = (-gamma_ell).exp();
+        let e2 = ep * ep;
+        let gamma_0 = (zc - z0_sys) / (zc + z0_sys);
+        let denom = C64::ONE - C64::new(gamma_0 * gamma_0, 0.0) * e2;
+        let s11 = C64::new(gamma_0, 0.0) * (C64::ONE - e2) / denom;
+        let s21 = C64::new(1.0 - gamma_0 * gamma_0, 0.0) * ep / denom;
+        let mut s = Dense::<C64>::zeros(2, 2);
+        s[(0, 0)] = s11;
+        s[(0, 1)] = s21;
+        s[(1, 0)] = s21;
+        s[(1, 1)] = s11;
+        s
+    }
+
+    fn cascade_2port_s(sa: &Dense<C64>, sb: &Dense<C64>) -> Dense<C64> {
+        let ta = s_to_t_2x2(sa).unwrap();
+        let tb = s_to_t_2x2(sb).unwrap();
+        let mut tc = [[C64::ZERO; 2]; 2];
+        for i in 0..2 {
+            for j in 0..2 {
+                tc[i][j] = ta[i][0] * tb[0][j] + ta[i][1] * tb[1][j];
+            }
+        }
+        t_to_s_2x2(&tc).unwrap()
+    }
+
+    #[test]
+    fn z_ref_ohm_renormalizes_touchstone_v2_reference_and_frequency_scale() {
+        // Symmetric lossy tee network (R_series = 15 + 15 Ohm, G_shunt = 1/120 S) at 50 Ohm
+        let freqs = vec![1.0e9, 2.5e9, 5.0e9, 10.0e9];
+        let mut s50_list = Vec::with_capacity(freqs.len());
+        let mut z_true_list = Vec::with_capacity(freqs.len());
+        for &f in &freqs {
+            let omega = 2.0 * PI * f;
+            let z_s = C64::new(15.0, omega * 0.4e-9);
+            let z_p = C64::new(120.0, 0.0) / (C64::ONE + C64::new(0.0, omega * 120.0 * 0.1e-12));
+            let mut z = Dense::<C64>::zeros(2, 2);
+            z[(0, 0)] = z_s + z_p;
+            z[(0, 1)] = z_p;
+            z[(1, 0)] = z_p;
+            z[(1, 1)] = z_s + z_p;
+            s50_list.push(z_to_s_matrix(&z, &[50.0, 50.0]).unwrap());
+            z_true_list.push(z);
+        }
+        let drv = driven_from_s_list(vec!["P1".into(), "P2".into()], freqs.clone(), vec![50.0, 50.0], s50_list);
+        let res = SolveResult { scalars: vec![drv.scalar()], ..Default::default() };
+
+        // 1. Scalar z_ref_ohm = 75 Ohm + frequency_scale GHz + v1.1 header comment
+        let rep75 = network_with_params(
+            &res,
+            &json!({
+                "z_ref_ohm": 75.0,
+                "touchstone_format": "MA",
+                "frequency_scale": "GHz",
+            }),
+        )
+        .unwrap();
+        assert_eq!(rep75.z0_ohm[0], vec![[75.0, 0.0], [75.0, 0.0]]);
+        for (k, z) in z_true_list.iter().enumerate() {
+            let want = z_to_s_matrix(z, &[75.0, 75.0]).unwrap();
+            let got = pairs_to_dense(&rep75.s_matrix[k]);
+            assert!(dense_diff_frobenius(&got, &want) < 1.0e-13);
+        }
+        let snp75 = rep75.touchstone_snp.as_ref().unwrap();
+        assert!(snp75.contains("! Reference impedance: 75.000000 Ohm"));
+        assert!(snp75.contains("# GHz S MA R 75.000000"));
+        assert!(!snp75.contains("[Version]"));
+
+        // 2. Alias Z_0 = 100 Ohm gives exact same renormalization
+        let rep100 = network_with_params(&res, &json!({ "Z_0": 100.0 })).unwrap();
+        let want100 = z_to_s_matrix(&z_true_list[1], &[100.0, 100.0]).unwrap();
+        assert!(dense_diff_frobenius(&pairs_to_dense(&rep100.s_matrix[1]), &want100) < 1.0e-13);
+
+        // 3. Per-port non-uniform z_ref_ohm = [50, 100] automatically emits Touchstone v2.0 [Reference]
+        let rep_nu = network_with_params(
+            &res,
+            &json!({
+                "z_ref_ohm": [50.0, 100.0],
+                "touchstone_format": "RI",
+                "frequency_scale": "MHz",
+                "frequency_multiplier": 1.0e-3,
+            }),
+        )
+        .unwrap();
+        let snp_nu = rep_nu.touchstone_snp.as_ref().unwrap();
+        assert!(snp_nu.contains("[Version] 2.0"));
+        assert!(snp_nu.contains("[Number of Ports] 2"));
+        assert!(snp_nu.contains("[Two-Port Data Order] 21_12"));
+        assert!(snp_nu.contains("[Number of Frequencies] 4"));
+        assert!(snp_nu.contains("[Reference] 50.000000 100.000000"));
+        assert!(snp_nu.contains("[Network Data]"));
+        assert!(snp_nu.contains("[End]"));
+        assert!(snp_nu.contains("# MHz S RI R 50.000000"));
+        for (k, z) in z_true_list.iter().enumerate() {
+            let want = z_to_s_matrix(z, &[50.0, 100.0]).unwrap();
+            let got = pairs_to_dense(&rep_nu.s_matrix[k]);
+            assert!(dense_diff_frobenius(&got, &want) < 1.0e-13);
+        }
+
+        // Round-trip parse v2.0 file (checking frequency_scale + frequency_multiplier)
+        let (np, parsed_f, parsed_s, parsed_r) = parse_touchstone_nport(snp_nu, None).unwrap();
+        assert_eq!(np, 2);
+        assert_eq!(parsed_r, vec![50.0, 100.0]);
+        for k in 0..freqs.len() {
+            let expected_scaled_f = freqs[k] * 1.0e-3;
+            assert!((parsed_f[k] - expected_scaled_f).abs() / expected_scaled_f < 1.0e-7);
+            assert!(dense_diff_frobenius(&parsed_s[k], &pairs_to_dense(&rep_nu.s_matrix[k])) < 1.0e-7);
+        }
+    }
+
+    #[test]
+    fn mixed_mode_transforms_coupled_4port_and_partial_3port() {
+        // Synthesize symmetric 4-port channel directly from known differential/common blocks
+        let freqs = vec![1.0e9, 2.0e9];
+        let sdd_exp = [
+            vec![vec![[-0.1, 0.05], [0.85, -0.15]], vec![[0.85, -0.15], [-0.1, 0.05]]],
+            vec![vec![[-0.12, 0.08], [0.80, -0.22]], vec![[0.80, -0.22], [-0.12, 0.08]]],
+        ];
+        let scc_exp = [
+            vec![vec![[0.3, -0.1], [0.4, 0.2]], vec![[0.4, 0.2], [0.3, -0.1]]],
+            vec![vec![[0.25, -0.15], [0.35, 0.1]], vec![[0.35, 0.1], [0.25, -0.15]]],
+        ];
+        let sdc_exp = [
+            vec![vec![[0.02, -0.01], [-0.03, 0.01]], vec![[0.01, 0.02], [0.02, -0.01]]],
+            vec![vec![[0.03, -0.02], [-0.02, 0.01]], vec![[0.01, 0.01], [0.03, -0.02]]],
+        ];
+
+        let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+        let m4 = [
+            [inv_sqrt2, -inv_sqrt2, 0.0, 0.0],
+            [0.0, 0.0, inv_sqrt2, -inv_sqrt2],
+            [inv_sqrt2, inv_sqrt2, 0.0, 0.0],
+            [0.0, 0.0, inv_sqrt2, inv_sqrt2],
+        ];
+        let mut s4_list = Vec::new();
+        for k in 0..freqs.len() {
+            let mut smm = Dense::<C64>::zeros(4, 4);
+            for i in 0..2 {
+                for j in 0..2 {
+                    smm[(i, j)] = C64::new(sdd_exp[k][i][j][0], sdd_exp[k][i][j][1]);
+                    smm[(2 + i, 2 + j)] = C64::new(scc_exp[k][i][j][0], scc_exp[k][i][j][1]);
+                    smm[(i, 2 + j)] = C64::new(sdc_exp[k][i][j][0], sdc_exp[k][i][j][1]);
+                }
+            }
+            // Transform back S_se = M^T S_mm M
+            let mut s_se = Dense::<C64>::zeros(4, 4);
+            for a in 0..4 {
+                for b in 0..4 {
+                    let mut sum = C64::ZERO;
+                    for i in 0..4 {
+                        for j in 0..4 {
+                            sum += smm[(i, j)].scale(m4[i][a] * m4[j][b]);
+                        }
+                    }
+                    s_se[(a, b)] = sum;
+                }
+            }
+            s4_list.push(s_se);
+        }
+
+        let drv4 = driven_from_s_list(
+            vec!["P1".into(), "P2".into(), "P3".into(), "P4".into()],
+            freqs.clone(),
+            vec![50.0; 4],
+            s4_list,
+        );
+        let res4 = SolveResult { scalars: vec![drv4.scalar()], ..Default::default() };
+        let rep = network_with_params(
+            &res4,
+            &json!({
+                "mixed_mode": { "pairs": [[1, 2], [3, 4]], "touchstone": true },
+                "touchstone_version": "2.0",
+                "touchstone_format": "RI",
+            }),
+        )
+        .unwrap();
+
+        let mm = rep.mixed_mode.as_ref().unwrap();
+        assert_eq!(mm.diff_z0_ohm, vec![100.0, 100.0]);
+        assert_eq!(mm.comm_z0_ohm, vec![25.0, 25.0]);
+        assert!(mm.single_ended_ports.is_empty());
+        for k in 0..freqs.len() {
+            for i in 0..2 {
+                for j in 0..2 {
+                    assert!((mm.sdd[k][i][j][0] - sdd_exp[k][i][j][0]).abs() < 1.0e-13);
+                    assert!((mm.sdd[k][i][j][1] - sdd_exp[k][i][j][1]).abs() < 1.0e-13);
+                    assert!((mm.scc[k][i][j][0] - scc_exp[k][i][j][0]).abs() < 1.0e-13);
+                    assert!((mm.scc[k][i][j][1] - scc_exp[k][i][j][1]).abs() < 1.0e-13);
+                    assert!((mm.sdc[k][i][j][0] - sdc_exp[k][i][j][0]).abs() < 1.0e-13);
+                    assert!((mm.scd[k][i][j][0]).abs() < 1.0e-13);
+                }
+            }
+        }
+        let ts_sdd = mm.touchstone_sdd.as_ref().unwrap();
+        assert!(ts_sdd.contains("[Number of Ports] 2"));
+        assert!(ts_sdd.contains("[Reference] 100.000000 100.000000"));
+        assert!(mm
+            .touchstone_mixed
+            .as_ref()
+            .unwrap()
+            .contains("[Reference] 100.000000 100.000000 25.000000 25.000000"));
+
+        // Partial pair check on 3 ports using named pair [["P1", "P2"]], leaving P3 untouched
+        let mut s3 = Dense::<C64>::zeros(3, 3);
+        s3[(0, 0)] = C64::new(-0.2, 0.0);
+        s3[(1, 1)] = C64::new(-0.2, 0.0);
+        s3[(0, 1)] = C64::new(0.1, 0.0);
+        s3[(1, 0)] = C64::new(0.1, 0.0);
+        s3[(2, 2)] = C64::new(0.45, -0.25);
+        s3[(0, 2)] = C64::new(0.15, 0.0);
+        s3[(2, 0)] = C64::new(0.15, 0.0);
+        s3[(1, 2)] = C64::new(-0.15, 0.0);
+        s3[(2, 1)] = C64::new(-0.15, 0.0);
+        let drv3 = driven_from_s_list(
+            vec!["P1".into(), "P2".into(), "P3".into()],
+            vec![1.0e9, 2.0e9],
+            vec![50.0; 3],
+            vec![s3.clone(), s3],
+        );
+        let res3 = SolveResult { scalars: vec![drv3.scalar()], ..Default::default() };
+        let rep3 = network_with_params(&res3, &json!({ "mixed_mode": { "pairs": [["P1", "P2"]] } })).unwrap();
+        let mm3 = rep3.mixed_mode.as_ref().unwrap();
+        assert_eq!(mm3.single_ended_ports, vec!["P3"]);
+        // S_dd = -0.2 - 0.1 = -0.3, S_cc = -0.2 + 0.1 = -0.1, S_mixed[D1, SE_P3] = (0.15 - (-0.15))/sqrt(2)
+        assert!((mm3.sdd[0][0][0][0] - (-0.3)).abs() < 1.0e-13);
+        assert!((mm3.scc[0][0][0][0] - (-0.1)).abs() < 1.0e-13);
+        assert!((mm3.s_mixed[0][0][2][0] - 0.3 * inv_sqrt2).abs() < 1.0e-13);
+        assert!((mm3.s_mixed[0][1][2][0]).abs() < 1.0e-13); // common-to-P3 cancels
+        assert!((mm3.s_mixed[0][2][2][0] - 0.45).abs() < 1.0e-13);
+    }
+
+    #[test]
+    fn include_dc_and_ieee_p370_quality_work_on_passive_rc_network() {
+        // 2-port passive causal series-R / shunt-RC lowpass on harmonic df = 0.25 GHz grid (starting at 0.25 GHz)
+        let n_f = 40;
+        let df = 0.25e9;
+        let freqs: Vec<f64> = (1..=n_f).map(|k| (k as f64) * df).collect();
+        let z0 = 50.0;
+        let r_ser = 25.0;
+        let r_shunt = 100.0;
+        let c_shunt = 1.5e-12;
+        let mut s_list = Vec::with_capacity(n_f);
+        for &f in &freqs {
+            let omega = 2.0 * PI * f;
+            let y_p = C64::new(1.0 / r_shunt, omega * c_shunt);
+            let z_p = C64::ONE / y_p;
+            let z_ser = C64::new(r_ser, 0.0);
+            let mut z = Dense::<C64>::zeros(2, 2);
+            z[(0, 0)] = z_ser + z_p;
+            z[(0, 1)] = z_p;
+            z[(1, 0)] = z_p;
+            z[(1, 1)] = z_ser + z_p;
+            s_list.push(z_to_s_matrix(&z, &[z0, z0]).unwrap());
+        }
+        let mut z0_dc = Dense::<C64>::zeros(2, 2);
+        let z_p0 = C64::new(r_shunt, 0.0);
+        let z_s0 = C64::new(r_ser, 0.0);
+        z0_dc[(0, 0)] = z_s0 + z_p0;
+        z0_dc[(0, 1)] = z_p0;
+        z0_dc[(1, 0)] = z_p0;
+        z0_dc[(1, 1)] = z_s0 + z_p0;
+        let s_dc_exact = z_to_s_matrix(&z0_dc, &[z0, z0]).unwrap();
+
+        let drv = driven_from_s_list(vec!["in".into(), "out".into()], freqs, vec![z0, z0], s_list);
+        let res = SolveResult { scalars: vec![drv.scalar()], ..Default::default() };
+        let rep = network_with_params(&res, &json!({ "include_dc": true, "quality": "p370" })).unwrap();
+
+        assert_eq!(rep.freqs_hz.len(), n_f + 1);
+        assert_eq!(rep.freqs_hz[0], 0.0);
+        let s0_got = pairs_to_dense(&rep.s_matrix[0]);
+        for i in 0..2 {
+            for j in 0..2 {
+                assert!(s0_got[(i, j)].im.abs() < 1.0e-15);
+            }
+        }
+        assert!(dense_diff_frobenius(&s0_got, &s_dc_exact) < 2.0e-3);
+        let ts = rep.touchstone_snp.as_ref().unwrap();
+        let first_data = ts.lines().find(|l| !l.starts_with('!') && !l.starts_with('#')).unwrap();
+        assert!(first_data.starts_with("0.000000000e0"));
+
+        let p370 = rep.p370.as_ref().unwrap();
+        assert!(p370.is_harmonic_grid);
+        assert!((p370.pqmi_pct - 100.0).abs() < 1.0e-9);
+        assert!((p370.rqmi_pct - 100.0).abs() < 1.0e-9);
+        assert!(p370.cqmi_pct >= 95.0, "expected CQMi >= 95%, got {}", p370.cqmi_pct);
+        assert_eq!(p370.overall_label, "good");
+    }
+
+    #[test]
+    fn deembed_plane_shifts_2x_thru_and_1x_reflect_recover_dut() {
+        let freqs = vec![1.0e9, 3.0e9, 6.0e9, 10.0e9, 15.0e9];
+        let z0 = 50.0;
+
+        // Asymmetric, frequency-dependent DUT (including a point near resonance notch)
+        let mut s_dut_list = Vec::with_capacity(freqs.len());
+        for &f in &freqs {
+            let omega = 2.0 * PI * f;
+            let mut z = Dense::<C64>::zeros(2, 2);
+            z[(0, 0)] = C64::new(35.0, omega * 0.8e-9);
+            z[(0, 1)] = C64::new(18.0, -omega * 0.2e-9);
+            z[(1, 0)] = C64::new(18.0, -omega * 0.2e-9);
+            z[(1, 1)] = C64::new(62.0, omega * 0.3e-9);
+            s_dut_list.push(z_to_s_matrix(&z, &[z0, z0]).unwrap());
+        }
+
+        // 1. Mismatched lossy fixture (Zc = 65 Ohm, length = 10 mm, eps_eff = 3.6, alpha = 2.0 Np/m)
+        let fix_len = 0.010;
+        let n_eff = 3.6_f64.sqrt();
+        let alpha = 2.0;
+        let mut s_thru_list = Vec::with_capacity(freqs.len());
+        let mut s_meas_thru_list = Vec::with_capacity(freqs.len());
+        for (k, &f) in freqs.iter().enumerate() {
+            let omega = 2.0 * PI * f;
+            let gamma_ell = C64::new(alpha * fix_len, omega * n_eff * fix_len / C0);
+            let s_fix = tline_2port_s(z0, 65.0, gamma_ell);
+            let s_2x = cascade_2port_s(&s_fix, &s_fix);
+            let s_meas = cascade_2port_s(&cascade_2port_s(&s_fix, &s_dut_list[k]), &s_fix);
+            s_thru_list.push(s_2x);
+            s_meas_thru_list.push(s_meas);
+        }
+
+        let drv_meas = driven_from_s_list(vec!["L".into(), "R".into()], freqs.clone(), vec![z0, z0], s_meas_thru_list);
+        let drv_thru =
+            driven_from_s_list(vec!["T1".into(), "T2".into()], freqs.clone(), vec![z0, z0], s_thru_list.clone());
+        let res_meas = SolveResult { scalars: vec![drv_meas.scalar()], ..Default::default() };
+
+        // 1a. 2x_thru via thru_s2p Touchstone
+        let thru_s2p =
+            format_touchstone_snp(&["T1".into(), "T2".into()], &freqs, &s_thru_list, z0, TouchstoneFormat::Ri);
+        let rep_thru_ts =
+            network_with_params(&res_meas, &json!({ "deembed": { "method": "2x_thru", "thru_s2p": thru_s2p } }))
+                .unwrap();
+        for k in 0..freqs.len() {
+            let got = pairs_to_dense(&rep_thru_ts.s_matrix[k]);
+            assert!(dense_diff_frobenius(&got, &s_dut_list[k]) < 1.0e-7, "2x_thru TS err at k={k}");
+        }
+
+        // 1b. 2x_thru via thru_driven JSON object (exact to machine precision)
+        let rep_thru_drv = network_with_params(
+            &res_meas,
+            &json!({ "deembed": { "method": "2x_thru", "thru_driven": serde_json::to_value(&drv_thru).unwrap() } }),
+        )
+        .unwrap();
+        for k in 0..freqs.len() {
+            let got = pairs_to_dense(&rep_thru_drv.s_matrix[k]);
+            assert!(dense_diff_frobenius(&got, &s_dut_list[k]) < 1.0e-12, "2x_thru driven err at k={k}");
+        }
+
+        // 1c. De-embedding 2x_thru from itself yields ideal [[0, 1], [1, 0]]
+        let res_thru = SolveResult { scalars: vec![drv_thru.scalar()], ..Default::default() };
+        let rep_self = network_with_params(
+            &res_thru,
+            &json!({ "deembed": { "method": "2x_thru", "thru_driven": serde_json::to_value(&drv_thru).unwrap() } }),
+        )
+        .unwrap();
+        for k in 0..freqs.len() {
+            let got = pairs_to_dense(&rep_self.s_matrix[k]);
+            assert!(got[(0, 0)].norm() < 1.0e-13);
+            assert!((got[(1, 0)] - C64::ONE).norm() < 1.0e-13);
+        }
+
+        // 2. plane_shifts: 50-Ohm matched lossy transmission lines on left (eps_eff=4, 15 mm) and right (delay_s=80 ps)
+        let len_l = 0.015;
+        let eps_l = 4.0_f64;
+        let alpha_l = 1.5;
+        let tau_r = 80.0e-12;
+        let mut s_meas_ps = Vec::with_capacity(freqs.len());
+        for (k, &f) in freqs.iter().enumerate() {
+            let omega = 2.0 * PI * f;
+            let gl = C64::new(-alpha_l * len_l, -omega * eps_l.sqrt() * len_l / C0).exp();
+            let gr = C64::new(0.0, -omega * tau_r).exp();
+            let sd = &s_dut_list[k];
+            let mut sm = Dense::<C64>::zeros(2, 2);
+            sm[(0, 0)] = sd[(0, 0)] * gl * gl;
+            sm[(0, 1)] = sd[(0, 1)] * gl * gr;
+            sm[(1, 0)] = sd[(1, 0)] * gr * gl;
+            sm[(1, 1)] = sd[(1, 1)] * gr * gr;
+            s_meas_ps.push(sm);
+        }
+        let drv_ps = driven_from_s_list(vec!["L".into(), "R".into()], freqs.clone(), vec![z0, z0], s_meas_ps);
+        let res_ps = SolveResult { scalars: vec![drv_ps.scalar()], ..Default::default() };
+        let rep_ps = network_with_params(
+            &res_ps,
+            &json!({
+                "deembed": {
+                    "plane_shifts": [
+                        { "port": "L", "length_m": len_l, "eps_eff": eps_l, "alpha_np_per_m": alpha_l },
+                        { "port": 2, "delay_s": tau_r }
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        for k in 0..freqs.len() {
+            let got = pairs_to_dense(&rep_ps.s_matrix[k]);
+            assert!(dense_diff_frobenius(&got, &s_dut_list[k]) < 1.0e-12);
+        }
+
+        // 3. 1x_reflect with short standard across phase > 2*pi
+        let mut s_refl_short = Vec::with_capacity(freqs.len());
+        let mut s_meas_1x = Vec::with_capacity(freqs.len());
+        for (k, &f) in freqs.iter().enumerate() {
+            let omega = 2.0 * PI * f;
+            let t = C64::new(-0.08, -omega * 90.0e-12).exp();
+            let mut sr = Dense::<C64>::zeros(1, 1);
+            sr[(0, 0)] = C64::new(-1.0, 0.0) * t * t;
+            s_refl_short.push(sr);
+            let sd = &s_dut_list[k];
+            s_meas_1x.push(Dense::from_fn(2, 2, |i, j| sd[(i, j)] * t * t));
+        }
+        let reflect_s1p = format_touchstone_snp(&["ref".into()], &freqs, &s_refl_short, z0, TouchstoneFormat::Ri);
+        let drv_1x = driven_from_s_list(vec!["P1".into(), "P2".into()], freqs.clone(), vec![z0, z0], s_meas_1x);
+        let res_1x = SolveResult { scalars: vec![drv_1x.scalar()], ..Default::default() };
+        let rep_1x = network_with_params(
+            &res_1x,
+            &json!({
+                "deembed": {
+                    "method": "1x_reflect",
+                    "kind": "short",
+                    "reflect_s1p": reflect_s1p
+                }
+            }),
+        )
+        .unwrap();
+        for k in 0..freqs.len() {
+            let got = pairs_to_dense(&rep_1x.s_matrix[k]);
+            assert!(dense_diff_frobenius(&got, &s_dut_list[k]) < 1.0e-7);
+        }
     }
 }

@@ -475,7 +475,9 @@ pub fn analyses() -> Vec<Box<dyn Analysis>> {
 /// True when `params` carries tabulated `Y(w)` or Touchstone `.s1p` data for standalone `network` analysis.
 pub(crate) fn has_tabulated_network_inputs(params: &Value) -> bool {
     let Some(obj) = params.as_object() else { return false };
-    let has_ts = ["touchstone", "s1p", "touchstone_s1p"].iter().any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+    let has_ts = ["touchstone", "s1p", "s2p", "s3p", "s4p", "snp", "touchstone_s1p", "touchstone_snp"]
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
     let has_y = obj.get("freqs_hz").is_some_and(|v| !v.is_null())
         && (obj.get("y_re").is_some_and(|v| !v.is_null())
             || obj.get("y_im").is_some_and(|v| !v.is_null())
@@ -912,7 +914,7 @@ impl Engine {
             let enriched_params;
             let effective_params = if matches!(
                 analysis,
-                "thermo_optic" | "mode_volume" | "wall_loss" | "cavity_metrics" | "dissipation"
+                "thermo_optic" | "mode_volume" | "wall_loss" | "cavity_metrics" | "dissipation" | "farfield"
             ) {
                 enriched_params = self.populate_post_params(analysis, physics, &model, &result, params);
                 &enriched_params
@@ -1025,6 +1027,186 @@ impl Engine {
                 o.insert("validated".into(), self.validated_json(physics));
             }
             Ok(v)
+        }
+    }
+
+    /// Runs a Floquet active-reflection scan over `(theta_deg, phi_deg)` scan angles (`FR-G-5`).
+    pub fn active_reflection(&mut self, args: &Value) -> Result<Value, Error> {
+        #[cfg(not(feature = "ems"))]
+        {
+            let _ = args;
+            return Err(Error::Unsupported(
+                "active_reflection requires nyx-engine built with the `ems` physics feature".into(),
+            ));
+        }
+        #[cfg(feature = "ems")]
+        {
+            let physics = args.get("physics").and_then(Value::as_str).unwrap_or("ems").to_string();
+            let port_name =
+                args.get("port").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+
+            let parse_deg_list = |v: &Value, key: &str| -> Result<Vec<f64>, Error> {
+                if let Some(x) = v.as_f64() {
+                    if !x.is_finite() {
+                        return Err(Error::invalid(format!("`{key}` must be finite")));
+                    }
+                    return Ok(vec![x]);
+                }
+                parse_f64_vec(v, key)
+            };
+
+            enum ScanSpec {
+                Pairs(Vec<(f64, f64)>),
+                Grid { thetas: Vec<f64>, phis: Vec<f64> },
+            }
+            let scan = if let Some(av) = args.get("angles").filter(|v| !v.is_null()) {
+                let arr = av.as_array().ok_or_else(|| {
+                    Error::invalid("`angles` must be a non-empty array of [theta_deg, phi_deg] pairs")
+                })?;
+                if arr.is_empty() {
+                    return Err(Error::invalid("`angles` must not be empty"));
+                }
+                let mut pairs = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    let pair = item
+                        .as_array()
+                        .filter(|p| p.len() == 2)
+                        .ok_or_else(|| Error::invalid(format!("`angles[{i}]` must be [theta_deg, phi_deg]")))?;
+                    let th = pair[0].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                        Error::invalid(format!("`angles[{i}][0]` (theta_deg) must be a finite number"))
+                    })?;
+                    let ph = pair[1]
+                        .as_f64()
+                        .filter(|x| x.is_finite())
+                        .ok_or_else(|| Error::invalid(format!("`angles[{i}][1]` (phi_deg) must be a finite number")))?;
+                    pairs.push((th, ph));
+                }
+                ScanSpec::Pairs(pairs)
+            } else {
+                let tv = args
+                    .get("theta_deg")
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| Error::invalid("`theta_deg` (or `angles`) is required for active_reflection"))?;
+                let thetas = parse_deg_list(tv, "theta_deg")?;
+                let phis = match args.get("phi_deg").filter(|v| !v.is_null()) {
+                    Some(pv) => parse_deg_list(pv, "phi_deg")?,
+                    None => vec![0.0],
+                };
+                ScanSpec::Grid { thetas, phis }
+            };
+
+            if self.results.get(&physics).is_none_or(|_| self.is_stale(&physics)) && self.model().is_none() {
+                self.mesh_now()?;
+            }
+            let raw_spec = self
+                .project
+                .spec(&physics)
+                .ok_or_else(|| Error::invalid(format!("no problem specification stored for '{physics}'")))?
+                .clone();
+            let lib = self.library()?;
+            let mut resolved_spec = crate::project::resolve_spec_param_exprs(&self.project.geometry, &raw_spec)?;
+            let p_desc = crate::physics_for(&self.registry, &physics)?;
+            if self
+                .project
+                .geometry
+                .features
+                .iter()
+                .any(|f| !f.suppressed && matches!(f.op, geom::model::Op::Pml { .. }))
+                || resolved_spec
+                    .bcs
+                    .iter()
+                    .any(|b| matches!(b.kind.as_str(), "pml" | "infinite_element") && b.on.contains('*'))
+            {
+                if let Ok(ev) = femcore::meshing::geomdrive::evaluate(&self.project.geometry) {
+                    crate::pml::resolve_wildcard_pml_bcs(
+                        p_desc,
+                        &self.project.geometry,
+                        Some(&lib),
+                        Some(&ev),
+                        &mut resolved_spec,
+                    )?;
+                }
+            }
+            nyx_physics::validate_spec(p_desc, &resolved_spec)?;
+
+            let model = if let Some(st) = self.results.get(&physics).filter(|_| !self.is_stale(&physics)) {
+                st.model.clone()
+            } else {
+                let base =
+                    self.model().ok_or_else(|| Error::invalid("failed to obtain mesh for active_reflection"))?.clone();
+                let mut local = std::collections::BTreeMap::new();
+                crate::solve::model_for_physics(
+                    &self.registry,
+                    &self.project,
+                    &physics,
+                    &base,
+                    &lib,
+                    &crate::meshing::FemcoreMesher,
+                    &mut local,
+                )?
+            };
+            let disc = nyx_physics::discretise(model.mesh())?;
+            let progress = femcore::progress::current().unwrap_or_else(femcore::progress::Progress::new);
+            let ctx = crate::solve::build_solve_ctx_with_project(
+                &self.registry,
+                &model,
+                p_desc,
+                &resolved_spec,
+                &lib,
+                &progress,
+                &[],
+                &std::collections::BTreeMap::new(),
+                Some(&self.project),
+            )?;
+            let mut problem = nyx_ems::decode(&resolved_spec, &ctx)?;
+            problem.apply_transferred_inputs(model.mesh(), &ctx)?;
+            let pts = match scan {
+                ScanSpec::Pairs(pairs) => {
+                    nyx_ems::floquet_port::sweep_active_reflection_pairs(&disc, &problem, &pairs, port_name.as_deref())
+                }
+                ScanSpec::Grid { thetas, phis } => nyx_ems::floquet_port::sweep_active_reflection(
+                    &disc,
+                    &problem,
+                    &thetas,
+                    &phis,
+                    port_name.as_deref(),
+                ),
+            }
+            .map_err(Error::from_kernel)?;
+
+            let points: Vec<Value> = pts
+                .iter()
+                .map(|pt| {
+                    let s00 = femcore::linalg::csr::c(pt.s00_re, pt.s00_im);
+                    let one = femcore::linalg::csr::c(1.0, 0.0);
+                    let denom = one - s00;
+                    let z_norm = if denom.norm_sqr() > 1e-24 {
+                        let z = (one + s00) / denom;
+                        json!([z.re, z.im])
+                    } else {
+                        Value::Null
+                    };
+                    json!({
+                        "theta_deg": pt.theta_deg,
+                        "phi_deg": pt.phi_deg,
+                        "freq_hz": pt.freq_hz,
+                        "te_tm": pt.te_tm,
+                        "s00": [pt.s00_re, pt.s00_im],
+                        "active_reflection_mag": pt.active_reflection_mag,
+                        "active_reflection_db": pt.active_reflection_db,
+                        "scan_vswr": pt.scan_vswr,
+                        "scan_loss_db": pt.scan_loss_db,
+                        "scan_impedance_norm": z_norm,
+                    })
+                })
+                .collect();
+
+            Ok(json!({
+                "physics": physics,
+                "port": port_name,
+                "count": points.len(),
+                "points": points,
+            }))
         }
     }
 
@@ -1652,6 +1834,24 @@ impl Engine {
         let spec_opt = self.project.spec(physics);
         if analysis == "dissipation" {
             self.populate_dissipation_post_params(physics, model, result, spec_opt, &mut obj);
+            return Value::Object(obj);
+        }
+        if analysis == "farfield" {
+            let sym_unset = obj.get("symmetry").is_none_or(Value::is_null);
+            if sym_unset {
+                if let Some(sym) = spec_opt
+                    .and_then(|s| s.study.params.get("symmetry"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                {
+                    obj.insert("symmetry".into(), json!(sym));
+                }
+            }
+            let power_unset = !obj.contains_key("use_port_power") && !obj.contains_key("input_power_w");
+            if power_unset && nyx_physics::DrivenPortData::of(result).is_some() {
+                obj.insert("use_port_power".into(), json!(true));
+            }
             return Value::Object(obj);
         }
 

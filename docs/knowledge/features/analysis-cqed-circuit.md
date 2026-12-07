@@ -31,3 +31,4 @@ decisions:
 - `nyx-analysis` depends strictly on `nyx-physics` and `femcore`, never on physics solver crates.
 - Maxwell capacitance includes Stieltjes–Padé / Prager–Synge upper/lower bounds (`epistemic`); TLS uses finite-die perimeter exclusion + Barsoum QP corrections; circuit quantization uses exact `i128` HNF/SNF transformations and Hungarian bare-to-dressed matching.
 - Circuit inspection exposes coherence (`T_1/T_phi/T_2`), Floquet, KYP synthesis, instanton, and time evolution (`circuit_inspect`).
+- Network analysis (`analyse("network", ...)`) supports Touchstone v2.0 (`touchstone_version = "2.0"`), differential/common mixed-mode conversion + `.sNp` export, IEEE P370 quality metrics (`pqmi`/`cqmi`/`rqmi`), `include_dc`, multi-port de-embedding (plane shifts / 2x-thru / 1x-reflect), and standalone `.s2p`/`.sNp` Touchstone inputs; `analyse("farfield", ...)` supports 3D midplane image symmetry (`x/y/z`) and `use_port_power` realized gain.
