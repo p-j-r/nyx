@@ -3116,7 +3116,7 @@ pub fn solve_heat_bdf2_with_source<const D: usize, S: SourceField<D>>(
 }
 
 pub fn solve_heat(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, String> {
-    if spec.study.is_axisymmetric() || (mesh.dim == 2 && mesh.has_curved()) {
+    if spec.study.is_axisymmetric() || mesh.has_curved() {
         let m = Mesh::from_solver_mesh(mesh).map_err(|e| e.to_string())?;
         return solve_heat_mixed(&m, spec);
     }
@@ -3188,7 +3188,7 @@ fn heat_fields_mixed(
 }
 
 /// Solves stationary, axisymmetric stationary, or transient heat transfer natively on mixed
-/// (`Tri`/`Quad`/`Prism`/`Hex`), 2D curved simplex (`Tri6`), axisymmetric `(r, z)`, and Infinite Element meshes,
+/// (`Tri`/`Quad`/`Prism`/`Hex`), 2D/3D curved simplex (`Tri6`/`Tet10`), axisymmetric `(r, z)`, and Infinite Element meshes,
 /// preserving the pure-simplex fast path when Cartesian straight simplices without IE are solved.
 pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, String> {
     if !spec.study.is_heat() {
@@ -3196,19 +3196,15 @@ pub fn solve_heat_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveResult, Stri
     }
     check_transient_heat_guards(spec)?;
     let axisymmetric = spec.study.is_axisymmetric();
-    if mesh.is_pure_simplex() {
-        if mesh.dim() != 2 && mesh_has_curved_edges(mesh) {
-            return Err("unsupported: heat transfer does not support 3D curved simplex edge nodes (R32)".into());
-        }
-        if !spec.has_infinite_element() && !axisymmetric && !(mesh.dim() == 2 && mesh_has_curved_edges(mesh)) {
-            let d = discretise(mesh).map_err(|e| e.to_string())?;
-            return solve_heat(&d, spec);
-        }
+    if mesh.is_pure_simplex() && !spec.has_infinite_element() && !axisymmetric && !mesh_has_curved_edges(mesh) {
+        let d = discretise(mesh).map_err(|e| e.to_string())?;
+        return solve_heat(&d, spec);
     }
 
     let t0 = Instant::now();
     let order = spec.order;
     let mixed = discretise_mixed(mesh).map_err(|e| e.to_string())?;
+    crate::common::validate_curved_tets_mixed(&mixed)?;
     if axisymmetric {
         validate_axisymmetric_mixed(&mixed)?;
     }
@@ -4254,7 +4250,13 @@ fn solve_nonlinear_heat_mixed_impl(
                                     thq += t_hist_full[gd] * vals_s[a];
                                 }
                                 let cp_q = spec.cp_curves.get(&dom).map_or(cp_const[c], |cv| cv.eval(tq));
-                                let wq = wq_ref * jac.det.abs() * rho_c * cp_q * (alpha_0 * tq - thq) / dt_s;
+                                let wq = wq_ref
+                                    * jac.det.abs()
+                                    * axi_weight(jac.x, axisymmetric)
+                                    * rho_c
+                                    * cp_q
+                                    * (alpha_0 * tq - thq)
+                                    / dt_s;
                                 for (a, &gd) in cdofs.iter().enumerate() {
                                     let ra = inv_free[gd];
                                     if ra != usize::MAX {
@@ -4316,6 +4318,7 @@ fn solve_nonlinear_heat_mixed_impl(
                                     .map_or((cp_const[c], 0.0), |cv| (cv.eval(tq), cv.eval_deriv(tq)));
                                 let wq = wq_ref
                                     * jac.det.abs()
+                                    * axi_weight(jac.x, axisymmetric)
                                     * (rho_c / dt_s)
                                     * (alpha_0 * cp_q + dcp_q * (alpha_0 * tq - thq));
                                 for (a, &ga) in cdofs.iter().enumerate() {
@@ -4475,8 +4478,8 @@ fn solve_nonlinear_heat_mixed_impl(
                     .map(|c| {
                         let dom = mixed.cell_labels[c];
                         if let Some((curve, euler)) = spec.k_curves.get(&dom) {
-                            let cv = mixed.cell(c);
-                            let tc = cv.iter().map(|&v| row[v as usize]).sum::<f64>() / (cv.len().max(1) as f64);
+                            let cdofs = dof_map.cell_dofs(c);
+                            let tc = cdofs.iter().map(|&d| row[d]).sum::<f64>() / (cdofs.len().max(1) as f64);
                             femcore::section::plane_tensor(&curve.eval_matrix_global(tc, *euler), dim)
                         } else {
                             ktensor[c]

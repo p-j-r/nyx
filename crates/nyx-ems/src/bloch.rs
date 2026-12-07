@@ -599,6 +599,21 @@ pub fn bloch_fields_cells(
             let z: Vec<C> = h_phys.iter().map(|v| v[k]).collect();
             cells.push_complex(*name, "A/m", z.iter().map(|v| v.re).collect(), z.iter().map(|v| v.im).collect());
         }
+        let h_mag: Vec<f64> =
+            h_phys.iter().map(|v| (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt()).collect();
+        let h_avg = |vals: Vec<f64>| node_average(mesh, &vals, 1, 2);
+        let mut h_fields = vec![
+            Field::scalar("|H|", "A/m", h_avg(h_mag)),
+            Field::scalar("Re Hx", "A/m", h_avg(h_phys.iter().map(|v| v[0].re).collect())),
+            Field::scalar("Re Hy", "A/m", h_avg(h_phys.iter().map(|v| v[1].re).collect())),
+            Field::scalar("Re Hz", "A/m", h_avg(h_phys.iter().map(|v| v[2].re).collect())),
+        ];
+        if let Some(o) = so {
+            for f in &mut h_fields {
+                f.sample_order = Some(o);
+            }
+        }
+        fields.extend(h_fields);
 
         let m_metrics = compute_3d_mode_metrics(
             mesh,
@@ -1172,6 +1187,33 @@ pub fn bloch_fields_cells_mixed(
             let z: Vec<C> = h_phys.iter().map(|v| v[k]).collect();
             cells.push_complex(*name, "A/m", z.iter().map(|v| v.re).collect(), z.iter().map(|v| v.im).collect());
         }
+        let h_mag: Vec<f64> =
+            h_phys
+                .iter()
+                .map(|v| {
+                    if v[0].is_finite() {
+                        (v[0].norm_sqr() + v[1].norm_sqr() + v[2].norm_sqr()).sqrt()
+                    } else {
+                        f64::NAN
+                    }
+                })
+                .collect();
+        let h_avg = |vals: Vec<f64>| node_average_mixed(mixed, &vals, 1, space);
+        let h_re = |k: usize| -> Vec<f64> {
+            h_phys.iter().map(|v| if v[k].is_finite() { v[k].re } else { f64::NAN }).collect()
+        };
+        let mut h_fields = vec![
+            Field::scalar("|H|", "A/m", h_avg(h_mag)),
+            Field::scalar("Re Hx", "A/m", h_avg(h_re(0))),
+            Field::scalar("Re Hy", "A/m", h_avg(h_re(1))),
+            Field::scalar("Re Hz", "A/m", h_avg(h_re(2))),
+        ];
+        if let Some(o) = so {
+            for f in &mut h_fields {
+                f.sample_order = Some(o);
+            }
+        }
+        fields.extend(h_fields);
 
         let m_metrics = compute_3d_mode_metrics_mixed(
             mixed,

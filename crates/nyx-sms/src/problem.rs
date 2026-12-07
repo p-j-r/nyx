@@ -177,6 +177,10 @@ pub enum BcKind {
     Fixed { fixed: [bool; 3], values: [f64; 3] },
     /// axis-aligned mirror symmetry plane (`even`: `u_n = 0`; `odd`: `u_t = 0`)
     Symmetry { parity: SymmetryParity },
+    /// roller support (`u . n = 0`, tangential displacement free; supports axis-aligned and oblique boundaries)
+    Roller,
+    /// simply-supported / hinged support (`u_t = 0` on the boundary, `u . n = 0` at the boundary centroid node)
+    Pinned,
     /// boundary load (force per area), in wafer axes
     Load([f64; 3]),
     /// spatially varying boundary load (force per area) in wafer axes; components may be constants or formulas in `(x, y, z, r)` (`O4-2`)
@@ -202,6 +206,8 @@ impl BcKind {
         match self {
             BcKind::Fixed { .. } => "Fixed constraint",
             BcKind::Symmetry { .. } => "Mirror symmetry plane",
+            BcKind::Roller => "Roller support",
+            BcKind::Pinned => "Pinned support",
             BcKind::Load(_) | BcKind::LoadExpr(_) => "Boundary load",
             BcKind::LowReflecting => "Low-reflecting boundary",
             BcKind::Ground => "Ground",
@@ -605,7 +611,9 @@ impl Problem {
                     }
                     v
                 }
-                BcKind::LowReflecting | BcKind::Ground | BcKind::Symmetry { .. } => vec![],
+                BcKind::LowReflecting | BcKind::Ground | BcKind::Symmetry { .. } | BcKind::Roller | BcKind::Pinned => {
+                    vec![]
+                }
                 BcKind::Potential(v) | BcKind::SurfaceCharge(v) | BcKind::FloatingPotential { charge: v } => vec![*v],
                 BcKind::Terminal { z0_ohm, .. } => vec![*z0_ohm],
                 BcKind::Conductor { value, charge, z0_ohm, .. } => vec![*value, *charge, *z0_ohm],
@@ -902,6 +910,8 @@ impl Problem {
                         | BcKind::Load(_)
                         | BcKind::LoadExpr(_)
                         | BcKind::Symmetry { .. }
+                        | BcKind::Roller
+                        | BcKind::Pinned
                         | BcKind::Ground
                         | BcKind::Potential(_)
                         | BcKind::SurfaceCharge(_)
@@ -980,6 +990,8 @@ impl Problem {
                 }
                 BcKind::Ground
                 | BcKind::Symmetry { .. }
+                | BcKind::Roller
+                | BcKind::Pinned
                 | BcKind::Potential(_)
                 | BcKind::SurfaceCharge(_)
                 | BcKind::FloatingPotential { .. }
@@ -1475,6 +1487,12 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     }
                 };
                 bcs.push(Bc { labels: r.labels, kind: BcKind::Symmetry { parity } });
+            }
+            "roller" => {
+                bcs.push(Bc { labels: r.labels, kind: BcKind::Roller });
+            }
+            "pinned" => {
+                bcs.push(Bc { labels: r.labels, kind: BcKind::Pinned });
             }
             "load" => {
                 if !(matches!(study, Study::Static | Study::AxisymmetricStatic) || prestress) {

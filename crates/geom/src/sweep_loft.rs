@@ -771,6 +771,7 @@ impl ProfileSeg2 {
             DGeom::Line { p0, p1 } => Self::Line { p0, p1 },
             DGeom::Arc { c, r, a0, sweep } => Self::Arc { c, r, a0, sweep },
             DGeom::Ell { c, a, b, phi } => Self::EllArc { c, a, b, phi, t0: 0.0, t1: TAU },
+            DGeom::EllArc { c, a, b, phi, a0, sweep } => Self::EllArc { c, a, b, phi, t0: a0, t1: a0 + sweep },
             DGeom::QuadBezier { p0, p1, p2 } => Self::QuadBezier { p: [p0, p1, p2] },
             DGeom::CubicBezier { p0, p1, p2, p3 } => Self::CubicBezier { p: [p0, p1, p2, p3] },
         }

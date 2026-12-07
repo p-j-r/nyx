@@ -3,7 +3,9 @@
 //! Unified `SolverDiagnostics` and `NumericalErrorBudget` builders for `nyx-ems`.
 
 use femcore::linalg::driver::DirectSolveCheck;
-use nyx_physics::{DiagBuilder, NumericalErrorBudget, SolverDiagnostics};
+use nyx_physics::{
+    DiagBuilder, DiagnosticSeverity, DiagnosticWarning, NumericalErrorBudget, SolveResult, SolverDiagnostics,
+};
 use std::ops::{Deref, DerefMut};
 
 /// Accumulator for solver telemetry and error-budget construction across `nyx-ems` studies.
@@ -35,4 +37,32 @@ impl EmsDiag {
     pub(crate) fn finish(self) -> (SolverDiagnostics, NumericalErrorBudget) {
         self.0.finish()
     }
+}
+
+/// Emits a structured `"fewer_modes_found"` warning whenever an EMS eigenmode study returns
+/// fewer modes than requested (`P2-4`), unless `"fewer_modes_found"` or `"no_modes_found"` is already recorded.
+pub(crate) fn maybe_warn_fewer_modes(problem: &crate::problem::Problem, result: &mut SolveResult) {
+    let requested = match &problem.study {
+        crate::problem::Study::Modes { n_modes, .. }
+        | crate::problem::Study::AxisymmetricModes { n_modes, .. }
+        | crate::problem::Study::Cavity { n_modes, .. }
+        | crate::problem::Study::Bloch { n_modes, .. } => *n_modes,
+        crate::problem::Study::BlochBands(spec) => spec.n_modes,
+        _ => return,
+    };
+    let found = result.solutions.len();
+    if found >= requested {
+        return;
+    }
+    let diag = result.diagnostics.get_or_insert_with(SolverDiagnostics::default);
+    if diag.warnings.iter().any(|w| w.code == "fewer_modes_found" || w.code == "no_modes_found") {
+        return;
+    }
+    let msg = format!("requested {requested} {} mode(s), found {found}", problem.study.kind());
+    diag.warnings.push(DiagnosticWarning {
+        code: "fewer_modes_found".into(),
+        severity: DiagnosticSeverity::Warning,
+        message: msg.clone(),
+    });
+    result.log.push(format!("warning: {msg}"));
 }

@@ -691,7 +691,52 @@ fn try_mesh_3d_via_cdt_raw(
     }
     let mut face_h: std::collections::BTreeMap<u32, f64> = std::collections::BTreeMap::new();
     let cx = ev.complex();
+    if let Some(md) = plan.opts.max_dev {
+        for fi in 0..cx.faces.len() as u32 {
+            if let Some(rad) = cx.facet_radius(fi) {
+                let hc = 2.0 * (2.0 * rad * md).sqrt();
+                if hc.is_finite() && hc > 0.0 {
+                    face_h
+                        .entry(fi)
+                        .and_modify(|h| *h = h.min(hc))
+                        .or_insert(hc);
+                }
+            }
+        }
+        for (ei, e3) in cx.edges3.iter().enumerate() {
+            if let Some(rad) = geomdrive3::edge3_radius(cx, ei) {
+                let hc = 2.0 * (2.0 * rad * md).sqrt();
+                if hc.is_finite() && hc > 0.0 {
+                    for &fi in &e3.faces {
+                        face_h
+                            .entry(fi)
+                            .and_modify(|h| *h = h.min(hc))
+                            .or_insert(hc);
+                    }
+                }
+            }
+        }
+    }
+    let mut box_sizes: Vec<cdt3d::BoxSizeRule3> = Vec::new();
     for rule in ev.size_rules() {
+        if let Some([b_lo, b_hi]) = rule.region_box {
+            if let Some(rh) = rule.h {
+                let lo = [
+                    b_lo[0].min(b_hi[0]),
+                    b_lo[1].min(b_hi[1]),
+                    b_lo[2].min(b_hi[2]),
+                ];
+                let hi = [
+                    b_lo[0].max(b_hi[0]),
+                    b_lo[1].max(b_hi[1]),
+                    b_lo[2].max(b_hi[2]),
+                ];
+                let rf =
+                    (rule.entities.kind == EntityKind::Regions).then(|| rule.entities.ids.clone());
+                box_sizes.push((lo, hi, rf, rh));
+            }
+            continue;
+        }
         match rule.entities.kind {
             EntityKind::Regions => {
                 if let Some(rh) = rule.h {
@@ -711,16 +756,47 @@ fn try_mesh_3d_via_cdt_raw(
                     if let (Some(md), Some(rad)) = (rule.max_dev, cx.facet_radius(fi)) {
                         hf = hf.min(2.0 * (2.0 * rad * md).sqrt());
                     }
+                    if let Some(md) = rule.max_dev {
+                        for (ei, e3) in cx.edges3.iter().enumerate() {
+                            if e3.faces.contains(&fi) {
+                                if let Some(rad) = geomdrive3::edge3_radius(cx, ei) {
+                                    hf = hf.min(2.0 * (2.0 * rad * md).sqrt());
+                                }
+                            }
+                        }
+                    }
                     if hf.is_finite() && hf > 0.0 {
                         face_h.insert(fi, hf);
                     }
                 }
             }
-            EntityKind::Edges | EntityKind::Vertices => {}
+            EntityKind::Edges => {
+                for &ei in &rule.entities.ids {
+                    let mut he = rule.h.unwrap_or(f64::INFINITY);
+                    if let (Some(md), Some(rad)) =
+                        (rule.max_dev, geomdrive3::edge3_radius(cx, ei as usize))
+                    {
+                        he = he.min(2.0 * (2.0 * rad * md).sqrt());
+                    }
+                    if he.is_finite() && he > 0.0 {
+                        if let Some(e3) = cx.edges3.get(ei as usize) {
+                            for &fi in &e3.faces {
+                                face_h
+                                    .entry(fi)
+                                    .and_modify(|h| *h = h.min(he))
+                                    .or_insert(he);
+                            }
+                        }
+                    }
+                }
+            }
+            EntityKind::Vertices => {}
         }
     }
 
-    let plc_in = cdt3d::plc_input_from_tagged_filtered(plc, ev, labels, &region_h, &face_h, skip);
+    let mut plc_in =
+        cdt3d::plc_input_from_tagged_filtered(plc, ev, labels, &region_h, &face_h, skip);
+    plc_in.box_sizes = box_sizes;
     if plc_in.verts.len() < 4 || plc_in.tris.is_empty() {
         return Err("filtered TaggedPlc has fewer than 4 vertices or 0 triangles".into());
     }
@@ -1171,7 +1247,8 @@ fn uses_prismatic_stack_mesher_with_active(
         span > 0.0 && span < h_half && l.region_of.iter().flatten().any(|&r| is_meshable(r))
     });
     let has_region_rule = ev.size_rules().iter().any(|rule| {
-        rule.entities.kind == geom::select::EntityKind::Regions
+        rule.region_box.is_none()
+            && rule.entities.kind == geom::select::EntityKind::Regions
             && rule.entities.ids.iter().any(|&r| is_meshable(r))
             && (rule.min_layers.is_some_and(|ml| ml > 0.0)
                 || rule.h.is_some_and(|rh| rh > 0.0 && rh < h_half))

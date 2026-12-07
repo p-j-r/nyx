@@ -1040,24 +1040,8 @@ pub fn run_prepared(
             problem.perfusion
         )));
     }
-    if mesh_has_curved(mesh) || mixed.has_curved() {
-        match &problem.study {
-            Study::Conduction
-            | Study::AxisymmetricConduction
-            | Study::HeatStationary
-            | Study::AxisymmetricHeatStationary
-            | Study::HeatTransient { .. }
-                if mesh.is_pure_simplex() && mesh.dim() != 2 =>
-            {
-                return Err(Error::Unsupported(
-                    "heat transfer and steady conduction do not support 3D curved simplex edge nodes (R32)".into(),
-                ));
-            }
-            Study::Magnetostatic { .. } => {
-                return Err(Error::Unsupported("magnetostatics does not support curved edges (R32)".into()));
-            }
-            _ => {}
-        }
+    if (mesh_has_curved(mesh) || mixed.has_curved()) && matches!(&problem.study, Study::Magnetostatic { .. }) {
+        return Err(Error::Unsupported("magnetostatics does not support curved edges (R32)".into()));
     }
     if problem.study.is_electrostatic() {
         if !(problem.adapt_rel_tol > 0.0

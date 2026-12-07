@@ -888,3 +888,135 @@ fn fr_s1_1_o2_3_2d_interior_same_domain_sheet_and_quarter_point() {
     let res_env = Dfs.solve(&Mesh::from_solver_mesh(&mesh).unwrap(), &spec, &mut ctx).unwrap();
     assert!((res_env.scalar("capacitance").unwrap() - c_qp).abs() / c_qp < 1e-11);
 }
+
+#[test]
+fn g2a_2_curved_tet10_3d_heat_and_conduction() {
+    // 3D annular cylinder r_in..r_out, height L=1, curved mid-edge nodes on curved surfaces (Tet10):
+    // steady heat (k=3, T(r_in)=310, T(r_out)=300) and conduction (sigma=2e4, V(r_in)=1, V(r_out)=0)
+    // must integrate smoothly and reject inverted curved mid-edges cleanly.
+    let (r_in, r_out, height) = (1.0e-3, 2.0e-3, 1.0e-3);
+    let (nr, nth, nz) = (4, 16, 2);
+    let mut pts: Vec<f64> = Vec::new();
+    let vid = |ir: usize, it: usize, iz: usize| (iz * (nr + 1) * nth + ir * nth + (it % nth)) as u32;
+    for iz in 0..=nz {
+        let z = height * (iz as f64) / (nz as f64);
+        for ir in 0..=nr {
+            let r = r_in + (r_out - r_in) * (ir as f64) / (nr as f64);
+            for it in 0..nth {
+                let th = 2.0 * PI * (it as f64) / (nth as f64);
+                pts.extend_from_slice(&[r * th.cos(), r * th.sin(), z]);
+            }
+        }
+    }
+    let mut cells = Vec::new();
+    let mut cell_labels = Vec::new();
+    let mut push_tet = |a: u32, b: u32, c: u32, d: u32| {
+        cells.extend_from_slice(&[a, b, c, d]);
+        cell_labels.push(1);
+    };
+    for iz in 0..nz {
+        for ir in 0..nr {
+            for it in 0..nth {
+                let it1 = (it + 1) % nth;
+                let p = [
+                    vid(ir, it, iz),
+                    vid(ir + 1, it, iz),
+                    vid(ir + 1, it1, iz),
+                    vid(ir, it1, iz),
+                    vid(ir, it, iz + 1),
+                    vid(ir + 1, it, iz + 1),
+                    vid(ir + 1, it1, iz + 1),
+                    vid(ir, it1, iz + 1),
+                ];
+                // 6-tet Kuhn decomposition of the hexahedral sector
+                push_tet(p[0], p[1], p[2], p[6]);
+                push_tet(p[0], p[2], p[3], p[6]);
+                push_tet(p[0], p[3], p[7], p[6]);
+                push_tet(p[0], p[7], p[4], p[6]);
+                push_tet(p[0], p[4], p[5], p[6]);
+                push_tet(p[0], p[5], p[1], p[6]);
+            }
+        }
+    }
+    let mut facets = Vec::new();
+    let mut facet_labels = Vec::new();
+    for iz in 0..nz {
+        for it in 0..nth {
+            let it1 = (it + 1) % nth;
+            let (a0, b0, a1, b1) = (vid(0, it, iz), vid(0, it1, iz), vid(0, it, iz + 1), vid(0, it1, iz + 1));
+            facets.extend_from_slice(&[a0, b0, b1]);
+            facet_labels.push(1);
+            facets.extend_from_slice(&[a0, b1, a1]);
+            facet_labels.push(1);
+            let (c0, d0, c1, d1) = (vid(nr, it, iz), vid(nr, it1, iz), vid(nr, it, iz + 1), vid(nr, it1, iz + 1));
+            facets.extend_from_slice(&[c0, d0, d1]);
+            facet_labels.push(2);
+            facets.extend_from_slice(&[c0, d1, c1]);
+            facet_labels.push(2);
+        }
+    }
+    let mut mesh_curv =
+        SimplexMesh::new(3, pts.clone(), cells.clone(), cell_labels.clone(), facets.clone(), facet_labels.clone());
+    let mut edge_nodes = Vec::new();
+    for iz in 0..=nz {
+        let z = height * (iz as f64) / (nz as f64);
+        for ir in 0..=nr {
+            let r = r_in + (r_out - r_in) * (ir as f64) / (nr as f64);
+            for it in 0..nth {
+                let it1 = (it + 1) % nth;
+                let th_mid = 2.0 * PI * ((it as f64) + 0.5) / (nth as f64);
+                edge_nodes.push(([vid(ir, it, iz), vid(ir, it1, iz)], [r * th_mid.cos(), r * th_mid.sin(), z]));
+            }
+        }
+    }
+    for iz in 0..nz {
+        let z_mid = height * ((iz as f64) + 0.5) / (nz as f64);
+        for (ir, r) in [(0usize, r_in), (nr, r_out)] {
+            for it in 0..nth {
+                let it1 = (it + 1) % nth;
+                let th_mid = 2.0 * PI * ((it as f64) + 0.5) / (nth as f64);
+                edge_nodes.push(([vid(ir, it, iz), vid(ir, it1, iz + 1)], [r * th_mid.cos(), r * th_mid.sin(), z_mid]));
+            }
+        }
+    }
+    mesh_curv.set_edge_nodes(&edge_nodes);
+    let mesh_flat = SimplexMesh::new(3, pts, cells, cell_labels, facets, facet_labels);
+
+    // Conduction analytical power: P = 2 * pi * sigma * L / ln(r_out / r_in)
+    let sigma = 2.0e4;
+    let p_exact = 2.0 * PI * sigma * height / (r_out / r_in).ln();
+    let mut pc = Problem::new(Study::Conduction, 2);
+    pc.materials.default.insert("sigma".into(), sigma);
+    pc.bcs = vec![Bc { labels: vec![1], kind: BcKind::Voltage(1.0) }, Bc { labels: vec![2], kind: BcKind::Ground }];
+    let rc_curv = solve_conduction(&mesh_curv, &pc).unwrap();
+    let rc_flat = solve_conduction(&mesh_flat, &pc).unwrap();
+    let err_curv = (rc_curv.scalar("P_joule (W)").unwrap() - p_exact).abs() / p_exact;
+    let err_flat = (rc_flat.scalar("P_joule (W)").unwrap() - p_exact).abs() / p_exact;
+    assert!(err_curv < 2e-3, "curved Tet10 conduction err={err_curv:.3e}");
+    assert!(err_curv < err_flat * 0.4, "curved Tet10 ({err_curv:.3e}) must beat flat ({err_flat:.3e})");
+
+    // Heat stationary on same curved Tet10 mesh
+    let mut ph = Problem::new(Study::HeatStationary, 2);
+    ph.materials.default.insert("k".into(), 3.0);
+    ph.bcs = vec![
+        Bc { labels: vec![1], kind: BcKind::Temperature(310.0) },
+        Bc { labels: vec![2], kind: BcKind::Temperature(300.0) },
+    ];
+    let rh = solve_heat(&mesh_curv, &ph).unwrap();
+    assert!((rh.scalar("T min (K)").unwrap() - 300.0).abs() < 1e-9);
+    assert!((rh.scalar("T max (K)").unwrap() - 310.0).abs() < 1e-9);
+
+    // Inverted curved mid-edge must be rejected cleanly by validate_curved_tets_mixed.
+    let mut mesh_inverted = mesh_flat;
+    mesh_inverted.set_edge_nodes(&[([vid(0, 0, 0), vid(1, 0, 0)], [10.0 * r_out, 0.0, 0.0])]);
+    let err_heat = solve_heat(&mesh_inverted, &ph).unwrap_err();
+    assert!(
+        err_heat.contains("inverted Jacobian"),
+        "expected inverted curved tet rejection from solve_heat, got: {err_heat}"
+    );
+    let err_cond = solve_conduction(&mesh_inverted, &pc).unwrap_err();
+    assert!(
+        err_cond.contains("inverted Jacobian"),
+        "expected inverted curved tet rejection from solve_conduction, got: {err_cond}"
+    );
+}

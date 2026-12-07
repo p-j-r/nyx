@@ -252,16 +252,38 @@ fn asked_points(args: &Value) -> Result<Vec<Asked>, Error> {
                 Some(Value::Object(o)) => o.clone(),
                 Some(_) => return Err(Error::invalid("`series.args` is an object")),
             };
-            Ok(values
-                .iter()
-                .map(|v| {
-                    let mut a = base.clone();
-                    a.insert(field.to_string(), v.clone());
-                    Asked { label: format!("{field}={v}"), edits: vec![json!({ "cmd": cmd, "args": a })] }
-                })
-                .collect())
+            let mut out = Vec::with_capacity(values.len());
+            for v in values {
+                let mut a = base.clone();
+                insert_field_path(&mut a, field, v.clone())?;
+                out.push(Asked { label: format!("{field}={v}"), edits: vec![json!({ "cmd": cmd, "args": a })] });
+            }
+            Ok(out)
         }
     }
+}
+
+fn insert_field_path(map: &mut Map<String, Value>, field: &str, value: Value) -> Result<(), Error> {
+    if field.is_empty() || field.split('.').any(str::is_empty) {
+        return Err(Error::invalid(format!("invalid sweep field path '{field}'")));
+    }
+    if !field.contains('.') {
+        map.insert(field.to_string(), value);
+        return Ok(());
+    }
+    let segs: Vec<&str> = field.split('.').collect();
+    let mut cur = map;
+    for &seg in &segs[..segs.len() - 1] {
+        let entry = cur.entry(seg.to_string()).or_insert_with(|| Value::Object(Map::new()));
+        if entry.is_null() {
+            *entry = Value::Object(Map::new());
+        }
+        cur = entry
+            .as_object_mut()
+            .ok_or_else(|| Error::invalid(format!("sweep field path '{field}': '{seg}' is not a JSON object")))?;
+    }
+    cur.insert(segs[segs.len() - 1].to_string(), value);
+    Ok(())
 }
 
 fn parse_qmc_plan(s_val: &Value, allowed: &[String]) -> Result<QmcPlan, Error> {
@@ -314,6 +336,9 @@ fn parse_qmc_plan(s_val: &Value, allowed: &[String]) -> Result<QmcPlan, Error> {
             Some(_) => return Err(Error::invalid(format!("sampling.parameters[{i}].args must be an object"))),
         };
         let field = po.get("field").and_then(Value::as_str).unwrap_or("value").to_string();
+        if field.is_empty() || field.split('.').any(str::is_empty) {
+            return Err(Error::invalid(format!("sampling.parameters[{i}]: invalid field path '{field}'")));
+        }
         let raw_col = po
             .get("name")
             .and_then(Value::as_str)
@@ -410,7 +435,7 @@ fn sample_edits_for(dims: &[QmcParamDim], coords: &[f64]) -> Vec<Value> {
         .zip(coords)
         .map(|(d, &v)| {
             let mut args = d.base_args.clone();
-            args.insert(d.field.clone(), json!(v));
+            let _ = insert_field_path(&mut args, &d.field, json!(v));
             json!({ "cmd": d.cmd, "args": args })
         })
         .collect()

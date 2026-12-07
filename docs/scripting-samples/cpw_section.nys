@@ -1,0 +1,31 @@
+# cpw_section.nys -- 2D coplanar waveguide (CPW) cross-section built with `add_cpw` + `analyse("transmission_line")`.
+#
+# Demonstrates both zero-thickness sheet (`t = 0`) and finite-thickness etched conductor (`t > 0`)
+# geometry generation, automatic `add_size(box=...)` gap refinement, and vacuum-referenced `Z0` / `eps_eff`.
+# Run statically:  nyx check docs/scripting-samples/cpw_section.nys --workspace .
+# Execute headless: nyx run docs/scripting-samples/cpw_section.nys --workspace .
+
+nyx.project_new(title="2D CPW cross-section", dim=2, ephemeral=True)
+
+res = nyx.add_cpw(
+    w=10.0e-6,
+    s=6.0e-6,
+    t=0.2e-6,
+    layers=[
+        {"name": "sio2", "thickness": 0.55e-6, "material": {"eps_r": 3.9}},
+        {"name": "si", "thickness": 150.0e-6, "material": {"eps_r": 11.45}},
+    ],
+    air_height=150.0e-6,
+    half_width=150.0e-6,
+)
+
+nyx.solve_run(physics="dfs")
+tl = nyx.analyse(analysis="transmission_line", physics="dfs", params={"vacuum_solve": True})
+
+print("CPW Z0 = %.3f Ohm, eps_eff = %.4f, C = %.3e F/m" % (tl["z0_ohm"], tl["eps_eff"], tl["c_per_m"]))
+{
+    "z0_ohm": tl["z0_ohm"],
+    "eps_eff": tl["eps_eff"],
+    "c_per_m": tl["c_per_m"],
+    "regions": res["regions"],
+}

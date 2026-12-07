@@ -2590,6 +2590,30 @@
         "doc": "real part of the surface-normal component",
         "name": "Re Ez",
         "unit": "a.u."
+      },
+      {
+        "components": [],
+        "doc": "magnitude of the magnetic field consistently normalized to |E|_max = 1 V/m (per-cell complex Hx, Hy, Hz emitted in A/m)",
+        "name": "|H|",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of the lateral magnetic component",
+        "name": "Re Hx",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of the y magnetic component",
+        "name": "Re Hy",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of the surface-normal magnetic component",
+        "name": "Re Hz",
+        "unit": "A/m"
       }
     ],
     "bloch_bands": [

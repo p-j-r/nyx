@@ -164,10 +164,18 @@ impl QuasiElectrostaticTlsMode {
     }
 }
 
+/// Distance reference for [`DistanceProfileSpec`] (`FR-S7-2`).
+#[derive(Clone, Debug)]
+pub(crate) enum DistanceOrigin {
+    Point([f64; 3]),
+    Region(Vec<i32>),
+    Boundary(Vec<i32>),
+}
+
 /// Radial distance-binning configuration (`distance_profile`).
 #[derive(Clone, Debug)]
 pub(crate) struct DistanceProfileSpec {
-    pub(crate) origin: [f64; 3],
+    pub(crate) origin: DistanceOrigin,
     pub(crate) radii_m: Vec<f64>,
 }
 
@@ -369,7 +377,7 @@ impl TlsParams {
             None | Some(Value::Null) => false,
             Some(v) => v.as_bool().ok_or_else(|| Error::invalid("parameter 'check_r0_plateau' must be a boolean"))?,
         };
-        let distance_profile = parse_distance_profile_param(params.get("distance_profile"))?;
+        let distance_profile = parse_distance_profile_param(params)?;
         let tagged_layers = parse_tagged_layers_param(params)?;
         let (boundary_overrides, region_overrides, sa_zone_overrides) = parse_tls_overrides_param(params, meta)?;
         Ok(Self {
@@ -396,33 +404,119 @@ impl TlsParams {
     }
 }
 
-fn parse_distance_profile_param(v: Option<&Value>) -> Result<Option<DistanceProfileSpec>, Error> {
-    let Some(val) = v.filter(|x| !x.is_null()) else {
+fn ingest_label_name_map(src: Option<&Value>, out: &mut BTreeMap<String, Vec<i32>>) {
+    let Some(map) = src.and_then(Value::as_object) else {
+        return;
+    };
+    for (k, v) in map {
+        if let Ok(id) = k.parse::<i32>() {
+            if let Some(name) = v.as_str() {
+                out.entry(name.to_string()).or_default().push(id);
+            }
+        } else if let Some(id) = v.as_i64() {
+            out.entry(k.clone()).or_default().push(id as i32);
+        } else if let Some(arr) = v.as_array() {
+            let ids: Vec<i32> = arr.iter().filter_map(|x| x.as_i64().map(|n| n as i32)).collect();
+            if !ids.is_empty() {
+                out.entry(k.clone()).or_default().extend(ids);
+            }
+        }
+    }
+}
+
+fn resolve_distance_selector(val: &Value, names: &BTreeMap<String, Vec<i32>>, kind: &str) -> Result<Vec<i32>, Error> {
+    let mut out = Vec::new();
+    let push_one = |item: &Value, dst: &mut Vec<i32>| -> Result<(), Error> {
+        if let Some(i) = item.as_i64() {
+            dst.push(i as i32);
+            return Ok(());
+        }
+        if let Some(s) = item.as_str() {
+            if let Ok(i) = s.parse::<i32>() {
+                dst.push(i);
+                return Ok(());
+            }
+            if let Some(ids) = names.get(s) {
+                dst.extend_from_slice(ids);
+                return Ok(());
+            }
+            return Err(Error::invalid(format!("unknown distance_profile.{kind} '{s}'")));
+        }
+        Err(Error::invalid(format!("distance_profile.{kind} must be an integer ID, name string, or array")))
+    };
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            push_one(item, &mut out)?;
+        }
+    } else {
+        push_one(val, &mut out)?;
+    }
+    if out.is_empty() {
+        return Err(Error::invalid(format!("distance_profile.{kind} resolved to no labels")));
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+fn parse_distance_profile_param(params: &Value) -> Result<Option<DistanceProfileSpec>, Error> {
+    let Some(val) = params.get("distance_profile").filter(|x| !x.is_null()) else {
         return Ok(None);
     };
     let obj = val.as_object().ok_or_else(|| Error::invalid("parameter 'distance_profile' must be an object"))?;
-    let origin = match obj.get("origin") {
-        None | Some(Value::Null) => [0.0, 0.0, 0.0],
-        Some(v) => {
-            let arr =
-                v.as_array().ok_or_else(|| Error::invalid("distance_profile.origin must be [x, y] or [x, y, z]"))?;
-            if arr.len() != 2 && arr.len() != 3 {
-                return Err(Error::invalid("distance_profile.origin must have 2 or 3 coordinates"));
-            }
-            let x =
-                arr[0].as_f64().filter(|f| f.is_finite()).ok_or_else(|| Error::invalid("origin[0] must be finite"))?;
-            let y =
-                arr[1].as_f64().filter(|f| f.is_finite()).ok_or_else(|| Error::invalid("origin[1] must be finite"))?;
-            let z = arr
-                .get(2)
-                .map(|vz| {
-                    vz.as_f64().filter(|f| f.is_finite()).ok_or_else(|| Error::invalid("origin[2] must be finite"))
-                })
-                .transpose()?
-                .unwrap_or(0.0);
-            [x, y, z]
+
+    let origin_opt = obj.get("origin").filter(|x| !x.is_null());
+    let region_opt = obj.get("region").or_else(|| obj.get("regions")).filter(|x| !x.is_null());
+    let boundary_opt = obj.get("boundary").or_else(|| obj.get("boundaries")).filter(|x| !x.is_null());
+    let mode_count =
+        usize::from(origin_opt.is_some()) + usize::from(region_opt.is_some()) + usize::from(boundary_opt.is_some());
+    if mode_count == 0 {
+        return Err(Error::invalid("distance_profile requires `origin`, `region`, or `boundary`"));
+    }
+    if mode_count > 1 {
+        return Err(Error::invalid("distance_profile accepts only one of `origin`, `region`, or `boundary`"));
+    }
+
+    let origin = if let Some(v) = origin_opt {
+        let arr = v.as_array().ok_or_else(|| Error::invalid("distance_profile.origin must be [x, y] or [x, y, z]"))?;
+        if arr.len() != 2 && arr.len() != 3 {
+            return Err(Error::invalid("distance_profile.origin must have 2 or 3 coordinates"));
         }
+        let x = arr[0].as_f64().filter(|f| f.is_finite()).ok_or_else(|| Error::invalid("origin[0] must be finite"))?;
+        let y = arr[1].as_f64().filter(|f| f.is_finite()).ok_or_else(|| Error::invalid("origin[1] must be finite"))?;
+        let z = arr
+            .get(2)
+            .map(|vz| vz.as_f64().filter(|f| f.is_finite()).ok_or_else(|| Error::invalid("origin[2] must be finite")))
+            .transpose()?
+            .unwrap_or(0.0);
+        DistanceOrigin::Point([x, y, z])
+    } else if let Some(v) = region_opt {
+        let mut domain_map: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+        ingest_label_name_map(params.get("domain_names"), &mut domain_map);
+        ingest_label_name_map(params.get("region_names"), &mut domain_map);
+        ingest_label_name_map(obj.get("region_names"), &mut domain_map);
+        if let Some(doms) = params.get("domains").and_then(Value::as_object) {
+            for (k, dv) in doms {
+                let label = k.parse::<i32>().ok().or_else(|| dv.get("label").and_then(Value::as_i64).map(|x| x as i32));
+                if let Some(id) = label {
+                    if k.parse::<i32>().is_err() {
+                        domain_map.entry(k.clone()).or_default().push(id);
+                    }
+                    if let Some(nm) = dv.get("name").and_then(Value::as_str) {
+                        domain_map.entry(nm.to_string()).or_default().push(id);
+                    }
+                }
+            }
+        }
+        DistanceOrigin::Region(resolve_distance_selector(v, &domain_map, "region")?)
+    } else {
+        let v = boundary_opt.unwrap();
+        let mut bnd_map: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+        ingest_label_name_map(params.get("boundary_names"), &mut bnd_map);
+        ingest_label_name_map(obj.get("boundary_names"), &mut bnd_map);
+        DistanceOrigin::Boundary(resolve_distance_selector(v, &bnd_map, "boundary")?)
     };
+
     let arr = obj
         .get("radii_m")
         .and_then(Value::as_array)
@@ -1075,7 +1169,7 @@ fn prepare_tls_2d_with_params(
     let mut bins: Vec<Tls2dBinAccum> = dist_prof
         .map(|dp| dp.radii_m.iter().map(|&r| Tls2dBinAccum { radius_m: r, ..Default::default() }).collect())
         .unwrap_or_default();
-    let origin = dist_prof.map_or([0.0; 3], |dp| dp.origin);
+    let dist_eval = dist_prof.map(|dp| DistanceEvaluator::build(disc, &dp.origin)).transpose()?;
     let mut iface_len_sum = 0.0;
     let mut iface_cnt = 0usize;
     let mut all_len_sum = 0.0;
@@ -1144,8 +1238,8 @@ fn prepare_tls_2d_with_params(
             let w_epar2 = wq * epar2;
             int_en2 += w_en2;
             int_epar2 += w_epar2;
-            if !bins.is_empty() {
-                let d_pt = norm3(sub3(pt_q, origin));
+            if let Some(ref de) = dist_eval {
+                let d_pt = de.dist(disc, pt_q, Some(ci));
                 let eps2 = eps_scale * eps_scale;
                 for b in &mut bins {
                     if d_pt <= b.radius_m {
@@ -1678,6 +1772,351 @@ impl SegmentBvh3 {
     #[inline]
     pub(crate) fn min_dist(&self, x: [f64; 3]) -> f64 {
         self.min_dist_sq(x).sqrt()
+    }
+}
+
+/// Exact squared Euclidean distance from point `p` to 3D triangle `(a, b, c)` (Ericson, Real-Time Collision Detection).
+fn point_tri_dist_sq(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    let ab = sub3(b, a);
+    let ac = sub3(c, a);
+    let ap = sub3(p, a);
+    let d1 = dot3(ab, ap);
+    let d2 = dot3(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return dot3(ap, ap);
+    }
+    let bp = sub3(p, b);
+    let d3 = dot3(ab, bp);
+    let d4 = dot3(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return dot3(bp, bp);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        let q = [a[0] + v * ab[0] - p[0], a[1] + v * ab[1] - p[1], a[2] + v * ab[2] - p[2]];
+        return dot3(q, q);
+    }
+    let cp = sub3(p, c);
+    let d5 = dot3(ab, cp);
+    let d6 = dot3(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return dot3(cp, cp);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        let q = [a[0] + w * ac[0] - p[0], a[1] + w * ac[1] - p[1], a[2] + w * ac[2] - p[2]];
+        return dot3(q, q);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let bc = sub3(c, b);
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        let q = [b[0] + w * bc[0] - p[0], b[1] + w * bc[1] - p[1], b[2] + w * bc[2] - p[2]];
+        return dot3(q, q);
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    let q =
+        [a[0] + ab[0] * v + ac[0] * w - p[0], a[1] + ab[1] * v + ac[1] * w - p[1], a[2] + ab[2] * v + ac[2] * w - p[2]];
+    dot3(q, q)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TriAabb {
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+impl TriAabb {
+    fn new(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Self {
+        let lo = [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]), a[2].min(b[2]).min(c[2])];
+        let hi = [a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1]), a[2].max(b[2]).max(c[2])];
+        Self { a, b, c, lo, hi }
+    }
+}
+
+fn min_tri_list_dist_sq(tris: &[TriAabb], x: [f64; 3]) -> f64 {
+    let mut best = f64::INFINITY;
+    for t in tris {
+        if aabb_dist_sq(t.lo, t.hi, x) >= best {
+            continue;
+        }
+        let d2 = point_tri_dist_sq(x, t.a, t.b, t.c);
+        if d2 < best {
+            best = d2;
+        }
+    }
+    best
+}
+
+fn push_face_tris(disc: &MixedDiscretisation, vs: &[u32], out: &mut Vec<TriAabb>) {
+    if vs.len() >= 3 {
+        let (p0, p1, p2) = (pt3(disc, vs[0]), pt3(disc, vs[1]), pt3(disc, vs[2]));
+        out.push(TriAabb::new(p0, p1, p2));
+        if vs.len() == 4 {
+            let p3 = pt3(disc, vs[3]);
+            out.push(TriAabb::new(p0, p2, p3));
+        }
+    }
+}
+
+#[inline]
+fn point_in_tri_2d(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> bool {
+    let cross2 = |o: [f64; 3], u: [f64; 3], v: [f64; 3]| (u[0] - o[0]) * (v[1] - o[1]) - (u[1] - o[1]) * (v[0] - o[0]);
+    let area = cross2(a, b, c);
+    if area.abs() <= 1e-30 {
+        return false;
+    }
+    let s0 = cross2(p, a, b) / area;
+    let s1 = cross2(p, b, c) / area;
+    let s2 = cross2(p, c, a) / area;
+    s0 >= -1e-9 && s1 >= -1e-9 && s2 >= -1e-9
+}
+
+#[inline]
+fn point_in_tet_3d(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]) -> bool {
+    let sv6 =
+        |v0: [f64; 3], v1: [f64; 3], v2: [f64; 3], v3: [f64; 3]| dot3(sub3(v1, v0), cross3(sub3(v2, v0), sub3(v3, v0)));
+    let v_tot = sv6(a, b, c, d);
+    if v_tot.abs() <= 1e-36 {
+        return false;
+    }
+    let b0 = sv6(p, b, c, d) / v_tot;
+    let b1 = sv6(a, p, c, d) / v_tot;
+    let b2 = sv6(a, b, p, d) / v_tot;
+    let b3 = sv6(a, b, c, p) / v_tot;
+    b0 >= -1e-9 && b1 >= -1e-9 && b2 >= -1e-9 && b3 >= -1e-9
+}
+
+fn point_in_cell(disc: &MixedDiscretisation, ci: usize, p: [f64; 3]) -> bool {
+    let v = disc.cell(ci);
+    match disc.cell_type(ci) {
+        CellType::Tri => point_in_tri_2d(p, pt3(disc, v[0]), pt3(disc, v[1]), pt3(disc, v[2])),
+        CellType::Quad => {
+            let (p0, p1, p2, p3) = (pt3(disc, v[0]), pt3(disc, v[1]), pt3(disc, v[2]), pt3(disc, v[3]));
+            point_in_tri_2d(p, p0, p1, p2) || point_in_tri_2d(p, p0, p2, p3)
+        }
+        CellType::Tet => point_in_tet_3d(p, pt3(disc, v[0]), pt3(disc, v[1]), pt3(disc, v[2]), pt3(disc, v[3])),
+        CellType::Prism => {
+            let pts =
+                [pt3(disc, v[0]), pt3(disc, v[1]), pt3(disc, v[2]), pt3(disc, v[3]), pt3(disc, v[4]), pt3(disc, v[5])];
+            point_in_tet_3d(p, pts[0], pts[1], pts[2], pts[3])
+                || point_in_tet_3d(p, pts[1], pts[2], pts[3], pts[4])
+                || point_in_tet_3d(p, pts[2], pts[3], pts[4], pts[5])
+        }
+        CellType::Hex => {
+            let pts = [
+                pt3(disc, v[0]),
+                pt3(disc, v[1]),
+                pt3(disc, v[2]),
+                pt3(disc, v[3]),
+                pt3(disc, v[4]),
+                pt3(disc, v[5]),
+                pt3(disc, v[6]),
+                pt3(disc, v[7]),
+            ];
+            point_in_tet_3d(p, pts[0], pts[1], pts[3], pts[4])
+                || point_in_tet_3d(p, pts[1], pts[2], pts[3], pts[6])
+                || point_in_tet_3d(p, pts[1], pts[4], pts[5], pts[6])
+                || point_in_tet_3d(p, pts[3], pts[4], pts[6], pts[7])
+                || point_in_tet_3d(p, pts[1], pts[3], pts[4], pts[6])
+        }
+    }
+}
+
+enum DistanceEvaluator {
+    Point([f64; 3]),
+    Segments2d(SegmentBvh3),
+    Tris3d(Vec<TriAabb>),
+    Region {
+        inside_set: BTreeSet<usize>,
+        cells_aabb: Vec<(usize, [f64; 3], [f64; 3])>,
+        segs_2d: Option<SegmentBvh3>,
+        tris_3d: Vec<TriAabb>,
+    },
+}
+
+impl DistanceEvaluator {
+    fn build(disc: &MixedDiscretisation, origin: &DistanceOrigin) -> Result<Self, Error> {
+        match origin {
+            DistanceOrigin::Point(p) => Ok(Self::Point(*p)),
+            DistanceOrigin::Boundary(labels) => {
+                let want: BTreeSet<i32> = labels.iter().copied().collect();
+                if disc.dim == 2 {
+                    let mut segs = Vec::new();
+                    for f in 0..disc.n_facets() {
+                        if !want.contains(&disc.facet_labels[f]) {
+                            continue;
+                        }
+                        let fv = disc.facet(f);
+                        let a = pt3(disc, fv[0]);
+                        let b = pt3(disc, fv[1]);
+                        let d = sub3(b, a);
+                        let l2 = dot3(d, d);
+                        if l2 > 0.0 {
+                            segs.push(Segment3 { a, b, inv_len_sq: 1.0 / l2 });
+                        }
+                    }
+                    if segs.is_empty() {
+                        return Err(Error::invalid(format!(
+                            "distance_profile.boundary {:?} matched no facets in 2D mesh",
+                            labels
+                        )));
+                    }
+                    Ok(Self::Segments2d(SegmentBvh3::build(segs)))
+                } else {
+                    let mut tris = Vec::new();
+                    for f in 0..disc.n_facets() {
+                        if !want.contains(&disc.facet_labels[f]) {
+                            continue;
+                        }
+                        push_face_tris(disc, disc.facet(f), &mut tris);
+                    }
+                    if tris.is_empty() {
+                        return Err(Error::invalid(format!(
+                            "distance_profile.boundary {:?} matched no facets in 3D mesh",
+                            labels
+                        )));
+                    }
+                    Ok(Self::Tris3d(tris))
+                }
+            }
+            DistanceOrigin::Region(labels) => {
+                let want: BTreeSet<i32> = labels.iter().copied().collect();
+                let mut inside_set = BTreeSet::new();
+                let mut cells_aabb = Vec::new();
+                for ci in 0..disc.n_cells() {
+                    if !want.contains(&disc.cell_labels[ci]) {
+                        continue;
+                    }
+                    inside_set.insert(ci);
+                    let mut lo = [f64::INFINITY; 3];
+                    let mut hi = [f64::NEG_INFINITY; 3];
+                    for &vi in disc.cell(ci) {
+                        let pt = pt3(disc, vi);
+                        for k in 0..3 {
+                            lo[k] = lo[k].min(pt[k]);
+                            hi[k] = hi[k].max(pt[k]);
+                        }
+                    }
+                    let pad = 1e-10 * ((hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2])).max(1e-12);
+                    for k in 0..3 {
+                        lo[k] -= pad;
+                        hi[k] += pad;
+                    }
+                    cells_aabb.push((ci, lo, hi));
+                }
+                if inside_set.is_empty() {
+                    return Err(Error::invalid(format!(
+                        "distance_profile.region {:?} matched no cells in mesh",
+                        labels
+                    )));
+                }
+                if disc.dim == 2 {
+                    let mut edge_cnt: HashMap<(u32, u32), (usize, u32, u32)> = HashMap::new();
+                    for &ci in &inside_set {
+                        let cv = disc.cell(ci);
+                        for &(la, lb) in cell_local_edges(disc.cell_type(ci)) {
+                            let (va, vb) = (cv[la], cv[lb]);
+                            let key = if va <= vb { (va, vb) } else { (vb, va) };
+                            let entry = edge_cnt.entry(key).or_insert((0, key.0, key.1));
+                            entry.0 += 1;
+                        }
+                    }
+                    let mut segs = Vec::new();
+                    for (cnt, va, vb) in edge_cnt.into_values() {
+                        if cnt == 1 {
+                            let a = pt3(disc, va);
+                            let b = pt3(disc, vb);
+                            let d = sub3(b, a);
+                            let l2 = dot3(d, d);
+                            if l2 > 0.0 {
+                                segs.push(Segment3 { a, b, inv_len_sq: 1.0 / l2 });
+                            }
+                        }
+                    }
+                    Ok(Self::Region {
+                        inside_set,
+                        cells_aabb,
+                        segs_2d: Some(SegmentBvh3::build(segs)),
+                        tris_3d: Vec::new(),
+                    })
+                } else {
+                    let mut face_cnt: HashMap<[u32; 4], (usize, [u32; 4], usize)> = HashMap::new();
+                    let mut bump = |verts: &[u32]| {
+                        let mut key = [u32::MAX; 4];
+                        for (i, &v) in verts.iter().enumerate() {
+                            key[i] = v;
+                        }
+                        let mut sk = key;
+                        sk[..verts.len()].sort_unstable();
+                        let entry = face_cnt.entry(sk).or_insert((0, key, verts.len()));
+                        entry.0 += 1;
+                    };
+                    for &ci in &inside_set {
+                        let ct = disc.cell_type(ci);
+                        let cv = disc.cell(ci);
+                        for lf in cell_local_tri_faces(ct) {
+                            bump(&[cv[lf[0]], cv[lf[1]], cv[lf[2]]]);
+                        }
+                        for lf in cell_local_quad_faces(ct) {
+                            bump(&[cv[lf[0]], cv[lf[1]], cv[lf[2]], cv[lf[3]]]);
+                        }
+                    }
+                    let mut tris = Vec::new();
+                    for (cnt, raw_vs, len) in face_cnt.into_values() {
+                        if cnt == 1 {
+                            push_face_tris(disc, &raw_vs[..len], &mut tris);
+                        }
+                    }
+                    Ok(Self::Region { inside_set, cells_aabb, segs_2d: None, tris_3d: tris })
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_point(&self) -> bool {
+        matches!(self, Self::Point(_))
+    }
+
+    #[inline]
+    fn dist(&self, disc: &MixedDiscretisation, x: [f64; 3], hint_cell: Option<usize>) -> f64 {
+        match self {
+            Self::Point(o) => norm3(sub3(x, *o)),
+            Self::Segments2d(bvh) => bvh.min_dist([x[0], x[1], 0.0]),
+            Self::Tris3d(tris) => min_tri_list_dist_sq(tris, x).sqrt(),
+            Self::Region { inside_set, cells_aabb, segs_2d, tris_3d } => {
+                if let Some(ci) = hint_cell {
+                    if inside_set.contains(&ci) {
+                        return 0.0;
+                    }
+                }
+                for &(ci, lo, hi) in cells_aabb {
+                    if x[0] >= lo[0]
+                        && x[0] <= hi[0]
+                        && x[1] >= lo[1]
+                        && x[1] <= hi[1]
+                        && x[2] >= lo[2]
+                        && x[2] <= hi[2]
+                        && point_in_cell(disc, ci, x)
+                    {
+                        return 0.0;
+                    }
+                }
+                if let Some(bvh) = segs_2d {
+                    bvh.min_dist([x[0], x[1], 0.0])
+                } else {
+                    min_tri_list_dist_sq(tris_3d, x).sqrt()
+                }
+            }
+        }
     }
 }
 
@@ -2603,6 +3042,8 @@ fn integrate_tls_3d(
         }
     }
 
+    let dist_eval = p.distance_profile.as_ref().map(|dp| DistanceEvaluator::build(disc, &dp.origin)).transpose()?;
+
     let integrate_at_r0 = |r0_val: f64| -> PreparedTls3d {
         let r0_sq = r0_val * r0_val;
         let half_r0_sq = (0.5 * r0_val) * (0.5 * r0_val);
@@ -2615,7 +3056,7 @@ fn integrate_tls_3d(
                                           eps_c: f64,
                                           bucket_idx: Option<usize>,
                                           bins: &mut [Tls3dBinAccum],
-                                          origin: [f64; 3]|
+                                          dist_ev: Option<&DistanceEvaluator>|
          -> (f64, f64, f64, f64) {
             let vs = face.slice();
             let (n_hat_flat, flat_area) = face_normal_area(disc, vs);
@@ -2655,7 +3096,7 @@ fn integrate_tls_3d(
                     col_epar2 += w_epar2;
                 }
                 if !bins.is_empty() {
-                    let dist = norm3(sub3(x_pt, origin));
+                    let dist = dist_ev.map_or(0.0, |de| de.dist(disc, x_pt, Some(ci)));
                     for b in bins.iter_mut() {
                         if dist <= b.radius_m {
                             if let Some(bidx) = bucket_idx {
@@ -2836,7 +3277,7 @@ fn integrate_tls_3d(
             .filter(|_| !with_plateau_samples || (r0_val - r0).abs() <= 1e-18)
             .map(|dp| dp.radii_m.iter().map(|&r| Tls3dBinAccum { radius_m: r, ..Default::default() }).collect())
             .unwrap_or_default();
-        let dp_origin = p.distance_profile.as_ref().map_or([0.0; 3], |dp| dp.origin);
+        let dist_ev = dist_eval.as_ref();
 
         for (key, (face, _)) in &perim.sheet_faces {
             let Some(cells) = perim.face_to_cells.get(key) else { continue };
@@ -2849,7 +3290,7 @@ fn integrate_tls_3d(
                     .resolve_facet_override(kind, None, b_labs, &[disc.cell_labels[ci]])
                     .map(|ov| push_override_bucket_idx(&mut override_buckets, kind, None, ov));
                 let (ext_en2, ext_epar2, col_en2, col_epar2) =
-                    integrate_surface_face(face, ci, kind_u8, eps_c, bidx, &mut bins, dp_origin);
+                    integrate_surface_face(face, ci, kind_u8, eps_c, bidx, &mut bins, dist_ev);
                 let eps2 = eps_c * eps_c;
                 if let Some(bi) = bidx {
                     let tot = &mut override_buckets[bi].total;
@@ -2885,7 +3326,7 @@ fn integrate_tls_3d(
                     )
                     .map(|ov| push_override_bucket_idx(&mut override_buckets, IfaceKind::Sa, Some(*zone), ov));
                 let (ext_en2, ext_epar2, col_en2, col_epar2) =
-                    integrate_surface_face(face, c_vac, 2u8, eps_c, bidx, &mut bins, dp_origin);
+                    integrate_surface_face(face, c_vac, 2u8, eps_c, bidx, &mut bins, dist_ev);
                 let eps2 = eps_c * eps_c;
                 if let Some(bi) = bidx {
                     let tot = &mut override_buckets[bi].total;
@@ -2934,7 +3375,7 @@ fn integrate_tls_3d(
                     d_min = d_min.min(d);
                     d_max = d_max.max(d);
                     if !bins.is_empty() {
-                        let od = norm3(sub3(p3, dp_origin));
+                        let od = dist_ev.map_or(0.0, |de| de.dist(disc, p3, Some(ci)));
                         o_min = o_min.min(od);
                         o_max = o_max.max(od);
                     }
@@ -2943,12 +3384,17 @@ fn integrate_tls_3d(
                 if d_min > r0_val + h_cell {
                     continue;
                 }
+                let (eff_min, eff_max) = if dist_ev.is_none_or(DistanceEvaluator::is_point) {
+                    (o_min, o_max)
+                } else {
+                    ((o_min - h_cell).max(0.0), o_max + h_cell)
+                };
                 if d_max <= r0_val {
                     u_tube_val += cell_energy[ci];
                     if !bins.is_empty() {
-                        let need_sub = bins.iter().any(|b| b.radius_m >= o_min && b.radius_m < o_max);
+                        let need_sub = bins.iter().any(|b| b.radius_m >= eff_min && b.radius_m < eff_max);
                         for b in &mut bins {
-                            if o_max <= b.radius_m {
+                            if eff_max <= b.radius_m {
                                 b.u_tube_j += cell_energy[ci];
                             }
                         }
@@ -2959,11 +3405,11 @@ fn integrate_tls_3d(
                             let sub_shapes = &sub_shapes_by_ct[idx];
                             for (q, &(xi, w_ref)) in sub_pts.iter().enumerate() {
                                 let jac = iso.eval_into(&xi, &mut s_sh, &mut s_dsh);
-                                let od = norm3(sub3(jac.x, dp_origin));
+                                let od = dist_ev.map_or(0.0, |de| de.dist(disc, jac.x, Some(ci)));
                                 let e = ef.eval_with_shapes(ci, &sub_shapes[q]);
                                 let ue_pt = base_scale * jac.det.abs() * w_ref * norm_sq3(&e);
                                 for b in &mut bins {
-                                    if b.radius_m >= o_min && b.radius_m < o_max && od <= b.radius_m {
+                                    if b.radius_m >= eff_min && b.radius_m < eff_max && od <= b.radius_m {
                                         b.u_tube_j += ue_pt;
                                     }
                                 }
@@ -2982,7 +3428,7 @@ fn integrate_tls_3d(
                             let ue_pt = base_scale * jac.det.abs() * w_ref * norm_sq3(&e);
                             u_tube_val += ue_pt;
                             if !bins.is_empty() {
-                                let od = norm3(sub3(jac.x, dp_origin));
+                                let od = dist_ev.map_or(0.0, |de| de.dist(disc, jac.x, Some(ci)));
                                 for b in &mut bins {
                                     if od <= b.radius_m {
                                         b.u_tube_j += ue_pt;
@@ -3394,7 +3840,7 @@ fn run_tls_tagged_layers(
     let mut u_loss_weighted = 0.0_f64;
     let (mut ma_cells, mut ms_cells, mut sa_cells) = (0usize, 0usize, 0usize);
     let n_bins = p.distance_profile.as_ref().map_or(0, |d| d.radii_m.len());
-    let origin = p.distance_profile.as_ref().map_or([0.0; 3], |d| d.origin);
+    let dist_eval = p.distance_profile.as_ref().map(|dp| DistanceEvaluator::build(disc, &dp.origin)).transpose()?;
     let radii = p.distance_profile.as_ref().map(|d| d.radii_m.as_slice()).unwrap_or(&[]);
     let mut bin_u_ma = vec![0.0_f64; n_bins];
     let mut bin_u_ms = vec![0.0_f64; n_bins];
@@ -3453,18 +3899,20 @@ fn run_tls_tagged_layers(
                 u_sa += ue;
                 u_loss_weighted += ue * reg_ov.and_then(|ov| ov.tan_delta).unwrap_or(p.tan_delta_sa);
             }
-            if n_bins > 0 && (is_ma || is_ms || is_sa) {
-                let d_pt = norm3(sub3(jac.x, origin));
-                for (bi, &rad) in radii.iter().enumerate() {
-                    if d_pt <= rad {
-                        if is_ma {
-                            bin_u_ma[bi] += ue;
-                        }
-                        if is_ms {
-                            bin_u_ms[bi] += ue;
-                        }
-                        if is_sa {
-                            bin_u_sa[bi] += ue;
+            if let Some(ref de) = dist_eval {
+                if is_ma || is_ms || is_sa {
+                    let d_pt = de.dist(disc, jac.x, Some(ci));
+                    for (bi, &rad) in radii.iter().enumerate() {
+                        if d_pt <= rad {
+                            if is_ma {
+                                bin_u_ma[bi] += ue;
+                            }
+                            if is_ms {
+                                bin_u_ms[bi] += ue;
+                            }
+                            if is_sa {
+                                bin_u_sa[bi] += ue;
+                            }
                         }
                     }
                 }
@@ -4469,5 +4917,108 @@ mod tests {
         .unwrap();
         let expected_reg_lt = base.p_ma * 1.0e-3 + (base.p_ms + base.p_sa) * 2.0e-3;
         assert!((ov_reg.loss_tan_total - expected_reg_lt).abs() < 1e-14);
+    }
+
+    #[test]
+    fn fr_s7_2_distance_profile_supports_region_and_boundary_selectors() {
+        // Stack of 3 regions in 2D: MA (label 2, z in [0, 0.05um]), SA (label 4, z in [0.05um, 0.10um]), Sub (label 1, z in [0.10um, 1.0um])
+        // Bottom boundary z = 0 is labeled 10 ("junction").
+        let mut cm = femcore::mesh::cells::CellMesh::<2>::new();
+        cm.points = vec![
+            [0.0, 0.0],
+            [1.0e-6, 0.0],
+            [0.0, 0.05e-6],
+            [1.0e-6, 0.05e-6],
+            [0.0, 0.10e-6],
+            [1.0e-6, 0.10e-6],
+            [0.0, 1.0e-6],
+            [1.0e-6, 1.0e-6],
+        ];
+        cm.push_cell(CellType::Quad, &[0, 1, 3, 2], 2); // MA layer
+        cm.push_cell(CellType::Quad, &[2, 3, 5, 4], 4); // SA layer
+        cm.push_cell(CellType::Quad, &[4, 5, 7, 6], 1); // Sub layer
+        cm.push_facet(&[0, 1], 10); // z = 0 bottom edge ("junction")
+        cm.push_facet(&[2, 3], 11); // z = 0.05um interface
+
+        let res = SolveResult {
+            physics: "dfs".into(),
+            study: "electrostatic".into(),
+            order: 1,
+            dim: 2,
+            solutions: vec![Solution {
+                label: "stacked".into(),
+                fields: vec![],
+                cell_fields: vec![
+                    CellField {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc: 4,
+                        re: vec![0.0; 12],
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ez".into(),
+                        unit: "V/m".into(),
+                        nloc: 4,
+                        re: vec![1.0e4; 12],
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                value: None,
+                eigenvalue: None,
+            }],
+            ..Default::default()
+        };
+        let mesh = Mesh::D2(cm);
+
+        // 1. Region distance: from "ma_film" (z in [0, 0.05um]).
+        // At radius 0.01um (< 0.05um): inside ma_film has dist = 0 (captures MA), SA is at dist in [0, 0.05um] -> all SA within 0.05um, none within 0.0? No, SA touches MA so quad pts range in (0.005um, 0.045um)!
+        let rep_reg = tls_participation_with_params(
+            &mesh,
+            &res,
+            &json!({
+                "domain_names": { "2": "ma_film", "4": "sa_film", "1": "substrate" },
+                "domains": { "ma_film": { "eps_r": 10.0 }, "sa_film": { "eps_r": 5.0 }, "substrate": { "eps_r": 11.45 } },
+                "tagged_layers": { "ma_regions": ["ma_film"], "ms_regions": [], "sa_regions": ["sa_film"] },
+                "distance_profile": { "region": "ma_film", "radii_m": [0.005e-6, 0.06e-6] }
+            }),
+        )
+        .unwrap();
+        let dp_reg = rep_reg.distance_profile.as_ref().unwrap();
+        // Inside ma_film, distance == 0 so even radius 0.005um captures 100% of p_ma!
+        assert!((dp_reg[0].p_ma - rep_reg.p_ma).abs() < 1e-12);
+        // At 0.06um > 0.05um, SA is completely captured too:
+        assert!((dp_reg[1].p_total - rep_reg.p_total).abs() < 1e-12);
+
+        // 2. Boundary distance: from "junction" (z = 0 edge, label 10).
+        // MA lies in z in [0, 0.05um], SA lies in z in [0.05um, 0.10um].
+        let rep_bnd = tls_participation_with_params(
+            &mesh,
+            &res,
+            &json!({
+                "domain_names": { "2": "ma_film", "4": "sa_film", "1": "substrate" },
+                "boundary_names": { "junction": [10] },
+                "domains": { "ma_film": { "eps_r": 10.0 }, "sa_film": { "eps_r": 5.0 }, "substrate": { "eps_r": 11.45 } },
+                "tagged_layers": { "ma_regions": ["ma_film"], "ms_regions": [], "sa_regions": ["sa_film"] },
+                "distance_profile": { "boundary": "junction", "radii_m": [0.05e-6, 0.12e-6] }
+            }),
+        )
+        .unwrap();
+        let dp_bnd = rep_bnd.distance_profile.as_ref().unwrap();
+        assert!((dp_bnd[0].p_ma - rep_bnd.p_ma).abs() < 1e-12, "at r=0.05um, all MA should be captured");
+        assert!(dp_bnd[0].p_sa < 1e-12, "at r=0.05um, SA (z > 0.05um) should have 0 captured");
+        assert!((dp_bnd[1].p_total - rep_bnd.p_total).abs() < 1e-12);
+
+        // 3. Conflicting/empty selectors are rejected cleanly.
+        assert!(tls_participation_with_params(&mesh, &res, &json!({ "distance_profile": { "radii_m": [1.0e-6] } }),)
+            .is_err());
+        assert!(tls_participation_with_params(
+            &mesh,
+            &res,
+            &json!({ "distance_profile": { "boundary": "nonexistent", "radii_m": [1.0e-6] } }),
+        )
+        .is_err());
     }
 }

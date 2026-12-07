@@ -280,13 +280,21 @@ impl App {
         let ctx = ui.ctx().clone();
         self.sync_nys_error_lines(&ctx);
         let editor_id = ui.make_persistent_id("nys_code_editor");
+        crate::commands::record_landmark_focus(
+            &ctx,
+            crate::commands::Landmark::ScriptDock,
+            editor_id,
+        );
         if self.shell.sheet == Sheet::None
             && self.nys.confirm_destructive.is_none()
             && !self.shell.confirm_cancel
         {
             let editor_focused = ctx.memory(|m| m.has_focus(editor_id));
             let can_run = !self.nys.running && self.busy.is_none();
-            let can_esc = self.busy.is_none();
+            let can_esc = self.busy.is_none()
+                && !crate::commands::has_active_callout(&ctx)
+                && !crate::commands::is_vernier_open(&ctx)
+                && !crate::kit::has_open_row_tray(&ctx);
             let (cmd_shift_enter, cmd_enter, esc) = ctx.input_mut(|i| {
                 (
                     i.consume_key(
@@ -1414,16 +1422,28 @@ impl App {
             if matching_actions.is_empty() {
                 cols[0].label(kit::muted(&cols[0], "No matching command."));
             }
+            let mut spot: Option<&'static str> = None;
             for it in &matching_actions {
                 let label = if it.keys.is_empty() {
                     it.label.to_string()
                 } else {
                     format!("{}  ({})", it.label, it.keys)
                 };
-                if cols[0].link(label).clicked() {
+                let r = cols[0].link(label);
+                if r.hovered() || r.has_focus() {
+                    spot = crate::commands::by_menu_act(it.act).map(|s| s.id);
+                }
+                if r.clicked() {
                     go = Some(it.act);
                 }
             }
+            if spot.is_none() && !q_raw.trim().is_empty() {
+                spot = matching_actions
+                    .first()
+                    .and_then(|it| crate::commands::by_menu_act(it.act))
+                    .map(|s| s.id);
+            }
+            crate::commands::set_spotlight(&ctx, spot);
             kit::label_caps(&mut cols[1], "Browse what nyx can do", "");
             let ui = &mut cols[1];
             let browse: [(&str, &[(&str, crate::menu::Act)]); 3] = [
@@ -2692,6 +2712,18 @@ impl App {
                         });
                         ui.label(kit::muted(ui, "High contrast: stronger edges on every control. Follow system reads the Windows High Contrast setting; on other systems it stays standard.").size(12.5));
                         ui.checkbox(&mut s.reduce_motion, "Reduce motion (no sliding progress bar, no easing)");
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Control labels");
+                            for (compact, l) in [
+                                (false, "Standard (default)"),
+                                (true, "Compact icons"),
+                            ] {
+                                if ui.selectable_label(s.compact_labels == compact, l).clicked() {
+                                    s.compact_labels = compact;
+                                }
+                            }
+                        });
+                        ui.label(kit::muted(ui, "Standard keeps visible text labels beside primary header icons. Compact hides secondary header labels; press F1 anytime to inspect every icon.").size(12.5));
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Canvas");
                             for (t, l) in [("dark", "Always dark"), ("theme", "Follow the look")] {

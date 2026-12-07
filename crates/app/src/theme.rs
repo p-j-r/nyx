@@ -106,6 +106,26 @@ pub fn success(ctx: &egui::Context) -> Color32 {
 pub fn danger(ctx: &egui::Context) -> Color32 {
     role(ctx, tokens::DANGER)
 }
+/// Inner high-contrast focus stroke paired with `focus_ring_outer` for >= 3:1 visibility across Light, Dark, and Viridis colormaps.
+pub fn focus_ring_inner(ctx: &egui::Context) -> Color32 {
+    if is_dark(ctx) {
+        rgb(tokens::CARD.get(Mode::Light))
+    } else {
+        rgb(tokens::TEXT.get(Mode::Light))
+    }
+}
+/// Opposing outer halo for the dual-stroke focus ring.
+pub fn focus_ring_outer(ctx: &egui::Context) -> Color32 {
+    if is_dark(ctx) {
+        rgb(tokens::PAGE.get(Mode::Dark))
+    } else {
+        rgb(tokens::CARD.get(Mode::Light))
+    }
+}
+/// High-visibility beacon stroke for the Ctrl+K Spatial Spotlight overlay.
+pub fn spotlight_ring(ctx: &egui::Context) -> Color32 {
+    activity(ctx)
+}
 
 /// Syntax highlighting: Python / `.nys` keywords (`def`, `for`, `if`, `import`, ...).
 pub fn syntax_keyword(ctx: &egui::Context) -> Color32 {

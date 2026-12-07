@@ -209,3 +209,96 @@ def material(name):
 
 def region(name):
     return Sym("region(" + _nyx_quoted(name) + ")")
+
+
+import math as _nyx_math
+
+
+def _nyx_c(z):
+    tn = type(z).__name__
+    if (tn == "list" or tn == "tuple") and len(z) == 2:
+        return [float(z[0]), float(z[1])]
+    return [float(z), 0.0]
+
+
+def cplx(re, im=0.0):
+    return [float(re), float(im)]
+
+
+def cplx_re(z):
+    return _nyx_c(z)[0]
+
+
+def cplx_im(z):
+    return _nyx_c(z)[1]
+
+
+def cplx_add(a, b):
+    ca = _nyx_c(a)
+    cb = _nyx_c(b)
+    return [ca[0] + cb[0], ca[1] + cb[1]]
+
+
+def cplx_sub(a, b):
+    ca = _nyx_c(a)
+    cb = _nyx_c(b)
+    return [ca[0] - cb[0], ca[1] - cb[1]]
+
+
+def cplx_mul(a, b):
+    ca = _nyx_c(a)
+    cb = _nyx_c(b)
+    return [ca[0] * cb[0] - ca[1] * cb[1], ca[0] * cb[1] + ca[1] * cb[0]]
+
+
+def cplx_div(a, b):
+    ca = _nyx_c(a)
+    cb = _nyx_c(b)
+    ar, ai = ca[0], ca[1]
+    br, bi = cb[0], cb[1]
+    if br == 0.0 and bi == 0.0:
+        return [ar / 0.0, ai / 0.0]
+    if abs(br) >= abs(bi):
+        t = bi / br
+        den = br + bi * t
+        return [(ar + ai * t) / den, (ai - ar * t) / den]
+    t = br / bi
+    den = bi + br * t
+    return [(ai + ar * t) / den, (ai * t - ar) / den]
+
+
+def cplx_abs(z):
+    cz = _nyx_c(z)
+    return _nyx_math.hypot(cz[0], cz[1])
+
+
+def cplx_arg(z):
+    cz = _nyx_c(z)
+    return _nyx_math.atan2(cz[1], cz[0])
+
+
+def cplx_conj(z):
+    cz = _nyx_c(z)
+    return [cz[0], -cz[1]]
+
+
+def cplx_exp(z):
+    cz = _nyx_c(z)
+    r = _nyx_math.exp(cz[0])
+    return [r * _nyx_math.cos(cz[1]), r * _nyx_math.sin(cz[1])]
+
+
+def cplx_sqrt(z):
+    cz = _nyx_c(z)
+    x, y = cz[0], cz[1]
+    r = _nyx_math.hypot(x, y)
+    if r == 0.0:
+        return [0.0, 0.0]
+    if x >= 0.0:
+        re = _nyx_math.sqrt(0.5 * (r + x))
+        im = y / (2.0 * re)
+    else:
+        im_mag = _nyx_math.sqrt(0.5 * (r - x))
+        im = im_mag if y >= 0.0 else -im_mag
+        re = y / (2.0 * im)
+    return [re, im]

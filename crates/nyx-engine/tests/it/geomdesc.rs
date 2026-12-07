@@ -32,6 +32,8 @@ fn sample(t: Ty) -> Value {
         Ty::Spine => json!([{ "Line": { "p0": [0.0, 0.0, 0.0], "p1": [0.0, 0.0, 1.0] } }]),
         Ty::LoftSections => json!([{ "profile": "p", "origin": [0.0, 0.0, 0.0] }]),
         Ty::LoftInterp => json!("Linear"),
+        Ty::ContourSegs => json!([{ "Line": { "p0": [0.0, 0.0], "p1": [1.0, 0.0], "role": "b" } }]),
+        Ty::Box3 => json!([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]),
     }
 }
 
@@ -55,7 +57,7 @@ fn every_kind_is_described_once_with_its_serde_fields() {
     let all = all();
     let kinds: BTreeSet<_> = all.iter().map(|d| d.kind).collect();
     assert_eq!(kinds.len(), all.len(), "a kind is described twice");
-    assert_eq!(all.len(), 27, "the number of Op variants");
+    assert_eq!(all.len(), 28, "the number of Op variants");
     for d in &all {
         let op = build_op(&list, d.kind, &required_args(d)).unwrap_or_else(|e| panic!("{}: {e}", d.kind));
         assert_eq!(kind_of(&op), d.kind);

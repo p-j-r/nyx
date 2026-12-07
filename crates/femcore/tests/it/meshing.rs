@@ -1219,3 +1219,139 @@ fn narrow_2d_sheet_gap_warns_by_default_and_refines_under_gap_cells() {
     );
     assert!(g_fine.mesh.n_cells() > g_coarse.mesh.n_cells());
 }
+
+#[test]
+fn o2_1_size_in_box_refines_locally_in_2d_and_3d_without_global_leakage() {
+    use femcore::meshing::request::{mesh_request_native, MeshRequest};
+    use geom::select::Selector;
+
+    // 1. 2D: box-scoped size rule refines strictly around (0.4..0.6)^2 while leaving (0..0.2)^2 coarse
+    let mut m2 = Model::new_2d();
+    m2.param("h_loc", "0.025");
+    let sq = m2.rect("sq", (0.0, 0.0), (1.0, 1.0));
+    m2.overlay(&[("sq", sq)]);
+    m2.size_in_box(
+        "box_fine",
+        Selector::parse("region(sq)").unwrap(),
+        Some("h_loc".into()),
+        None,
+        None,
+        (0.4, 0.0, 0.4),
+        (0.6, 0.0, 0.6),
+    );
+    let (m2_mesh, ..) = mesh_request_native(
+        &m2.list,
+        &MeshRequest {
+            h: 0.25,
+            ..MeshRequest::default()
+        },
+    )
+    .unwrap();
+    let femcore::mesh::Mesh::D2(cm2) = &m2_mesh else {
+        panic!("expected D2 mesh");
+    };
+    let mut inner_edges = Vec::new();
+    let mut corner_edges = Vec::new();
+    for ci in 0..cm2.n_cells() {
+        let vs = cm2.cell(ci);
+        let cx: f64 = vs.iter().map(|&v| cm2.points[v as usize][0]).sum::<f64>() / 3.0;
+        let cz: f64 = vs.iter().map(|&v| cm2.points[v as usize][1]).sum::<f64>() / 3.0;
+        let max_e = (0..3)
+            .map(|k| {
+                let p0 = cm2.points[vs[k] as usize];
+                let p1 = cm2.points[vs[(k + 1) % 3] as usize];
+                (p1[0] - p0[0]).hypot(p1[1] - p0[1])
+            })
+            .fold(0.0_f64, f64::max);
+        if (0.42..=0.58).contains(&cx) && (0.42..=0.58).contains(&cz) {
+            inner_edges.push(max_e);
+        } else if cx <= 0.2 && cz <= 0.2 {
+            corner_edges.push(max_e);
+        }
+    }
+    assert!(
+        !inner_edges.is_empty(),
+        "expected refined cells inside 2D box"
+    );
+    let inner_mean = inner_edges.iter().sum::<f64>() / inner_edges.len() as f64;
+    assert!(
+        inner_mean < 0.055,
+        "2D box interior should be refined (mean edge {inner_mean})"
+    );
+    if !corner_edges.is_empty() {
+        let corner_mean = corner_edges.iter().sum::<f64>() / corner_edges.len() as f64;
+        assert!(
+            corner_mean > 0.12,
+            "2D box rule must not leak globally (corner mean {corner_mean})"
+        );
+    }
+
+    // 2. 3D: lattice + CDT3D honor box-scoped size with parametric expression without leaking globally
+    let mut m3 = Model::new_3d();
+    m3.param("h_fine", "0.08");
+    let b = m3.box_("b", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+    m3.overlay(&[("b", b)]);
+    m3.size_in_box(
+        "box_fine3",
+        Selector::parse("region(b)").unwrap(),
+        Some("h_fine".into()),
+        None,
+        None,
+        (0.4, 0.4, 0.4),
+        (0.6, 0.6, 0.6),
+    );
+    let ev3 = femcore::meshing::geomdrive::evaluate(&m3.list).unwrap();
+    let (m3_mesh, ..) = mesh_request_native(
+        &m3.list,
+        &MeshRequest {
+            h: 0.4,
+            ..MeshRequest::default()
+        },
+    )
+    .unwrap();
+    let femcore::mesh::Mesh::D3(cm3) = &m3_mesh else {
+        panic!("expected D3 mesh");
+    };
+    let mut inner_3 = Vec::new();
+    let mut outer_3 = Vec::new();
+    for ci in 0..cm3.n_cells() {
+        let vs = cm3.cell(ci);
+        let cen =
+            [0, 1, 2].map(|k| vs.iter().map(|&v| cm3.points[v as usize][k]).sum::<f64>() / 4.0);
+        let d_center = (cen[0] - 0.5)
+            .abs()
+            .max((cen[1] - 0.5).abs())
+            .max((cen[2] - 0.5).abs());
+        let d_corner = cen[0].hypot(cen[1]).hypot(cen[2]);
+        let mut max_e = 0.0_f64;
+        for i in 0..vs.len() {
+            for j in (i + 1)..vs.len() {
+                let p0 = cm3.points[vs[i] as usize];
+                let p1 = cm3.points[vs[j] as usize];
+                max_e = max_e.max(
+                    ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2))
+                        .sqrt(),
+                );
+            }
+        }
+        if d_center < 0.08 {
+            inner_3.push(max_e);
+        } else if d_corner < 0.25 {
+            outer_3.push(max_e);
+        }
+    }
+    assert!(!inner_3.is_empty(), "expected refined 3D tets inside box");
+    let inner3_mean = inner_3.iter().sum::<f64>() / inner_3.len() as f64;
+    assert!(
+        inner3_mean < 0.14,
+        "3D box interior should be refined (mean {inner3_mean})"
+    );
+    if !outer_3.is_empty() {
+        let outer3_mean = outer_3.iter().sum::<f64>() / outer_3.len() as f64;
+        assert!(
+            outer3_mean > 0.22,
+            "3D box rule must not leak globally (corner mean {outer3_mean})"
+        );
+    }
+    let _ = ev3;
+}

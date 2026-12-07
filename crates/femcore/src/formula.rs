@@ -444,6 +444,13 @@ impl<'a, 'n> P<'a, 'n> {
         match name {
             "pi" => return Ok(V::S(Tree::num(std::f64::consts::PI))),
             "e" => return Ok(V::S(Tree::num(std::f64::consts::E))),
+            "mu_0" => return Ok(V::S(Tree::num(4.0e-7 * std::f64::consts::PI))),
+            "c_0" => return Ok(V::S(Tree::num(299_792_458.0))),
+            "eps_0" => {
+                const MU0: f64 = 4.0e-7 * std::f64::consts::PI;
+                const C0: f64 = 299_792_458.0;
+                return Ok(V::S(Tree::num(1.0 / (MU0 * C0 * C0))));
+            }
             _ => {}
         }
         match self.names.name(name) {
@@ -456,7 +463,7 @@ impl<'a, 'n> P<'a, 'n> {
                     if known.is_empty() {
                         String::new()
                     } else {
-                        format!(" (the names are: {known}, pi, e)")
+                        format!(" (the names are: {known}, pi, e, mu_0, eps_0, c_0)")
                     }
                 ))
             }
@@ -923,5 +930,21 @@ mod tests {
             .unwrap()
             .check(&[false, false, true, false, false, false, false])
             .is_err());
+    }
+
+    #[test]
+    fn physical_constants_mu0_eps0_c0_parse_and_evaluate() {
+        let leaf = real_leaves();
+        let mu0 = eval("mu_0", &leaf).re;
+        let c0 = eval("c_0", &leaf).re;
+        let eps0 = eval("eps_0", &leaf).re;
+        assert!((mu0 - 4.0e-7 * std::f64::consts::PI).abs() < 1e-22);
+        assert!((c0 - 299_792_458.0).abs() < 1e-6);
+        let prod = eval("1 / sqrt(mu_0 * eps_0)", &leaf).re;
+        assert!((prod - c0).abs() / c0 < 1e-14, "c = {prod} vs {c0}");
+        assert!((eps0 - 8.854187817620389e-12).abs() / eps0 < 1e-14);
+        assert!(parse("foo", &mut Map)
+            .unwrap_err()
+            .contains("pi, e, mu_0, eps_0, c_0"));
     }
 }

@@ -131,43 +131,79 @@ fn resolve_symmetry_bcs_with(
 ) -> Result<Vec<Bc>, String> {
     let mut out = Vec::with_capacity(bcs.len());
     for bc in bcs {
-        let BcKind::Symmetry { parity } = bc.kind else {
-            out.push(bc.clone());
-            continue;
-        };
-        for &lbl in &bc.labels {
-            let mut axis: Option<usize> = None;
-            for f in 0..n_facets {
-                if facet_label(f) != lbl {
-                    continue;
-                }
-                let ax = axis_from_normal(facet_normal(f), dim)?;
-                match axis {
-                    Some(prev) if prev != ax => {
-                        return Err("symmetry boundary must have a single axis-aligned normal (x, y, or z)".into());
+        match bc.kind {
+            BcKind::Symmetry { parity } => {
+                for &lbl in &bc.labels {
+                    let mut axis: Option<usize> = None;
+                    for f in 0..n_facets {
+                        if facet_label(f) != lbl {
+                            continue;
+                        }
+                        let ax = axis_from_normal(facet_normal(f), dim)?;
+                        match axis {
+                            Some(prev) if prev != ax => {
+                                return Err(
+                                    "symmetry boundary must have a single axis-aligned normal (x, y, or z)".into()
+                                );
+                            }
+                            None => axis = Some(ax),
+                            _ => {}
+                        }
                     }
-                    None => axis = Some(ax),
-                    _ => {}
+                    let ax = axis.ok_or_else(|| format!("symmetry boundary label {lbl} selects no facets"))?;
+                    let fixed = match parity {
+                        SymmetryParity::Even => [ax == 0, ax == 1, ax == 2],
+                        SymmetryParity::Odd => [ax != 0, ax != 1, ax != 2],
+                    };
+                    out.push(Bc { labels: vec![lbl], kind: BcKind::Fixed { fixed, values: [0.0; 3] } });
                 }
             }
-            let ax = axis.ok_or_else(|| format!("symmetry boundary label {lbl} selects no facets"))?;
-            let fixed = match parity {
-                SymmetryParity::Even => [ax == 0, ax == 1, ax == 2],
-                SymmetryParity::Odd => [ax != 0, ax != 1, ax != 2],
-            };
-            out.push(Bc { labels: vec![lbl], kind: BcKind::Fixed { fixed, values: [0.0; 3] } });
+            BcKind::Roller => {
+                for &lbl in &bc.labels {
+                    let mut axis: Option<usize> = None;
+                    let mut aligned = true;
+                    let mut found = false;
+                    for f in 0..n_facets {
+                        if facet_label(f) != lbl {
+                            continue;
+                        }
+                        found = true;
+                        match axis_from_normal(facet_normal(f), dim) {
+                            Ok(ax) => match axis {
+                                Some(prev) if prev != ax => aligned = false,
+                                None => axis = Some(ax),
+                                _ => {}
+                            },
+                            Err(_) => aligned = false,
+                        }
+                    }
+                    if !found {
+                        return Err(format!("roller boundary label {lbl} selects no facets"));
+                    }
+                    if aligned {
+                        let ax = axis.unwrap();
+                        out.push(Bc {
+                            labels: vec![lbl],
+                            kind: BcKind::Fixed { fixed: [ax == 0, ax == 1, ax == 2], values: [0.0; 3] },
+                        });
+                    } else {
+                        out.push(Bc { labels: vec![lbl], kind: BcKind::Roller });
+                    }
+                }
+            }
+            _ => out.push(bc.clone()),
         }
     }
     Ok(out)
 }
 
-/// Expands `BcKind::Symmetry` into axis-aligned `BcKind::Fixed` constraints on [`Discretisation`].
+/// Expands `BcKind::Symmetry` (and axis-aligned `BcKind::Roller`) into axis-aligned `BcKind::Fixed` constraints on [`Discretisation`].
 pub(crate) fn maybe_resolve_symmetry_simplex<'a>(
     mesh: &Discretisation,
     spec: &'a Problem,
     slot: &'a mut Option<Problem>,
 ) -> Result<&'a Problem, String> {
-    if !spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Symmetry { .. })) {
+    if !spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Symmetry { .. } | BcKind::Roller)) {
         return Ok(spec);
     }
     let resolved_bcs = resolve_symmetry_bcs_with(
@@ -197,13 +233,13 @@ pub(crate) fn maybe_resolve_symmetry_simplex<'a>(
     Ok(slot.as_ref().expect("slot populated"))
 }
 
-/// Expands `BcKind::Symmetry` into axis-aligned `BcKind::Fixed` constraints on [`MixedDiscretisation`].
+/// Expands `BcKind::Symmetry` (and axis-aligned `BcKind::Roller`) into axis-aligned `BcKind::Fixed` constraints on [`MixedDiscretisation`].
 pub(crate) fn maybe_resolve_symmetry_mixed<'a>(
     mixed: &MixedDiscretisation,
     spec: &'a Problem,
     slot: &'a mut Option<Problem>,
 ) -> Result<&'a Problem, String> {
-    if !spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Symmetry { .. })) {
+    if !spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Symmetry { .. } | BcKind::Roller)) {
         return Ok(spec);
     }
     let resolved_bcs = resolve_symmetry_bcs_with(
@@ -699,6 +735,494 @@ pub(crate) fn push_prestress_energy_scalars(
     );
 }
 
+/// Emits `stretching energy share i` and `bending energy share i` normalized by total modal strain energy
+/// `E_el + E_geom` so they partition `elastic energy share i` into membrane vs flexural energy (`O4-3`).
+pub(crate) fn push_prestress_bending_stretching_scalars(
+    scalars: &mut Vec<(String, Scalar)>,
+    mode_scalars: &mut Vec<ModeScalarMeta>,
+    mode_index: usize,
+    e_el: f64,
+    e_geom: f64,
+    e_stretch: f64,
+    e_bend: f64,
+) {
+    let denom = e_el + e_geom;
+    let scale = (e_el.abs() + e_geom.abs()).max(1e-300);
+    let (stretch_share, bend_share) = if denom.abs() > 1e-30 * scale {
+        let sum_sb = e_stretch + e_bend;
+        if sum_sb > 1e-30 * e_el.abs().max(1e-300) {
+            let s = e_el / sum_sb;
+            ((e_stretch * s) / denom, (e_bend * s) / denom)
+        } else {
+            (e_el / denom, 0.0)
+        }
+    } else {
+        (0.0, 0.0)
+    };
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        mode_index,
+        "stretching energy share",
+        "",
+        format!("stretching energy share {}", mode_index + 1),
+        Scalar::Num(stretch_share),
+    );
+    nyx_physics::push_mode_scalar(
+        scalars,
+        mode_scalars,
+        mode_index,
+        "bending energy share",
+        "",
+        format!("bending energy share {}", mode_index + 1),
+        Scalar::Num(bend_share),
+    );
+}
+
+fn invert_small_sym(mat: &[f64], n: usize) -> Vec<f64> {
+    let mut a = vec![0.0; n * 2 * n];
+    let mut max_diag = 0.0_f64;
+    for i in 0..n {
+        max_diag = max_diag.max(mat[i * n + i].abs());
+    }
+    let reg = 1e-30 * max_diag.max(1.0);
+    for i in 0..n {
+        for j in 0..n {
+            a[i * 2 * n + j] = mat[i * n + j] + if i == j { reg } else { 0.0 };
+        }
+        a[i * 2 * n + n + i] = 1.0;
+    }
+    for col in 0..n {
+        let mut piv = col;
+        let mut best = a[col * 2 * n + col].abs();
+        for r in (col + 1)..n {
+            let v = a[r * 2 * n + col].abs();
+            if v > best {
+                best = v;
+                piv = r;
+            }
+        }
+        if piv != col {
+            for c in 0..(2 * n) {
+                a.swap(col * 2 * n + c, piv * 2 * n + c);
+            }
+        }
+        let d = a[col * 2 * n + col];
+        if d.abs() <= 1e-300 {
+            continue;
+        }
+        let inv_d = 1.0 / d;
+        for c in col..(2 * n) {
+            a[col * 2 * n + c] *= inv_d;
+        }
+        for r in 0..n {
+            if r == col {
+                continue;
+            }
+            let f = a[r * 2 * n + col];
+            if f == 0.0 {
+                continue;
+            }
+            for c in col..(2 * n) {
+                let v = a[col * 2 * n + c];
+                a[r * 2 * n + c] -= f * v;
+            }
+        }
+    }
+    let mut inv = vec![0.0; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            inv[i * n + j] = a[i * 2 * n + n + j];
+        }
+    }
+    inv
+}
+
+struct BendingSplitColPlan {
+    ns: usize,
+    cell_col: Vec<Option<usize>>,
+    n_cols: usize,
+}
+
+fn build_bending_split_col_plan(
+    dim: usize,
+    n_cells: usize,
+    is_active: impl Fn(usize) -> bool,
+    cell_bbox_and_centroid: impl Fn(usize) -> ([f64; 3], [f64; 3], [f64; 3]),
+) -> BendingSplitColPlan {
+    let ns = if dim == 2 { 3 } else { 6 };
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut spans: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut centroids = vec![[0.0; 3]; n_cells];
+    let mut active = vec![false; n_cells];
+    for ci in 0..n_cells {
+        if !is_active(ci) {
+            continue;
+        }
+        active[ci] = true;
+        let (c_lo, c_hi, cent) = cell_bbox_and_centroid(ci);
+        centroids[ci] = cent;
+        for k in 0..dim {
+            lo[k] = lo[k].min(c_lo[k]);
+            hi[k] = hi[k].max(c_hi[k]);
+            spans[k].push((c_hi[k] - c_lo[k]).max(0.0));
+        }
+    }
+    if !active.iter().any(|&a| a) {
+        return BendingSplitColPlan { ns, cell_col: vec![None; n_cells], n_cols: 0 };
+    }
+    let mut thin_axis = 0usize;
+    let mut thin_ext = f64::INFINITY;
+    let mut ext = [0.0; 3];
+    for k in 0..dim {
+        ext[k] = (hi[k] - lo[k]).max(0.0);
+        if ext[k] < thin_ext {
+            thin_ext = ext[k];
+            thin_axis = k;
+        }
+    }
+    let inplane: Vec<usize> = (0..dim).filter(|&k| k != thin_axis).collect();
+    let mut nbins = vec![1usize; inplane.len()];
+    let mut bin_w = vec![1.0_f64; inplane.len()];
+    for (idx, &ax) in inplane.iter().enumerate() {
+        let s = &mut spans[ax];
+        s.sort_by(|a, b| a.total_cmp(b));
+        let med = s.get(s.len() / 2).copied().unwrap_or(ext[ax]).max(1e-12);
+        let target_w = (2.0 * med).max(1e-12 * ext[ax].max(1.0));
+        let nb = (ext[ax] / target_w).floor().clamp(1.0, 64.0) as usize;
+        nbins[idx] = nb.max(1);
+        bin_w[idx] = if ext[ax] > 0.0 { ext[ax] / (nbins[idx] as f64) } else { 1.0 };
+    }
+    let mut raw_map: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut cell_col = vec![None; n_cells];
+    for ci in 0..n_cells {
+        if !active[ci] {
+            continue;
+        }
+        let mut flat = 0usize;
+        let mut stride = 1usize;
+        for (idx, &ax) in inplane.iter().enumerate() {
+            let b = (((centroids[ci][ax] - lo[ax]) / bin_w[idx]).floor() as isize).clamp(0, (nbins[idx] - 1) as isize)
+                as usize;
+            flat += b * stride;
+            stride *= nbins[idx];
+        }
+        let next_id = raw_map.len();
+        let cid = *raw_map.entry(flat).or_insert(next_id);
+        cell_col[ci] = Some(cid);
+    }
+    BendingSplitColPlan { ns, cell_col, n_cols: raw_map.len() }
+}
+
+struct BendingSplitCache {
+    ns: usize,
+    cell_col: Vec<Option<usize>>,
+    n_cols: usize,
+    m_col_inv: Vec<Vec<f64>>,
+}
+
+impl BendingSplitCache {
+    fn from_simplex(mesh: &Discretisation, c6: &[M6], plane: Plane, thickness: f64, inactive: &[i32]) -> Self {
+        let d = mesh.dim;
+        let inact: BTreeSet<i32> = inactive.iter().copied().collect();
+        let plan = build_bending_split_col_plan(
+            d,
+            mesh.n_cells(),
+            |ci| !inact.contains(&mesh.cell_labels[ci]),
+            |ci| {
+                let cv = mesh.cell(ci);
+                let mut clo = [f64::INFINITY; 3];
+                let mut chi = [f64::NEG_INFINITY; 3];
+                let mut cent = [0.0; 3];
+                for &v in cv {
+                    let p = mesh.point(v as usize);
+                    for k in 0..d {
+                        clo[k] = clo[k].min(p[k]);
+                        chi[k] = chi[k].max(p[k]);
+                        cent[k] += p[k];
+                    }
+                }
+                let inv = 1.0 / (cv.len() as f64);
+                for k in 0..d {
+                    cent[k] *= inv;
+                }
+                (clo, chi, cent)
+            },
+        );
+        let ns = plan.ns;
+        let n_cols = plan.n_cols;
+        let mut m_cols = vec![vec![0.0; ns * ns]; n_cols];
+        let thk = if d == 2 { thickness } else { 1.0 };
+        let rule = RefElement::new(d, 1, 4);
+        let geo = geometry(mesh);
+        let w_sum: f64 = rule.w.iter().sum();
+        for ci in 0..mesh.n_cells() {
+            let Some(col) = plan.cell_col[ci] else { continue };
+            let dm = d_matrix(&c6[ci], d, plane);
+            let cell_v = w_sum * geo.vol[ci].abs() * thk;
+            for (dst, &v) in m_cols[col].iter_mut().zip(&dm) {
+                *dst += cell_v * v;
+            }
+        }
+        let m_col_inv = m_cols.iter().map(|m| invert_small_sym(m, ns)).collect();
+        Self { ns, cell_col: plan.cell_col, n_cols, m_col_inv }
+    }
+
+    fn from_mixed(mixed: &MixedDiscretisation, c6: &[M6], plane: Plane, thickness: f64, inactive: &[i32]) -> Self {
+        let d = mixed.dim;
+        let inact: BTreeSet<i32> = inactive.iter().copied().collect();
+        let plan = build_bending_split_col_plan(
+            d,
+            mixed.n_cells(),
+            |ci| !inact.contains(&mixed.cell_labels[ci]),
+            |ci| {
+                let cv = mixed.cell(ci);
+                let mut clo = [f64::INFINITY; 3];
+                let mut chi = [f64::NEG_INFINITY; 3];
+                let mut cent = [0.0; 3];
+                for &v in cv {
+                    let p3 = if d == 3 {
+                        mixed.point3(v as usize)
+                    } else {
+                        let p = mixed.point(v as usize);
+                        [p[0], p[1], 0.0]
+                    };
+                    for k in 0..d {
+                        clo[k] = clo[k].min(p3[k]);
+                        chi[k] = chi[k].max(p3[k]);
+                        cent[k] += p3[k];
+                    }
+                }
+                let inv = 1.0 / (cv.len() as f64);
+                for k in 0..d {
+                    cent[k] *= inv;
+                }
+                (clo, chi, cent)
+            },
+        );
+        let ns = plan.ns;
+        let n_cols = plan.n_cols;
+        let mut m_cols = vec![vec![0.0; ns * ns]; n_cols];
+        let thk = if d == 2 { thickness } else { 1.0 };
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        for ci in 0..mixed.n_cells() {
+            let Some(col) = plan.cell_col[ci] else { continue };
+            let ct = mixed.cell_type(ci);
+            let iso = IsoparametricCell::from_mesh(mixed, ci);
+            let rule = quad_rule_mixed(ct, if iso.curved { 6 } else { 4 });
+            let mut cell_v = 0.0;
+            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+                cell_v += wq * jg.det.abs() * thk;
+            }
+            let dm = d_matrix(&c6[ci], d, plane);
+            for (dst, &v) in m_cols[col].iter_mut().zip(&dm) {
+                *dst += cell_v * v;
+            }
+        }
+        let m_col_inv = m_cols.iter().map(|m| invert_small_sym(m, ns)).collect();
+        Self { ns, cell_col: plan.cell_col, n_cols, m_col_inv }
+    }
+
+    fn accum_qp(
+        ns: usize,
+        w_eff: f64,
+        dm: &[f64],
+        grad: &[f64],
+        d: usize,
+        cdofs: &[usize],
+        nloc: usize,
+        n1: usize,
+        u_re: &[f64],
+        u_im: Option<&[f64]>,
+        b: &mut [f64],
+        eps_r: &mut [f64],
+        eps_i: &mut [f64],
+        r_col_re: &mut [f64],
+        r_col_im: &mut [f64],
+        e_el: &mut f64,
+    ) {
+        let nd = d * nloc;
+        b_matrix(grad, nloc, d, b);
+        for s in 0..ns {
+            let mut sr = 0.0;
+            let mut si = 0.0;
+            for comp in 0..d {
+                let base = comp * n1;
+                for a in 0..nloc {
+                    let bval = b[s * nd + comp * nloc + a];
+                    if bval != 0.0 {
+                        let g = cdofs[a] + base;
+                        sr += bval * u_re[g];
+                        if let Some(ui) = u_im {
+                            si += bval * ui[g];
+                        }
+                    }
+                }
+            }
+            eps_r[s] = sr;
+            eps_i[s] = si;
+        }
+        for r in 0..ns {
+            let mut dr = 0.0;
+            let mut di = 0.0;
+            for c_idx in 0..ns {
+                let d_rc = dm[r * ns + c_idx];
+                dr += d_rc * eps_r[c_idx];
+                di += d_rc * eps_i[c_idx];
+            }
+            *e_el += 0.5 * w_eff * (eps_r[r] * dr + eps_i[r] * di);
+            r_col_re[r] += w_eff * dr;
+            r_col_im[r] += w_eff * di;
+        }
+    }
+
+    fn finish_split(&self, e_el: f64, r_re: &[Vec<f64>], r_im: &[Vec<f64>]) -> (f64, f64) {
+        let ns = self.ns;
+        let mut e_stretch = 0.0_f64;
+        for col in 0..self.n_cols {
+            let inv = &self.m_col_inv[col];
+            let rr = &r_re[col];
+            let ri = &r_im[col];
+            for i in 0..ns {
+                let mut wr = 0.0;
+                let mut wi = 0.0;
+                for j in 0..ns {
+                    wr += inv[i * ns + j] * rr[j];
+                    wi += inv[i * ns + j] * ri[j];
+                }
+                e_stretch += 0.5 * (rr[i] * wr + ri[i] * wi);
+            }
+        }
+        let e_stretch = e_stretch.clamp(0.0, e_el.max(0.0));
+        let e_bend = (e_el - e_stretch).max(0.0);
+        (e_stretch, e_bend)
+    }
+
+    fn eval_simplex(
+        &self,
+        mesh: &Discretisation,
+        order: usize,
+        c6: &[M6],
+        plane: Plane,
+        thickness: f64,
+        u_re: &[f64],
+        u_im: Option<&[f64]>,
+    ) -> (f64, f64) {
+        if self.n_cols == 0 {
+            return (0.0, 0.0);
+        }
+        let d = mesh.dim;
+        let n1 = mesh.n_dofs(order);
+        let thk = if d == 2 { thickness } else { 1.0 };
+        let re = RefElement::new(d, order, if order > 1 { 2 * (order - 1) } else { 1 }.max(2));
+        let geo = geometry(mesh);
+        let ns = self.ns;
+        let mut cdofs = Vec::new();
+        let mut r_re = vec![vec![0.0; ns]; self.n_cols];
+        let mut r_im = vec![vec![0.0; ns]; self.n_cols];
+        let mut e_el = 0.0;
+        let (mut grad, mut b, mut eps_r, mut eps_i) = (Vec::new(), Vec::new(), vec![0.0; ns], vec![0.0; ns]);
+        for ci in 0..mesh.n_cells() {
+            let Some(col) = self.cell_col[ci] else { continue };
+            mesh.cell_dofs(ci, order, &mut cdofs);
+            let nloc = cdofs.len();
+            grad.resize(nloc * d, 0.0);
+            b.resize(ns * d * nloc, 0.0);
+            let dm = d_matrix(&c6[ci], d, plane);
+            for (q, &wq) in re.w.iter().enumerate() {
+                let w_eff = wq * geo.vol[ci].abs() * thk;
+                shape_gradients(&re, &geo, ci, q, &mut grad);
+                Self::accum_qp(
+                    ns,
+                    w_eff,
+                    &dm,
+                    &grad,
+                    d,
+                    &cdofs,
+                    nloc,
+                    n1,
+                    u_re,
+                    u_im,
+                    &mut b,
+                    &mut eps_r,
+                    &mut eps_i,
+                    &mut r_re[col],
+                    &mut r_im[col],
+                    &mut e_el,
+                );
+            }
+        }
+        self.finish_split(e_el, &r_re, &r_im)
+    }
+
+    fn eval_mixed(
+        &self,
+        mixed: &MixedDiscretisation,
+        dof_map: &MixedLagrangeDofMap,
+        c6: &[M6],
+        plane: Plane,
+        thickness: f64,
+        u_re: &[f64],
+        u_im: Option<&[f64]>,
+    ) -> (f64, f64) {
+        if self.n_cols == 0 {
+            return (0.0, 0.0);
+        }
+        let d = mixed.dim;
+        let n1 = dof_map.n_dofs;
+        let order = dof_map.space.order();
+        let thk = if d == 2 { thickness } else { 1.0 };
+        let ns = self.ns;
+        let mut r_re = vec![vec![0.0; ns]; self.n_cols];
+        let mut r_im = vec![vec![0.0; ns]; self.n_cols];
+        let mut e_el = 0.0;
+        let (mut sn, mut sdn, mut vals, mut dxi) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut grad, mut b, mut eps_r, mut eps_i) = (Vec::new(), Vec::new(), vec![0.0; ns], vec![0.0; ns]);
+        for ci in 0..mixed.n_cells() {
+            let Some(col) = self.cell_col[ci] else { continue };
+            let ct = mixed.cell_type(ci);
+            let iso = IsoparametricCell::from_mesh(mixed, ci);
+            let deg = if iso.curved { 2 * order + 4 } else { 2 * order + 2 };
+            let rule = quad_rule_mixed(ct, deg);
+            let cdofs = dof_map.cell_dofs(ci);
+            let nloc = cdofs.len();
+            grad.resize(nloc * d, 0.0);
+            b.resize(ns * d * nloc, 0.0);
+            let dm = d_matrix(&c6[ci], d, plane);
+            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+                lagrange_shape_into(ct, dof_map.space, xi, &mut vals, &mut dxi);
+                for a in 0..nloc {
+                    let gp = jg.map_grad(dxi[a]);
+                    grad[a * d..a * d + d].copy_from_slice(&gp[..d]);
+                }
+                let w_eff = wq * jg.det.abs() * thk;
+                Self::accum_qp(
+                    ns,
+                    w_eff,
+                    &dm,
+                    &grad,
+                    d,
+                    cdofs,
+                    nloc,
+                    n1,
+                    u_re,
+                    u_im,
+                    &mut b,
+                    &mut eps_r,
+                    &mut eps_i,
+                    &mut r_re[col],
+                    &mut r_im[col],
+                    &mut e_el,
+                );
+            }
+        }
+        self.finish_split(e_el, &r_re, &r_im)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_damped_eigen_result<F>(
     order: usize,
@@ -716,6 +1240,54 @@ pub(crate) fn build_damped_eigen_result<F>(
     prestress_vm: Option<f64>,
     m1_l2: Option<&Csr>,
     prestress_mats: Option<(&Csr, &Csr)>,
+    t0: Instant,
+    make_fields: F,
+) -> SolveResult
+where
+    F: FnMut(&[C]) -> (Vec<Field>, Vec<CellField>),
+{
+    build_damped_eigen_result_ex(
+        order,
+        d,
+        n,
+        free,
+        freqs_hz,
+        vecs_free,
+        residuals,
+        solver_kind,
+        converged,
+        kdim,
+        restarts,
+        note_prefix,
+        prestress_vm,
+        m1_l2,
+        prestress_mats,
+        &[],
+        None,
+        t0,
+        make_fields,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_damped_eigen_result_ex<F>(
+    order: usize,
+    d: usize,
+    n: usize,
+    free: &[usize],
+    freqs_hz: &[C],
+    vecs_free: &[Vec<C>],
+    residuals: &[f64],
+    solver_kind: &str,
+    converged: bool,
+    kdim: usize,
+    restarts: usize,
+    note_prefix: Option<&str>,
+    prestress_vm: Option<f64>,
+    m1_l2: Option<&Csr>,
+    prestress_mats: Option<(&Csr, &Csr)>,
+    rotations: &[(usize, [[f64; 3]; 3])],
+    split_fn: Option<&dyn Fn(&[C]) -> (f64, f64)>,
     t0: Instant,
     mut make_fields: F,
 ) -> SolveResult
@@ -744,6 +1316,9 @@ where
             for (a, &dof) in free.iter().enumerate() {
                 u[dof] = vecs_free[i][a];
             }
+        }
+        if !rotations.is_empty() {
+            unrotate_complex_in_place(&mut u, n1, d, rotations);
         }
         let (fields, cell_fields) = make_fields(&u);
         let q = if f.im.abs() > 0.0 { f.re / (2.0 * f.im) } else { f64::INFINITY };
@@ -812,6 +1387,18 @@ where
             let e_el = quad_energy_csr_complex(k_el, &u);
             let e_geom = quad_energy_csr_complex(k_sigma, &u);
             push_prestress_energy_scalars(&mut scalars, &mut mode_scalars, j, e_el, e_geom);
+            if let Some(sf) = split_fn {
+                let (e_stretch, e_bend) = sf(&u);
+                push_prestress_bending_stretching_scalars(
+                    &mut scalars,
+                    &mut mode_scalars,
+                    j,
+                    e_el,
+                    e_geom,
+                    e_stretch,
+                    e_bend,
+                );
+            }
         }
     }
     let mut log = Vec::new();
@@ -890,10 +1477,28 @@ fn solve_damped_eigenfrequency_simplex(
     }
     let n_ask =
         if spec.min_freq_hz > 0.0 { (n_modes + 6).min(free.len().saturating_sub(1)).max(n_modes) } else { n_modes };
-    let k_complex =
+    let k_complex_raw =
         structural_loss_k_complex_simplex(mesh, &st.c6, eta_s, spec.order, spec.plane, spec.thickness, k_re);
+    let k_complex = rotate_ccsr_blocks(&k_complex_raw, n1, d, &st.rotations);
+    let m_rot = if st.rotations.is_empty() {
+        std::borrow::Cow::Borrowed(m)
+    } else {
+        std::borrow::Cow::Owned(rotate_csr_blocks(m, n1, d, &st.rotations))
+    };
     let kf = k_complex.submatrix(&free, &free);
-    let mf = m.submatrix(&free, &free).to_complex();
+    let mf = m_rot.submatrix(&free, &free).to_complex();
+    let split_cache = prestress_mats
+        .is_some()
+        .then(|| BendingSplitCache::from_simplex(mesh, &st.c6, spec.plane, spec.thickness, &spec.inactive));
+    let split_cb = |u: &[C]| -> (f64, f64) {
+        let u_re: Vec<f64> = u.iter().map(|z| z.re).collect();
+        let u_im: Vec<f64> = u.iter().map(|z| z.im).collect();
+        split_cache.as_ref().map_or((0.0, 0.0), |sc| {
+            sc.eval_simplex(mesh, spec.order, &st.c6, spec.plane, spec.thickness, &u_re, Some(&u_im))
+        })
+    };
+    let split_ref: Option<&dyn Fn(&[C]) -> (f64, f64)> =
+        split_cache.as_ref().map(|_| &split_cb as &dyn Fn(&[C]) -> (f64, f64));
     let has_visc = has_any_viscosity(eta6_raw);
     let intrinsic_note = if lrb_labels.is_empty() && (has_any_loss(eta_s) || has_visc) {
         Some(" (intrinsic material loss_factor/cryo_qm_floor or viscosity active; set damping='off' to omit)")
@@ -911,7 +1516,8 @@ fn solve_damped_eigenfrequency_simplex(
             let c_visc = assemble_solid(mesh, &eta6, spec.order, spec.plane, spec.thickness);
             cfull = if cfull.nnz() == 0 { c_visc } else { cfull.add_scaled(&c_visc, 1.0) };
         }
-        let cf = cfull.submatrix(&free, &free).to_complex();
+        let cfull_rot = rotate_csr_blocks(&cfull, n1, d, &st.rotations);
+        let cf = cfull_rot.submatrix(&free, &free).to_complex();
         let q = solve_qep_normalized(&kf, &cf, &mf, f_search, n_ask, 1e-10)?;
         let mut items: Vec<(C, usize)> = q
             .omegas
@@ -935,7 +1541,7 @@ fn solve_damped_eigenfrequency_simplex(
             residuals.push(q.residuals[i]);
         }
         let note = format!("quadratic damped eigenproblem of size {}{}", 2 * free.len(), intrinsic_note.unwrap_or(""));
-        return Ok(build_damped_eigen_result(
+        return Ok(build_damped_eigen_result_ex(
             spec.order,
             d,
             n,
@@ -951,6 +1557,8 @@ fn solve_damped_eigenfrequency_simplex(
             prestress_vm,
             m1_l2,
             prestress_mats,
+            &st.rotations,
+            split_ref,
             t0,
             |u| {
                 let (flds, cells) = complex_mode_fields(mesh, spec.order, u);
@@ -996,7 +1604,7 @@ fn solve_damped_eigenfrequency_simplex(
         vecs.push(v);
         res.push(r);
     }
-    Ok(build_damped_eigen_result(
+    Ok(build_damped_eigen_result_ex(
         spec.order,
         d,
         n,
@@ -1012,6 +1620,8 @@ fn solve_damped_eigenfrequency_simplex(
         prestress_vm,
         m1_l2,
         prestress_mats,
+        &st.rotations,
+        split_ref,
         t0,
         |u| {
             let (flds, cells) = complex_mode_fields(mesh, spec.order, u);
@@ -1049,7 +1659,7 @@ fn solve_damped_eigenfrequency_mixed(
     }
     let n_ask =
         if spec.min_freq_hz > 0.0 { (n_modes + 6).min(free.len().saturating_sub(1)).max(n_modes) } else { n_modes };
-    let k_complex = structural_loss_k_complex_mixed(
+    let k_complex_raw = structural_loss_k_complex_mixed(
         mixed,
         dof_map,
         &st.c6,
@@ -1059,8 +1669,26 @@ fn solve_damped_eigenfrequency_mixed(
         &spec.inactive,
         k_re,
     );
+    let k_complex = rotate_ccsr_blocks(&k_complex_raw, n1, d, &st.rotations);
+    let m_rot = if st.rotations.is_empty() {
+        std::borrow::Cow::Borrowed(m)
+    } else {
+        std::borrow::Cow::Owned(rotate_csr_blocks(m, n1, d, &st.rotations))
+    };
     let kf = k_complex.submatrix(&free, &free);
-    let mf = m.submatrix(&free, &free).to_complex();
+    let mf = m_rot.submatrix(&free, &free).to_complex();
+    let split_cache = prestress_mats
+        .is_some()
+        .then(|| BendingSplitCache::from_mixed(mixed, &st.c6, spec.plane, spec.thickness, &spec.inactive));
+    let split_cb = |u: &[C]| -> (f64, f64) {
+        let u_re: Vec<f64> = u.iter().map(|z| z.re).collect();
+        let u_im: Vec<f64> = u.iter().map(|z| z.im).collect();
+        split_cache.as_ref().map_or((0.0, 0.0), |sc| {
+            sc.eval_mixed(mixed, dof_map, &st.c6, spec.plane, spec.thickness, &u_re, Some(&u_im))
+        })
+    };
+    let split_ref: Option<&dyn Fn(&[C]) -> (f64, f64)> =
+        split_cache.as_ref().map(|_| &split_cb as &dyn Fn(&[C]) -> (f64, f64));
     let has_visc = has_any_viscosity(eta6_raw);
     let intrinsic_note = if lrb_labels.is_empty() && (has_any_loss(eta_s) || has_visc) {
         Some(" (intrinsic material loss_factor/cryo_qm_floor or viscosity active; set damping='off' to omit)")
@@ -1080,7 +1708,8 @@ fn solve_damped_eigenfrequency_mixed(
                 assemble_solid_mixed_inactive(mixed, dof_map, &eta6, spec.plane, spec.thickness, &spec.inactive);
             cfull = if cfull.nnz() == 0 { c_visc } else { cfull.add_scaled(&c_visc, 1.0) };
         }
-        let cf = cfull.submatrix(&free, &free).to_complex();
+        let cfull_rot = rotate_csr_blocks(&cfull, n1, d, &st.rotations);
+        let cf = cfull_rot.submatrix(&free, &free).to_complex();
         let q = solve_qep_normalized(&kf, &cf, &mf, f_search, n_ask, 1e-10)?;
         let mut items: Vec<(C, usize)> = q
             .omegas
@@ -1104,7 +1733,7 @@ fn solve_damped_eigenfrequency_mixed(
             residuals.push(q.residuals[i]);
         }
         let note = format!("quadratic damped eigenproblem of size {}{}", 2 * free.len(), intrinsic_note.unwrap_or(""));
-        return Ok(build_damped_eigen_result(
+        return Ok(build_damped_eigen_result_ex(
             spec.order,
             d,
             n,
@@ -1120,6 +1749,8 @@ fn solve_damped_eigenfrequency_mixed(
             prestress_vm,
             m1_l2,
             prestress_mats,
+            &st.rotations,
+            split_ref,
             t0,
             |u| complex_mode_fields_mixed(mixed, dof_map, spec.order, u),
         ));
@@ -1163,7 +1794,7 @@ fn solve_damped_eigenfrequency_mixed(
         res.push(r);
     }
     let _ = raw_mesh;
-    Ok(build_damped_eigen_result(
+    Ok(build_damped_eigen_result_ex(
         spec.order,
         d,
         n,
@@ -1179,6 +1810,8 @@ fn solve_damped_eigenfrequency_mixed(
         prestress_vm,
         m1_l2,
         prestress_mats,
+        &st.rotations,
+        split_ref,
         t0,
         |u| complex_mode_fields_mixed(mixed, dof_map, spec.order, u),
     ))
@@ -2003,7 +2636,7 @@ impl ResolvedIeDomains {
         }
         let mut protected = BTreeSet::new();
         for bc in &spec.bcs {
-            if matches!(bc.kind, BcKind::Fixed { .. } | BcKind::Symmetry { .. }) {
+            if matches!(bc.kind, BcKind::Fixed { .. } | BcKind::Symmetry { .. } | BcKind::Roller | BcKind::Pinned) {
                 protected.extend(bc.labels.iter().copied());
             }
         }
@@ -3513,6 +4146,551 @@ pub struct Setup {
     pub c6: Vec<M6>,
     pub fixed: Vec<usize>,
     pub vals: Vec<f64>,
+    /// Optional per-node orthonormal local-frame transforms `(node_dof, Q)` used by oblique
+    /// `roller` / `pinned` boundaries (`u_global = Q u_local`, local comp 0 = normal `u . n`).
+    pub(crate) rotations: Vec<(usize, [[f64; 3]; 3])>,
+}
+
+/// Builds an orthonormal `d x d` rotation matrix `Q` (stored in top-left of `[[f64; 3]; 3]`) whose
+/// column 0 equals the unit normal `n_hat`, preserving any orthogonal Cartesian coordinate axis.
+fn build_local_normal_frame(n_raw: [f64; 3], dim: usize) -> [[f64; 3]; 3] {
+    if dim == 2 {
+        let len = n_raw[0].hypot(n_raw[2]).max(1e-30);
+        let nx = n_raw[0] / len;
+        let nz = n_raw[2] / len;
+        return [[nx, -nz, 0.0], [nz, nx, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let len = (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]).sqrt().max(1e-30);
+    let n = [n_raw[0] / len, n_raw[1] / len, n_raw[2] / len];
+    // Choose a reference axis least aligned with n (preferring y or z when orthogonal so symmetry planes stay exact).
+    let mut ref_k = 0usize;
+    let mut min_abs = f64::INFINITY;
+    for k in [1usize, 2, 0] {
+        if n[k].abs() < min_abs {
+            min_abs = n[k].abs();
+            ref_k = k;
+        }
+    }
+    let mut e = [0.0; 3];
+    e[ref_k] = 1.0;
+    let dot = e[0] * n[0] + e[1] * n[1] + e[2] * n[2];
+    let mut t1 = [e[0] - dot * n[0], e[1] - dot * n[1], e[2] - dot * n[2]];
+    let t1_len = (t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2]).sqrt().max(1e-30);
+    t1 = [t1[0] / t1_len, t1[1] / t1_len, t1[2] / t1_len];
+    let t2 = [n[1] * t1[2] - n[2] * t1[1], n[2] * t1[0] - n[0] * t1[2], n[0] * t1[1] - n[1] * t1[0]];
+    [[n[0], t1[0], t2[0]], [n[1], t1[1], t2[1]], [n[2], t1[2], t2[2]]]
+}
+
+fn coord_wafer_xyz(coords: &[f64], dim: usize, dof: usize) -> [f64; 3] {
+    if dim == 2 {
+        [coords[dof * 2], 0.0, coords[dof * 2 + 1]]
+    } else {
+        [coords[dof * 3], coords[dof * 3 + 1], coords[dof * 3 + 2]]
+    }
+}
+
+/// Collects essential DOF constraints and optional oblique nodal rotations for `BcKind::Roller` and
+/// `BcKind::Pinned` across simplex, mixed, axisymmetric, cross-section, PML, and piezo assemblies (`H3-1`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_pinned_and_oblique_constraints_with(
+    dim: usize,
+    n1: usize,
+    bcs: &[Bc],
+    n_facets: usize,
+    facet_label: impl Fn(usize) -> i32,
+    mut facet_geom: impl FnMut(usize) -> ([f64; 3], [f64; 3], f64),
+    mut boundary_dofs_fn: impl FnMut(&[i32]) -> Vec<usize>,
+    coords: &[f64],
+    seen: &mut BTreeMap<usize, f64>,
+    rotations: &mut Vec<(usize, [[f64; 3]; 3])>,
+    allow_oblique: bool,
+) -> Result<(), String> {
+    let mut rots_map: BTreeMap<usize, [[f64; 3]; 3]> = rotations.iter().copied().collect();
+    let axes = femcore::section::wafer_axes(dim);
+    for bc in bcs {
+        let is_pinned = match bc.kind {
+            BcKind::Pinned => true,
+            BcKind::Roller => false,
+            _ => continue,
+        };
+        for &lbl in &bc.labels {
+            let mut facets_info: Vec<([f64; 3], [f64; 3], f64)> = Vec::new();
+            let mut axis: Option<usize> = None;
+            let mut aligned = true;
+            for f in 0..n_facets {
+                if facet_label(f) != lbl {
+                    continue;
+                }
+                let (normal, cent, area) = facet_geom(f);
+                facets_info.push((normal, cent, area));
+                match axis_from_normal(normal, dim) {
+                    Ok(ax) => match axis {
+                        Some(prev) if prev != ax => aligned = false,
+                        None => axis = Some(ax),
+                        _ => {}
+                    },
+                    Err(_) => aligned = false,
+                }
+            }
+            if facets_info.is_empty() {
+                return Err(format!("{} boundary label {lbl} selects no facets", bc.kind.name()));
+            }
+            let bd = boundary_dofs_fn(&[lbl]);
+            if bd.is_empty() {
+                continue;
+            }
+
+            let centroid = {
+                let mut sum_c = [0.0; 3];
+                let mut sum_a = 0.0;
+                for (_, cent, area) in &facets_info {
+                    let w = area.abs();
+                    for k in 0..3 {
+                        sum_c[k] += w * cent[k];
+                    }
+                    sum_a += w;
+                }
+                if sum_a > 1e-30 {
+                    [sum_c[0] / sum_a, sum_c[1] / sum_a, sum_c[2] / sum_a]
+                } else {
+                    let mut mean = [0.0; 3];
+                    for (_, cent, _) in &facets_info {
+                        for k in 0..3 {
+                            mean[k] += cent[k];
+                        }
+                    }
+                    let inv = 1.0 / (facets_info.len() as f64);
+                    [mean[0] * inv, mean[1] * inv, mean[2] * inv]
+                }
+            };
+            let pin_dof = *bd
+                .iter()
+                .min_by(|&&da, &&db| {
+                    let pa = coord_wafer_xyz(coords, dim, da);
+                    let pb = coord_wafer_xyz(coords, dim, db);
+                    let d2a =
+                        (pa[0] - centroid[0]).powi(2) + (pa[1] - centroid[1]).powi(2) + (pa[2] - centroid[2]).powi(2);
+                    let d2b =
+                        (pb[0] - centroid[0]).powi(2) + (pb[1] - centroid[1]).powi(2) + (pb[2] - centroid[2]).powi(2);
+                    d2a.total_cmp(&d2b).then_with(|| da.cmp(&db))
+                })
+                .unwrap();
+
+            if aligned {
+                let ax = axis.unwrap();
+                let n_comp = axes
+                    .iter()
+                    .position(|&w| w == ax)
+                    .ok_or_else(|| format!("invalid boundary normal axis {ax} for {dim}D"))?;
+                if is_pinned {
+                    for comp in 0..dim {
+                        if comp != n_comp {
+                            for &dof in &bd {
+                                seen.entry(dof + comp * n1).or_insert(0.0);
+                            }
+                        }
+                    }
+                    seen.entry(pin_dof + n_comp * n1).or_insert(0.0);
+                } else {
+                    for &dof in &bd {
+                        seen.entry(dof + n_comp * n1).or_insert(0.0);
+                    }
+                }
+                continue;
+            }
+
+            if !allow_oblique {
+                return Err(format!(
+                    "oblique {} boundary (label {lbl}) is only supported in 2D/3D solid static and eigenfrequency studies",
+                    bc.kind.name()
+                ));
+            }
+            for &dof in &bd {
+                let p = coord_wafer_xyz(coords, dim, dof);
+                let mut best_d2 = f64::INFINITY;
+                for (_, cent, _) in &facets_info {
+                    let d2 = (p[0] - cent[0]).powi(2) + (p[1] - cent[1]).powi(2) + (p[2] - cent[2]).powi(2);
+                    best_d2 = best_d2.min(d2);
+                }
+                let tol_d2 = best_d2 * 2.5 + 1e-24;
+                let mut n_avg = [0.0; 3];
+                for (normal, cent, area) in &facets_info {
+                    let d2 = (p[0] - cent[0]).powi(2) + (p[1] - cent[1]).powi(2) + (p[2] - cent[2]).powi(2);
+                    if d2 <= tol_d2 {
+                        let nlen =
+                            (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt().max(1e-30);
+                        // Facets sharing a straight/smooth boundary can have opposite winding; keep coherent orientation.
+                        let dot_cur = n_avg[0] * normal[0] + n_avg[1] * normal[1] + n_avg[2] * normal[2];
+                        let sgn = if dot_cur < 0.0 { -1.0 } else { 1.0 };
+                        let w = sgn * area.abs().max(1e-30) / nlen;
+                        for k in 0..3 {
+                            n_avg[k] += w * normal[k];
+                        }
+                    }
+                }
+                let q = build_local_normal_frame(n_avg, dim);
+                // Convert any pre-existing zero Cartesian constraints on `dof` into rotated basis constraints,
+                // or constrain additional components if two intersecting oblique boundaries share `dof`.
+                let mut q_active = q;
+                match rots_map.entry(dof) {
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert(q);
+                        let mut pre_fixed_cart = [false; 3];
+                        for comp in 0..dim {
+                            if seen.contains_key(&(dof + comp * n1)) {
+                                let val = seen.remove(&(dof + comp * n1)).unwrap_or(0.0);
+                                if val == 0.0 {
+                                    pre_fixed_cart[comp] = true;
+                                }
+                            }
+                        }
+                        for (comp, &is_f) in pre_fixed_cart.iter().take(dim).enumerate() {
+                            if is_f {
+                                for b in 0..dim {
+                                    if q[comp][b].abs() > 1e-9 {
+                                        seen.entry(dof + b * n1).or_insert(0.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    std::collections::btree_map::Entry::Occupied(e) => {
+                        q_active = *e.get();
+                    }
+                }
+                if is_pinned {
+                    for comp in 1..dim {
+                        // In existing frame `q_active`, express new tangential constraints or all-fixed at intersection.
+                        if q_active == q {
+                            seen.entry(dof + comp * n1).or_insert(0.0);
+                        } else {
+                            for b in 0..dim {
+                                let mut dot = 0.0;
+                                for r_i in 0..dim {
+                                    dot += q[r_i][comp] * q_active[r_i][b];
+                                }
+                                if dot.abs() > 1e-6 {
+                                    seen.entry(dof + b * n1).or_insert(0.0);
+                                }
+                            }
+                        }
+                    }
+                    if dof == pin_dof {
+                        if q_active == q {
+                            seen.entry(dof).or_insert(0.0);
+                        } else {
+                            for b in 0..dim {
+                                let mut dot = 0.0;
+                                for r_i in 0..dim {
+                                    dot += q[r_i][0] * q_active[r_i][b];
+                                }
+                                if dot.abs() > 1e-6 {
+                                    seen.entry(dof + b * n1).or_insert(0.0);
+                                }
+                            }
+                        }
+                    }
+                } else if q_active == q {
+                    seen.entry(dof).or_insert(0.0);
+                } else {
+                    for b in 0..dim {
+                        let mut dot = 0.0;
+                        for r_i in 0..dim {
+                            dot += q[r_i][0] * q_active[r_i][b];
+                        }
+                        if dot.abs() > 1e-6 {
+                            seen.entry(dof + b * n1).or_insert(0.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    *rotations = rots_map.into_iter().collect();
+    Ok(())
+}
+
+/// Convenience helper for axis-aligned `Pinned`/`Roller` constraints across secondary physics
+/// modules (`axisym`, `cross_section`, `pml`, `piezo_asm`) where `n_comp_axes` maps wafer axis indices.
+pub(crate) fn collect_axis_aligned_pinned_simplex(
+    mesh: &Discretisation,
+    order: usize,
+    bcs: &[Bc],
+    seen: &mut BTreeMap<usize, f64>,
+) -> Result<(), String> {
+    if !bcs.iter().any(|b| matches!(b.kind, BcKind::Pinned | BcKind::Roller)) {
+        return Ok(());
+    }
+    let d = mesh.dim;
+    let n1 = mesh.n_dofs(order);
+    let coords = mesh.dof_coordinates(order);
+    let mut rots = Vec::new();
+    collect_pinned_and_oblique_constraints_with(
+        d,
+        n1,
+        bcs,
+        mesh.n_facets(),
+        |f| mesh.facet_labels[f],
+        |f| {
+            let fv = mesh.facet(f);
+            if d == 2 {
+                let p0 = mesh.point(fv[0] as usize);
+                let p1 = mesh.point(fv[1] as usize);
+                let n = [-(p1[1] - p0[1]), 0.0, p1[0] - p0[0]];
+                let c = [0.5 * (p0[0] + p1[0]), 0.0, 0.5 * (p0[1] + p1[1])];
+                (n, c, n[0].hypot(n[2]))
+            } else {
+                let p0 = mesh.point(fv[0] as usize);
+                let p1 = mesh.point(fv[1] as usize);
+                let p2 = mesh.point(fv[2] as usize);
+                let va = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let vb = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let n = [va[1] * vb[2] - va[2] * vb[1], va[2] * vb[0] - va[0] * vb[2], va[0] * vb[1] - va[1] * vb[0]];
+                let c = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0];
+                (n, c, 0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt())
+            }
+        },
+        |lbls| boundary_dofs(mesh, lbls, order),
+        &coords,
+        seen,
+        &mut rots,
+        false,
+    )
+}
+
+pub(crate) fn collect_axis_aligned_pinned_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    bcs: &[Bc],
+    seen: &mut BTreeMap<usize, f64>,
+) -> Result<(), String> {
+    if !bcs.iter().any(|b| matches!(b.kind, BcKind::Pinned | BcKind::Roller)) {
+        return Ok(());
+    }
+    let d = mixed.dim;
+    let n1 = dof_map.n_dofs;
+    let coords = dof_map.dof_coordinates(mixed);
+    let mut rots = Vec::new();
+    collect_pinned_and_oblique_constraints_with(
+        d,
+        n1,
+        bcs,
+        mixed.n_facets(),
+        |f| mixed.facet_labels[f],
+        |f| {
+            let fv = mixed.facet(f);
+            if d == 2 {
+                let p0 = mixed.point(fv[0] as usize);
+                let p1 = mixed.point(fv[1] as usize);
+                let n = [-(p1[1] - p0[1]), 0.0, p1[0] - p0[0]];
+                let c = [0.5 * (p0[0] + p1[0]), 0.0, 0.5 * (p0[1] + p1[1])];
+                (n, c, n[0].hypot(n[2]))
+            } else {
+                let p0 = mixed.point3(fv[0] as usize);
+                let p1 = mixed.point3(fv[1] as usize);
+                let p2 = mixed.point3(fv[2] as usize);
+                let va = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let vb = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let n = [va[1] * vb[2] - va[2] * vb[1], va[2] * vb[0] - va[0] * vb[2], va[0] * vb[1] - va[1] * vb[0]];
+                let mut c = [0.0; 3];
+                for &vi in fv {
+                    let pv = mixed.point3(vi as usize);
+                    for k in 0..3 {
+                        c[k] += pv[k];
+                    }
+                }
+                let inv = 1.0 / (fv.len() as f64);
+                for k in 0..3 {
+                    c[k] *= inv;
+                }
+                (n, c, 0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt())
+            }
+        },
+        |lbls| dof_map.boundary_dofs(mixed, lbls),
+        &coords,
+        seen,
+        &mut rots,
+        false,
+    )
+}
+
+fn rotate_vec(v: &[f64], n1: usize, d: usize, rots: &[(usize, [[f64; 3]; 3])]) -> Vec<f64> {
+    let mut out = v.to_vec();
+    if rots.is_empty() {
+        return out;
+    }
+    for &(node, ref q) in rots {
+        let mut r = [0.0; 3];
+        for c in 0..d {
+            let mut acc = 0.0;
+            for r_i in 0..d {
+                acc += q[r_i][c] * v[r_i * n1 + node];
+            }
+            r[c] = acc;
+        }
+        for c in 0..d {
+            out[c * n1 + node] = r[c];
+        }
+    }
+    out
+}
+
+fn unrotate_vec_in_place(v: &mut [f64], n1: usize, d: usize, rots: &[(usize, [[f64; 3]; 3])]) {
+    if rots.is_empty() {
+        return;
+    }
+    for &(node, ref q) in rots {
+        let mut g = [0.0; 3];
+        for r_i in 0..d {
+            let mut acc = 0.0;
+            for c in 0..d {
+                acc += q[r_i][c] * v[c * n1 + node];
+            }
+            g[r_i] = acc;
+        }
+        for r_i in 0..d {
+            v[r_i * n1 + node] = g[r_i];
+        }
+    }
+}
+
+fn unrotate_complex_in_place(v: &mut [C], n1: usize, d: usize, rots: &[(usize, [[f64; 3]; 3])]) {
+    if rots.is_empty() {
+        return;
+    }
+    for &(node, ref q) in rots {
+        let mut g = [c(0.0, 0.0); 3];
+        for r_i in 0..d {
+            let mut acc = c(0.0, 0.0);
+            for c_i in 0..d {
+                acc += v[c_i * n1 + node] * q[r_i][c_i];
+            }
+            g[r_i] = acc;
+        }
+        for r_i in 0..d {
+            v[r_i * n1 + node] = g[r_i];
+        }
+    }
+}
+
+fn rotate_csr_blocks(a: &Csr, n1: usize, d: usize, rots: &[(usize, [[f64; 3]; 3])]) -> Csr {
+    if rots.is_empty() || a.nnz() == 0 {
+        return a.clone();
+    }
+    let n = d * n1;
+    let mut node_rot = vec![-1isize; n1];
+    for (idx, &(node, _)) in rots.iter().enumerate() {
+        node_rot[node] = idx as isize;
+    }
+    let mut triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(a.nnz());
+    for row in 0..n {
+        let i = row % n1;
+        let cr = row / n1;
+        let ri = node_rot[i];
+        for p in a.indptr()[row]..a.indptr()[row + 1] {
+            let col = a.indices()[p] as usize;
+            let val = a.values()[p];
+            if val == 0.0 {
+                continue;
+            }
+            let j = col % n1;
+            let cc = col / n1;
+            let rj = node_rot[j];
+            if ri < 0 && rj < 0 {
+                triplets.push((row, col, val));
+            } else {
+                for a_comp in 0..d {
+                    let ql = if ri < 0 {
+                        if cr == a_comp {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        rots[ri as usize].1[cr][a_comp]
+                    };
+                    if ql == 0.0 {
+                        continue;
+                    }
+                    for b_comp in 0..d {
+                        let qr = if rj < 0 {
+                            if cc == b_comp {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            rots[rj as usize].1[cc][b_comp]
+                        };
+                        if qr != 0.0 {
+                            triplets.push((a_comp * n1 + i, b_comp * n1 + j, ql * val * qr));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Csr::from_triplets(n, n, &triplets).unwrap()
+}
+
+fn rotate_ccsr_blocks(a: &CCsr, n1: usize, d: usize, rots: &[(usize, [[f64; 3]; 3])]) -> CCsr {
+    if rots.is_empty() || a.nnz() == 0 {
+        return a.clone();
+    }
+    let n = d * n1;
+    let mut node_rot = vec![-1isize; n1];
+    for (idx, &(node, _)) in rots.iter().enumerate() {
+        node_rot[node] = idx as isize;
+    }
+    let mut triplets: Vec<(usize, usize, C)> = Vec::with_capacity(a.nnz());
+    for row in 0..n {
+        let i = row % n1;
+        let cr = row / n1;
+        let ri = node_rot[i];
+        for p in a.indptr()[row]..a.indptr()[row + 1] {
+            let col = a.indices()[p] as usize;
+            let val = a.values()[p];
+            if val.re == 0.0 && val.im == 0.0 {
+                continue;
+            }
+            let j = col % n1;
+            let cc = col / n1;
+            let rj = node_rot[j];
+            if ri < 0 && rj < 0 {
+                triplets.push((row, col, val));
+            } else {
+                for a_comp in 0..d {
+                    let ql = if ri < 0 {
+                        if cr == a_comp {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        rots[ri as usize].1[cr][a_comp]
+                    };
+                    if ql == 0.0 {
+                        continue;
+                    }
+                    for b_comp in 0..d {
+                        let qr = if rj < 0 {
+                            if cc == b_comp {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            rots[rj as usize].1[cc][b_comp]
+                        };
+                        if qr != 0.0 {
+                            triplets.push((a_comp * n1 + i, b_comp * n1 + j, val * (ql * qr)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CCsr::from_triplets(n, n, &triplets).unwrap()
 }
 
 /// Setup stage (materials and essential Dirichlet constraints), supporting monomorphized [`SourceField`].
@@ -3537,7 +4715,9 @@ pub fn setup_with_source<const D: usize, S: SourceField<D>>(
     for dof in untouched_dofs(mesh, order, d, &spec.inactive) {
         seen.insert(dof, 0.0);
     }
-    let coords = if source.is_uniform() { Vec::new() } else { mesh.dof_coordinates(order) };
+    let need_pin_or_oblique = spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Pinned | BcKind::Roller));
+    let mut rotations = Vec::new();
+    let coords = if source.is_uniform() && !need_pin_or_oblique { Vec::new() } else { mesh.dof_coordinates(order) };
     for bc in &spec.bcs {
         if let BcKind::Fixed { fixed, values } = &bc.kind {
             if source.is_uniform() {
@@ -3566,9 +4746,46 @@ pub fn setup_with_source<const D: usize, S: SourceField<D>>(
             }
         }
     }
+    if need_pin_or_oblique {
+        collect_pinned_and_oblique_constraints_with(
+            d,
+            n1,
+            &spec.bcs,
+            mesh.n_facets(),
+            |f| mesh.facet_labels[f],
+            |f| {
+                let fv = mesh.facet(f);
+                if d == 2 {
+                    let p0 = mesh.point(fv[0] as usize);
+                    let p1 = mesh.point(fv[1] as usize);
+                    let n = [-(p1[1] - p0[1]), 0.0, p1[0] - p0[0]];
+                    let c = [0.5 * (p0[0] + p1[0]), 0.0, 0.5 * (p0[1] + p1[1])];
+                    let a = n[0].hypot(n[2]);
+                    (n, c, a)
+                } else {
+                    let p0 = mesh.point(fv[0] as usize);
+                    let p1 = mesh.point(fv[1] as usize);
+                    let p2 = mesh.point(fv[2] as usize);
+                    let va = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                    let vb = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                    let n =
+                        [va[1] * vb[2] - va[2] * vb[1], va[2] * vb[0] - va[0] * vb[2], va[0] * vb[1] - va[1] * vb[0]];
+                    let c =
+                        [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0];
+                    let a = 0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                    (n, c, a)
+                }
+            },
+            |lbls| boundary_dofs(mesh, lbls, order),
+            &coords,
+            &mut seen,
+            &mut rotations,
+            true,
+        )?;
+    }
     let fixed: Vec<usize> = seen.keys().copied().collect();
     let vals: Vec<f64> = seen.values().copied().collect();
-    Ok(Setup { d, n1, c6, fixed, vals })
+    Ok(Setup { d, n1, c6, fixed, vals, rotations })
 }
 
 pub fn setup(mesh: &Discretisation, spec: &Problem) -> Result<Setup, String> {
@@ -3600,7 +4817,9 @@ fn setup_mixed_with_source<const D: usize, S: SourceField<D>>(
     for dof in mixed_untouched_dofs(mixed, dof_map, d, &spec.inactive) {
         seen.insert(dof, 0.0);
     }
-    let coords = if source.is_uniform() { Vec::new() } else { dof_map.dof_coordinates(mixed) };
+    let need_pin_or_oblique = spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Pinned | BcKind::Roller));
+    let mut rotations = Vec::new();
+    let coords = if source.is_uniform() && !need_pin_or_oblique { Vec::new() } else { dof_map.dof_coordinates(mixed) };
     for bc in &spec.bcs {
         if let BcKind::Fixed { fixed, values } = &bc.kind {
             if source.is_uniform() {
@@ -3629,6 +4848,52 @@ fn setup_mixed_with_source<const D: usize, S: SourceField<D>>(
             }
         }
     }
+    if need_pin_or_oblique {
+        collect_pinned_and_oblique_constraints_with(
+            d,
+            n1,
+            &spec.bcs,
+            mixed.n_facets(),
+            |f| mixed.facet_labels[f],
+            |f| {
+                let fv = mixed.facet(f);
+                if d == 2 {
+                    let p0 = mixed.point(fv[0] as usize);
+                    let p1 = mixed.point(fv[1] as usize);
+                    let n = [-(p1[1] - p0[1]), 0.0, p1[0] - p0[0]];
+                    let c = [0.5 * (p0[0] + p1[0]), 0.0, 0.5 * (p0[1] + p1[1])];
+                    let a = n[0].hypot(n[2]);
+                    (n, c, a)
+                } else {
+                    let p0 = mixed.point3(fv[0] as usize);
+                    let p1 = mixed.point3(fv[1] as usize);
+                    let p2 = mixed.point3(fv[2] as usize);
+                    let va = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                    let vb = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                    let n =
+                        [va[1] * vb[2] - va[2] * vb[1], va[2] * vb[0] - va[0] * vb[2], va[0] * vb[1] - va[1] * vb[0]];
+                    let mut c = [0.0; 3];
+                    for &vi in fv {
+                        let pv = mixed.point3(vi as usize);
+                        for k in 0..3 {
+                            c[k] += pv[k];
+                        }
+                    }
+                    let inv = 1.0 / (fv.len() as f64);
+                    for k in 0..3 {
+                        c[k] *= inv;
+                    }
+                    let a = 0.5 * (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                    (n, c, a)
+                }
+            },
+            |lbls| dof_map.boundary_dofs(mixed, lbls),
+            &coords,
+            &mut seen,
+            &mut rotations,
+            true,
+        )?;
+    }
     for dof in ie_domains.outer_clamped_dofs(mixed, dof_map, spec) {
         for k in 0..d {
             seen.entry(dof + k * n1).or_insert(0.0);
@@ -3636,7 +4901,7 @@ fn setup_mixed_with_source<const D: usize, S: SourceField<D>>(
     }
     let fixed: Vec<usize> = seen.keys().copied().collect();
     let vals: Vec<f64> = seen.values().copied().collect();
-    Ok(Setup { d, n1, c6, fixed, vals })
+    Ok(Setup { d, n1, c6, fixed, vals, rotations })
 }
 
 pub struct Thermal {
@@ -4145,8 +5410,18 @@ fn solve_real_modes_with_amg(
     spec: &Problem,
     build_amg: impl FnOnce(&Csr) -> Result<femcore::fem::AmgSystem, String>,
 ) -> Result<(EigPairs, Option<String>, &'static str), String> {
-    let kff = k.submatrix(free, free);
-    let mff = m.submatrix(free, free);
+    let k_rot = if st.rotations.is_empty() {
+        std::borrow::Cow::Borrowed(k)
+    } else {
+        std::borrow::Cow::Owned(rotate_csr_blocks(k, st.n1, st.d, &st.rotations))
+    };
+    let m_rot = if st.rotations.is_empty() {
+        std::borrow::Cow::Borrowed(m)
+    } else {
+        std::borrow::Cow::Owned(rotate_csr_blocks(m, st.n1, st.d, &st.rotations))
+    };
+    let kff = k_rot.submatrix(free, free);
+    let mff = m_rot.submatrix(free, free);
     let mut eig_note: Option<String> = None;
     let sigma = if f_search > 0.0 {
         (2.0 * std::f64::consts::PI * f_search).powi(2)
@@ -4166,20 +5441,26 @@ fn solve_real_modes_with_amg(
     };
     let es = spec.eigen_solver.as_str();
     let use_mixed_fp32 = es == "mixed_fp32";
-    let want_amg = if use_mixed_fp32 || es == "direct" {
+    let prestress_pos_diag = !spec.prestress || kff.diagonal().iter().all(|&d| d > 0.0);
+    let can_amg = st.rotations.is_empty() && prestress_pos_diag;
+    let want_amg = if use_mixed_fp32 || es == "direct" || !st.rotations.is_empty() {
         false
     } else if matches!(es, "amg_lobpcg" | "iterative") {
         if sigma > 0.0 {
             eig_note = Some(format!(
                 "solver '{es}' requires f_search = 0 (SPD lowest modes); using shift-invert factorisation near {f_search:.3e} Hz"
             ));
+        } else if spec.prestress && !prestress_pos_diag {
+            eig_note = Some(format!(
+                "solver '{es}' encountered non-positive prestressed stiffness diagonal; using indefinite shift-invert factorisation"
+            ));
         }
-        f_search <= 0.0 && !spec.prestress
+        f_search <= 0.0 && can_amg
     } else {
         match spec.solver {
             LinearSolver::Direct => false,
-            LinearSolver::Iterative => f_search <= 0.0 && !spec.prestress,
-            LinearSolver::Auto => f_search <= 0.0 && !spec.prestress && big,
+            LinearSolver::Iterative => f_search <= 0.0 && can_amg,
+            LinearSolver::Auto => f_search <= 0.0 && can_amg && big,
         }
     };
     let eig_solve = |kff: &Csr, mff: &Csr| -> Result<(EigPairs, &'static str), String> {
@@ -4193,38 +5474,62 @@ fn solve_real_modes_with_amg(
     };
     let (pairs, solver_kind) = if want_amg {
         // no factorisation: block preconditioned CG (LOBPCG) with one multigrid cycle as preconditioner
-        let shifted_full = k.add_scaled(m, -sigma);
-        let sys = build_amg(&shifted_full)?;
-        let factor = sys.convergence_factor();
-        let force_amg = matches!(es, "amg_lobpcg" | "iterative") || spec.solver == LinearSolver::Iterative;
-        let use_amg =
-            force_amg || factor <= femcore::fem::LOBPCG_MAX_FACTOR || free.len() > femcore::fem::FACTORISE_MAX_FREE;
-        if use_amg {
-            let guard = !force_amg;
-            let res =
-                lobpcg_guarded(&kff, &mff, nm, nm.clamp(4, 8), &|r: &[f64]| sys.precondition_free(r), 1e-8, 400, guard);
-            match res {
-                Ok(r) if r.converged || force_amg => {
+        let shifted_full = k_rot.add_scaled(&m_rot, -sigma);
+        match build_amg(&shifted_full) {
+            Ok(sys) => {
+                let factor = sys.convergence_factor();
+                let force_amg = !spec.prestress
+                    && (matches!(es, "amg_lobpcg" | "iterative") || spec.solver == LinearSolver::Iterative);
+                let use_amg = force_amg
+                    || factor <= femcore::fem::LOBPCG_MAX_FACTOR
+                    || free.len() > femcore::fem::FACTORISE_MAX_FREE;
+                if use_amg {
+                    let guard = !force_amg;
+                    let res = lobpcg_guarded(
+                        &kff,
+                        &mff,
+                        nm,
+                        nm.clamp(4, 8),
+                        &|r: &[f64]| sys.precondition_free(r),
+                        1e-8,
+                        400,
+                        guard,
+                    );
+                    match res {
+                        Ok(r)
+                            if (r.converged || force_amg)
+                                && (!spec.prestress || r.values.iter().all(|&v| v.is_finite() && v > 0.0)) =>
+                        {
+                            eig_note = Some(format!(
+                                "LOBPCG with AMG preconditioner: {} levels {:?}, convergence factor {:.2}, setup {:.1} s{}",
+                                sys.n_levels(),
+                                sys.sizes(),
+                                factor,
+                                sys.setup_seconds,
+                                if r.converged { "" } else { " (not fully converged)" }
+                            ));
+                            (r, "lobpcg_amg")
+                        }
+                        Err(e) if e.starts_with(STALLED) => {
+                            eig_note = Some(format!("{e}; used a sparse factorisation instead"));
+                            eig_solve(&kff, &mff)?
+                        }
+                        _ => eig_solve(&kff, &mff)?,
+                    }
+                } else {
                     eig_note = Some(format!(
-                        "LOBPCG with AMG preconditioner: {} levels {:?}, convergence factor {:.2}, setup {:.1} s{}",
-                        sys.n_levels(),
-                        sys.sizes(),
-                        factor,
-                        sys.setup_seconds,
-                        if r.converged { "" } else { " (not fully converged)" }
+                        "multigrid converges slowly here (factor {factor:.2}), used a sparse factorisation"
                     ));
-                    (r, "lobpcg_amg")
-                }
-                Err(e) if e.starts_with(STALLED) => {
-                    eig_note = Some(format!("{e}; used a sparse factorisation instead"));
                     eig_solve(&kff, &mff)?
                 }
-                _ => eig_solve(&kff, &mff)?,
             }
-        } else {
-            eig_note =
-                Some(format!("multigrid converges slowly here (factor {factor:.2}), used a sparse factorisation"));
-            eig_solve(&kff, &mff)?
+            Err(_) if spec.prestress => {
+                eig_note = Some(
+                    "AMG setup failed on prestressed system; used an indefinite shift-invert factorisation".into(),
+                );
+                eig_solve(&kff, &mff)?
+            }
+            Err(e) => return Err(e),
         }
     } else {
         eig_solve(&kff, &mff)?
@@ -4286,17 +5591,44 @@ fn solve_pert_rayleigh_from_real_modes<F>(
     prestress_vm: Option<f64>,
     m1_l2: Option<&Csr>,
     prestress_mats: Option<(&Csr, &Csr)>,
+    rotations: &[(usize, [[f64; 3]; 3])],
+    split_fn: Option<&dyn Fn(&[C]) -> (f64, f64)>,
     t0: Instant,
     make_fields: F,
 ) -> Result<Option<SolveResult>, String>
 where
     F: FnMut(&[C]) -> (Vec<Field>, Vec<CellField>),
 {
+    let n1 = n / d;
     let dot = |a: &[f64], b: &[f64]| -> f64 { a.iter().zip(b).map(|(&x, &y)| x * y).sum() };
-    let k_ff = k.submatrix(free, free);
-    let m_ff = m.submatrix(free, free);
-    let ki_ff = k_im.map(|a| a.submatrix(free, free));
-    let cv_ff = c_visc.map(|a| a.submatrix(free, free));
+    let k_rot = if rotations.is_empty() {
+        std::borrow::Cow::Borrowed(k)
+    } else {
+        std::borrow::Cow::Owned(rotate_csr_blocks(k, n1, d, rotations))
+    };
+    let m_rot = if rotations.is_empty() {
+        std::borrow::Cow::Borrowed(m)
+    } else {
+        std::borrow::Cow::Owned(rotate_csr_blocks(m, n1, d, rotations))
+    };
+    let ki_rot = k_im.map(|a| {
+        if rotations.is_empty() {
+            std::borrow::Cow::Borrowed(a)
+        } else {
+            std::borrow::Cow::Owned(rotate_csr_blocks(a, n1, d, rotations))
+        }
+    });
+    let cv_rot = c_visc.map(|a| {
+        if rotations.is_empty() {
+            std::borrow::Cow::Borrowed(a)
+        } else {
+            std::borrow::Cow::Owned(rotate_csr_blocks(a, n1, d, rotations))
+        }
+    });
+    let k_ff = k_rot.submatrix(free, free);
+    let m_ff = m_rot.submatrix(free, free);
+    let ki_ff = ki_rot.as_ref().map(|a| a.submatrix(free, free));
+    let cv_ff = cv_rot.as_ref().map(|a| a.submatrix(free, free));
 
     let omegas: Vec<f64> = kept_idx.iter().map(|&i| pairs.values[i].max(0.0).sqrt()).collect();
     let mut freqs = Vec::with_capacity(kept_idx.len());
@@ -4425,7 +5757,7 @@ where
             "perturbative Rayleigh damping (intrinsic material loss/viscosity, Q_min = {min_q:.2e}; set damping='off' to treat materials as lossless)"
         )
     };
-    Ok(Some(build_damped_eigen_result(
+    Ok(Some(build_damped_eigen_result_ex(
         spec.order,
         d,
         n,
@@ -4441,6 +5773,8 @@ where
         prestress_vm,
         m1_l2,
         prestress_mats,
+        rotations,
+        split_fn,
         t0,
         make_fields,
     )))
@@ -5022,11 +6356,23 @@ pub(crate) fn solve_static_checked(
     let n = asm.k.nrows();
     let free = free_dofs(n, &st.fixed);
     let n_free = free.len();
-    let iterative = match spec.solver {
-        LinearSolver::Direct => false,
-        LinearSolver::Iterative => true,
-        LinearSolver::Auto => femcore::fem::amg_wanted(mesh.dim, n_free),
-    } && !st.fixed.is_empty();
+    let has_rot = !st.rotations.is_empty();
+    let k_rot_owned;
+    let f_rot_owned;
+    let (k_use, f_use): (&Csr, &[f64]) = if has_rot {
+        k_rot_owned = rotate_csr_blocks(&asm.k, st.n1, st.d, &st.rotations);
+        f_rot_owned = rotate_vec(&asm.f, st.n1, st.d, &st.rotations);
+        (&k_rot_owned, &f_rot_owned)
+    } else {
+        (&asm.k, &asm.f)
+    };
+    let iterative = !has_rot
+        && match spec.solver {
+            LinearSolver::Direct => false,
+            LinearSolver::Iterative => true,
+            LinearSolver::Auto => femcore::fem::amg_wanted(mesh.dim, n_free),
+        }
+        && !st.fixed.is_empty();
 
     let solve_direct = |note_msg: Option<String>,
                         warn_fallback: bool|
@@ -5037,13 +6383,13 @@ pub(crate) fn solve_static_checked(
         }
         let mut diag = crate::diag::SmsDiag::new("direct_chol");
         if n_free > 0 {
-            let kff = asm.k.submatrix(&free, &free);
+            let kff = k_use.submatrix(&free, &free);
             let rhs: Vec<f64> = if st.fixed.is_empty() || st.vals.iter().all(|&v| v == 0.0) {
-                free.iter().map(|&i| asm.f[i]).collect()
+                free.iter().map(|&i| f_use[i]).collect()
             } else {
-                let kfx = asm.k.submatrix(&free, &st.fixed);
+                let kfx = k_use.submatrix(&free, &st.fixed);
                 let kx = kfx.matvec(&st.vals);
-                free.iter().enumerate().map(|(a, &i)| asm.f[i] - kx[a]).collect()
+                free.iter().enumerate().map(|(a, &i)| f_use[i] - kx[a]).collect()
             };
             let solver = DirectSolver::new(&kff, true)?;
             let (uf, chk) = solver.try_solve_checked(&kff, &rhs)?;
@@ -5051,6 +6397,9 @@ pub(crate) fn solve_static_checked(
             for (a, &i) in free.iter().enumerate() {
                 u[i] = uf[a];
             }
+        }
+        if has_rot {
+            unrotate_vec_in_place(&mut u, st.n1, st.d, &st.rotations);
         }
         if warn_fallback {
             diag.push_warning(
@@ -5184,11 +6533,22 @@ fn solve_static_mixed(
     let n = asm.k.nrows();
     let free = free_dofs(n, &st.fixed);
     let n_free = free.len();
-    let iterative = match spec.solver {
-        LinearSolver::Direct => false,
-        LinearSolver::Iterative => true,
-        LinearSolver::Auto => femcore::fem::amg_wanted(mixed.dim, n_free) && !ie_domains.has_rational(),
+    let has_rot = !st.rotations.is_empty();
+    let k_rot_owned;
+    let f_rot_owned;
+    let (k_use, f_use): (&Csr, &[f64]) = if has_rot {
+        k_rot_owned = rotate_csr_blocks(&asm.k, st.n1, st.d, &st.rotations);
+        f_rot_owned = rotate_vec(&asm.f, st.n1, st.d, &st.rotations);
+        (&k_rot_owned, &f_rot_owned)
+    } else {
+        (&asm.k, &asm.f)
     };
+    let iterative = !has_rot
+        && match spec.solver {
+            LinearSolver::Direct => false,
+            LinearSolver::Iterative => true,
+            LinearSolver::Auto => femcore::fem::amg_wanted(mixed.dim, n_free) && !ie_domains.has_rational(),
+        };
     let solve_direct = |note_msg: Option<String>,
                         warn_fallback: bool|
      -> Result<(Vec<f64>, Option<String>, crate::diag::SmsDiag), String> {
@@ -5198,13 +6558,13 @@ fn solve_static_mixed(
         }
         let mut diag = crate::diag::SmsDiag::new("direct_chol");
         if n_free > 0 {
-            let kff = asm.k.submatrix(&free, &free);
+            let kff = k_use.submatrix(&free, &free);
             let rhs: Vec<f64> = if st.fixed.is_empty() || st.vals.iter().all(|&v| v == 0.0) {
-                free.iter().map(|&i| asm.f[i]).collect()
+                free.iter().map(|&i| f_use[i]).collect()
             } else {
-                let kfx = asm.k.submatrix(&free, &st.fixed);
+                let kfx = k_use.submatrix(&free, &st.fixed);
                 let kx = kfx.matvec(&st.vals);
-                free.iter().enumerate().map(|(a, &i)| asm.f[i] - kx[a]).collect()
+                free.iter().enumerate().map(|(a, &i)| f_use[i] - kx[a]).collect()
             };
             let solver = DirectSolver::new(&kff, true)?;
             let (uf, chk) = solver.try_solve_checked(&kff, &rhs)?;
@@ -5212,6 +6572,9 @@ fn solve_static_mixed(
             for (a, &i) in free.iter().enumerate() {
                 u[i] = uf[a];
             }
+        }
+        if has_rot {
+            unrotate_vec_in_place(&mut u, st.n1, st.d, &st.rotations);
         }
         if warn_fallback {
             diag.push_warning(
@@ -6242,6 +7605,8 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
             let (pairs, eig_note, solver_kind) =
                 solve_real_modes_mixed_ex(mixed, &dof_map, spec, &st, &k, &m, &free, nm_ask, *f_search)?;
             let order_idx = filter_real_modes_by_min_freq(&pairs.values, nm, spec.min_freq_hz, *f_search)?;
+            let split_cache =
+                pm_ref.is_some().then(|| BendingSplitCache::from_mixed(mixed, &st.c6, spec.plane, thk, &spec.inactive));
             if want_pert {
                 let k_im = if has_sloss {
                     let c6_im: Vec<M6> = st.c6.iter().zip(&eta_s).map(|(c, &e)| scale_m6(c, e)).collect();
@@ -6269,6 +7634,15 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                 } else {
                     None
                 };
+                let split_cb = |u: &[C]| -> (f64, f64) {
+                    let u_re: Vec<f64> = u.iter().map(|z| z.re).collect();
+                    let u_im: Vec<f64> = u.iter().map(|z| z.im).collect();
+                    split_cache.as_ref().map_or((0.0, 0.0), |sc| {
+                        sc.eval_mixed(mixed, &dof_map, &st.c6, spec.plane, thk, &u_re, Some(&u_im))
+                    })
+                };
+                let split_ref: Option<&dyn Fn(&[C]) -> (f64, f64)> =
+                    split_cache.as_ref().map(|_| &split_cb as &dyn Fn(&[C]) -> (f64, f64));
                 if let Some(res_pert) = solve_pert_rayleigh_from_real_modes(
                     spec,
                     d,
@@ -6285,6 +7659,8 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     prestress_vm,
                     Some(&m1_l2),
                     pm_ref,
+                    &st.rotations,
+                    split_ref,
                     t0,
                     |u| complex_mode_fields_mixed(mixed, &dof_map, order, u),
                 )? {
@@ -6318,6 +7694,9 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                 let mut u = vec![0.0; n];
                 for (a, &dof) in free.iter().enumerate() {
                     u[dof] = pairs.vectors[i][a];
+                }
+                if !st.rotations.is_empty() {
+                    unrotate_vec_in_place(&mut u, n1, d, &st.rotations);
                 }
                 let mx = u.iter().fold(0.0f64, |acc, x| acc.max(x.abs()));
                 if mx > 0.0 {
@@ -6355,13 +7734,21 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                 );
                 push_directional_shares_real(&m1_l2, d, n1, &u, &mut scalars, &mut mode_scalars, j);
                 if let Some((k_el, k_sigma)) = pm_ref {
-                    push_prestress_energy_scalars(
-                        &mut scalars,
-                        &mut mode_scalars,
-                        j,
-                        quad_energy_real(k_el, &u),
-                        quad_energy_real(k_sigma, &u),
-                    );
+                    let e_el = quad_energy_real(k_el, &u);
+                    let e_geom = quad_energy_real(k_sigma, &u);
+                    push_prestress_energy_scalars(&mut scalars, &mut mode_scalars, j, e_el, e_geom);
+                    if let Some(ref sc) = split_cache {
+                        let (e_stretch, e_bend) = sc.eval_mixed(mixed, &dof_map, &st.c6, spec.plane, thk, &u, None);
+                        push_prestress_bending_stretching_scalars(
+                            &mut scalars,
+                            &mut mode_scalars,
+                            j,
+                            e_el,
+                            e_geom,
+                            e_stretch,
+                            e_bend,
+                        );
+                    }
                 }
             }
             let mut log = Vec::new();
@@ -6630,6 +8017,9 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
             let (pairs, eig_note, solver_kind) =
                 solve_real_modes_ex(mesh, spec, &st, &k, &m, &free, nm_ask, *f_search)?;
             let order_idx = filter_real_modes_by_min_freq(&pairs.values, nm, spec.min_freq_hz, *f_search)?;
+            let split_cache = pm_ref
+                .is_some()
+                .then(|| BendingSplitCache::from_simplex(mesh, &st.c6, spec.plane, thk, &spec.inactive));
             if want_pert {
                 let k_im = if has_sloss {
                     let c6_im: Vec<M6> = st.c6.iter().zip(&eta_s).map(|(c, &e)| scale_m6(c, e)).collect();
@@ -6643,6 +8033,15 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                 } else {
                     None
                 };
+                let split_cb = |u: &[C]| -> (f64, f64) {
+                    let u_re: Vec<f64> = u.iter().map(|z| z.re).collect();
+                    let u_im: Vec<f64> = u.iter().map(|z| z.im).collect();
+                    split_cache.as_ref().map_or((0.0, 0.0), |sc| {
+                        sc.eval_simplex(mesh, order, &st.c6, spec.plane, thk, &u_re, Some(&u_im))
+                    })
+                };
+                let split_ref: Option<&dyn Fn(&[C]) -> (f64, f64)> =
+                    split_cache.as_ref().map(|_| &split_cb as &dyn Fn(&[C]) -> (f64, f64));
                 if let Some(res_pert) = solve_pert_rayleigh_from_real_modes(
                     spec,
                     d,
@@ -6659,6 +8058,8 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     prestress_vm,
                     Some(&m1_l2),
                     pm_ref,
+                    &st.rotations,
+                    split_ref,
                     t0,
                     |u| {
                         let (flds, cells) = complex_mode_fields(mesh, order, u);
@@ -6694,6 +8095,9 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                 for (a, &dof) in free.iter().enumerate() {
                     u[dof] = pairs.vectors[i][a];
                 }
+                if !st.rotations.is_empty() {
+                    unrotate_vec_in_place(&mut u, n1, d, &st.rotations);
+                }
                 let mx = u.iter().fold(0.0f64, |m, x| m.max(x.abs()));
                 if mx > 0.0 {
                     u.iter_mut().for_each(|x| *x /= mx);
@@ -6718,13 +8122,21 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                 );
                 push_directional_shares_real(&m1_l2, d, n1, &u, &mut scalars, &mut mode_scalars, j);
                 if let Some((k_el, k_sigma)) = pm_ref {
-                    push_prestress_energy_scalars(
-                        &mut scalars,
-                        &mut mode_scalars,
-                        j,
-                        quad_energy_real(k_el, &u),
-                        quad_energy_real(k_sigma, &u),
-                    );
+                    let e_el = quad_energy_real(k_el, &u);
+                    let e_geom = quad_energy_real(k_sigma, &u);
+                    push_prestress_energy_scalars(&mut scalars, &mut mode_scalars, j, e_el, e_geom);
+                    if let Some(ref sc) = split_cache {
+                        let (e_stretch, e_bend) = sc.eval_simplex(mesh, order, &st.c6, spec.plane, thk, &u, None);
+                        push_prestress_bending_stretching_scalars(
+                            &mut scalars,
+                            &mut mode_scalars,
+                            j,
+                            e_el,
+                            e_geom,
+                            e_stretch,
+                            e_bend,
+                        );
+                    }
                 }
             }
             let mut log = Vec::new();
