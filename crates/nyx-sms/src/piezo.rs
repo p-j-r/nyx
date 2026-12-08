@@ -2527,27 +2527,36 @@ mod tests {
         for k in 0..nz {
             for j in 0..ny {
                 for i in 0..nx {
-                    cm.push_cell(
-                        CellType::Hex,
-                        &[
-                            vid(i, j, k),
-                            vid(i + 1, j, k),
-                            vid(i + 1, j + 1, k),
-                            vid(i, j + 1, k),
-                            vid(i, j, k + 1),
-                            vid(i + 1, j, k + 1),
-                            vid(i + 1, j + 1, k + 1),
-                            vid(i, j + 1, k + 1),
-                        ],
-                        1,
-                    );
+                    let v000 = vid(i, j, k);
+                    let v100 = vid(i + 1, j, k);
+                    let v110 = vid(i + 1, j + 1, k);
+                    let v010 = vid(i, j + 1, k);
+                    let v001 = vid(i, j, k + 1);
+                    let v101 = vid(i + 1, j, k + 1);
+                    let v111 = vid(i + 1, j + 1, k + 1);
+                    let v011 = vid(i, j + 1, k + 1);
+                    // Kuhn 6-tet split along the (v000 -> v111) diagonal with positive determinant.
+                    for t in [
+                        [v000, v100, v110, v111],
+                        [v000, v110, v010, v111],
+                        [v000, v101, v100, v111],
+                        [v000, v001, v101, v111],
+                        [v000, v010, v011, v111],
+                        [v000, v011, v001, v111],
+                    ] {
+                        cm.push_cell(CellType::Tet, &t, 1);
+                    }
                 }
             }
         }
         for j in 0..ny {
             for i in 0..nx {
-                cm.push_facet(&[vid(i, j, 0), vid(i + 1, j, 0), vid(i + 1, j + 1, 0), vid(i, j + 1, 0)], 1);
-                cm.push_facet(&[vid(i, j, nz), vid(i + 1, j, nz), vid(i + 1, j + 1, nz), vid(i, j + 1, nz)], 2);
+                let (a0, b0, c0, d0) = (vid(i, j, 0), vid(i + 1, j, 0), vid(i + 1, j + 1, 0), vid(i, j + 1, 0));
+                cm.push_facet(&[a0, b0, c0], 1);
+                cm.push_facet(&[a0, c0, d0], 1);
+                let (a1, b1, c1, d1) = (vid(i, j, nz), vid(i + 1, j, nz), vid(i + 1, j + 1, nz), vid(i, j + 1, nz));
+                cm.push_facet(&[a1, b1, c1], 2);
+                cm.push_facet(&[a1, c1, d1], 2);
             }
         }
         let tet = nyx_physics::discretise(&femcore::mesh::Mesh::D3(cm)).unwrap();

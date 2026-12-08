@@ -1233,8 +1233,8 @@ fn piezo_3d_static_iterative_schur_matches_direct_and_rejects_unsupported() {
     use femcore::props::{LinearSolver, Periodic};
 
     let an = aln_aniso([0.0, 0.0, 0.0]);
+    let tet = block(1.0e-3, 1.0e-3, 0.25e-3, 6, 6, 4);
     let raw = hex_block(1.0e-3, 1.0e-3, 0.25e-3, 6, 6, 4);
-    let tet = discretise(&raw).unwrap();
 
     // 1. Fixed potential drive: compare LinearSolver::Iterative vs Direct
     let mut p_dir = Problem::new(Study::Static, 1);
@@ -1301,8 +1301,7 @@ fn piezo_3d_static_iterative_schur_matches_direct_and_rejects_unsupported() {
     let err_ie = try_solve(&tet, &p_ie).unwrap_err();
     assert!(err_ie.contains("infinite elements"), "unexpected IE error: {err_ie}");
 
-    let raw_2d = quad_rect(1.0e-3, 0.25e-3, 4, 2);
-    let tri_2d = discretise(&raw_2d).unwrap();
+    let tri_2d = rect(1.0e-3, 0.25e-3, 4, 2);
     let mut p_2d = Problem::new(Study::Static, 1);
     p_2d.solver = LinearSolver::Iterative;
     p_2d.materials.aniso.insert(1, an);

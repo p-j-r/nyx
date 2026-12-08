@@ -2648,7 +2648,22 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 max_it,
             })
         }
-        "dgtd" => Study::Dgtd(crate::dgtd::decode_dgtd(&sp, ctx)?),
+        "dgtd" => {
+            let mut cfg = crate::dgtd::decode_dgtd(&sp, ctx)?;
+            let has_port_bc =
+                spec.bcs.iter().any(|b| matches!(b.kind.as_str(), "waveport" | "lumped_port" | "floquet_port"));
+            let asked_freq_dft = sp.has("freqs_hz") || (sp.has("f_min") && sp.has("f_max"));
+            if !sp.has("record_volume_dft")
+                && ctx.compute_cell_fields
+                && asked_freq_dft
+                && !has_port_bc
+                && cfg.flux_monitors.is_empty()
+                && cfg.probes.is_empty()
+            {
+                cfg.record_volume_dft = true;
+            }
+            Study::Dgtd(cfg)
+        }
         "fdtd" => {
             let cfg_txt = sp.text("config_json")?;
             let mut cfg: crate::fdtd::FdtdStudyConfig = if cfg_txt.trim().is_empty() {
@@ -2995,7 +3010,15 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     o.contains_key("eps_r_im") || o.contains_key("loss_tangent") || o.contains_key("tan_delta")
                 });
                 let mat = lib.require(name).map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
-                if !overrides_eps {
+                let has_em_section = mat.dielectric.is_some()
+                    || mat.electrical.permittivity.is_some()
+                    || mat.electrical.conductivity.is_some();
+                let use_optical = ctx_eff.wavelength.is_some_and(|lam| lam <= 3e-4 || !has_em_section);
+                // When a caller explicitly pins Ctx::wavelength without Ctx::frequency (e.g. NonlinearDriven /
+                // fixed-wavelength recipes), keep the frozen permittivity evaluated at that wavelength instead
+                // of overriding Driven/QNM sweeps with broadband Sellmeier/dielectric dispersion.
+                let pinned_wavelength = ctx.wavelength.is_some() && ctx.frequency.is_none();
+                if !overrides_eps && !pinned_wavelength && use_optical {
                     if let Some(opt) = mat.optical.as_ref() {
                         if let Some(dd) = crate::qnm::DomainDispersion::from_optical(opt, euler) {
                             for &l in &labels {
@@ -3004,15 +3027,17 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                         }
                     }
                 }
-                if let Some(d_eff) = match overrides {
-                    Some(ov) => build_inline_dielec(mat.dielectric.as_ref(), &|k| ov.get(k).copied()),
-                    None => mat.dielectric.as_ref().filter(|d| d.is_frequency_dependent()).cloned(),
-                } {
-                    if let Some(dd) =
-                        crate::qnm::DomainDispersion::from_dielectric(&d_eff, euler, temp_k, None, prefer_free)
-                    {
-                        for &l in &labels {
-                            domain_dispersions.insert(l, dd.clone());
+                if !pinned_wavelength && (!use_optical || mat.optical.is_none()) {
+                    if let Some(d_eff) = match overrides {
+                        Some(ov) => build_inline_dielec(mat.dielectric.as_ref(), &|k| ov.get(k).copied()),
+                        None => mat.dielectric.as_ref().filter(|d| d.is_frequency_dependent()).cloned(),
+                    } {
+                        if let Some(dd) =
+                            crate::qnm::DomainDispersion::from_dielectric(&d_eff, euler, temp_k, None, prefer_free)
+                        {
+                            for &l in &labels {
+                                domain_dispersions.insert(l, dd.clone());
+                            }
                         }
                     }
                 }
@@ -3027,13 +3052,8 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                         thermo_optic_domains.insert(l, td.clone());
                     }
                 }
-                let has_em_section = mat.dielectric.is_some()
-                    || mat.electrical.permittivity.is_some()
-                    || mat.electrical.conductivity.is_some();
-                if !overrides_eps {
-                    if let (Some(opt), Some(lambda_m)) =
-                        (mat.optical.as_ref(), ctx_eff.wavelength.filter(|&lam| lam <= 3e-4 || !has_em_section))
-                    {
+                if !overrides_eps && use_optical {
+                    if let (Some(opt), Some(lambda_m)) = (mat.optical.as_ref(), ctx_eff.wavelength) {
                         let mut diag = [0.0_f64; 3];
                         for (axis, slot) in diag.iter_mut().enumerate() {
                             let (n, k, dn_dlam, dk_dlam) = opt

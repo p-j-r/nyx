@@ -351,7 +351,8 @@ fn solve_spec_with_inputs_opts(
     }
     let pre_audit = crate::material_warnings::preflight(p, spec, &ctx, project.strict_material_range)?;
     let mut result = p.solve_prepared(model.prepared(), spec, &mut ctx).map_err(|e| {
-        if e.to_string().contains("do not exist in this mesh")
+        let msg = e.to_string();
+        if (msg.contains("do not exist in this mesh") || msg.contains("needs a fixed boundary"))
             && (project.has_own_mesh(&spec.physics) || project.mesh_for(&spec.physics).active_domains.is_some())
         {
             Error::invalid(format!(

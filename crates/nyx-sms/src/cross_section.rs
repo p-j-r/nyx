@@ -1094,7 +1094,7 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
             }
             u
         };
-        out_freqs.push(fz);
+        out_freqs.push(if !asm.has_loss { c(fz.re, 0.0) } else { fz });
         out_vectors.push(u);
         out_residuals.push(raw_res.get(i).copied().unwrap_or(0.0));
     }
