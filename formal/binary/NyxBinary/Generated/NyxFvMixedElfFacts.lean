@@ -15,7 +15,7 @@ The parsed ELF `nyxFvMixedElfImage`, its parse theorem `nyxFvMixedElfImage_parse
 table in interned form, shared by every placement witness about these bytes. The kernel
 checks each fact; this module defines no bytes and has the Proof role.
 -/
--- rust-obj2lean elf-facts: bytes=nyxFvMixedElfBytes module=NyxBinary.Generated.NyxFvMixedElfObj sha256=171f3ab6b14e29efa96f1f9ec8314cc7bf682d2edc3b387393e551558198e0dc namespace=NyxBinary
+-- rust-obj2lean elf-facts: bytes=nyxFvMixedElfBytes module=NyxBinary.Generated.NyxFvMixedElfObj sha256=98859f1389859884faff6afdd56e40bbe74dd39374121d16c8f6686c8f2ea8a5 namespace=NyxBinary
 
 @[expose] public section
 

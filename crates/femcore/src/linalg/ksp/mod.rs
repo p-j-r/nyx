@@ -63,7 +63,7 @@ pub enum ConvergedReason {
     /// Hermitian CG saw `rᴴM⁻¹r` change sign: `M` is not positive definite.
     DivergedIndefinitePc,
     DivergedNanOrInf,
-    /// Residual norm failed to decrease by at least 10% over the sliding stagnation window.
+    /// Residual norm failed to decrease by at least 1% over the sliding stagnation window.
     DivergedStagnation,
 }
 
@@ -180,9 +180,9 @@ impl ConvTest {
 
 /// Sliding-window residual stagnation detector for Krylov solvers (`GMRES`, `GCRO-DR`).
 ///
-/// After at least `50` iterations have completed, flags stagnation when the current residual
-/// norm has not decreased by at least `10%` over the preceding `40` iterations
-/// (`res_now > 0.90 * res_prev_40`), skipping zero residuals and residuals already below
+/// After at least `60` iterations have completed, flags stagnation when the current residual
+/// norm has not decreased by at least `1%` over the preceding `50` iterations
+/// (`res_now > 0.99 * res_prev_50`), skipping zero residuals and residuals already below
 /// `1e-3 * rtol`.
 #[derive(Debug, Clone)]
 pub(crate) struct StagnationMonitor {
@@ -190,9 +190,9 @@ pub(crate) struct StagnationMonitor {
 }
 
 impl StagnationMonitor {
-    const MIN_ITERS: usize = 50;
-    const WINDOW: usize = 40;
-    const DECAY_THRESHOLD: f64 = 0.90;
+    const MIN_ITERS: usize = 60;
+    const WINDOW: usize = 50;
+    const DECAY_THRESHOLD: f64 = 0.99;
 
     pub(crate) fn new(res0: f64) -> Self {
         let mut window = std::collections::VecDeque::with_capacity(Self::WINDOW + 1);
@@ -216,8 +216,8 @@ impl StagnationMonitor {
         if res_now == 0.0 || res_now < 1e-3 * rtol {
             return false;
         }
-        let res_prev_40 = self.window.front().copied().unwrap_or(res_now);
-        res_now > Self::DECAY_THRESHOLD * res_prev_40
+        let res_prev = self.window.front().copied().unwrap_or(res_now);
+        res_now > Self::DECAY_THRESHOLD * res_prev
     }
 }
 

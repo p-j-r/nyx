@@ -848,7 +848,7 @@ fn p6_eager_conditions_set_condition_and_pml_proximity_warning() {
 
 #[test]
 fn p6_geometry_names_sweep_ends_periodic_expr_and_add_lattice() {
-    assert_eq!(nyx_engine::geomdesc::all().len(), 33, "geom::Op descriptor count must stay 33");
+    assert_eq!(nyx_engine::geomdesc::all().len(), 37, "geom::Op descriptor count must stay 37");
 
     // 3D swept unit cell with symbolic phase "kx * a" and hexagonal lattice macro.
     let mut e = Engine::new();

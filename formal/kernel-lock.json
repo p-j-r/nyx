@@ -13,8 +13,8 @@
       "translation_toml": "formal/harnesses/nyx-fv-mixed/translation.toml",
       "generated_dir": "formal/binary/NyxBinary/Generated",
       "module_prefix": "NyxBinary.Generated",
-      "elf_sha256": "171f3ab6b14e29efa96f1f9ec8314cc7bf682d2edc3b387393e551558198e0dc",
-      "text_sha256": "e549f8027f45b575c49871ba927097404cb8a13dde2d83285da615b8d8f9aac2",
+      "elf_sha256": "98859f1389859884faff6afdd56e40bbe74dd39374121d16c8f6686c8f2ea8a5",
+      "text_sha256": "0e6fd2758da348d62ee249a5795781e940c2cc3f57a388b35aabd65abf601643",
       "text_bytes": 297240
     },
     {

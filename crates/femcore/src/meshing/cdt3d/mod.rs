@@ -1950,8 +1950,10 @@ mod tests {
             out.tets.len(),
             elapsed.as_secs_f64() * 1000.0,
         );
+        // Allow modest headroom for shared CI runner CPU contention during full `--lib` runs
+        // (~0.5-1.0s standalone, ~2s full `--lib` locally) while still catching O(N^2) regressions.
         assert!(
-            elapsed.as_secs_f64() < 10.0,
+            elapsed.as_secs_f64() < 25.0,
             "benchmark too slow: {:?}",
             elapsed
         );

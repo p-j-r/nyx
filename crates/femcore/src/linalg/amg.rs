@@ -102,8 +102,9 @@ pub const CHEBYSHEV_AUTO_THRESHOLD: usize = 20_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SmootherKind {
     /// Deterministic automatic smoother selection: uses parallel `Chebyshev { degree: 2 }` for
-    /// large systems (`n >= CHEBYSHEV_AUTO_THRESHOLD`, falling back to `GaussSeidel` if a spectral
-    /// estimate fails or smoothing stagnates) and `GaussSeidel` below threshold.
+    /// large real systems (`!T::IS_COMPLEX` and `n >= CHEBYSHEV_AUTO_THRESHOLD`, falling back to
+    /// `GaussSeidel` if a spectral estimate fails or smoothing stagnates) and `GaussSeidel` below
+    /// threshold or for complex systems (whose spectrum can lie off the positive real axis).
     #[default]
     Auto,
     /// Sequential symmetric Gauss–Seidel (forward pre-smooth, backward post-smooth).
@@ -122,6 +123,20 @@ pub(crate) fn resolve_smoother_kind(requested: SmootherKind, dim: usize) -> (Smo
         SmootherKind::Auto => (SmootherKind::GaussSeidel, false),
         explicit => (explicit, false),
     }
+}
+
+/// Scalar-aware [`resolve_smoother_kind`]: real-interval Chebyshev is only auto-selected when
+/// `!T::IS_COMPLEX`, keeping complex symmetric / Hermitian systems on [`SmootherKind::GaussSeidel`]
+/// unless [`SmootherKind::Chebyshev`] is requested explicitly.
+#[inline]
+pub(crate) fn resolve_smoother_kind_for<T: Scalar>(
+    requested: SmootherKind,
+    dim: usize,
+) -> (SmootherKind, bool) {
+    if T::IS_COMPLEX && matches!(requested, SmootherKind::Auto) {
+        return (SmootherKind::GaussSeidel, false);
+    }
+    resolve_smoother_kind(requested, dim)
 }
 
 #[derive(Debug, Clone)]
@@ -194,7 +209,8 @@ impl<T: FaerScalar> Amg<T> {
         if a.nrows() != a.ncols() {
             return Err(SolverError::InvalidArgument("AMG matrix must be square"));
         }
-        let (mut resolved, mut auto_fallback) = resolve_smoother_kind(opts.smoother, a.nrows());
+        let (mut resolved, mut auto_fallback) =
+            resolve_smoother_kind_for::<T>(opts.smoother, a.nrows());
         let need_lmax = matches!(resolved, SmootherKind::Chebyshev { .. });
         let raw_levels = build_hierarchy(a, &opts, need_lmax)?;
         if auto_fallback
@@ -1262,5 +1278,9 @@ mod auto_smoother_tests {
         })
         .solve(&a_large, &amg_large, &b, &mut x);
         assert!(info.reason.is_converged(), "{info:?}");
+
+        let a_large_c = a_large.to_complex();
+        let amg_large_c = Amg::new(&a_large_c, AmgOptions::default()).unwrap();
+        assert_eq!(amg_large_c.resolved_smoother(), SmootherKind::GaussSeidel);
     }
 }

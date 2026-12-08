@@ -641,11 +641,16 @@ fn test_fr19_3d_isolated_disk_open_robin_bc_vs_analytic() {
     let c_env = CapacitanceMatrixData::of(&res_env).unwrap().maxwell_matrix_f[0][0];
     assert!((c_env - c_open).abs() <= 1e-14 * c_open);
 
-    // 3. Reject coincident origin on an open boundary face and reject 2D open boundary:
+    // 3. Reject coincident/non-finite origin on an open boundary face and accept 2D cylindrical open BC:
     let mut prob_bad_origin = prob_open.clone();
     prob_bad_origin.bcs[1].kind = BcKind::Open { origin: Some([r_box, 0.0, 0.0]) };
     let err_origin = solve_electrostatics(&g.mesh, &prob_bad_origin).unwrap_err();
     assert!(err_origin.contains("origin coincides"), "unexpected error for coincident origin: {err_origin}");
+
+    let mut prob_nan_origin = prob_open.clone();
+    prob_nan_origin.bcs[1].kind = BcKind::Open { origin: Some([f64::NAN, 0.0, 0.0]) };
+    let err_nan = solve_electrostatics(&g.mesh, &prob_nan_origin).unwrap_err();
+    assert!(err_nan.contains("finite"), "unexpected error for non-finite origin: {err_nan}");
 
     let mesh2d = femcore::testkit::rect(1.0, 1.0, 2, 2);
     let mut prob_2d = Problem::new(Study::Electrostatic, 1);
@@ -653,8 +658,8 @@ fn test_fr19_3d_isolated_disk_open_robin_bc_vs_analytic() {
         Bc { labels: vec![1], kind: BcKind::Terminal("t".into()) },
         Bc { labels: vec![4], kind: BcKind::Open { origin: None } },
     ];
-    let err_2d = solve_electrostatics(&mesh2d, &prob_2d).unwrap_err();
-    assert!(err_2d.contains("3D"), "expected 2D rejection error mentioning 3D, got: {err_2d}");
+    let res_2d = solve_electrostatics(&mesh2d, &prob_2d).expect("2D cylindrical open BC must succeed");
+    assert!(CapacitanceMatrixData::of(&res_2d).unwrap().maxwell_matrix_f[0][0] > 0.0);
 }
 
 fn assert_maxwell_spd_sym_rowsum(label: &str, c: &[Vec<f64>]) {
@@ -753,8 +758,15 @@ fn test_fr19_and_fr23_raw_asymmetry_scalar_and_silicon_4k_tls_interfaces() {
     assert!((sa.eps_r - 3.9).abs() < 1e-12);
     assert!((sa.tan_delta - 1.5e-3).abs() < 1e-12);
 
-    // Also verify planar_bem populates TlsMeta::interfaces and produces SPD symmetric Maxwell C with BcKind::Open present:
+    // Also verify planar_bem rejects volumetric 'open' and, without it, populates TlsMeta::interfaces and produces SPD symmetric Maxwell C:
     spec.study.params = json!({ "formulation": "planar_bem" });
+    let err_bem_open = Dfs.solve(&ex_mesh, &spec, &mut ctx).unwrap_err();
+    assert_eq!(
+        err_bem_open.code(),
+        "unsupported",
+        "expected Error::Unsupported for planar_bem + open, got {err_bem_open:?}"
+    );
+    spec.bcs.retain(|bc| bc.kind != "open");
     let res_bem = Dfs.solve(&ex_mesh, &spec, &mut ctx).unwrap();
     let cap_bem = CapacitanceMatrixData::of(&res_bem).expect("3-terminal planar_bem must attach CapacitanceMatrixData");
     assert_maxwell_spd_sym_rowsum("Dfs::solve planar_bem 3-terminal", &cap_bem.maxwell_matrix_f);

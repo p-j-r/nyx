@@ -26,20 +26,20 @@ set_option maxHeartbeats 0
 set_option maxRecDepth 2000000
 
 def nyxFvMixedBases : List (BitVec 64) := [
-  0x224c5c#64,
-  0x224d00#64,
-  0x224d44#64,
-  0x224db4#64,
-  0x224e38#64,
-  0x224e84#64,
-  0x224ee8#64,
-  0x224f48#64]
+  0x224c4c#64,
+  0x224cf0#64,
+  0x224d34#64,
+  0x224da4#64,
+  0x224e28#64,
+  0x224e74#64,
+  0x224ed8#64,
+  0x224f38#64]
 
 def nyxFvMixedRho : List (String × Nat) := [
-  ("_RNvNtCs8l20omZJ7ql_4core9panicking18panic_bounds_check", 0x268be0),
-  ("nyx_fv_mixed:.rodata..Lanon.0", 0x2018d0),
-  ("nyx_fv_mixed:.rodata..Lanon.2", 0x201960),
-  ("nyx_fv_mixed:.rodata.str1.1+0x0", 0x200cd8)
+  ("_RNvNtCs8l20omZJ7ql_4core9panicking18panic_bounds_check", 0x268bd0),
+  ("nyx_fv_mixed:.rodata..Lanon.0", 0x2018c0),
+  ("nyx_fv_mixed:.rodata..Lanon.2", 0x201950),
+  ("nyx_fv_mixed:.rodata.str1.1+0x0", 0x20157a)
 ]
 
 def nyxFvMixedRelaxed : List (List Nat) := [
@@ -131,27 +131,27 @@ theorem nyxFvMixedL_names : nyxFvMixedL.names = nyxFvMixedNameChars.map String.o
 
 def nyxFvMixedLy : Obj.Interned.MultiLayout where
   bases := [
-    0x224c5c#64,
-    0x224d00#64,
-    0x224d44#64,
-    0x224db4#64,
-    0x224e38#64,
-    0x224e84#64,
-    0x224ee8#64,
-    0x224f48#64]
+    0x224c4c#64,
+    0x224cf0#64,
+    0x224d34#64,
+    0x224da4#64,
+    0x224e28#64,
+    0x224e74#64,
+    0x224ed8#64,
+    0x224f38#64]
   addrs := [
-    0x268be0#64,
-    0x224f48#64,
-    0x224c5c#64,
-    0x224d00#64,
-    0x224d44#64,
-    0x224db4#64,
-    0x224e38#64,
-    0x224e84#64,
-    0x2018d0#64,
-    0x201960#64,
-    0x200cd8#64,
-    0x224ee8#64]
+    0x268bd0#64,
+    0x224f38#64,
+    0x224c4c#64,
+    0x224cf0#64,
+    0x224d34#64,
+    0x224da4#64,
+    0x224e28#64,
+    0x224e74#64,
+    0x2018c0#64,
+    0x201950#64,
+    0x20157a#64,
+    0x224ed8#64]
   relax := [
     [],
     [],

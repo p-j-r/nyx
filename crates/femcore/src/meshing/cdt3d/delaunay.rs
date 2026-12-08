@@ -739,7 +739,7 @@ impl Delaunay3 {
         lo: [f64; 3],
         inv_span: [f64; 3],
     ) -> Result<(), String> {
-        if vids.len() < 256 {
+        if vids.len() < 2048 {
             let mut order: Vec<(u32, u32)> = vids
                 .iter()
                 .map(|&v| {
@@ -764,7 +764,7 @@ impl Delaunay3 {
         });
         par_sort_by_unique_key(&mut sorted, 1024, |&item| item);
 
-        let seed_n = 64.min(sorted.len());
+        let seed_n = 256.min(sorted.len());
         let mut is_seed = vec![false; sorted.len()];
         let mut inserted: Vec<(u64, u32)> = Vec::with_capacity(sorted.len());
         for s in 0..seed_n {
@@ -798,7 +798,7 @@ impl Delaunay3 {
                 alive_est = self.tets.len();
             }
 
-            let batch_cap = (alive_est / 2).clamp(256, 2048).min(pending.len());
+            let batch_cap = (alive_est / 8).clamp(64, 2048).min(pending.len());
             let mut in_batch = vec![false; pending.len()];
             let mut batch: Vec<(u64, u32)> = Vec::with_capacity(batch_cap);
             for i in 0..batch_cap {

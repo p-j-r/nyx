@@ -3217,8 +3217,52 @@ mod tests {
         spec.layers = [[0, 2], [0, 2]];
         spec.outer_label = Some(20);
         let built = build_pml(&rect_work, &spec).unwrap();
+        let sm = {
+            use femcore::mesh::cells::CellType;
+            let cm = &built.mesh;
+            let pts: Vec<f64> = cm.points.iter().flat_map(|p| p.iter().copied()).collect();
+            let mut cells = Vec::new();
+            let mut cell_labels = Vec::new();
+            for ci in 0..cm.n_cells() {
+                let v = cm.cell(ci);
+                let lab = cm.label[ci];
+                match cm.types[ci] {
+                    CellType::Tri => {
+                        cells.extend_from_slice(v);
+                        cell_labels.push(lab);
+                    }
+                    CellType::Quad => {
+                        let tris = if v[0].min(v[2]) < v[1].min(v[3]) {
+                            [[v[0], v[1], v[2]], [v[0], v[2], v[3]]]
+                        } else {
+                            [[v[1], v[2], v[3]], [v[1], v[3], v[0]]]
+                        };
+                        for [a, b, c] in tris {
+                            let (pa, pb, pc) = (cm.points[a as usize], cm.points[b as usize], cm.points[c as usize]);
+                            let area2 = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
+                            if area2 >= 0.0 {
+                                cells.extend_from_slice(&[a, b, c]);
+                            } else {
+                                cells.extend_from_slice(&[a, c, b]);
+                            }
+                            cell_labels.push(lab);
+                        }
+                    }
+                    other => panic!("unexpected 2D cell type {other:?}"),
+                }
+            }
+            let mut facets = Vec::new();
+            let mut facet_labels = Vec::new();
+            for fi in 0..cm.n_facets() {
+                facets.extend_from_slice(cm.facet(fi));
+                facet_labels.push(cm.facet_label[fi]);
+            }
+            let mesh_2d = femcore::mesh::SimplexMesh::new(2, pts, cells, cell_labels, facets, facet_labels);
+            mesh_2d.check().unwrap();
+            mesh_2d
+        };
         let ex = Mesh::D2(built.mesh);
-        let sm = discretise(&ex).unwrap();
+        assert!(discretise(&ex).is_err(), "strict pure-simplex discretise must reject Quad cells");
         let md = discretise_mixed(&ex).unwrap();
 
         let make_prob = |domains: &[i32]| -> Problem {
