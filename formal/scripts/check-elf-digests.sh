@@ -135,7 +135,8 @@ if [ "$MODE" = "check" ]; then
       unset RUSTFLAGS || true
       (
         cd "$harness_abs"
-        cargo build --release --target aarch64-unknown-linux-musl --locked
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C codegen-units=1 -C relocation-model=static -C target-cpu=generic -C no-vectorize-slp -C no-vectorize-loops --remap-path-prefix=$REPO_ROOT=/nyx" \
+          cargo build --release --target aarch64-unknown-linux-musl --locked
       )
       rebuilt_elf="$harness_abs/target/aarch64-unknown-linux-musl/release/$bin"
       rebuilt_esha=$(sha256sum "$rebuilt_elf" | awk '{print $1}')
@@ -188,10 +189,24 @@ if [ "$MODE" = "repair" ]; then
       { print }
     ' "$LOCK_FILE" > "${LOCK_FILE}.tmp" && mv "${LOCK_FILE}.tmp" "$LOCK_FILE"
 
+    toml_tmp="${toml_abs}.repair.tmp"
     (
+      trap 'rm -f "$toml_tmp"' EXIT
+      awk -v root="$REPO_ROOT" '
+        !inserted && /^\[/ {
+          printf "rustflags = [\"--remap-path-prefix=%s=/nyx\"]\n\n", root
+          inserted = 1
+        }
+        { print }
+        END {
+          if (!inserted) {
+            printf "rustflags = [\"--remap-path-prefix=%s=/nyx\"]\n", root
+          }
+        }
+      ' "$toml_abs" > "$toml_tmp"
       cd "$REPO_ROOT"
       "$OBJ2LEAN" \
-        --config "$toml" \
+        --config "${toml}.repair.tmp" \
         --out-dir "formal/binary/NyxBinary" \
         --module-prefix "$modp" \
         --multi-placed --placed-only

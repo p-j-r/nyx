@@ -9,8 +9,8 @@ repository-code: "https://github.com/p-j-r/nyx"
 url: "https://github.com/p-j-r/nyx"
 license: AGPL-3.0-only
 license-url: "https://github.com/p-j-r/nyx/blob/main/NOTICE"
-version: "0.5.0"
-date-released: "2026-12-04"
+version: "0.8.0"
+date-released: "2026-12-08"
 keywords:
   - finite-element-method
   - photonics

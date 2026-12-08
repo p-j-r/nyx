@@ -1,4 +1,4 @@
-# `nyx 0.5.0` Verified `.nys` Starter Recipes
+# `nyx 0.8.0` Verified `.nys` Starter Recipes
 
 Every code block below is verified against `nyx.exe check` (`exit 0`), uses strict SI units (`m`, `Hz`, `K`, `W`, `F`, `H`, `Ohm`), and encodes the solver-selection guardrails from `SKILL.md` and `resources/solver_matrix.json`.
 

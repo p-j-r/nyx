@@ -1,7 +1,7 @@
 ---
 name: nyx-solver-selection
 description: >-
-  Authoritative solver, study, mesh, boundary-condition, and post-solve analysis selection guide for nyx (v0.5.0).
+  Authoritative solver, study, mesh, boundary-condition, and post-solve analysis selection guide for nyx (v0.8.0).
   Use whenever designing, setting up, debugging, or verifying a nyx simulation across superconducting qubits and cQED
   (capacitance, inductance, EPR, Craig-Bampton quantization, S21/BBQ, TLS, UQ), integrated and free-space photonics
   (2D waveguides, WGM rings/disks, 2D bloch_bands, 3D Bloch/photonic crystals, EME tapers/DBRs, driven multi-port/scattering, chi(2)/chi(3)
@@ -10,9 +10,9 @@ description: >-
   shape/material/topology optimization.
 ---
 
-# `nyx` Solver & Workflow Selection Guide (`nyx 0.5.0`)
+# `nyx` Solver & Workflow Selection Guide (`nyx 0.8.0`)
 
-Use this guide **before** writing a `.nys` script or calling MCP `script_run` to pick the exact `physics`, `study`, `order`, `set_mesh`, boundary conditions (`bc_kinds`), and `analyse` pipeline verified in `nyx 0.5.0`.
+Use this guide **before** writing a `.nys` script or calling MCP `script_run` to pick the exact `physics`, `study`, `order`, `set_mesh`, boundary conditions (`bc_kinds`), and `analyse` pipeline verified in `nyx 0.8.0`.
 
 **Universal conventions:**
 - **Strict SI units everywhere:** metres (`m`), hertz (`Hz`), kelvin (`K`), watts (`W`), farads (`F`), henries (`H`), ohms (`Ohm`), pascals (`Pa`), coulombs (`C`). Never pass unscaled `um`, `nm`, `GHz`, or `THz`.
@@ -117,7 +117,7 @@ Use this guide **before** writing a `.nys` script or calling MCP `script_run` to
 - **Choose `dfs::magnetostatic` (`DC` / London superconducting):** Use when conductors are lossless superconductors modeled by surface `london_sheet`, `flux_loop`, `current_terminal`, or DC/quasi-static magnetic bias $\mathbf{B}_0$ with zero bulk eddy currents ($\sigma = 0$ outside thin superconducting sheets). Produces real symmetric $L_{ij}$ via `analyse("inductance_matrix")`.
 - **Choose `dfs::magnetodynamic` / `dfs::axisymmetric_magnetodynamic` (`AC`, `freq > 0` Hz):** Use whenever finite electrical conductivity $\sigma > 0$, skin effect ($\delta = \sqrt{2 / (\omega\mu\sigma)}$), proximity losses across multi-turn foil/wire windings (Dowell), volumetric `Q_joule`, or frequency-dependent complex impedance $\mathbf{Z}(\omega) = \mathbf{R}_{\text{ac}}(\omega) + j\omega \mathbf{L}(\omega)$ are present (supports `coil` with `stranded=False|True`, `current_terminal`, `magnetic_field`, `voltage`/`current_density`, `ground`, `analyse("inductance_matrix")` `impedance_matrix_Ohm`, and two-way electrothermal `coupled_loop`).
 
-### 2.7 Exact `bc_kinds` & `analyse` Catalog Quick Reference (`nyx 0.5.0`)
+### 2.7 Exact `bc_kinds` & `analyse` Catalog Quick Reference (`nyx 0.8.0`)
 - **`dfs` `bc_kinds` (18):** `potential`, `voltage`, `ground`, `surface_charge`, `current_density`, `terminal`, `open`, `far_field`, `infinite_element`, `temperature`, `flux`, `convection`, `radiation`, `london_sheet`, `current_terminal`, `flux_loop`, `coil`, `magnetic_field`.
 - **`ems` `bc_kinds` (16):** `pml`, `periodic`, `pmc`, `pec`, `symmetry`, `surface_impedance`, `lumped_jj`, `lumped_port`, `waveport`, `sheet_2d`, `diffraction_port`, `plane_wave`, `gaussian_beam`, `astigmatic_gaussian_beam`, `thin_lens_beam`, `dipole`.
 - **`sms` `bc_kinds` (14):** `fixed`, `pinned`, `load`, `low_reflecting`, `pml`, `infinite_element`, `periodic`, `symmetry`, `ground`, `potential`, `surface_charge`, `floating_potential`, `terminal`, `conductor` (plus `roller` alias on `symmetry` supporting explicit `normal` or averaged outward facet normals on oblique boundaries, and `prestress` via `static_slot` / `residual_stress`).
