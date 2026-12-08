@@ -717,7 +717,7 @@ fn collect_interior_sheet_tris(
         .faces
         .iter()
         .enumerate()
-        .filter(|(_, f)| f.is_sheet())
+        .filter(|(_, f)| f.is_sheet() || (f.is_imprint() && f.first == f.second))
         .filter_map(|(fi, _)| g.labels.label_of_edge(fi as u32))
         .collect();
     let mut phys_face_doms: BTreeMap<[u32; 3], Vec<i32>> = BTreeMap::new();

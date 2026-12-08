@@ -36,6 +36,17 @@ pub struct Group {
     pub labels: Vec<i32>,
 }
 
+/// Boundary-layer prism extrusion parameters attached to a 3D boundary label via `Op::Size`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BoundaryLayerRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_layers: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_layer: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub growth_ratio: Option<f64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LabelMap {
     pub domains: Vec<DomainLabel>,
@@ -47,6 +58,9 @@ pub struct LabelMap {
     /// 1-based boundary label -> substrate over-etch trench depth `t_e` (m) for etched `Op::Sheet` facets.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sheet_etch_depth_m: std::collections::BTreeMap<i32, f64>,
+    /// 1-based boundary label -> anisotropic boundary-layer prism rule from `Op::Size`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub boundary_layers: std::collections::BTreeMap<i32, BoundaryLayerRule>,
 }
 
 impl LabelMap {
@@ -220,6 +234,7 @@ pub fn compile(ev: &Evaluated) -> GeomResult<LabelMap> {
     }
     let mut sheet_thickness_m = std::collections::BTreeMap::new();
     let mut sheet_etch_depth_m = std::collections::BTreeMap::new();
+    let mut boundary_layers = std::collections::BTreeMap::new();
     if cx.dim == 3 {
         for b in &boundaries {
             for &e in &b.entities {
@@ -235,8 +250,59 @@ pub fn compile(ev: &Evaluated) -> GeomResult<LabelMap> {
                 }
             }
         }
+        let mut face_to_label = vec![0i32; cx.faces.len()];
+        for b in &boundaries {
+            for &e in &b.entities {
+                if let Some(slot) = face_to_label.get_mut(e as usize) {
+                    *slot = b.id;
+                }
+            }
+        }
+        let mut insert_bl = |bid: i32, rule: &crate::sim::SizeRule| {
+            if bid <= 0 {
+                return;
+            }
+            let entry = boundary_layers.entry(bid).or_insert(BoundaryLayerRule {
+                boundary_layers: None,
+                first_layer: None,
+                growth_ratio: None,
+            });
+            if let Some(n) = rule.boundary_layers {
+                entry.boundary_layers = Some(n);
+            }
+            if let Some(fl) = rule.first_layer {
+                entry.first_layer = Some(fl);
+            }
+            if let Some(gr) = rule.growth_ratio {
+                entry.growth_ratio = Some(gr);
+            }
+        };
+        for rule in ev.size_rules() {
+            if rule.boundary_layers.is_none() && rule.first_layer.is_none() && rule.growth_ratio.is_none() {
+                continue;
+            }
+            match rule.entities.kind {
+                EntityKind::Faces => {
+                    for &fid in &rule.entities.ids {
+                        if let Some(&bid) = face_to_label.get(fid as usize) {
+                            insert_bl(bid, rule);
+                        }
+                    }
+                }
+                EntityKind::Regions => {
+                    for (fi, f) in cx.faces.iter().enumerate() {
+                        let a_in = f.first.is_some_and(|r| rule.entities.ids.contains(&r));
+                        let b_in = f.second.is_some_and(|r| rule.entities.ids.contains(&r));
+                        if a_in ^ b_in {
+                            insert_bl(face_to_label[fi], rule);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
-    Ok(LabelMap { domains, boundaries, groups, sheet_thickness_m, sheet_etch_depth_m })
+    Ok(LabelMap { domains, boundaries, groups, sheet_thickness_m, sheet_etch_depth_m, boundary_layers })
 }
 
 impl Evaluated {

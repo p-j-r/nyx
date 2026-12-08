@@ -16,13 +16,15 @@ fn current() -> Value {
     json!({
         "format": "script_api.v1",
         "extension": ".nys",
-        "language": "Python syntax, run by Monty 1.6.0 in a worker process (no CPython)",
+        "language": "Python syntax, run by Monty 1.7.0 in a worker process (no CPython)",
         "object": "nyx",
         "calls": ["nyx.<command>(name=value, ...)", "nyx.call(name, **args)", "nyx.call(name, {...})", "nyx.<command>({...})"],
+        "figure_helpers": ["nyx.geometry_figure(**kw)", "nyx.mesh_figure(**kw)"],
+        "inline_images": "up to 2 InlineImage PNGs (<= 1 MP, <= 128 KiB each) returned on Outcome.images per turn",
         "value": "the last expression of the script, as JSON",
         "output": "print() lines, truncated at a UTF-8 char boundary so total bytes stay within output_bytes",
         "engine_error": "RuntimeError('<command>: <message>'), catchable",
-        "static_check": "names and required-ness of commands and arguments, against the stub of nyx api stubs; value types are not checked",
+        "static_check": "names and required-ness of commands and arguments, against the stub of nyx api stubs; value types are not checked; unknown kwargs and invalid enum literals append usage: nyx.<cmd>(...)",
         "limits": {
             "seconds": l.seconds,
             "max_timeout_seconds": MAX_TIMEOUT.as_secs(),
@@ -66,6 +68,7 @@ fn current() -> Value {
             "worker_loss": "a worker that dies is replaced and restored from the dump taken after the last script that finished",
             "check": "type-checks in a copy of the session; what the part of the script before its first command raises at run time (it has no params) is not an error of the check",
             "guard_limit_kernel": "the traced-function guard reads one script: a function defined by an earlier script and given as a formula in a later one is not seen",
+            "transactions": "opt-in two-tier CoW rollback via Kernel::run_with_atomic(..., atomic=true) or Python `with nyx.transaction():` context manager; auto-commits and disarms all active frames as soon as any POLLABLE command starts or a disk-writing export succeeds",
         },
     })
 }

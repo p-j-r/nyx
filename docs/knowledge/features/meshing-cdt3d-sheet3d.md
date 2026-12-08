@@ -30,7 +30,7 @@ decisions:
 - Curved non-QP tets pass 20-coeff Bernstein scaled-Jacobian certification (`> 0.10`); QP elements pass interior Q8 positivity (`> 0`).
 - `strict_mesh` defaults to `true`; `max_cells` and `z_coarsen` cap runaway allocations cleanly.
 - Non-periodic pure-prismatic `LayerStack` models with enclosed void holes in the active layer union (`n_bnd_comps > n_cell_comps`, excluding filled solid inclusions) or z-sandwiched cavities route through conformal `sheet3d` instead of `mesher3d`.
+- Coupled periodic-orbit surface recovery in `cdt3d` (`crates/femcore/src/meshing/cdt3d/periodic.rs`) partitions periodic face orbits congruently and synchronizes Steiner splits across 1D, 2D rectangular/oblique/hexagonal, and 3D Bravais lattices (locking periodic patches/creases through Stage 5b `sliver.rs`, `adapt3d`, and `curve3`); lateral-periodic `sheet3d` models synchronize 2D overlay chains via `synchronize_periodic_chains_2d` and preserve periodic vertical wall diagonals under `z_coarsen`.
 
 ## Known Limits
-- Periodic 3D models route through `mesher3d` rather than `cdt3d`.
 - Public `femcore::mesh::SimplexMesh` legacy bridge is slated for retirement in Phase 3 (keeping internal `adapt::work::Work2/Work3`).

@@ -21,6 +21,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+#[derive(Clone, Debug)]
+pub struct InlineImage {
+    pub png: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub label: String,
+}
+
+/// CoW transaction snapshot of mutable project, mesh, result, and check state in [`Engine`].
+#[derive(Clone)]
+pub struct EngineSnapshot {
+    project: Project,
+    model: Option<(String, Arc<MeshedModel>)>,
+    results: BTreeMap<String, Stored>,
+    checks: BTreeMap<String, crate::validated::Check>,
+}
+
 /// Callback invoked with human-readable live progress lines during queued jobs (`--progress`).
 pub type ProgressSink = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -173,6 +190,8 @@ pub struct Engine {
     pub(crate) sweep_previews: crate::sweep::SweepPreviewCache,
     /// pool of warm persistent `--worker-loop` child worker processes reused across isolated solves/optimizations
     pub(crate) worker_pool: Arc<crate::worker::WorkerPool>,
+    /// in-memory inline PNG images attached during the current script/tool call (max 2 per call)
+    pub(crate) inline_images: std::sync::Mutex<Vec<InlineImage>>,
 }
 
 /// What a worker reported, in words for the log of the run.
@@ -395,7 +414,59 @@ impl Engine {
             circuit_runs: Default::default(),
             sweep_previews: Default::default(),
             worker_pool: Arc::new(crate::worker::WorkerPool::new()),
+            inline_images: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Clears all inline images accumulated in the side-channel for the current call.
+    pub fn clear_inline_images(&self) {
+        self.inline_images.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Captures a cheap O(1) CoW snapshot of `project`, `model`, `results`, and `checks`.
+    pub fn snapshot_state(&self) -> EngineSnapshot {
+        EngineSnapshot {
+            project: self.project.clone(),
+            model: self.model.clone(),
+            results: self.results.clone(),
+            checks: self.checks.clone(),
+        }
+    }
+
+    /// Restores a previously captured [`EngineSnapshot`], bumping `generation`, clearing `inline_images`,
+    /// and strictly preserving `saved_results`.
+    pub fn restore_state(&mut self, snap: EngineSnapshot) {
+        self.project = snap.project;
+        self.model = snap.model;
+        self.results = snap.results;
+        self.checks = snap.checks;
+        self.generation = self.generation.wrapping_add(1);
+        self.clear_inline_images();
+    }
+
+    /// Monotonic project generation counter (incremented on replacement or transaction rollback).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Names of all stashed result slots (`stash_result`), sorted deterministically.
+    pub fn saved_result_names(&self) -> Vec<String> {
+        self.saved_results.keys().cloned().collect()
+    }
+
+    /// Drains and returns all inline images accumulated in the side-channel during the current call.
+    pub fn take_inline_images(&self) -> Vec<InlineImage> {
+        std::mem::take(&mut *self.inline_images.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Attaches an inline image to the side-channel, enforcing a maximum of 2 images per call.
+    pub(crate) fn push_inline_image(&self, img: InlineImage) -> Result<(), &'static str> {
+        let mut guard = self.inline_images.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 2 {
+            return Err("max 2 inline images per call");
+        }
+        guard.push(img);
+        Ok(())
     }
 
     /// Names the script that drives this engine (`name`, `text`): every run recorded while it is set keeps the text, with its hash in the file name,
@@ -689,7 +760,16 @@ impl Engine {
 
     /// The hash of the geometry, the mesh settings and the sizing: what a mesh depends on.
     pub fn mesh_key(&self) -> String {
-        let v = json!({ "geometry": self.project.geometry, "mesh": self.project.mesh, "sizing": self.sizing() });
+        let v = if self.project.plc_assets.is_empty() {
+            json!({ "geometry": self.project.geometry, "mesh": self.project.mesh, "sizing": self.sizing() })
+        } else {
+            json!({
+                "geometry": self.project.geometry,
+                "plc_assets": self.project.plc_assets,
+                "mesh": self.project.mesh,
+                "sizing": self.sizing()
+            })
+        };
         hash_of(&nyx_physics::canonical_json(&v).to_string())
     }
 
@@ -995,7 +1075,7 @@ impl Engine {
     pub(crate) fn install_seeded_results(&mut self, stored: &crate::h5io::Stored) -> Result<(), Error> {
         let ev = Arc::new(
             geom::eval::Evaluator::new()
-                .eval(&self.project.geometry, geom::eval::Tier::Complex)
+                .eval_with_assets(&self.project.geometry, geom::eval::Tier::Complex, &self.project.plc_assets)
                 .map_err(|e| Error::invalid(format!("seed geometry eval failed: {e}")))?,
         );
         let labels = Arc::new(ev.label_map().map_err(|e| Error::invalid(format!("seed label map failed: {e}")))?);
@@ -1041,8 +1121,13 @@ impl Engine {
     pub fn start_mesh_with(&mut self, opts: &QueueOpts) -> Result<JobId, Error> {
         self.project.geometry.validate().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
         let key = self.mesh_key();
-        let (mesher, geometry, settings, sizing) =
-            (self.mesher.clone(), self.project.geometry.clone(), self.project.mesh.clone(), self.sizing());
+        let (mesher, geometry, plc_assets, settings, sizing) = (
+            self.mesher.clone(),
+            self.project.geometry.clone(),
+            self.project.plc_assets.clone(),
+            self.project.mesh.clone(),
+            self.sizing(),
+        );
         let stages = self.stages.clone();
         let mesh_key = key.clone();
         let submit = self.submission("mesh", Lane::Heavy, opts, "mesh");
@@ -1056,7 +1141,11 @@ impl Engine {
                 let _stage = femcore::progress::stage("mesh: the same mesh was built by an earlier request");
                 return Ok(JobOutput::Mesh(m));
             }
-            let m = Arc::new(mesher.mesh(&geometry, &settings, sizing.as_ref())?);
+            let m = Arc::new(if plc_assets.is_empty() {
+                mesher.mesh(&geometry, &settings, sizing.as_ref())?
+            } else {
+                mesher.mesh_with_assets(&geometry, &plc_assets, &settings, sizing.as_ref())?
+            });
             stages.put_mesh(&mesh_key, &m);
             Ok(JobOutput::Mesh(m))
         });
@@ -1796,10 +1885,14 @@ impl Engine {
                     };
                     warnings.push(msg);
                 }
+                let ev = Arc::clone(m.evaluated());
                 let current = self.install_model(key, m);
                 // what a solve on this mesh is expected to cost, so a script can decide before it starts one (L3)
                 let cost = self.cost_json(&targets, dim, cells);
-                Ok(json!({
+                let lib = self.library().ok();
+                let opts = crate::lint::lint_options_for_project(&self.project, &ev);
+                let lint = crate::lint::lint_project(&self.project, &ev, &self.registry, lib.as_deref(), &opts);
+                let mut out = json!({
                     "job": id,
                     "state": "done",
                     "mesh": info,
@@ -1808,7 +1901,11 @@ impl Engine {
                     "current": current,
                     "cost": cost,
                     "estimated_dofs": est_dofs
-                }))
+                });
+                if let Some(map) = out.as_object_mut() {
+                    crate::lint::attach_lint_json(map, &lint);
+                }
+                Ok(out)
             }
             (Pending::Solve { generation, .. }, Ok(JobOutput::Solved { .. })) if generation != self.generation => {
                 Err(Error::invalid("the project was replaced while this solve ran; its results were dropped"))
@@ -2428,7 +2525,7 @@ fn resolve_solve_mesh(
     if let Some(m) = stages.mesh(mesh_key) {
         return Ok(m);
     }
-    let m = Arc::new(mesher.mesh(&project.geometry, &project.mesh, sizing.as_ref())?);
+    let m = Arc::new(crate::meshing::mesh_project(mesher.as_ref(), project, &project.mesh, sizing.as_ref())?);
     stages.put_mesh(mesh_key, &m);
     Ok(m)
 }

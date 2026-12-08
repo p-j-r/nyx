@@ -1,6 +1,6 @@
 {
-  "command_count": 134,
-  "catalog_hash": "b3:95ddb3886a79035dda2f7a857912368c",
+  "command_count": 152,
+  "catalog_hash": "b3:d9a31ae1e3c00747e3d38c06e2ec351d",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -187,6 +187,86 @@
       ],
       "example": "{\"cmd\":\"add_box\",\"args\":{\"max\":[0.0,0.0,0.0],\"min\":[0.0,0.0,0.0]}}",
       "doc_file": "docs/api/add_box.md"
+    },
+    {
+      "name": "add_chamfer2d",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "2D chamfer",
+      "description": "Inserts symmetric linear bevels of `dist` at all (`corners` empty) or selected 0-based corners of a 2D closed profile. [build; dimensions [2]]",
+      "signature": "add_chamfer2d(dist: number or text, target: text or integer, [corners: list of integer], [name: text])",
+      "arguments": [
+        {
+          "name": "corners",
+          "type": "list of integer",
+          "required": false,
+          "default": "[]",
+          "description": "0-based corner indices to chamfer (empty: all corners)"
+        },
+        {
+          "name": "dist",
+          "type": "number or text",
+          "required": true,
+          "default": null,
+          "description": "chamfer setback distance in metres (> 0). a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the 2D closed profile feature. the name of an earlier feature (or its id)"
+        }
+      ],
+      "example": "{\"cmd\":\"add_chamfer2d\",\"args\":{\"dist\":0.0,\"target\":\"<target>\"}}",
+      "doc_file": "docs/api/add_chamfer2d.md"
+    },
+    {
+      "name": "add_chamfer3d",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "3D Chamfer",
+      "description": "Applies symmetric equal-distance planar bevel chamfers along selected planar creases of a 3D solid. [build; dimensions [3]]",
+      "signature": "add_chamfer3d(dist: number or text, edges: text, target: text or integer, [name: text])",
+      "arguments": [
+        {
+          "name": "dist",
+          "type": "number or text",
+          "required": true,
+          "default": null,
+          "description": "symmetric chamfer setback distance [m] (> 0). a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
+        {
+          "name": "edges",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "selector of planar creases to chamfer (e.g. `creases(extreme(+z))`). selector text, e.g. `outer & plane(x = 0)`"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the 3D solid feature to chamfer. the name of an earlier feature (or its id)"
+        }
+      ],
+      "example": "{\"cmd\":\"add_chamfer3d\",\"args\":{\"dist\":0.0,\"edges\":\"<edges>\",\"target\":\"<target>\"}}",
+      "doc_file": "docs/api/add_chamfer3d.md"
     },
     {
       "name": "add_chip_stack",
@@ -404,7 +484,7 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Cone frustum",
-      "description": "A cone frustum (3D) along the axis from `base`; either radius may be 0. Faces side, bottom, top. [shape; dimensions [3]]",
+      "description": "A cone frustum (3D) along `axis` (default Z) from `base`; either radius may be 0. Faces side, bottom, top; supports 3D Booleans and flush/transverse intersections (grazing tangency is refused). [shape; dimensions [3]]",
       "signature": "add_cone(base: list of 3 (number or text), h: number or text, r0: number or text, r1: number or text, [axis: text: `X`, `Y`, `Z`], [name: text])",
       "arguments": [
         {
@@ -412,7 +492,7 @@
           "type": "text: `X`, `Y`, `Z`",
           "required": false,
           "default": "Z",
-          "description": "the axis of the cone"
+          "description": "the axis of the cone (`X`, `Y`, or `Z`, default `Z`)"
         },
         {
           "name": "base",
@@ -641,7 +721,7 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Cylinder",
-      "description": "A cylinder (3D) from `base` along +z. Face roles: side bottom top. [shape; dimensions [3]]",
+      "description": "A cylinder (3D) from `base` along `axis` (default Z). Face roles: side, bottom, top (`ymin`/`ymax` when swept along Y). [shape; dimensions [3]]",
       "signature": "add_cylinder(base: list of 3 (number or text), h: number or text, r: number or text, [axis: text: `X`, `Y`, `Z`], [name: text])",
       "arguments": [
         {
@@ -649,7 +729,7 @@
           "type": "text: `X`, `Y`, `Z`",
           "required": false,
           "default": "Z",
-          "description": "this build: z only"
+          "description": "cylinder axis (`X`, `Y`, or `Z`, default `Z`)"
         },
         {
           "name": "base",
@@ -809,6 +889,159 @@
       ],
       "example": "{\"cmd\":\"add_extrude\",\"args\":{\"from\":0.0,\"profile\":\"<profile>\",\"to\":0.0}}",
       "doc_file": "docs/api/add_extrude.md"
+    },
+    {
+      "name": "add_fillet2d",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "2D fillet",
+      "description": "Inserts circular tangent arc blends of `radius` at all (`corners` empty) or selected 0-based corners of a 2D closed profile. [build; dimensions [2]]",
+      "signature": "add_fillet2d(radius: number or text, target: text or integer, [corners: list of integer], [name: text])",
+      "arguments": [
+        {
+          "name": "corners",
+          "type": "list of integer",
+          "required": false,
+          "default": "[]",
+          "description": "0-based corner indices to fillet (empty: all corners)"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "radius",
+          "type": "number or text",
+          "required": true,
+          "default": null,
+          "description": "fillet arc radius in metres (> 0). a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the 2D closed profile feature. the name of an earlier feature (or its id)"
+        }
+      ],
+      "example": "{\"cmd\":\"add_fillet2d\",\"args\":{\"radius\":0.0,\"target\":\"<target>\"}}",
+      "doc_file": "docs/api/add_fillet2d.md"
+    },
+    {
+      "name": "add_fillet3d",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "3D Fillet",
+      "description": "Applies constant-radius rolling-ball fillets along planar creases (`Cylinder3`), coaxial cylinder-plane rims (`Torus3`), and 3-edge convex corners (`Sphere3`). [build; dimensions [3]]",
+      "signature": "add_fillet3d(edges: text, radius: number or text, target: text or integer, [name: text])",
+      "arguments": [
+        {
+          "name": "edges",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "selector of creases to round (e.g. `creases(extreme(+z))`). selector text, e.g. `outer & plane(x = 0)`"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "radius",
+          "type": "number or text",
+          "required": true,
+          "default": null,
+          "description": "fillet radius [m] (> 0). a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the 3D solid feature to fillet. the name of an earlier feature (or its id)"
+        }
+      ],
+      "example": "{\"cmd\":\"add_fillet3d\",\"args\":{\"edges\":\"<edges>\",\"radius\":0.0,\"target\":\"<target>\"}}",
+      "doc_file": "docs/api/add_fillet3d.md"
+    },
+    {
+      "name": "add_import_plc",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "Imported 3D PLC",
+      "description": "Watertight closed 3D surface mesh imported from STL/MSH/OBJ and referenced by content-addressed `asset_hash` in `project.plc_assets`. [shape; dimensions [3]]",
+      "signature": "add_import_plc(asset_hash: text, [name: text], [name_prefix: text], [unit_scale: number or text])",
+      "arguments": [
+        {
+          "name": "asset_hash",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "content-addressed BLAKE3 hash of the normalized TaggedPlc asset in `project.plc_assets`"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "name_prefix",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "prefix for logical imported face selector roles"
+        },
+        {
+          "name": "unit_scale",
+          "type": "number or text",
+          "required": false,
+          "default": "1.0",
+          "description": "additional uniform coordinate multiplier applied to the stored asset (default 1.0). a number in metres (or the unit of the field) or an expression over the model parameters"
+        }
+      ],
+      "example": "{\"cmd\":\"add_import_plc\",\"args\":{\"asset_hash\":\"<asset_hash>\"}}",
+      "doc_file": "docs/api/add_import_plc.md"
+    },
+    {
+      "name": "add_imprint",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "Imprint",
+      "description": "Non-destructively imprints `tool` curves (2D) or faces/sheet/solid (3D) onto `target`, creating conformal boundary patches or internal baffles while preserving target volume/area. [build; dimensions [2, 3]]",
+      "signature": "add_imprint(target: text or integer, tool: text or integer, [name: text])",
+      "arguments": [
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the target feature to imprint onto. the name of an earlier feature (or its id)"
+        },
+        {
+          "name": "tool",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the tool curve, sheet, or solid feature. the name of an earlier feature (or its id)"
+        }
+      ],
+      "example": "{\"cmd\":\"add_imprint\",\"args\":{\"target\":\"<target>\",\"tool\":\"<tool>\"}}",
+      "doc_file": "docs/api/add_imprint.md"
     },
     {
       "name": "add_intersect",
@@ -1074,6 +1307,46 @@
       ],
       "example": "{\"cmd\":\"add_material\",\"args\":{\"name\":\"<name>\",\"toml\":\"<toml>\"}}",
       "doc_file": "docs/api/add_material.md"
+    },
+    {
+      "name": "add_offset2d",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "2D offset",
+      "description": "Exact 2D offset of a closed 2D profile by signed `delta` (`> 0` outward, `< 0` inward) with `join` style and self-intersection trimming. [build; dimensions [2]]",
+      "signature": "add_offset2d(delta: number or text, target: text or integer, [join: text: `Miter`, `Round`, `Bevel`, `miter`, `round`, `bevel`], [name: text])",
+      "arguments": [
+        {
+          "name": "delta",
+          "type": "number or text",
+          "required": true,
+          "default": null,
+          "description": "signed offset distance in metres (> 0 outward, < 0 inward). a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
+        {
+          "name": "join",
+          "type": "text: `Miter`, `Round`, `Bevel`, `miter`, `round`, `bevel`",
+          "required": false,
+          "default": "Round",
+          "description": "corner join style: `Miter`, `Round` (default), or `Bevel`"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the 2D closed profile feature. the name of an earlier feature (or its id)"
+        }
+      ],
+      "example": "{\"cmd\":\"add_offset2d\",\"args\":{\"delta\":0.0,\"target\":\"<target>\"}}",
+      "doc_file": "docs/api/add_offset2d.md"
     },
     {
       "name": "add_overlay",
@@ -1545,15 +1818,22 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Revolve",
-      "description": "A full turn of a Rect or Polygon profile about the axis through `center` (3D). The profile's (x, y) are the radius (>= 0) and the height. [build; dimensions [3]]",
-      "signature": "add_revolve(center: list of 3 (number or text), profile: text or integer, [axis: text: `X`, `Y`, `Z`], [name: text])",
+      "description": "A full or partial turn (`0 < |angle_deg| <= 360`, starting at `start_deg`) of a straight or curved 2D profile about `axis` (default Z) through `center` (3D). The profile's (x, y) are the radius (>= 0) and height along the axis; supports 3D Booleans and flush/transverse intersections. [build; dimensions [3]]",
+      "signature": "add_revolve(center: list of 3 (number or text), profile: text or integer, [angle_deg: number or text], [axis: text: `X`, `Y`, `Z`], [name: text], [start_deg: number or text])",
       "arguments": [
+        {
+          "name": "angle_deg",
+          "type": "number or text",
+          "required": false,
+          "default": "360.0",
+          "description": "sweep angle in degrees (0 < \\"
+        },
         {
           "name": "axis",
           "type": "text: `X`, `Y`, `Z`",
           "required": false,
           "default": "Z",
-          "description": "the axis of revolution"
+          "description": "the axis of revolution (`X`, `Y`, or `Z`, default `Z`)"
         },
         {
           "name": "center",
@@ -1575,6 +1855,13 @@
           "required": true,
           "default": null,
           "description": "the 2D profile feature. the name of an earlier feature (or its id)"
+        },
+        {
+          "name": "start_deg",
+          "type": "number or text",
+          "required": false,
+          "default": "0.0",
+          "description": "starting azimuth angle in degrees (default 0). a number in metres (or the unit of the field) or an expression over the model parameters"
         }
       ],
       "example": "{\"cmd\":\"add_revolve\",\"args\":{\"center\":[0.0,0.0,0.0],\"profile\":\"<profile>\"}}",
@@ -1668,19 +1955,80 @@
       "doc_file": "docs/api/add_sheet.md"
     },
     {
+      "name": "add_shell",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "3D Shell",
+      "description": "Hollows a convex/analytic 3D solid inward to uniform wall `thickness`, optionally leaving selected planar faces open. [build; dimensions [3]]",
+      "signature": "add_shell(target: text or integer, thickness: number or text, [name: text], [open_faces: text or null])",
+      "arguments": [
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "open_faces",
+          "type": "text or null",
+          "required": false,
+          "default": "null",
+          "description": "optional selector of planar faces to open (omit or null for closed hollow shell). optional selector text, e.g. `extreme(+z)`"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the convex/analytic 3D solid feature to hollow. the name of an earlier feature (or its id)"
+        },
+        {
+          "name": "thickness",
+          "type": "number or text",
+          "required": true,
+          "default": null,
+          "description": "inward wall thickness [m] (> 0). a number in metres (or the unit of the field) or an expression over the model parameters"
+        }
+      ],
+      "example": "{\"cmd\":\"add_shell\",\"args\":{\"target\":\"<target>\",\"thickness\":0.0}}",
+      "doc_file": "docs/api/add_shell.md"
+    },
+    {
       "name": "add_size",
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Mesh size",
-      "description": "Sets the element size near the selected boundaries or regions. [naming; dimensions [2, 3]]",
-      "signature": "add_size(sel: text, [box: list of 2 (list of number or text)], [h: number or text], [max_deviation: number or text], [min_layers: number or text], [name: text])",
+      "description": "Sets the element size or 3D boundary-layer prism stack near the selected boundaries or regions. [naming; dimensions [2, 3]]",
+      "signature": "add_size(sel: text, [boundary_layers: number or text], [box: list of 2 (list of number or text)], [first_layer: number or text], [growth_ratio: number or text], [h: number or text], [max_deviation: number or text], [min_layers: number or text], [name: text])",
       "arguments": [
+        {
+          "name": "boundary_layers",
+          "type": "number or text",
+          "required": false,
+          "default": "null",
+          "description": "number of 3D boundary-layer prism layers (>= 1). a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
         {
           "name": "box",
           "type": "list of 2 (list of number or text)",
           "required": false,
           "default": "null",
           "description": "optional axis-aligned box `[min, max]` scoping this size rule spatially (with graded transition outside). two corners [min, max] in metres: [x, z] (2D) or [x, y, z] (3D)"
+        },
+        {
+          "name": "first_layer",
+          "type": "number or text",
+          "required": false,
+          "default": "null",
+          "description": "first 3D boundary-layer thickness in metres (> 0). a number in metres (or the unit of the field) or an expression over the model parameters"
+        },
+        {
+          "name": "growth_ratio",
+          "type": "number or text",
+          "required": false,
+          "default": "null",
+          "description": "3D boundary-layer thickness growth ratio (>= 1.0). a number in metres (or the unit of the field) or an expression over the model parameters"
         },
         {
           "name": "h",
@@ -1726,7 +2074,7 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Sphere",
-      "description": "A sphere (3D). One face, `surface`; it must not touch any other face. [shape; dimensions [3]]",
+      "description": "A sphere (3D). One face, `surface`; supports 3D Booleans and transverse intersections (grazing tangency is refused). [shape; dimensions [3]]",
       "signature": "add_sphere(center: list of 3 (number or text), r: number or text, [name: text])",
       "arguments": [
         {
@@ -1753,6 +2101,39 @@
       ],
       "example": "{\"cmd\":\"add_sphere\",\"args\":{\"center\":[0.0,0.0,0.0],\"r\":0.0}}",
       "doc_file": "docs/api/add_sphere.md"
+    },
+    {
+      "name": "add_split",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "Split",
+      "description": "Non-destructively partitions `target` along `tool`, keeping all resulting pieces separated by shared conformal interfaces. [build; dimensions [2, 3]]",
+      "signature": "add_split(target: text or integer, tool: text or integer, [name: text])",
+      "arguments": [
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "a name for the feature; default the kind and a number (`rect1`)"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the feature to partition. the name of an earlier feature (or its id)"
+        },
+        {
+          "name": "tool",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "the cutting curve, sheet, or solid feature. the name of an earlier feature (or its id)"
+        }
+      ],
+      "example": "{\"cmd\":\"add_split\",\"args\":{\"target\":\"<target>\",\"tool\":\"<tool>\"}}",
+      "doc_file": "docs/api/add_split.md"
     },
     {
       "name": "add_sweep",
@@ -1846,7 +2227,7 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Torus",
-      "description": "A torus along `axis` (default z, 3D). One face, `surface`. [shape; dimensions [3]]",
+      "description": "A torus along `axis` (default Z, 3D). One face, `surface`; supports 3D Booleans and transverse intersections (grazing tangency is refused). [shape; dimensions [3]]",
       "signature": "add_torus(center: list of 3 (number or text), major: number or text, minor: number or text, [axis: text: `X`, `Y`, `Z`], [name: text])",
       "arguments": [
         {
@@ -1854,7 +2235,7 @@
           "type": "text: `X`, `Y`, `Z`",
           "required": false,
           "default": "Z",
-          "description": "symmetry axis"
+          "description": "symmetry axis (`X`, `Y`, or `Z`, default `Z`)"
         },
         {
           "name": "center",
@@ -1893,7 +2274,7 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Transform",
-      "description": "Moves, rotates, mirrors or scales a feature; the steps apply in order. [build; dimensions [2, 3]]",
+      "description": "Moves, rotates, mirrors or scales (uniform `Scale` or anisotropic `ScaleAniso`) a feature; the steps apply in order. [build; dimensions [2, 3]]",
       "signature": "add_transform(input: text or integer, steps: list of object, [name: text])",
       "arguments": [
         {
@@ -1915,7 +2296,7 @@
           "type": "list of object",
           "required": true,
           "default": null,
-          "description": "list of steps in the serde form of TStep. each item: {\"Translate\": [dx, dy, dz]} \\"
+          "description": "list of steps in the serde form of TStep (including Translate, Rotate, Mirror, Scale, ScaleAniso). each item: {\"Translate\": [dx, dy, dz]} \\"
         }
       ],
       "example": "{\"cmd\":\"add_transform\",\"args\":{\"input\":\"<input>\",\"steps\":[]}}",
@@ -1946,6 +2327,60 @@
       ],
       "example": "{\"cmd\":\"add_union\",\"args\":{\"ids\":[]}}",
       "doc_file": "docs/api/add_union.md"
+    },
+    {
+      "name": "align",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "Align a feature's bounding box to another feature",
+      "description": "Evaluates the 2D/3D bounding boxes of `target` and `to`, computes a translation aligning `target`'s `min`/`center`/`max` coordinate(s) to `to`'s along selected `axes` (`\"x\"`, `\"y\"`, `\"z\"`, `[\"x\", \"y\"]`, etc.) plus optional `offset`, and appends a parametric `Op::Transform` (`TStep::Translate`) feature.",
+      "signature": "align(target: text or integer, to: text or integer, [axes: text or list of text], [mode: text or object], [name: text], [offset: number or text or list of number or text])",
+      "arguments": [
+        {
+          "name": "axes",
+          "type": "text or list of text",
+          "required": false,
+          "default": null,
+          "description": "axis or axes to align (`\"x\"`, `\"y\"`, `\"z\"`, `[\"x\", \"y\"]`, etc.; default all active axes)"
+        },
+        {
+          "name": "mode",
+          "type": "text or object",
+          "required": false,
+          "default": null,
+          "description": "bounding-box anchor (`\"min\"`, `\"center\"` default, `\"max\"`, or `{ target, to }`)"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "optional name for the created Transform feature; default `transform1`, `transform2`, ..."
+        },
+        {
+          "name": "offset",
+          "type": "number or text or list of number or text",
+          "required": false,
+          "default": null,
+          "description": "optional offset in metres added along the aligned axes (scalar applied per selected axis, or [dx, dz] / [dx, dy, dz] vector, default 0.0)"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "feature name or id to move"
+        },
+        {
+          "name": "to",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "reference feature name or id to align to"
+        }
+      ],
+      "example": "{\"cmd\":\"align\",\"args\":{\"target\":\"<target>\",\"to\":\"<to>\"}}",
+      "doc_file": "docs/api/align.md"
     },
     {
       "name": "analyse",
@@ -3578,6 +4013,107 @@
       "doc_file": "docs/api/evaluate_material.md"
     },
     {
+      "name": "export_gds",
+      "category": "Geometry & Meshing",
+      "access": "expensive",
+      "summary": "Export 2D layout or layer stack to binary GDSII",
+      "description": "Exports evaluated 2D regions or 3D `LayerStack` layers to binary GDSII (`.gds`). When solved 2D `topology_density` cell fields are available (for `physics` or the active physics), extracts closed iso-contour `BOUNDARY` polygons at `threshold` (default 0.5) on `(topology_layer, topology_datatype)` (default `[100, 0]`). Returns `{ path, bytes, dbu_m, cells, polygons, topology_contours }`.",
+      "signature": "export_gds(path: text, [dbu_m: number], [lib_name: text], [physics: text], [threshold: number], [topology_datatype: integer], [topology_layer: integer])",
+      "arguments": [
+        {
+          "name": "dbu_m",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "GDSII database unit in metres, default 1e-9"
+        },
+        {
+          "name": "lib_name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "top GDSII library and structure name, default \"NYX\""
+        },
+        {
+          "name": "path",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "output file path (.gds)"
+        },
+        {
+          "name": "physics",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "solved 2D physics code used to extract \"topology_density\" iso-contours (optional)"
+        },
+        {
+          "name": "threshold",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "iso-contour threshold for topology_density, default 0.5"
+        },
+        {
+          "name": "topology_datatype",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "GDSII datatype for extracted topology contours, default 0"
+        },
+        {
+          "name": "topology_layer",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "GDSII layer number for extracted topology contours, default 100"
+        }
+      ],
+      "example": "{\"cmd\":\"export_gds\",\"args\":{\"path\":\"<path>\"}}",
+      "doc_file": "docs/api/export_gds.md"
+    },
+    {
+      "name": "export_glb",
+      "category": "Geometry & Meshing",
+      "access": "expensive",
+      "summary": "Export 3D model or mesh surface to binary glTF 2.0",
+      "description": "Exports evaluated 3D/2D geometry (`source: \"geometry\"`, default) or mixed mesh boundary surfaces (`source: \"mesh\"`, filtering `Void` regions) transformed from Nyx Z-up metres to glTF Y-up binary `.glb` with per-region PBR materials and named nodes. Returns `{ path, bytes, nodes, meshes, triangles }`.",
+      "signature": "export_glb(path: text, [physics: text], [source: text: `geometry`, `mesh`], [z_scale: number])",
+      "arguments": [
+        {
+          "name": "path",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "output file path (.glb)"
+        },
+        {
+          "name": "physics",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "physics code used when source = \"mesh\" (optional)"
+        },
+        {
+          "name": "source",
+          "type": "text: `geometry`, `mesh`",
+          "required": false,
+          "default": null,
+          "description": "surface source ('geometry' or 'mesh'), default \"geometry\""
+        },
+        {
+          "name": "z_scale",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "positive vertical z exaggeration around z_mid, default 1.0"
+        }
+      ],
+      "example": "{\"cmd\":\"export_glb\",\"args\":{\"path\":\"<path>\"}}",
+      "doc_file": "docs/api/export_glb.md"
+    },
+    {
       "name": "export_results",
       "category": "Projects & Storage",
       "access": "expensive",
@@ -3609,6 +4145,93 @@
       ],
       "example": "{\"cmd\":\"export_results\",\"args\":{\"path\":\"<path>\"}}",
       "doc_file": "docs/api/export_results.md"
+    },
+    {
+      "name": "export_step",
+      "category": "Geometry & Meshing",
+      "access": "expensive",
+      "summary": "Export 3D CAD B-Rep geometry to STEP",
+      "description": "Evaluates the current 3D project geometry at Tier::Complex (including imported PLC assets) and writes an ISO 10303-21 ASCII STEP AP242 or AP214 file (`export_step`), with exact analytic surfaces (cylinders, planes, spheres, cones, tori) and watertight tessellated fallbacks. Returns `{ path, bytes, schema, solid_count, analytic_faces, faceted_faces, warnings, euler_chars }`.",
+      "signature": "export_step(path: text, [product_name: text], [schema: text: `ap242`, `ap214`])",
+      "arguments": [
+        {
+          "name": "path",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "output file path (.step or .stp)"
+        },
+        {
+          "name": "product_name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "STEP PRODUCT entity identifier, default project title or \"nyx\""
+        },
+        {
+          "name": "schema",
+          "type": "text: `ap242`, `ap214`",
+          "required": false,
+          "default": null,
+          "description": "STEP application protocol schema, default \"ap242\""
+        }
+      ],
+      "example": "{\"cmd\":\"export_step\",\"args\":{\"path\":\"<path>\"}}",
+      "doc_file": "docs/api/export_step.md"
+    },
+    {
+      "name": "export_vtu",
+      "category": "Analyses & Fields",
+      "access": "expensive",
+      "summary": "Export mesh and solved fields to ParaView VTU",
+      "description": "Exports the native mixed P1 or P2 mesh (`Tri`, `Quad`, `Tet`, `Prism`, `Hex` and quadratic VTK types 22/23/28/24/26/25) to VTK XML UnstructuredGrid (`.vtu`) with `<CellData>` `domain` and `quality`, plus mapped scalar/vector `<PointData>` and `<CellData>` fields (splitting complex phasors into `_re`, `_im`, `_mag`) when `physics` is solved. Returns `{ path, bytes, points, cells, p2, compressed, fields }`.",
+      "signature": "export_vtu(path: text, [compressed: true or false], [include_quality: true or false], [p2: true or false], [physics: text], [solution: integer])",
+      "arguments": [
+        {
+          "name": "compressed",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "compress data arrays with vtkZLibDataCompressor, default true"
+        },
+        {
+          "name": "include_quality",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "include CellData 'quality' (scaled Jacobian min), default true"
+        },
+        {
+          "name": "p2",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "emit quadratic P2 VTK cells; defaults to true when curved or order >= 2, else false"
+        },
+        {
+          "name": "path",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "output file path (.vtu)"
+        },
+        {
+          "name": "physics",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "solved physics code whose fields are mapped onto points and cells (optional)"
+        },
+        {
+          "name": "solution",
+          "type": "integer",
+          "required": false,
+          "default": null,
+          "description": "1-based solution index within the physics result, default 1"
+        }
+      ],
+      "example": "{\"cmd\":\"export_vtu\",\"args\":{\"path\":\"<path>\"}}",
+      "doc_file": "docs/api/export_vtu.md"
     },
     {
       "name": "extremum",
@@ -3844,9 +4467,9 @@
       "name": "figure",
       "category": "Analyses & Fields",
       "access": "read",
-      "summary": "Draw the modes or 3D fields of a result",
-      "description": "Writes a 2D or 3D figure of the latest result of a physics as SVG or PNG (the extension of `path` decides). 2D kinds (`gallery`, `components`) align each mode's phase and draw on the mesh section with region outlines and in-plane arrows. 3D kinds (`slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`) evaluate `expr` (e.g. `re(Ex)`, `abs2(E)`) directly on un-averaged 8-subtet P2 `CellFields` so normal-field discontinuities across material interfaces stay sharp, render with Z-buffered/translucent orthographic projection (`camera`, `show_edges`), and support zero-copy Bloch unit-cell tiling (`repeat_periodic` with `exp(-i m periodic_phase)` applied before `expr`).",
-      "signature": "figure(path: text, physics: text: `dfs`, `ems`, `sms`, [arrows: true or false], [at: number], [camera: object or list of 2 (number)], [clip: object or list of 6 (number or null)], [cmap: text: `inferno`, `viridis`, `cividis`, `coolwarm`], [columns: integer], [core: list of integer], [expr: text], [family: text], [isosurfaces: list of number], [kind: text: `gallery`, `components`, `slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`], [max_modes: integer], [modes: list of integer], [panel_width: number], [periodic_phase: number], [periodic_shift: list of 3 (number)], [plane: text or object], [repeat_periodic: integer], [scale: number], [show_edges: text or true or false], [warp: number], [window: list of number])",
+      "summary": "Draw geometry, mesh, or result fields",
+      "description": "Renders a 2D or 3D figure of solved fields (`source: \"result\"`, default), the discretised mesh (`source: \"mesh\"`), or the evaluated CAD/B-rep geometry (`source: \"geometry\"`), written to `path` (.svg or .png) or rendered in-memory as a compact inline PNG (`path` omitted, `inline: true` by default; capped at 1 MP, <= 128 KiB, max 2 per call) alongside a compact spatial JSON manifest. Pre-solve `geometry` and `mesh` views default to `kind: \"quad\"` (2x2 Front XZ, Right YZ, Top XY, and Iso views in 3D, or cross-section in 2D) and support `overlay` (`\"regions\"`, `\"bcs\"`, `\"ports\"`, `\"pml\"`, plus mesh-only pre-solve heatmaps `\"quality\"`, `\"lambda_per_h\"`, `\"curved_jacobian\"`), `focus` (`\"all\"`, `\"lint\"`, `\"worst_cells\"` on meshes, region/boundary/feature name, or `{ target?, bounds? }`), and `z_scale` exaggeration. Result views default to `kind: \"gallery\"`, with 2D kinds (`gallery`, `components`) aligning each mode's phase and 3D kinds (`slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, `quad`) evaluating `expr` (e.g. `re(Ex)`, `abs2(E)`) directly on un-averaged 8-subtet P2 `CellFields` with optional `camera`, `show_edges`, and zero-copy Bloch unit-cell tiling (`repeat_periodic` with `exp(-i m periodic_phase)` applied before `expr`).",
+      "signature": "figure([arrows: true or false], [at: number], [camera: object or list of 2 (number)], [clip: object or list of 6 (number or null)], [cmap: text: `inferno`, `viridis`, `cividis`, `coolwarm`], [columns: integer], [core: list of integer], [expr: text], [family: text], [focus: text or object], [inline: true or false], [isosurfaces: list of number], [kind: text: `gallery`, `components`, `slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, `quad`], [max_modes: integer], [modes: list of integer], [overlay: text: `regions`, `bcs`, `ports`, `pml`, `quality`, `lambda_per_h`, `curved_jacobian`], [panel_width: number], [path: text], [periodic_phase: number], [periodic_shift: list of 3 (number)], [physics: text: `dfs`, `ems`, `sms`], [plane: text or object], [repeat_periodic: integer], [scale: number], [show_edges: text or true or false], [source: text: `result`, `mesh`, `geometry`], [warp: number], [window: list of number], [z_scale: number])",
       "arguments": [
         {
           "name": "arrows",
@@ -3912,6 +4535,20 @@
           "description": "the vector field to draw, by its prefix (u, E); default the first"
         },
         {
+          "name": "focus",
+          "type": "text or object",
+          "required": false,
+          "default": null,
+          "description": "optional framing target: \"all\", \"lint\" (frames lint findings with markers), \"worst_cells\" (frames lowest-quality cells with markers on `source: \"mesh\"`), a region/boundary/feature name to zoom onto, or { target?, bounds?: [xmin, xmax, ymin, ymax, zmin, zmax] } in metres"
+        },
+        {
+          "name": "inline",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "attach an inline PNG image to the engine side-channel (capped at 1 MP, <= 128 KiB, max 2 per call); defaults to true when `path` is omitted, false when `path` is given"
+        },
+        {
           "name": "isosurfaces",
           "type": "list of number",
           "required": false,
@@ -3920,10 +4557,10 @@
         },
         {
           "name": "kind",
-          "type": "text: `gallery`, `components`, `slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`",
+          "type": "text: `gallery`, `components`, `slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, `quad`",
           "required": false,
           "default": null,
-          "description": "figure layout: gallery (default), components, slice3d (3D planar slice), cutaway3d (3D clipped cutaway), isosurface3d (3D translucent marching-tets isosurfaces) or mesh3d (3D region/element surface view)"
+          "description": "figure layout: gallery (default for source=\"result\"), quad (2x2 Front XZ / Right YZ / Top XY / Iso views, default for source=\"geometry\" or \"mesh\"), components, slice3d (3D planar slice), cutaway3d (3D clipped cutaway), isosurface3d (3D translucent marching-tets isosurfaces), or mesh3d (3D region/element surface view)"
         },
         {
           "name": "max_modes",
@@ -3940,6 +4577,13 @@
           "description": "the modes to draw, numbered from 1; default the first max_modes"
         },
         {
+          "name": "overlay",
+          "type": "text: `regions`, `bcs`, `ports`, `pml`, `quality`, `lambda_per_h`, `curved_jacobian`",
+          "required": false,
+          "default": null,
+          "description": "semantic or pre-solve heatmap coloring mode: \"regions\" (default), \"bcs\" (boundary conditions), \"ports\" (wave/lumped/diffraction ports), \"pml\" (absorbing layers), or mesh-only heatmaps \"quality\" (scaled Jacobian), \"lambda_per_h\" (cells per wavelength), and \"curved_jacobian\" (curved P2 Bernstein scaled Jacobian)"
+        },
+        {
           "name": "panel_width",
           "type": "number",
           "required": false,
@@ -3949,9 +4593,9 @@
         {
           "name": "path",
           "type": "text",
-          "required": true,
+          "required": false,
           "default": null,
-          "description": "file to write, .svg or .png"
+          "description": "optional output location ending in .svg or .png; omit for in-memory inline PNG rendering with zero disk writes"
         },
         {
           "name": "periodic_phase",
@@ -3970,9 +4614,9 @@
         {
           "name": "physics",
           "type": "text: `dfs`, `ems`, `sms`",
-          "required": true,
+          "required": false,
           "default": null,
-          "description": "the three-letter code of the physics"
+          "description": "three-letter physics code (required when `source` is \"result\"; optional for \"mesh\" or \"geometry\" to scope mesh and BC/port overlays)"
         },
         {
           "name": "plane",
@@ -4003,6 +4647,13 @@
           "description": "3D wireframe overlay: \"regions\" (default for field views), \"mesh\" (default for mesh3d, or true) or \"none\" (or false)"
         },
         {
+          "name": "source",
+          "type": "text: `result`, `mesh`, `geometry`",
+          "required": false,
+          "default": null,
+          "description": "what to draw: \"result\" (default, solved fields of `physics`), \"mesh\" (pre-solve 2D/3D discretisation), or \"geometry\" (pre-solve evaluated CAD/B-rep)"
+        },
+        {
           "name": "warp",
           "type": "number",
           "required": false,
@@ -4015,21 +4666,73 @@
           "required": false,
           "default": null,
           "description": "[x0, x1, z0, z1] in metres; default the extent of the modes"
+        },
+        {
+          "name": "z_scale",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "optional positive vertical (z) visual exaggeration factor around z-midpoint for thin-film geometries (default 1.0)"
         }
       ],
-      "example": "{\"cmd\":\"figure\",\"args\":{\"path\":\"<path>\",\"physics\":\"dfs\"}}",
+      "example": "{\"cmd\":\"figure\",\"args\":{}}",
       "doc_file": "docs/api/figure.md"
+    },
+    {
+      "name": "geometry_clearance",
+      "category": "Geometry & Meshing",
+      "access": "read",
+      "summary": "Exact minimum clearance between two selectors",
+      "description": "Evaluates the geometry at Tier::Complex and computes exact minimum Euclidean distance, clearance status (`Flush`, `NearGap`, `Intersecting`, `Disjoint`), and closest world-space witness points `[x, y, z]` between `sel_a` and `sel_b` without meshing.",
+      "signature": "geometry_clearance(sel_a: text, sel_b: text)",
+      "arguments": [
+        {
+          "name": "sel_a",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "first selector (region, boundary, feature, or selector expression such as \"sharp(30)\")"
+        },
+        {
+          "name": "sel_b",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "second selector (region, boundary, feature, or selector expression)"
+        }
+      ],
+      "example": "{\"cmd\":\"geometry_clearance\",\"args\":{\"sel_a\":\"<sel_a>\",\"sel_b\":\"<sel_b>\"}}",
+      "doc_file": "docs/api/geometry_clearance.md"
     },
     {
       "name": "geometry_names",
       "category": "Geometry & Meshing",
       "access": "read",
       "summary": "Evaluate the geometry and list its names",
-      "description": "Evaluates the model and returns the region and boundary names a problem can use, and the bounding box. Instant; it reports a geometry that does not evaluate.",
+      "description": "Evaluates the model and returns the region names (with label, kind, area/volume `measure`, and per-region `bbox` `{ min, max }`), boundary names, groups, and overall bounding box a problem can use. Instant; it reports a geometry that does not evaluate.",
       "signature": "geometry_names()",
       "arguments": [],
       "example": "{\"cmd\":\"geometry_names\",\"args\":{}}",
       "doc_file": "docs/api/geometry_names.md"
+    },
+    {
+      "name": "geometry_probe",
+      "category": "Geometry & Meshing",
+      "access": "read",
+      "summary": "Probe regions and SDF bounds at sample points",
+      "description": "Evaluates points `[x, z]` (2D, mapped to `[x, 0, z]`) or `[x, y, z]` at `Tier::Classify` without building the boundary complex or mesh, returning per-point `{ point, region, region_id, sdf_bound }`.",
+      "signature": "geometry_probe(points: list of list of number)",
+      "arguments": [
+        {
+          "name": "points",
+          "type": "list of list of number",
+          "required": true,
+          "default": null,
+          "description": "array of [x, z] (2D) or [x, y, z] (3D) points in metres"
+        }
+      ],
+      "example": "{\"cmd\":\"geometry_probe\",\"args\":{\"points\":[[0.0,0.0]]}}",
+      "doc_file": "docs/api/geometry_probe.md"
     },
     {
       "name": "get_guide",
@@ -4192,6 +4895,74 @@
       ],
       "example": "{\"cmd\":\"import_material\",\"args\":{\"content\":\"<content>\",\"format\":\"rii\",\"name\":\"<name>\"}}",
       "doc_file": "docs/api/import_material.md"
+    },
+    {
+      "name": "import_plc",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "Import 3D CAD surface mesh",
+      "description": "Reads a binary/ASCII .stl, .msh v4.1, or .obj closed surface mesh in a 3D project, applies mandatory coordinate scaling (`unit_scale`) and optional `up_axis` normalization to Nyx Z-up metres, welds vertices scale-invariantly, verifies watertightness and consistent outward normals, segments STL surfaces by `crease_angle_deg`, stores the content-addressed asset in `project.plc_assets`, and adds an `ImportPlc` feature (plus optional `Overlay` region). Returns `{ feature, id, asset_hash, region, bbox, verts, tris, faces, creases, corners }`.",
+      "signature": "import_plc(path: text, unit_scale: number, [crease_angle_deg: number], [name: text], [region: text], [relative_weld_tol: number], [up_axis: text: `Z`, `Y`, `X`], [weld_tol: number])",
+      "arguments": [
+        {
+          "name": "crease_angle_deg",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "dihedral angle threshold in degrees (0..180) for STL face segmentation and crease extraction, default 30"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "optional feature identifier for the added ImportPlc feature"
+        },
+        {
+          "name": "path",
+          "type": "text",
+          "required": true,
+          "default": null,
+          "description": "file path to the .stl, .msh (v4.1 binary/ASCII), or .obj surface mesh"
+        },
+        {
+          "name": "region",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "optional region name to add to the project's Overlay feature (creating one if absent)"
+        },
+        {
+          "name": "relative_weld_tol",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "scale-relative vertex welding tolerance as a fraction of bounding-box diagonal when weld_tol is omitted, default 1e-7"
+        },
+        {
+          "name": "unit_scale",
+          "type": "number",
+          "required": true,
+          "default": null,
+          "description": "mandatory uniform coordinate scale factor converting input CAD units to SI metres (> 0, e.g. 0.001 for mm or 1.0 for m)"
+        },
+        {
+          "name": "up_axis",
+          "type": "text: `Z`, `Y`, `X`",
+          "required": false,
+          "default": "Z",
+          "description": "input coordinate up-axis rotated deterministically into Nyx Z-up right-handed metres"
+        },
+        {
+          "name": "weld_tol",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "optional explicit vertex welding tolerance in metres (omit for automatic scale-relative welding at relative_weld_tol * bbox_diag)"
+        }
+      ],
+      "example": "{\"cmd\":\"import_plc\",\"args\":{\"path\":\"<path>\",\"unit_scale\":0.0}}",
+      "doc_file": "docs/api/import_plc.md"
     },
     {
       "name": "integrate",
@@ -5092,6 +5863,60 @@
       ],
       "example": "{\"cmd\":\"pce_surrogate\",\"args\":{}}",
       "doc_file": "docs/api/pce_surrogate.md"
+    },
+    {
+      "name": "place_on",
+      "category": "Geometry & Meshing",
+      "access": "edit",
+      "summary": "Place a feature onto a reference feature's face",
+      "description": "Evaluates the 2D/3D bounding boxes of `target` and `on`, computes a translation placing `target` flush onto `on`'s `face` (`\"zmax\"` default in 3D/2D) with optional `clearance` gap and tangential `align` (`\"center\"` default, `\"min\"`, `\"max\"`, or `\"none\"`), and appends a parametric `Op::Transform` (`TStep::Translate`) feature.",
+      "signature": "place_on(on: text or integer, target: text or integer, [align: text or list of text or object], [clearance: number or text], [face: text: `xmin`, `xmax`, `ymin`, `ymax`, `zmin`, `zmax`], [name: text])",
+      "arguments": [
+        {
+          "name": "align",
+          "type": "text or list of text or object",
+          "required": false,
+          "default": null,
+          "description": "tangential alignment along transverse axes (`\"center\"` default, `\"min\"`, `\"max\"`, or `\"none\"`; or per-axis list/map)"
+        },
+        {
+          "name": "clearance",
+          "type": "number or text",
+          "required": false,
+          "default": null,
+          "description": "optional gap distance normal to `face` in metres (or parameter expression, default 0.0)"
+        },
+        {
+          "name": "face",
+          "type": "text: `xmin`, `xmax`, `ymin`, `ymax`, `zmin`, `zmax`",
+          "required": false,
+          "default": null,
+          "description": "face of `on` (`\"zmax\"` default; in 2D `\"zmin\"`/`\"zmax\"` and `\"ymin\"`/`\"ymax\"` address the vertical x-z cross-section axis)"
+        },
+        {
+          "name": "name",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "optional name for the created Transform feature; default `transform1`, `transform2`, ..."
+        },
+        {
+          "name": "on",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "reference feature name or id whose face `target` sits on"
+        },
+        {
+          "name": "target",
+          "type": "text or integer",
+          "required": true,
+          "default": null,
+          "description": "feature name or id to move"
+        }
+      ],
+      "example": "{\"cmd\":\"place_on\",\"args\":{\"on\":\"<on>\",\"target\":\"<target>\"}}",
+      "doc_file": "docs/api/place_on.md"
     },
     {
       "name": "pml_diagnostics",
@@ -6370,8 +7195,8 @@
       "category": "Geometry & Meshing",
       "access": "edit",
       "summary": "Set the mesh settings",
-      "description": "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default \"Y\") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `curved: true`, quadratic isoparametric geometry is applied to 2D curved arcs (`Circle`, `Ellipse`, `RoundedRect`, `Polygon`), 2D-to-3D swept cross-sections, 3D curved surfaces (`ems::cavity`, `dfs`, `sheet3d`), and fitted sheet arc rims. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.",
-      "signature": "set_mesh([active_domains: list of text or null], [adapt_goal: text or null: `auto`, `q_factor`, `eigenfrequency`, `s21`, `compliance`, `energy`, `null`], [adapt_grade: number or null], [adapt_growth: number or null], [adapt_max_cells: integer or null], [adapt_passes: integer or null], [adapt_rel_tol: number or null], [adapt_scale: number or null], [corner_grading: true or false], [curved: true or false], [dz_min: number or null], [gap_cells: number or null], [h: number], [max_cells: integer or null], [max_dev: number or null], [max_steiner_multiplier: integer or null], [max_z_slabs: integer or null], [own: true or false], [physics: text], [physics_sizing: true or false], [pml_mode: text or null: `auto`, `structured`, `inline`, `null`], [points_per_wavelength: number or null], [quarter_point_xi: number or null], [retain_amr_data: true or false], [singular_edges: text or null: `none`, `quarter_point`, `null`], [strict_mesh: true or false], [structured_pml: true or false or null], [sweep: list of object or null], [sweep_axis: text or null: `X`, `Y`, `Z`, `x`, `y`, `z`, `null`], [target_tol: number or null], [z_coarsen: true or false], [z_growth_ratio: number or null])",
+      "description": "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `boundary_layers`, `first_layer`, `growth_ratio`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default \"Y\") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `curved: true`, quadratic isoparametric geometry is applied to 2D curved arcs (`Circle`, `Ellipse`, `RoundedRect`, `Polygon`), 2D-to-3D swept cross-sections, 3D curved surfaces (`ems::cavity`, `dfs`, `sheet3d`), and fitted sheet arc rims. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.",
+      "signature": "set_mesh([active_domains: list of text or null], [adapt_goal: text or null: `auto`, `q_factor`, `eigenfrequency`, `s21`, `compliance`, `energy`, `null`], [adapt_grade: number or null], [adapt_growth: number or null], [adapt_max_cells: integer or null], [adapt_passes: integer or null], [adapt_rel_tol: number or null], [adapt_scale: number or null], [boundary_layers: integer or null], [corner_grading: true or false], [curved: true or false], [dz_min: number or null], [first_layer: number or null], [gap_cells: number or null], [growth_ratio: number or null], [h: number], [max_cells: integer or null], [max_dev: number or null], [max_steiner_multiplier: integer or null], [max_z_slabs: integer or null], [own: true or false], [physics: text], [physics_sizing: true or false], [pml_mode: text or null: `auto`, `structured`, `inline`, `null`], [points_per_wavelength: number or null], [quarter_point_xi: number or null], [retain_amr_data: true or false], [singular_edges: text or null: `none`, `quarter_point`, `null`], [strict_mesh: true or false], [structured_pml: true or false or null], [sweep: list of object or null], [sweep_axis: text or null: `X`, `Y`, `Z`, `x`, `y`, `z`, `null`], [target_tol: number or null], [z_coarsen: true or false], [z_growth_ratio: number or null])",
       "arguments": [
         {
           "name": "active_domains",
@@ -6430,6 +7255,13 @@
           "description": "adaptive meshing: the factor on the sizes the model asks for (smaller is finer); null is the simple mesher"
         },
         {
+          "name": "boundary_layers",
+          "type": "integer or null",
+          "required": false,
+          "default": null,
+          "description": "3D boundary-layer inflation: global number of prism layers (>= 1) applied to exterior boundaries; null disables global BL unless per-boundary Size rules set it"
+        },
+        {
           "name": "corner_grading",
           "type": "true or false",
           "required": false,
@@ -6451,11 +7283,25 @@
           "description": "3D sheet stack: floor on initial vertical z-slab thickness near sheet planes in metres; null disables the floor"
         },
         {
+          "name": "first_layer",
+          "type": "number or null",
+          "required": false,
+          "default": null,
+          "description": "3D boundary-layer inflation: global first prism layer thickness in metres (> 0); null defaults to h / 20 when boundary_layers is set"
+        },
+        {
           "name": "gap_cells",
           "type": "number or null",
           "required": false,
           "default": null,
           "description": "3D sheet stack: target minimum number of 2D triangles across narrow coplanar gaps between conductor sheets (positive number, e.g. 2.5); null disables automatic gap clamping"
+        },
+        {
+          "name": "growth_ratio",
+          "type": "number or null",
+          "required": false,
+          "default": null,
+          "description": "3D boundary-layer inflation: global layer thickness growth ratio (>= 1.0); null defaults to 1.2"
         },
         {
           "name": "h",

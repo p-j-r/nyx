@@ -48,6 +48,17 @@ fn eval_step_aff3(s: &TStep, env: &Env) -> Option<Aff3> {
             }
             Aff3::scaling(k, ev3(about)?)
         }
+        TStep::ScaleAniso { factors, about } => {
+            let fv = ev3(factors)?;
+            if fv.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                return None;
+            }
+            let c = ev3(about)?;
+            Aff3 {
+                m: [[fv[0], 0.0, 0.0], [0.0, fv[1], 0.0], [0.0, 0.0, fv[2]]],
+                t: [c[0] * (1.0 - fv[0]), c[1] * (1.0 - fv[1]), c[2] * (1.0 - fv[2])],
+            }
+        }
     })
 }
 
@@ -252,7 +263,21 @@ pub(crate) fn normalize_for_stack(list: &FeatureList) -> Option<FeatureList> {
                     let img2 = aff.apply_dir(e_u2);
                     let scale = norm3(img2);
                     let perp = norm3(sub3(img2, mul3(e_u2, dot3(img2, e_u2))));
-                    if ok && scale > 0.0 && perp <= 1e-12 * scale {
+                    let has_aniso = steps.iter().any(|s| {
+                        if let TStep::ScaleAniso { factors, .. } = s {
+                            if let (Ok(fx), Ok(fy), Ok(fz)) =
+                                (env.eval(&factors[0], ""), env.eval(&factors[1], ""), env.eval(&factors[2], ""))
+                            {
+                                let m = fx.max(fy).max(fz).max(1e-30);
+                                (fx - fy).abs() > 1e-12 * m || (fy - fz).abs() > 1e-12 * m
+                            } else {
+                                true
+                            }
+                        } else {
+                            false
+                        }
+                    });
+                    if ok && !has_aniso && scale > 0.0 && perp <= 1e-12 * scale {
                         let img0 = mul3(aff.apply_dir(e_u0), 1.0 / scale);
                         let img1 = mul3(aff.apply_dir(e_u1), 1.0 / scale);
                         let a0 = [dot3(img0, e_u0), dot3(img0, e_u1)];
@@ -449,6 +474,20 @@ impl PB<'_> {
                 }
                 Aff3::scaling(k, self.ev3(about, f, "scale centre")?)
             }
+            TStep::ScaleAniso { factors, about } => {
+                let fv = self.ev3(factors, f, "scale factors")?;
+                if fv.iter().any(|&v| !v.is_finite() || v <= 0.0) {
+                    return Err(GeomError(format!(
+                        "Transform '{}' ScaleAniso factors {fv:?} must be finite and positive",
+                        f.name
+                    )));
+                }
+                let c = self.ev3(about, f, "scale centre")?;
+                Aff3 {
+                    m: [[fv[0], 0.0, 0.0], [0.0, fv[1], 0.0], [0.0, 0.0, fv[2]]],
+                    t: [c[0] * (1.0 - fv[0]), c[1] * (1.0 - fv[1]), c[2] * (1.0 - fv[2])],
+                }
+            }
         })
     }
 
@@ -608,7 +647,10 @@ impl PB<'_> {
                 let b = b.iter().map(|i| self.inst(*i, xf, suffix)).collect::<GeomResult<Vec<_>>>()?;
                 Ok(Node::Diff(Box::new(a), b.into_iter().filter(|n| *n != Node::Empty).collect()))
             }
-            Op::Rect { .. } | Op::Polygon { .. } | Op::Contour { .. } => Err(GeomError(format!("{} '{}' is a 2D profile: in a 3D model it must be the input of an Extrude", f.op.kind(), f.name))),
+            Op::Imprint { target, .. } => self.inst(*target, xf, suffix),
+            Op::Rect { .. } | Op::Polygon { .. } | Op::Contour { .. } | Op::Fillet2d { .. } | Op::Chamfer2d { .. } | Op::Offset2d { .. } => {
+                Err(GeomError(format!("{} '{}' is a 2D profile: in a 3D model it must be the input of an Extrude", f.op.kind(), f.name)))
+            }
             op => Err(GeomError(format!(
                 "{} '{}' cannot be combined with rotated, tapered or slanted geometry in this build (curved surfaces need the prismatic or the body path)",
                 op.kind(),
@@ -933,6 +975,9 @@ pub fn build_scene(list: &FeatureList, cache: &mut Cache) -> GeomResult<Scene> {
         prims: kept,
         regions: rx,
         sheets: vec![],
+        imprints: vec![],
+        generated_regions: std::collections::BTreeSet::new(),
+        split_wires: vec![],
         pins: pins.clone(),
         bounds,
         warnings: vec![],
@@ -1344,6 +1389,9 @@ pub fn build(scene: &Scene, cache: &mut Cache) -> GeomResult<Complex> {
             prims: sprims.clone(),
             regions: vec![],
             sheets: vec![],
+            imprints: vec![],
+            generated_regions: std::collections::BTreeSet::new(),
+            split_wires: vec![],
             pins: vec![],
             bounds: plane_bounds,
             warnings: vec![],

@@ -2,13 +2,13 @@
 
 **Cylinder** · access `edit`: changes the project
 
-A cylinder (3D) from `base` along +z. Face roles: side bottom top. [shape; dimensions [3]]
+A cylinder (3D) from `base` along `axis` (default Z). Face roles: side, bottom, top (`ymin`/`ymax` when swept along Y). [shape; dimensions [3]]
 
 ## Arguments
 
 | Argument | Type | Required | Default | What it is |
 |---|---|---|---|---|
-| `axis` | text: `X`, `Y`, `Z` | no | `Z` | this build: z only |
+| `axis` | text: `X`, `Y`, `Z` | no | `Z` | cylinder axis (`X`, `Y`, or `Z`, default `Z`) |
 | `base` | list of 3 (number or text) | yes |  | centre of the bottom face. each item: a number in metres (or the unit of the field) or an expression over the model parameters |
 | `h` | number or text | yes |  | height. a number in metres (or the unit of the field) or an expression over the model parameters |
 | `name` | text | no |  | a name for the feature; default the kind and a number (`rect1`) |

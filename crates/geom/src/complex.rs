@@ -72,6 +72,11 @@ impl Edge {
     pub fn is_sheet(&self) -> bool {
         self.prov.iter().any(|p| p.role == "sheet")
     }
+
+    /// True when this 2D edge fragment was created or tagged by an `Op::Imprint`.
+    pub fn is_imprint(&self) -> bool {
+        self.prov.iter().any(|p| p.role == "imprint" || p.role.starts_with("imprint:"))
+    }
 }
 
 /// A 3D face fragment of a prismatic model.
@@ -156,6 +161,11 @@ impl Face {
     /// True when this face fragment comes from a 2D `Op::Sheet` feature (zero-thickness sheet or thick-sheet cap/sidewall).
     pub fn is_sheet(&self) -> bool {
         self.prov.iter().any(|p| p.role == "sheet")
+    }
+
+    /// True when this face fragment was created or tagged by an `Op::Imprint`.
+    pub fn is_imprint(&self) -> bool {
+        self.prov.iter().any(|p| p.role == "imprint" || p.role.starts_with("imprint:"))
     }
 
     /// True when this face fragment bounds the interior cavity of a finite-thickness `Op::Sheet` conductor (`[z_s, z_s + t_m]`).
@@ -1397,7 +1407,7 @@ impl Complex {
         }
         self.wv(self.facet_project_internal(i, self.iv(p)))
     }
-    fn facet_project_internal(&self, i: u32, p: V3) -> V3 {
+    pub(crate) fn facet_project_internal(&self, i: u32, p: V3) -> V3 {
         if self.dim == 2 {
             return to3(self.project_edge(i, [p[0], p[1]]));
         }
@@ -1585,7 +1595,7 @@ impl Complex {
             }
         }
         for (fi, f) in self.faces.iter().enumerate() {
-            if f.first == f.second && !f.is_sheet() {
+            if f.first == f.second && !(f.is_sheet() || f.is_imprint()) {
                 return Err(format!("face '{}' has the same region on both sides", f.name));
             }
             if f.area.is_nan() || f.area < 0.0 {
@@ -1667,7 +1677,10 @@ impl Complex {
                 if e.faces.len() < 2 {
                     return Err(format!("edge '{}' is used by a single face", e.name));
                 }
-            } else if e.faces.len() < 2 && !(e.faces.len() == 1 && self.faces[e.faces[0] as usize].is_sheet()) {
+            } else if e.faces.len() < 2
+                && !(e.faces.len() == 1
+                    && (self.faces[e.faces[0] as usize].is_sheet() || self.faces[e.faces[0] as usize].is_imprint()))
+            {
                 return Err(format!("edge '{}' is used by a single face", e.name));
             }
             // 2-manifold shell incidence count: each non-sheet shell around an edge must appear an even >= 2 number of times.
@@ -1822,7 +1835,7 @@ impl Complex {
         let mut flux = vec![[0.0f64; 3]; self.regions.len()];
         let mut vol_flux = vec![0.0f64; self.regions.len()];
         for f in &self.faces {
-            if f.first == f.second && !f.is_sheet() {
+            if f.first == f.second && !(f.is_sheet() || f.is_imprint()) {
                 return Err(format!("face '{}' has the same region on both sides", f.name));
             }
             let (v, dv) = match f.geom {
@@ -1963,7 +1976,7 @@ impl Complex {
         let n_loop = self.loops.len();
 
         for (i, e) in self.edges.iter().enumerate() {
-            if e.left == e.right && (!e.is_sheet() || e.left.is_none()) {
+            if e.left == e.right && (!(e.is_sheet() || e.is_imprint()) || e.left.is_none()) {
                 return Err(format!("edge {i} ('{}') has the same region on both sides", e.name));
             }
             if e.length.is_nan() || e.length <= 0.0 {
@@ -2098,7 +2111,7 @@ impl Complex {
 }
 
 /// Exact Voronoi-region closest point on 3D triangle `(a, b, c)` to `p`.
-fn closest_point_on_tri3(p: V3, a: V3, b: V3, c: V3) -> V3 {
+pub(crate) fn closest_point_on_tri3(p: V3, a: V3, b: V3, c: V3) -> V3 {
     let ab = sub3(b, a);
     let ac = sub3(c, a);
     let ap = sub3(p, a);

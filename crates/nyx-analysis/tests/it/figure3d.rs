@@ -92,12 +92,7 @@ fn brick_mesh_3d(nx: usize, ny: usize, nz: usize, bounds: [[f64; 2]; 3], x_split
 
 fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     assert_eq!(&bytes[..4], &[0x89, b'P', b'N', b'G'], "PNG header signature");
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    let mut reader = decoder.read_info().expect("valid PNG metadata");
-    let mut buf = vec![0u8; reader.output_buffer_size().expect("PNG buffer size")];
-    let info = reader.next_frame(&mut buf).expect("valid PNG pixel stream");
-    buf.truncate(info.buffer_size());
-    (info.width, info.height, buf)
+    nyx_analysis::view3d::decode_png(bytes).expect("valid PNG pixel stream")
 }
 
 #[test]
@@ -753,5 +748,527 @@ fn mixed_hex_prism_tet_renders_all_3d_figure_kinds_without_simplex_splitting() {
         assert!(!png_direct.is_empty(), "{kind:?} direct PNG empty");
         let fig_mesh = mode_figure(&mesh_wrap, &res, &opts).unwrap();
         assert_eq!(png_direct, fig_mesh.canvas.to_png(1.0).unwrap(), "{kind:?} PNG mismatch");
+    }
+}
+
+fn png_ihdr_color_type(bytes: &[u8]) -> u8 {
+    // Signature (8) + IHDR len (4) + "IHDR" (4) + width (4) + height (4) + bit_depth (1) + color_type (1)
+    assert!(bytes.len() > 26);
+    assert_eq!(&bytes[12..16], b"IHDR");
+    bytes[25]
+}
+
+fn count_non_bg_pixels(rgba: &[u8], bg: [u8; 3]) -> usize {
+    rgba.as_chunks::<4>().0.iter().filter(|p| p[0] != bg[0] || p[1] != bg[1] || p[2] != bg[2]).count()
+}
+
+#[test]
+fn png_optimization_round_trips_indexed_rgb_rgba_grayscale_and_compact() {
+    use nyx_analysis::canvas::{encode_png, encode_png_compact, to_base64, Canvas, Item};
+
+    // 1. Opaque with <= 256 distinct RGB colors -> ColorType::Indexed (3)
+    let (w, h) = (32u32, 32u32);
+    let mut rgba_idx = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let c = [((x / 4) * 31) as u8, ((y / 4) * 29) as u8, (((x + y) / 8) * 23) as u8, 255];
+            rgba_idx.extend_from_slice(&c);
+        }
+    }
+    let enc_idx = encode_png(w, h, &rgba_idx).unwrap();
+    let enc_idx_cmp = encode_png_compact(w, h, &rgba_idx).unwrap();
+    assert_eq!(png_ihdr_color_type(&enc_idx), 3, "expected Indexed PNG for <=256 opaque colors");
+    assert_eq!(png_ihdr_color_type(&enc_idx_cmp), 3, "expected Indexed PNG compact");
+    assert!(enc_idx_cmp.len() <= enc_idx.len());
+    assert!(enc_idx.len() < rgba_idx.len());
+    let (dw, dh, dec_idx) = decode_png(&enc_idx);
+    assert_eq!((dw, dh), (w, h));
+    assert_eq!(dec_idx, rgba_idx);
+    let (_, _, dec_idx_cmp) = decode_png(&enc_idx_cmp);
+    assert_eq!(dec_idx_cmp, rgba_idx);
+    assert!(!to_base64(&enc_idx).is_empty());
+
+    // 2. Opaque with > 256 distinct RGB colors -> ColorType::Rgb (2)
+    let (rw, rh) = (32u32, 32u32);
+    let mut rgba_rgb = Vec::with_capacity((rw * rh * 4) as usize);
+    for y in 0..rh {
+        for x in 0..rw {
+            rgba_rgb.extend_from_slice(&[(x * 7) as u8, (y * 7) as u8, ((x ^ y) * 5) as u8, 255]);
+        }
+    }
+    let enc_rgb = encode_png(rw, rh, &rgba_rgb).unwrap();
+    let enc_rgb_cmp = encode_png_compact(rw, rh, &rgba_rgb).unwrap();
+    assert_eq!(png_ihdr_color_type(&enc_rgb), 2, "expected RGB PNG for >256 opaque colors");
+    assert_eq!(png_ihdr_color_type(&enc_rgb_cmp), 2);
+    let (_, _, dec_rgb) = decode_png(&enc_rgb);
+    assert_eq!(dec_rgb, rgba_rgb);
+    let (_, _, dec_rgb_cmp) = decode_png(&enc_rgb_cmp);
+    assert_eq!(dec_rgb_cmp, rgba_rgb);
+
+    // 3. Any alpha < 255 -> ColorType::Rgba (6)
+    let mut rgba_alpha = rgba_idx.clone();
+    rgba_alpha[3] = 120;
+    let enc_rgba = encode_png(w, h, &rgba_alpha).unwrap();
+    assert_eq!(png_ihdr_color_type(&enc_rgba), 6, "expected RGBA PNG when alpha < 255");
+    let (_, _, dec_alpha) = decode_png(&enc_rgba);
+    assert_eq!(dec_alpha, rgba_alpha);
+
+    // 4. Synthetic Grayscale & GrayscaleAlpha PNGs decode into canonical RGBA8
+    let mut gs_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut gs_bytes, 4, 2);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut wr = enc.write_header().unwrap();
+        wr.write_image_data(&[10, 50, 100, 200, 0, 64, 128, 255]).unwrap();
+    }
+    let (gw, gh, g_rgba) = decode_png(&gs_bytes);
+    assert_eq!((gw, gh), (4, 2));
+    assert_eq!(g_rgba.len(), 4 * 2 * 4);
+    assert_eq!(&g_rgba[0..4], &[10, 10, 10, 255]);
+    assert_eq!(&g_rgba[28..32], &[255, 255, 255, 255]);
+
+    let mut ga_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut ga_bytes, 2, 1);
+        enc.set_color(png::ColorType::GrayscaleAlpha);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut wr = enc.write_header().unwrap();
+        wr.write_image_data(&[42, 128, 210, 255]).unwrap();
+    }
+    let (gaw, gah, ga_rgba) = decode_png(&ga_bytes);
+    assert_eq!((gaw, gah), (2, 1));
+    assert_eq!(ga_rgba, vec![42, 42, 42, 128, 210, 210, 210, 255]);
+
+    // 5. Canvas::to_png_compact round-trips cleanly
+    let mut cv = Canvas::new(80.0, 50.0);
+    cv.push(Item::Rect { x: 10.0, y: 10.0, w: 60.0, h: 30.0, fill: Some([30, 120, 210, 255]), stroke: None });
+    let c_norm = cv.to_png(1.0).unwrap();
+    let c_comp = cv.to_png_compact(1.0).unwrap();
+    assert!(c_comp.len() <= c_norm.len());
+    assert_eq!(decode_png(&c_norm), decode_png(&c_comp));
+}
+
+#[test]
+fn mesh_figure_on_mixed_2d_tri_quad_and_geometry_figure_2d_render_cleanly() {
+    use femcore::mesh::cells::{CellMesh, CellType};
+    use femcore::mesh::mixed::MixedDiscretisation;
+    use geom::eval::Tier;
+    use geom::model::Model;
+    use nyx_analysis::figure::{geometry_figure, mesh_figure_on_mixed, FigureFocus, OverlayKind, OverlayTag};
+
+    // 1. 2D mixed Tri + Quad mesh (used to panic in view3d.rs:342 if misrouted!)
+    let mut cm = CellMesh::<2>::new();
+    cm.points = vec![[0.0, 0.0], [1.0e-6, 0.0], [2.0e-6, 0.0], [0.0, 0.5e-6], [1.0e-6, 0.5e-6], [2.0e-6, 0.5e-6]];
+    cm.push_cell(CellType::Quad, &[0, 1, 4, 3], 1);
+    cm.push_cell(CellType::Tri, &[1, 2, 4], 2);
+    cm.push_cell(CellType::Tri, &[2, 5, 4], 2);
+    cm.push_facet(&[0, 1], 10);
+    cm.push_facet(&[3, 4], 11);
+    let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+
+    let bcs = vec![
+        OverlayTag { labels: vec![10], is_domain: false, kind: "pec".into(), name: "gnd".into() },
+        OverlayTag { labels: vec![11], is_domain: false, kind: "port".into(), name: "feed".into() },
+    ];
+    for overlay in [OverlayKind::Regions, OverlayKind::Bcs, OverlayKind::Ports] {
+        let opts = FigureOptions {
+            kind: Kind::Mesh3d,
+            overlay,
+            show_edges: EdgeMode::Mesh,
+            z_scale: Some(2.0),
+            focus: Some(FigureFocus {
+                target: None,
+                bounds: None,
+                markers: vec![([1.0e-6, 0.25e-6, 0.0], "mid".into())],
+            }),
+            ..Default::default()
+        };
+        let fig = mesh_figure_on_mixed(&md, None, &opts, Some("2D mixed mesh"), &bcs).unwrap();
+        assert!(fig.discrete_palette);
+        assert!(fig.bbox.is_some());
+        let (w, h, rgba) = decode_png(&fig.canvas.to_png(1.0).unwrap());
+        assert!(w > 100 && h > 100);
+        assert!(count_non_bg_pixels(&rgba, [255, 255, 255]) > 500);
+    }
+
+    // 2. 2D CAD geometry with Material, PML, and Sheet
+    let mut m2 = Model::new_2d();
+    let sub = m2.rect("sub", (-2.0e-6, -1.0e-6), (2.0e-6, 0.0));
+    let core = m2.rect("core", (-0.5e-6, 0.0), (0.5e-6, 0.22e-6));
+    let sh = m2.rect("sh_r", (-0.5e-6, 0.22e-6), (0.5e-6, 0.22e-6));
+    m2.sheet("metal", sh, 0.22e-6);
+    m2.overlay(&[("substrate", sub), ("si_core", core)]);
+    m2.pml_outward(
+        "pml_x",
+        geom::model::PmlCoordKind::Cartesian,
+        &[geom::model::Side::XMin, geom::model::Side::XMax],
+        0.5e-6,
+        2,
+        2.0,
+    );
+    let ev2 = m2.eval(Tier::Complex).unwrap();
+    let lm2 = ev2.label_map().unwrap();
+
+    for overlay in [OverlayKind::Regions, OverlayKind::Pml, OverlayKind::Bcs] {
+        let fig = geometry_figure(
+            &ev2,
+            Some(&lm2),
+            &FigureOptions {
+                kind: Kind::Quad,
+                overlay,
+                z_scale: Some(4.0),
+                focus: Some(FigureFocus {
+                    target: Some("si_core".into()),
+                    bounds: None,
+                    markers: vec![([0.0, 0.0, 0.11e-6], "core".into())],
+                }),
+                ..Default::default()
+            },
+            Some("2D waveguide"),
+            &[],
+        )
+        .unwrap();
+        assert!(fig.discrete_palette);
+        assert!(!fig.regions_shown.is_empty());
+        let (w, h, rgba) = decode_png(&fig.canvas.to_png(1.0).unwrap());
+        assert!(w > 100 && h > 100);
+        assert!(count_non_bg_pixels(&rgba, [255, 255, 255]) > 500);
+    }
+}
+
+#[test]
+fn geometry_figure_3d_renders_all_three_backends_stack_planar_plc3() {
+    use geom::eval::Tier;
+    use geom::expr::Expr;
+    use geom::model::{Axis, Model, TStep};
+    use nyx_analysis::figure::{geometry_figure, FigureFocus, OverlayKind, OverlayTag};
+
+    // 1. `stack` backend: box + cylinder + quadric sphere
+    let mut ms = Model::new_3d();
+    let bx = ms.box_("host", (-2.0e-6, -2.0e-6, 0.0), (2.0e-6, 2.0e-6, 0.3e-6));
+    let cyl = ms.cylinder("pillar", (0.0, 0.0, 0.3e-6), 0.6e-6, 0.8e-6);
+    let sph = ms.sphere("bead", (1.1e-6, 0.0, 0.7e-6), 0.35e-6);
+    ms.overlay(&[("host", bx), ("pillar", cyl), ("bead", sph)]);
+    let ev_stack = ms.eval(Tier::Complex).unwrap();
+    assert!(ev_stack.tagged_plc().is_none() && ev_stack.complex().planar.is_empty());
+    let lm_stack = ev_stack.label_map().unwrap();
+    let bc_lbls = lm_stack.boundary("host.bottom");
+    let tags_stack = vec![OverlayTag { labels: bc_lbls, is_domain: false, kind: "pec".into(), name: "gnd".into() }];
+
+    for (overlay, z_sc) in [(OverlayKind::Regions, Some(3.0)), (OverlayKind::Bcs, None)] {
+        let fig = geometry_figure(
+            &ev_stack,
+            Some(&lm_stack),
+            &FigureOptions {
+                kind: Kind::Quad,
+                overlay,
+                z_scale: z_sc,
+                focus: Some(FigureFocus {
+                    target: None,
+                    bounds: None,
+                    markers: vec![([0.0, 0.0, 0.5e-6], "pillar".into())],
+                }),
+                ..Default::default()
+            },
+            Some("Stack 3D"),
+            &tags_stack,
+        )
+        .unwrap();
+        assert!(fig.discrete_palette);
+        assert!(fig.bbox.is_some());
+        let (w, h, rgba) = decode_png(&fig.canvas.to_png(1.0).unwrap());
+        assert!(w > 250 && h > 200);
+        assert!(count_non_bg_pixels(&rgba, [255, 255, 255]) > 2000);
+    }
+
+    // 2. `planar` backend: rotated polyhedron (`planar` non-empty)
+    let mut mp = Model::new_3d();
+    let b_p = mp.box_("tilted", (-1.0, -1.0, 0.0), (1.0, 1.0, 1.5));
+    let rot = mp.transform(
+        "rot",
+        b_p,
+        vec![TStep::Rotate {
+            axis: Axis::X,
+            deg: Expr::Num(25.0),
+            about: [Expr::Num(0.0), Expr::Num(0.0), Expr::Num(0.0)],
+        }],
+    );
+    mp.overlay(&[("tilted", rot)]);
+    let ev_planar = mp.eval(Tier::Complex).unwrap();
+    assert!(!ev_planar.complex().planar.is_empty(), "expected planar backend");
+    let lm_planar = ev_planar.label_map().unwrap();
+    let fig_planar = geometry_figure(
+        &ev_planar,
+        Some(&lm_planar),
+        &FigureOptions { kind: Kind::Quad, ..Default::default() },
+        Some("Planar 3D"),
+        &[],
+    )
+    .unwrap();
+    let (wp, hp, rgba_p) = decode_png(&fig_planar.canvas.to_png(1.0).unwrap());
+    assert!(wp > 250 && hp > 200 && count_non_bg_pixels(&rgba_p, [255, 255, 255]) > 2000);
+
+    // 3. `plc3` backend: union/difference of orthogonal cylinders + box (`tagged_plc` populated) + cutaway caps
+    let mut mc = Model::new_3d();
+    let cyl_z = mc.cylinder("cyl_z", (0.0, 0.0, -2.0), 1.4, 4.0);
+    let cyl_x = mc.cylinder_along("cyl_x", Axis::X, (-2.0, 0.0, 0.0), 0.75, 4.0);
+    let notch = mc.box_("notch", (-0.5, -0.5, 0.2), (0.5, 0.5, 2.5));
+    let merged = mc.union("merged", &[cyl_z, cyl_x]);
+    let diff = mc.difference("housing", merged, &[notch]);
+    mc.overlay(&[("housing", diff)]);
+    let ev_plc3 = mc.eval(Tier::Complex).unwrap();
+    assert!(ev_plc3.tagged_plc().is_some(), "expected plc3 tagged_plc backend");
+    let lm_plc3 = ev_plc3.label_map().unwrap();
+
+    for (kind, clip) in [(Kind::Quad, None), (Kind::Cutaway3d, Some(ClipBox { zmax: Some(0.0), ..Default::default() }))]
+    {
+        let fig = geometry_figure(
+            &ev_plc3,
+            Some(&lm_plc3),
+            &FigureOptions { kind, clip, ..Default::default() },
+            Some("PLC3 3D"),
+            &[],
+        )
+        .unwrap();
+        let (wc, hc, rgba_c) = decode_png(&fig.canvas.to_png(1.0).unwrap());
+        assert!(wc > 150 && hc > 150 && count_non_bg_pixels(&rgba_c, [255, 255, 255]) > 1500);
+    }
+}
+
+#[test]
+fn mesh_figure_on_mixed_100k_mixed_cells_finishes_under_one_second() {
+    use femcore::mesh::cells::{CellMesh, CellType};
+    use femcore::mesh::mixed::MixedDiscretisation;
+    use nyx_analysis::figure::mesh_figure_on_mixed;
+
+    // 40 * 40 * 40 brick grid:
+    // j < 16 -> 16 * 40 * 40 = 25,600 Hex
+    // j >= 16 -> 24 * 40 * 40 * 2 = 76,800 Prisms (sharing conforming Quad faces across j = 16)
+    // Total = 102,400 conforming mixed cells!
+    let (nx, ny, nz) = (40usize, 40usize, 40usize);
+    let mut cm = CellMesh::<3>::new();
+    cm.points.reserve((nx + 1) * (ny + 1) * (nz + 1));
+    for k in 0..=nz {
+        let z = k as f64 / nz as f64;
+        for j in 0..=ny {
+            let y = j as f64 / ny as f64;
+            for i in 0..=nx {
+                cm.points.push([i as f64 / nx as f64, y, z]);
+            }
+        }
+    }
+    let vid = |i: usize, j: usize, k: usize| ((k * (ny + 1) + j) * (nx + 1) + i) as u32;
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let dom = if i < nx / 2 { 1 } else { 2 };
+                let (v0, v1, v2, v3) = (vid(i, j, k), vid(i + 1, j, k), vid(i + 1, j + 1, k), vid(i, j + 1, k));
+                let (v4, v5, v6, v7) =
+                    (vid(i, j, k + 1), vid(i + 1, j, k + 1), vid(i + 1, j + 1, k + 1), vid(i, j + 1, k + 1));
+                if j < 16 {
+                    cm.push_cell(CellType::Hex, &[v0, v1, v2, v3, v4, v5, v6, v7], dom);
+                } else {
+                    cm.push_cell(CellType::Prism, &[v0, v1, v2, v4, v5, v6], dom);
+                    cm.push_cell(CellType::Prism, &[v0, v2, v3, v4, v6, v7], dom);
+                }
+            }
+        }
+    }
+    assert_eq!(cm.n_cells(), 102_400);
+    let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+    md.validate_conforming().expect("102,400-cell mixed Hex+Prism mesh must be conforming");
+
+    for kind in [Kind::Mesh3d, Kind::Quad] {
+        let opts = FigureOptions { kind, panel_width: 240.0, ..Default::default() };
+        let t0 = Instant::now();
+        let fig = mesh_figure_on_mixed(&md, None, &opts, Some("100k mixed mesh"), &[]).unwrap();
+        let png = fig.canvas.to_png(1.0).unwrap();
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        eprintln!("100k+ mixed mesh ({} cells) {kind:?} rendered in {elapsed_s:.3} s", md.n_cells());
+        let (w, h, rgba) = decode_png(&png);
+        assert!(w > 200 && h > 150);
+        assert!(count_non_bg_pixels(&rgba, [255, 255, 255]) > 2000);
+        if cfg!(not(debug_assertions)) {
+            assert!(elapsed_s < 1.0, "expected < 1.0 s for 100k+ mixed mesh {kind:?}, took {elapsed_s:.3} s");
+        }
+    }
+}
+
+#[test]
+fn pre_solve_heatmaps_quality_lambda_per_h_and_curved_jacobian_render_2d_and_3d() {
+    use femcore::mesh::cells::{CellMesh, CellType};
+    use femcore::mesh::mixed::MixedDiscretisation;
+    use nyx_analysis::figure::{geometry_figure, mesh_figure_on_mixed, FigureFocus, OverlayKind};
+    use std::collections::BTreeMap;
+
+    // 1. 2D mixed Tri+Quad mesh
+    let mut cm2 = CellMesh::<2>::new();
+    cm2.points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [2.0, 0.0], [2.0, 1.0]];
+    cm2.push_cell(CellType::Quad, &[0, 1, 2, 3], 1);
+    cm2.push_cell(CellType::Tri, &[1, 4, 2], 2);
+    cm2.push_cell(CellType::Tri, &[4, 5, 2], 2);
+    let md2 = MixedDiscretisation::from_cell_mesh(&cm2).unwrap();
+
+    let fig2_q = mesh_figure_on_mixed(
+        &md2,
+        None,
+        &FigureOptions { kind: Kind::Quad, overlay: OverlayKind::Quality, ..Default::default() },
+        Some("2D Quality"),
+        &[],
+    )
+    .unwrap();
+    assert!(!fig2_q.discrete_palette);
+    assert!(fig2_q.warnings.is_empty());
+    let (w2q, h2q, px2q) = decode_png(&fig2_q.canvas.to_png(1.0).unwrap());
+    assert!(w2q > 120 && h2q > 120 && count_non_bg_pixels(&px2q, [255, 255, 255]) > 500);
+
+    let mut wl2 = BTreeMap::new();
+    wl2.insert(1, 10.0);
+    wl2.insert(2, 6.0);
+    let fig2_lh = mesh_figure_on_mixed(
+        &md2,
+        None,
+        &FigureOptions {
+            kind: Kind::Quad,
+            overlay: OverlayKind::LambdaPerH,
+            domain_wavelengths: wl2,
+            ..Default::default()
+        },
+        Some("2D Lambda/h"),
+        &[],
+    )
+    .unwrap();
+    assert!(!fig2_lh.discrete_palette);
+    let (_, _, px2lh) = decode_png(&fig2_lh.canvas.to_png(1.0).unwrap());
+    assert!(count_non_bg_pixels(&px2lh, [255, 255, 255]) > 500);
+
+    assert!(
+        mesh_figure_on_mixed(
+            &md2,
+            None,
+            &FigureOptions { kind: Kind::Quad, overlay: OverlayKind::LambdaPerH, ..Default::default() },
+            None,
+            &[],
+        )
+        .is_err(),
+        "lambda_per_h without domain_wavelengths must fail cleanly"
+    );
+
+    let fig2_str_cj = mesh_figure_on_mixed(
+        &md2,
+        None,
+        &FigureOptions { kind: Kind::Quad, overlay: OverlayKind::CurvedJacobian, ..Default::default() },
+        Some("2D Straight CJ"),
+        &[],
+    )
+    .unwrap();
+    assert!(!fig2_str_cj.discrete_palette);
+    assert!(fig2_str_cj.warnings.iter().any(|w| w.contains("no curved edges")));
+
+    // 2. 3D Tet mesh: Quality, LambdaPerH, and Worst-Cell Focus
+    let sm3 = brick_mesh_3d(3, 3, 3, [[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]], None);
+    let md3 = MixedDiscretisation::from_simplex_mesh(&sm3).unwrap();
+
+    for kind in [Kind::Mesh3d, Kind::Cutaway3d] {
+        let mut opts = FigureOptions {
+            kind,
+            overlay: OverlayKind::Quality,
+            focus: Some(FigureFocus {
+                target: Some("worst_cells".into()),
+                bounds: Some([0.1, 0.7, 0.1, 0.7, 0.1, 0.7]),
+                markers: vec![([0.35, 0.35, 0.35], "#1 J=0.50".into())],
+            }),
+            ..Default::default()
+        };
+        if kind == Kind::Cutaway3d {
+            opts.clip = Some(ClipBox { xmax: Some(0.6), ..Default::default() });
+        }
+        let fig = mesh_figure_on_mixed(&md3, None, &opts, Some("3D Quality"), &[]).unwrap();
+        assert!(!fig.discrete_palette);
+        let (w, h, px) = decode_png(&fig.canvas.to_png(1.0).unwrap());
+        assert!(w > 150 && h > 150 && count_non_bg_pixels(&px, [255, 255, 255]) > 1500);
+    }
+
+    let mut wl3 = BTreeMap::new();
+    wl3.insert(1, 2.0);
+    wl3.insert(2, 1.0);
+    let fig3_lh = mesh_figure_on_mixed(
+        &md3,
+        None,
+        &FigureOptions {
+            kind: Kind::Mesh3d,
+            overlay: OverlayKind::LambdaPerH,
+            domain_wavelengths: wl3,
+            ..Default::default()
+        },
+        Some("3D Lambda/h"),
+        &[],
+    )
+    .unwrap();
+    let (_, _, px3lh) = decode_png(&fig3_lh.canvas.to_png(1.0).unwrap());
+    assert!(count_non_bg_pixels(&px3lh, [255, 255, 255]) > 1500);
+
+    // 3. Curved P2 3D single/two-tet mesh: valid vs inverted curved Jacobian warning
+    let mut cm_valid = CellMesh::<3>::new();
+    cm_valid.points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    cm_valid.push_cell(CellType::Tet, &[0, 1, 2, 3], 1);
+    cm_valid.push_facet(&[0, 1, 2], 1);
+    cm_valid.set_edge_nodes([([0, 1], [0.5, -0.005, -0.005])]);
+    let md_valid = MixedDiscretisation::from_cell_mesh(&cm_valid).unwrap();
+    let fig_cv_ok = mesh_figure_on_mixed(
+        &md_valid,
+        None,
+        &FigureOptions { kind: Kind::Mesh3d, overlay: OverlayKind::CurvedJacobian, ..Default::default() },
+        Some("Curved P2 OK"),
+        &[],
+    )
+    .unwrap();
+    assert!(!fig_cv_ok.discrete_palette);
+    assert!(fig_cv_ok.warnings.is_empty(), "unexpected warnings: {:?}", fig_cv_ok.warnings);
+    let (_, _, px_cv_ok) = decode_png(&fig_cv_ok.canvas.to_png(1.0).unwrap());
+    assert!(count_non_bg_pixels(&px_cv_ok, [255, 255, 255]) > 500);
+
+    // Pull edge midpoint past opposite face to invert P2 Bernstein Jacobian
+    let mut cm_bad = CellMesh::<3>::new();
+    cm_bad.points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    cm_bad.push_cell(CellType::Tet, &[0, 1, 2, 3], 1);
+    cm_bad.push_facet(&[0, 1, 2], 1);
+    cm_bad.set_edge_nodes([([0, 1], [0.5, 1.5, 0.0])]);
+    let md_bad = MixedDiscretisation::from_cell_mesh(&cm_bad).unwrap();
+    let fig_cv_bad = mesh_figure_on_mixed(
+        &md_bad,
+        None,
+        &FigureOptions { kind: Kind::Mesh3d, overlay: OverlayKind::CurvedJacobian, ..Default::default() },
+        Some("Curved P2 Bad"),
+        &[],
+    )
+    .unwrap();
+    assert!(!fig_cv_bad.discrete_palette);
+    assert!(
+        fig_cv_bad.warnings.iter().any(|w| w.contains("non-positive scaled Jacobian")),
+        "expected non-positive curved Jacobian warning, got {:?}",
+        fig_cv_bad.warnings
+    );
+    let (_, _, px_cv_bad) = decode_png(&fig_cv_bad.canvas.to_png(1.0).unwrap());
+    assert!(count_non_bg_pixels(&px_cv_bad, [255, 255, 255]) > 500);
+
+    // 4. geometry_figure refuses mesh-only heatmap overlays cleanly
+    let mut gm = geom::model::Model::new_3d();
+    let bx = gm.box_("b", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+    gm.overlay(&[("dom", bx)]);
+    let gev = gm.eval(geom::eval::Tier::Complex).unwrap();
+    for ov in [OverlayKind::Quality, OverlayKind::LambdaPerH, OverlayKind::CurvedJacobian] {
+        assert!(
+            geometry_figure(
+                &gev,
+                None,
+                &FigureOptions { kind: Kind::Quad, overlay: ov, ..Default::default() },
+                None,
+                &[]
+            )
+            .is_err(),
+            "geometry_figure must reject heatmap overlay {ov:?}"
+        );
     }
 }

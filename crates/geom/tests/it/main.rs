@@ -5,9 +5,11 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod adversarial_soundness;
 mod arc_fitting;
 mod arrangement;
 mod bvh;
+mod cad_primitives_v3;
 mod determinism;
 mod dllp_quadrics;
 mod fuzz_gds;
@@ -23,6 +25,7 @@ mod regressions_phase0;
 mod selectors;
 mod sheet_2d;
 mod stack3d;
+mod step_export;
 mod stepb;
 mod sweep_axes;
 mod sweep_loft;

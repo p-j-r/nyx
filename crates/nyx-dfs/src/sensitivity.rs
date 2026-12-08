@@ -22,8 +22,8 @@ use femcore::linalg::driver::DirectSolver;
 use femcore::linalg::opt::adjoint_gradient;
 use femcore::topology::{displace_simplex_mesh, ramp_interpolate, simp_interpolate};
 use nyx_physics::{
-    check_mesh, discretise, validate_spec, Ctx, DesignParam, Discretisation, Error, EvaluatedTopologyParam, Mesh,
-    Physics, ProblemSpec, SensitivityObjective, SensitivityReport, SensitivityRequest,
+    check_mesh, validate_spec, Ctx, DesignParam, Discretisation, Error, EvaluatedTopologyParam, Mesh, Physics,
+    ProblemSpec, SensitivityObjective, SensitivityReport, SensitivityRequest,
 };
 use std::collections::BTreeMap;
 
@@ -197,7 +197,7 @@ fn electro_sensitivity(
     base_problem: &Problem,
     req: &SensitivityRequest,
 ) -> Result<SensitivityReport, Error> {
-    let raw_simplex = discretise(mesh)?;
+    let raw_simplex = nyx_physics::discretise_simplex_only(mesh, "DFS adjoint sensitivity")?;
     let (qp_mesh, _) = prepare_electro_mesh(&raw_simplex, base_problem);
     let m_work = qp_mesh.as_ref().map_or(&raw_simplex, |(m, _, _)| m);
     let topo_states = build_topology_states(m_work, ctx, req)?;
@@ -575,7 +575,7 @@ fn conduction_sensitivity(
             req.objective
         )));
     };
-    let simplex = discretise(mesh)?;
+    let simplex = nyx_physics::discretise_simplex_only(mesh, "DFS adjoint sensitivity")?;
     let order = base_problem.order;
     let topo_states = build_topology_states(&simplex, ctx, req)?;
 
@@ -886,7 +886,7 @@ fn heat_stationary_sensitivity(
         ));
     }
 
-    let simplex = discretise(mesh)?;
+    let simplex = nyx_physics::discretise_simplex_only(mesh, "DFS adjoint sensitivity")?;
     let order = base_problem.order;
     let topo_states = build_topology_states(&simplex, ctx, req)?;
 

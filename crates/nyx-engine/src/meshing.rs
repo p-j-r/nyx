@@ -51,7 +51,7 @@ pub struct MeshedModel {
 
 impl MeshedModel {
     /// From an uncut mixed-cell exchange [`Mesh`] (`Quad`, `Prism`, `Hex` preserved) without eager simplex splitting.
-    /// The simplex view [`MeshedModel::solver_mesh`] is built lazily on first display/export access.
+    /// The native [`MeshedModel::mixed_mesh`] and optional simplex [`MeshedModel::try_solver_mesh`] views are built lazily on demand.
     pub fn from_exchange(
         mesh: Mesh,
         eval: Arc<Evaluated>,
@@ -180,12 +180,26 @@ impl MeshedModel {
         &self.prepared
     }
 
+    /// Pure-simplex solver view (`Tri` in 2D, `Tet` in 3D), returning [`Error::Unsupported`]
+    /// when the mesh contains non-simplex cells (`Quad`, `Prism`, or `Hex`).
+    pub fn try_solver_mesh(&self) -> Result<Arc<femcore::mesh::SimplexMesh>, Error> {
+        if let Some(sm) = self.solver.get() {
+            return Ok(sm.clone());
+        }
+        if !self.mesh.is_pure_simplex() {
+            return Err(Error::unsupported(
+                "a pure-simplex mesh is required; this mesh contains non-simplex cells (Quad, Prism, or Hex)",
+            ));
+        }
+        let sm = Arc::new(self.mesh.discretise().map_err(Error::Invalid)?);
+        let _ = self.solver.set(sm.clone());
+        Ok(sm)
+    }
+
     /// Pure-simplex solver view (`Tri` in 2D, `Tet` in 3D); panics on mixed meshes containing
-    /// `Quad`, `Prism`, or `Hex` cells (use [`MeshedModel::mixed_mesh`] instead).
+    /// `Quad`, `Prism`, or `Hex` cells (use [`MeshedModel::mixed_mesh`] or [`MeshedModel::try_solver_mesh`] instead).
     pub fn solver_mesh(&self) -> Arc<femcore::mesh::SimplexMesh> {
-        self.solver
-            .get_or_init(|| Arc::new(self.mesh.discretise().expect("solver_mesh requires a pure-simplex mesh")))
-            .clone()
+        self.try_solver_mesh().expect("solver_mesh requires a pure-simplex mesh")
     }
 
     /// Wraps an already-built [`femcore::mesh::MixedDiscretisation`] as a [`MeshedModel`], tagging swept end caps along `sweep_axis` when `Some`.
@@ -202,10 +216,18 @@ impl MeshedModel {
     }
 
     /// Cached native mixed-cell discretisation (`MixedDiscretisation`) preserving `Quad`, `Prism`, and `Hex` cells.
+    pub fn try_mixed_mesh(&self) -> Result<Arc<femcore::mesh::MixedDiscretisation>, Error> {
+        if let Some(m) = self.mixed.get() {
+            return Ok(m.clone());
+        }
+        let built = self.prepared.discretise_mixed()?;
+        let _ = self.mixed.set(built.clone());
+        Ok(built)
+    }
+
+    /// Cached native mixed-cell discretisation (`MixedDiscretisation`) preserving `Quad`, `Prism`, and `Hex` cells.
     pub fn mixed_mesh(&self) -> Arc<femcore::mesh::MixedDiscretisation> {
-        self.mixed
-            .get_or_init(|| self.prepared.discretise_mixed().expect("a mesh the mesher made can be discretised"))
-            .clone()
+        self.try_mixed_mesh().expect("a mesh the mesher made can be discretised")
     }
 
     /// Returns the mixed discretisation matching `result`.
@@ -526,6 +548,30 @@ pub trait Mesher: Send + Sync {
         settings: &MeshSettings,
         sizing: Option<&Sizing>,
     ) -> Result<MeshedModel, Error>;
+
+    fn mesh_with_assets(
+        &self,
+        geometry: &FeatureList,
+        _plc_assets: &std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
+        settings: &MeshSettings,
+        sizing: Option<&Sizing>,
+    ) -> Result<MeshedModel, Error> {
+        self.mesh(geometry, settings, sizing)
+    }
+}
+
+/// Meshes `project` using its content-addressed `plc_assets` when populated.
+pub(crate) fn mesh_project(
+    mesher: &dyn Mesher,
+    project: &crate::project::Project,
+    settings: &MeshSettings,
+    sizing: Option<&Sizing>,
+) -> Result<MeshedModel, Error> {
+    if project.plc_assets.is_empty() {
+        mesher.mesh(&project.geometry, settings, sizing)
+    } else {
+        mesher.mesh_with_assets(&project.geometry, &project.plc_assets, settings, sizing)
+    }
 }
 
 /// A message of the mesher as an error: the text of a cancelled job is `Cancelled`, anything else an invalid model.
@@ -673,12 +719,26 @@ pub(crate) fn build_mesh_request(
         singular_edges: s.singular_edges.clone(),
         quarter_point_xi: s.quarter_point_xi,
         corner_grading: s.corner_grading,
+        boundary_layers: s.boundary_layers,
+        first_layer: s.first_layer,
+        growth_ratio: s.growth_ratio,
     })
 }
 
 impl Mesher for FemcoreMesher {
     fn mesh(&self, geometry: &FeatureList, s: &MeshSettings, sizing: Option<&Sizing>) -> Result<MeshedModel, Error> {
-        let model = self.mesh_all(geometry, s, sizing)?;
+        let empty = std::collections::BTreeMap::new();
+        self.mesh_with_assets(geometry, &empty, s, sizing)
+    }
+
+    fn mesh_with_assets(
+        &self,
+        geometry: &FeatureList,
+        plc_assets: &std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
+        s: &MeshSettings,
+        sizing: Option<&Sizing>,
+    ) -> Result<MeshedModel, Error> {
+        let model = self.mesh_all_with_assets(geometry, plc_assets, s, sizing)?;
         match &s.active_domains {
             Some(active) => model.restrict_to_active(active),
             None => Ok(model),
@@ -688,9 +748,10 @@ impl Mesher for FemcoreMesher {
 
 impl FemcoreMesher {
     /// Every region of the model meshed (`active_domains` is applied by `mesh`).
-    fn mesh_all(
+    fn mesh_all_with_assets(
         &self,
         geometry: &FeatureList,
+        plc_assets: &std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
         s: &MeshSettings,
         sizing: Option<&Sizing>,
     ) -> Result<MeshedModel, Error> {
@@ -707,7 +768,7 @@ impl FemcoreMesher {
                 if !(scale_factor > 0.0 && scale_factor.is_finite()) {
                     return Err(Error::invalid("the adaptation scale must be positive"));
                 }
-                let ev = femcore::meshing::geomdrive::evaluate(geometry).map_err(mesh_error)?;
+                let ev = femcore::meshing::geomdrive::evaluate_with_assets(geometry, plc_assets).map_err(mesh_error)?;
                 let pml_mode = s.resolved_pml_mode();
                 if pml_mode == PmlModeRequest::Inline && ev.pml_regions().iter().any(|p| p.mode == PmlGrowMode::Outward)
                 {
@@ -825,8 +886,13 @@ impl FemcoreMesher {
         // the stage a job reports while it meshes (its log gets the mesher's laps below it)
         let _stage = femcore::progress::stage(format!("meshing the geometry (element size {} m)", s.h));
         let (mesh, labels, eval, _adapt, report, _warnings) =
-            femcore::meshing::request::mesh_request_native_active(geometry, &req, s.active_domains.as_deref())
-                .map_err(mesh_error)?;
+            femcore::meshing::request::mesh_request_native_active_with_assets(
+                geometry,
+                &req,
+                s.active_domains.as_deref(),
+                plc_assets,
+            )
+            .map_err(mesh_error)?;
         if let Some(layers) = &s.sweep {
             let sweep_axis = s.resolved_sweep_axis();
             let ls = resolve_sweep_layers(layers, &labels)?;
@@ -842,8 +908,10 @@ impl FemcoreMesher {
                 Some((&eval, &labels)),
             )
             .map_err(mesh_error)?;
-            let swept_report = update_report_for_2d_sweep(report, &sm, &labels);
-            return Ok(MeshedModel::new_swept(sm, eval, labels, Some(sweep_axis))?.with_report(swept_report));
+            let swept_model = MeshedModel::new_swept(sm, eval, labels, Some(sweep_axis))?;
+            let swept_report =
+                update_report_for_2d_sweep(report, swept_model.mesh().as_ref(), &swept_model.labels, &swept_model.eval);
+            return Ok(swept_model.with_report(swept_report));
         }
         Ok(MeshedModel::from_exchange_swept(mesh, eval, labels, None)?.with_report(report))
     }
@@ -851,12 +919,12 @@ impl FemcoreMesher {
 
 fn triangulate_2d_for_sweep(mesh: &Mesh) -> Result<femcore::mesh::SimplexMesh, Error> {
     use femcore::mesh::cells::CellType;
+    let Mesh::D2(cm) = mesh else {
+        return Err(Error::Invalid("2D sweep requires a 2D mesh".into()));
+    };
     if mesh.is_pure_simplex() {
         return mesh.discretise().map_err(Error::Invalid);
     }
-    let Mesh::D2(cm) = mesh else {
-        return mesh.discretise().map_err(Error::Invalid);
-    };
     let n_pts = cm.n_points();
     let area2 = |a: u32, b: u32, c: u32| -> f64 {
         let (pa, pb, pc) = (cm.points[a as usize], cm.points[b as usize], cm.points[c as usize]);
@@ -953,12 +1021,16 @@ fn cell_type_key(t: femcore::mesh::cells::CellType) -> &'static str {
 
 fn update_report_for_2d_sweep(
     mut report: femcore::meshing::request::MeshReport,
-    sm: &femcore::mesh::SimplexMesh,
+    mesh: &Mesh,
     labels: &LabelMap,
+    eval: &Evaluated,
 ) -> femcore::meshing::request::MeshReport {
-    use femcore::meshing::request::{CurvedSummary, DomainReport};
+    use femcore::meshing::request::{mesh_dihedral_stats, mesh_max_surface_deviation, CurvedSummary, DomainReport};
     use std::collections::BTreeMap;
 
+    let Mesh::D3(cm) = mesh else {
+        unreachable!("2D swept mesh always converts to Mesh::D3");
+    };
     let mut wave_by_id = BTreeMap::new();
     for d in &report.domains {
         if let Some(w) = d.wave_size {
@@ -966,13 +1038,15 @@ fn update_report_for_2d_sweep(
         }
     }
     let mut element_counts = BTreeMap::new();
-    if sm.n_cells() > 0 {
-        element_counts.insert("tet".to_string(), sm.n_cells());
+    for (ct, cnt) in cm.counts() {
+        if cnt > 0 {
+            element_counts.insert(cell_type_key(ct).to_string(), cnt);
+        }
     }
     report.dim = 3;
-    report.vertices = sm.points.len() / sm.dim.max(1);
-    report.cells = sm.n_cells();
-    report.facets = sm.n_facets();
+    report.vertices = cm.n_points();
+    report.cells = cm.n_cells();
+    report.facets = cm.n_facets();
     report.element_counts = element_counts;
     report.domains = labels
         .domains
@@ -980,22 +1054,35 @@ fn update_report_for_2d_sweep(
         .map(|d| DomainReport {
             id: d.id,
             name: d.name.clone(),
-            cells: sm.cell_labels.iter().filter(|&&l| l == d.id).count(),
+            cells: cm.label.iter().filter(|&&l| l == d.id).count(),
             wave_size: wave_by_id.get(&d.id).copied(),
         })
         .filter(|d| d.cells > 0 || d.wave_size.is_some())
         .collect();
-    report.curved = CurvedSummary::from_mesh(sm);
+    report.curved = CurvedSummary::from_exchange_mesh(mesh, false);
+    report.dihedrals = mesh_dihedral_stats(cm);
+    report.metric_dihedrals = femcore::mesh::quality::mesh_metric_dihedral_stats(cm, None);
+    report.bl_clamped_fraction = None;
+    report.angles_2d = None;
+    report.mesher_requested = Some("sweep2d".to_string());
+    report.mesher_used = Some("sweep2d".to_string());
+    report.fallback_reason = None;
+    report.max_surface_deviation = mesh_max_surface_deviation(mesh, labels, eval);
     report
 }
 
 fn update_report_for_restricted_mesh(
     mut report: femcore::meshing::request::MeshReport,
     mesh: &Mesh,
+    labels: &LabelMap,
+    eval: &Evaluated,
 ) -> femcore::meshing::request::MeshReport {
+    use femcore::meshing::request::{
+        mesh_angle_stats_2d, mesh_dihedral_stats, mesh_max_surface_deviation, CurvedSummary,
+    };
     use std::collections::BTreeMap;
 
-    let (vertices, cells, facets, cell_labels, element_counts) = match mesh {
+    let (vertices, cells, facets, cell_labels, element_counts, dihedrals, angles_2d) = match mesh {
         Mesh::D2(cm) => {
             let mut counts = BTreeMap::new();
             for (ct, cnt) in cm.counts() {
@@ -1003,7 +1090,7 @@ fn update_report_for_restricted_mesh(
                     counts.insert(cell_type_key(ct).to_string(), cnt);
                 }
             }
-            (cm.n_points(), cm.n_cells(), cm.n_facets(), &cm.label, counts)
+            (cm.n_points(), cm.n_cells(), cm.n_facets(), &cm.label, counts, None, mesh_angle_stats_2d(cm))
         }
         Mesh::D3(cm) => {
             let mut counts = BTreeMap::new();
@@ -1012,7 +1099,7 @@ fn update_report_for_restricted_mesh(
                     counts.insert(cell_type_key(ct).to_string(), cnt);
                 }
             }
-            (cm.n_points(), cm.n_cells(), cm.n_facets(), &cm.label, counts)
+            (cm.n_points(), cm.n_cells(), cm.n_facets(), &cm.label, counts, mesh_dihedral_stats(cm), None)
         }
     };
     report.vertices = vertices;
@@ -1023,6 +1110,19 @@ fn update_report_for_restricted_mesh(
         d.cells = cell_labels.iter().filter(|&&l| l == d.id).count();
     }
     report.domains.retain(|d| d.cells > 0 || d.wave_size.is_some());
+    if report.curved.is_some() {
+        report.curved = CurvedSummary::from_exchange_mesh(mesh, false);
+    }
+    report.dihedrals = dihedrals;
+    report.metric_dihedrals = match mesh {
+        Mesh::D3(cm) => femcore::mesh::quality::mesh_metric_dihedral_stats(cm, None),
+        Mesh::D2(_) => None,
+    };
+    if report.metric_dihedrals.is_none() {
+        report.bl_clamped_fraction = None;
+    }
+    report.angles_2d = angles_2d;
+    report.max_surface_deviation = mesh_max_surface_deviation(mesh, labels, eval);
     report
 }
 
@@ -1197,7 +1297,11 @@ fn build_swept_3d_report(
         }
     }
 
-    let curved = if !cm.edge_nodes.is_empty() { CurvedSummary::from_mesh(&model.solver_mesh()) } else { None };
+    let curved = if !cm.edge_nodes.is_empty() || !cm.quad_face_nodes.is_empty() {
+        CurvedSummary::from_mixed_mesh(&model.mixed_mesh())
+    } else {
+        None
+    };
 
     MeshReport {
         dim: 3,
@@ -1211,6 +1315,18 @@ fn build_swept_3d_report(
         min_pml_scaled_jacobian: pml_rep.and_then(|pr| pr.min_pml_scaled_jacobian),
         pml_warnings,
         curved,
+        dihedrals: femcore::meshing::request::mesh_dihedral_stats(cm),
+        metric_dihedrals: femcore::mesh::quality::mesh_metric_dihedral_stats(cm, None),
+        bl_clamped_fraction: None,
+        angles_2d: None,
+        mesher_requested: Some("sweep3d".to_string()),
+        mesher_used: Some("sweep3d".to_string()),
+        fallback_reason: None,
+        max_surface_deviation: femcore::meshing::request::mesh_max_surface_deviation(
+            model.mesh().as_ref(),
+            labels,
+            eval,
+        ),
         warnings,
     }
 }
@@ -1378,7 +1494,7 @@ impl MeshedModel {
                 }
             }
         }
-        let report = self.report.map(|r| update_report_for_restricted_mesh(r, &mesh));
+        let report = self.report.map(|r| update_report_for_restricted_mesh(r, &mesh, &self.labels, &self.eval));
         let mesh = Arc::new(mesh);
         let prepared = Arc::new(nyx_physics::PreparedMesh::new(mesh.clone()));
         Ok(MeshedModel {

@@ -211,6 +211,37 @@ def region(name):
     return Sym("region(" + _nyx_quoted(name) + ")")
 
 
+def _nyx_geometry_figure(**kw):
+    d = _nyx_kw(kw)
+    if "source" not in d or d["source"] is None:
+        d["source"] = "geometry"
+    if "kind" not in d or d["kind"] is None:
+        d["kind"] = "quad"
+    return _nyx_host.figure(**d)
+
+
+def _nyx_mesh_figure(**kw):
+    d = _nyx_kw(kw)
+    if "source" not in d or d["source"] is None:
+        d["source"] = "mesh"
+    if "kind" not in d or d["kind"] is None:
+        d["kind"] = "quad"
+    return _nyx_host.figure(**d)
+
+
+class _NyxTxn:
+    def __enter__(self):
+        _nyx_host._txn_begin()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            _nyx_host._txn_commit()
+        else:
+            _nyx_host._txn_rollback()
+        return False
+
+
 import math as _nyx_math
 
 

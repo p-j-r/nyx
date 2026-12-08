@@ -3,6 +3,7 @@
 //! `geom`: a lean CSG-over-B-rep geometry kernel for the nyx FEM stack.
 pub mod arrange;
 pub mod bvh;
+pub mod cad3;
 pub mod complex;
 pub mod curve;
 pub mod curve3;
@@ -13,6 +14,7 @@ pub mod eval;
 pub mod expr;
 pub mod gds;
 pub mod labels;
+pub mod lint;
 pub mod math;
 pub mod model;
 pub mod planar;
@@ -27,6 +29,7 @@ pub mod select;
 pub mod sim;
 pub mod ssi_tier1;
 pub mod stack;
+pub mod step_export;
 pub mod surface3;
 pub mod sweep_loft;
 pub mod tess;

@@ -641,6 +641,9 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
     }
     validate_grid_spec(grid)?;
 
+    if !mesh.is_pure_simplex() {
+        return Err("unsupported: EME requires a pure-simplex mesh without Quad, Prism, or Hex cells".into());
+    }
     let d3 = discretise(mesh).map_err(|e| e.to_string())?;
     let (lo3, hi3) = d3.bbox();
     let [y0, y1] = y_range.unwrap_or([lo3[1], hi3[1]]);
@@ -6227,7 +6230,7 @@ pub fn eme_nominal_segment_lengths(
             problem.study.kind()
         )));
     };
-    let d3 = discretise(mesh)?;
+    let d3 = nyx_physics::discretise_simplex_only(mesh, "EME")?;
     let (lo3, hi3) = d3.bbox();
     let [y0, y1] = y_range.unwrap_or([lo3[1], hi3[1]]);
     let mut segs = Vec::new();

@@ -2,7 +2,7 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:95ddb3886a79035dda2f7a857912368c` · 134 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:d9a31ae1e3c00747e3d38c06e2ec351d` · 152 commands. `nyx api list` and `nyx api show <command>` print the same text.
 
 Geometry selectors (`docs/ux/selectors.md`) use the 2D `(x, z)` cross-section plane (`in_box([x0, z0], [x1, z1])` or `[x0, 0, z0]`), expose `<contour>.<role>` segment names from `add_contour`, and support bounded local refinement via `add_size(..., box=[min3, max3])`.
 
@@ -11,6 +11,8 @@ Geometry selectors (`docs/ux/selectors.md`) use the 2D `(x, z)` cross-section pl
 | [`active_reflection`](active_reflection.md) | expensive | Run a Floquet active-reflection scan |
 | [`add_absorbing_layer`](add_absorbing_layer.md) | edit | Add an outward absorbing layer |
 | [`add_box`](add_box.md) | edit | Box |
+| [`add_chamfer2d`](add_chamfer2d.md) | edit | 2D chamfer |
+| [`add_chamfer3d`](add_chamfer3d.md) | edit | 3D Chamfer |
 | [`add_chip_stack`](add_chip_stack.md) | edit | Add a 3D chip dielectric stack |
 | [`add_circle`](add_circle.md) | edit | Circle |
 | [`add_condition`](add_condition.md) | edit | Add a boundary or domain condition |
@@ -22,10 +24,15 @@ Geometry selectors (`docs/ux/selectors.md`) use the 2D `(x, z)` cross-section pl
 | [`add_difference`](add_difference.md) | edit | Difference |
 | [`add_ellipse`](add_ellipse.md) | edit | Ellipse |
 | [`add_extrude`](add_extrude.md) | edit | Extrude |
+| [`add_fillet2d`](add_fillet2d.md) | edit | 2D fillet |
+| [`add_fillet3d`](add_fillet3d.md) | edit | 3D Fillet |
+| [`add_import_plc`](add_import_plc.md) | edit | Imported 3D PLC |
+| [`add_imprint`](add_imprint.md) | edit | Imprint |
 | [`add_intersect`](add_intersect.md) | edit | Intersection |
 | [`add_lattice`](add_lattice.md) | edit | Add a 2D or 3D photonic-crystal lattice |
 | [`add_loft`](add_loft.md) | edit | Loft |
 | [`add_material`](add_material.md) | edit | Add a material to the project |
+| [`add_offset2d`](add_offset2d.md) | edit | 2D offset |
 | [`add_overlay`](add_overlay.md) | edit | Regions (overlay) |
 | [`add_pattern`](add_pattern.md) | edit | Pattern |
 | [`add_periodic`](add_periodic.md) | edit | Periodic pair |
@@ -38,13 +45,16 @@ Geometry selectors (`docs/ux/selectors.md`) use the 2D `(x, z)` cross-section pl
 | [`add_revolve`](add_revolve.md) | edit | Revolve |
 | [`add_rounded_rect`](add_rounded_rect.md) | edit | Rounded rectangle |
 | [`add_sheet`](add_sheet.md) | edit | Zero-thickness sheet or conformal slab |
+| [`add_shell`](add_shell.md) | edit | 3D Shell |
 | [`add_size`](add_size.md) | edit | Mesh size |
 | [`add_sphere`](add_sphere.md) | edit | Sphere |
+| [`add_split`](add_split.md) | edit | Split |
 | [`add_sweep`](add_sweep.md) | edit | Sweep |
 | [`add_tag`](add_tag.md) | edit | Tag |
 | [`add_torus`](add_torus.md) | edit | Torus |
 | [`add_transform`](add_transform.md) | edit | Transform |
 | [`add_union`](add_union.md) | edit | Union |
+| [`align`](align.md) | edit | Align a feature's bounding box to another feature |
 | [`analyse`](analyse.md) | read | Analyse a result |
 | [`bcs_surface_impedance`](bcs_surface_impedance.md) | read | BCS thin-film surface impedance |
 | [`check_project`](check_project.md) | read | Check the project |
@@ -59,16 +69,23 @@ Geometry selectors (`docs/ux/selectors.md`) use the 2D `(x, z)` cross-section pl
 | [`driven_sparams`](driven_sparams.md) | read | Read driven port S-parameters and power |
 | [`eme_sweep`](eme_sweep.md) | read | Run an analytical EME sweep |
 | [`evaluate_material`](evaluate_material.md) | read | Evaluate a material at temperature, frequency and wavelength |
+| [`export_gds`](export_gds.md) | expensive | Export 2D layout or layer stack to binary GDSII |
+| [`export_glb`](export_glb.md) | expensive | Export 3D model or mesh surface to binary glTF 2.0 |
 | [`export_results`](export_results.md) | expensive | Write the results to an HDF5 file |
+| [`export_step`](export_step.md) | expensive | Export 3D CAD B-Rep geometry to STEP |
+| [`export_vtu`](export_vtu.md) | expensive | Export mesh and solved fields to ParaView VTU |
 | [`extremum`](extremum.md) | read | Largest or smallest value of an expression |
 | [`fetch_material`](fetch_material.md) | expensive | Download a material from an open database |
 | [`field`](field.md) | read | A handle to a field |
 | [`field_op`](field_op.md) | read | Arithmetic on handles |
-| [`figure`](figure.md) | read | Draw the modes or 3D fields of a result |
+| [`figure`](figure.md) | read | Draw geometry, mesh, or result fields |
+| [`geometry_clearance`](geometry_clearance.md) | read | Exact minimum clearance between two selectors |
 | [`geometry_names`](geometry_names.md) | read | Evaluate the geometry and list its names |
+| [`geometry_probe`](geometry_probe.md) | read | Probe regions and SDF bounds at sample points |
 | [`get_guide`](get_guide.md) | read | Read a nyx guide |
 | [`import_gds`](import_gds.md) | edit | Import GDSII conductive sheets |
 | [`import_material`](import_material.md) | edit | Import an external material record |
+| [`import_plc`](import_plc.md) | edit | Import 3D CAD surface mesh |
 | [`integrate`](integrate.md) | read | Integrate an expression over a region |
 | [`job_cancel`](job_cancel.md) | expensive | Cancel a job |
 | [`job_list`](job_list.md) | read | List the jobs |
@@ -88,6 +105,7 @@ Geometry selectors (`docs/ux/selectors.md`) use the 2D `(x, z)` cross-section pl
 | [`optimize_run`](optimize_run.md) | expensive | Run gradient-based shape, material, or topology optimization |
 | [`overlap`](overlap.md) | read | Overlap of two fields |
 | [`pce_surrogate`](pce_surrogate.md) | read | Fit sparse PCE surrogate and Sobol indices |
+| [`place_on`](place_on.md) | edit | Place a feature onto a reference feature's face |
 | [`pml_diagnostics`](pml_diagnostics.md) | read | Absorbing-layer mesh and stability diagnostics |
 | [`poll_jobs`](poll_jobs.md) | read | Apply finished jobs |
 | [`probe`](probe.md) | read | Value of an expression at points |

@@ -3,6 +3,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
+    "boundary_layers": {
+      "description": "3D boundary-layer prism inflation: number of prism layers (>= 1) on exterior walls",
+      "minimum": 1,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "corner_grading": {
       "default": false,
       "description": "3D sheet mesher: radical corner grading toward sharp 2D sheet corners",
@@ -21,9 +29,25 @@
         "null"
       ]
     },
+    "first_layer": {
+      "description": "3D boundary-layer prism inflation: thickness of the first prism layer in metres (> 0)",
+      "exclusiveMinimum": 0,
+      "type": [
+        "number",
+        "null"
+      ]
+    },
     "gap_cells": {
       "description": "3D sheet mesher: target number of cells across narrow coplanar gaps (multiplies 3D DOF/cell count by active z-slabs; pair with z_coarsen=true and/or max_z_slabs/dz_min to control memory)",
       "exclusiveMinimum": 0,
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "growth_ratio": {
+      "description": "3D boundary-layer prism inflation: geometric growth ratio (>= 1.0) between consecutive layers (default 1.2)",
+      "minimum": 1.0,
       "type": [
         "number",
         "null"

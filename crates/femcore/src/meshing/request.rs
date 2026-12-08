@@ -5,8 +5,11 @@
 //! (draft 2020-12).
 
 use crate::adapt::drive::AdaptReport;
-use crate::mesh::cells::CellType;
+use crate::mesh::cells::{CellMesh, CellType};
 use crate::mesh::mixed::MixedDiscretisation;
+pub use crate::mesh::quality::{
+    mesh_angle_stats_2d, mesh_dihedral_stats, AngleStats2d, DihedralStats,
+};
 use crate::mesh::Mesh;
 use crate::meshing::geomdrive::{GeomMeshOpts, MeshedGeom};
 use crate::meshing::physics_size::PhysicsSizing;
@@ -14,7 +17,7 @@ use crate::meshing::pml_geom::{mixed_cell_scaled_jacobian_min, PmlMode, PmlRepor
 use crate::meshing::{Adaptive, MeshPlan, Mesher, NativeMeshTuple, Sizing};
 use geom::eval::Evaluated;
 use geom::labels::LabelMap;
-use geom::model::FeatureList;
+use geom::model::{FeatureList, PmlGrowMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -140,6 +143,15 @@ pub struct MeshRequest {
     /// 3D sheet mesher: radical corner grading toward sharp 2D sheet corners
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub corner_grading: bool,
+    /// 3D boundary-layer prism inflation: number of prism layers (>= 1) on exterior walls; absent: disabled unless `Op::Size` specifies boundary layers
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_layers: Option<usize>,
+    /// 3D boundary-layer prism inflation: thickness of the first prism layer in metres (> 0)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_layer: Option<f64>,
+    /// 3D boundary-layer prism inflation: geometric growth ratio (>= 1.0) between consecutive layers (default `1.2`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub growth_ratio: Option<f64>,
 }
 
 impl Default for MeshRequest {
@@ -163,6 +175,9 @@ impl Default for MeshRequest {
             singular_edges: None,
             quarter_point_xi: None,
             corner_grading: false,
+            boundary_layers: None,
+            first_layer: None,
+            growth_ratio: None,
         }
     }
 }
@@ -194,6 +209,9 @@ impl MeshRequest {
         opts.singular_edges = self.singular_edges.clone();
         opts.quarter_point_xi = self.quarter_point_xi;
         opts.corner_grading = self.corner_grading;
+        opts.boundary_layers = self.boundary_layers;
+        opts.first_layer = self.first_layer;
+        opts.growth_ratio = self.growth_ratio;
         MeshPlan {
             opts,
             mesher: match self.mesher {
@@ -266,6 +284,30 @@ pub struct MeshReport {
     /// the curved edges of a 3D mesh made with `curved` (ADR 82); absent for a straight-sided mesh
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curved: Option<CurvedSummary>,
+    /// 3D dihedral angle quality summary (`Tet`/`Prism`/`Hex`, sliver threshold `< 5` or `> 175` deg); absent on 2D meshes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dihedrals: Option<DihedralStats>,
+    /// 3D anisotropic metric-space dihedral quality summary across mixed/BL meshes (`Tet`/`Prism`/`Hex`); absent when no prisms or BL metrics exist
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_dihedrals: Option<DihedralStats>,
+    /// fraction of boundary-layer surface vertices whose total stack height was clamped by medial clearance (`<= 0.35 * d_medial`); absent when BL inflation did not run
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bl_clamped_fraction: Option<f64>,
+    /// 2D interior angle quality summary (`Tri`/`Quad`, poor threshold `< 10` or `> 165` deg, `[x, 0, z]` wafer coords); absent on 3D meshes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angles_2d: Option<AngleStats2d>,
+    /// primary mesher requested by the plan and geometry (`"cdt3d"`, `"sheet3d"`, `"lattice"`, `"cdt2d"`, `"adapt2d"`, `"sweep3d"`, `"sweep2d"`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesher_requested: Option<String>,
+    /// mesher that actually produced the mesh
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesher_used: Option<String>,
+    /// reason the primary mesher fell back to a secondary mesher; absent when no fallback occurred
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    /// largest chord-to-surface sagitta/deviation estimate (m) across boundary/curved facets when geometry surfaces are present
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_surface_deviation: Option<f64>,
     /// things the request asked for that the mesher could not do (a size rule on an edge of a 3D model, say); absent when none
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -313,6 +355,174 @@ impl CurvedSummary {
             }
         })
     }
+
+    /// Summarizes curved/quarter-point geometry on a native [`MixedDiscretisation`]
+    /// (`Tri`/`Quad` in 2D, `Tet`/`Prism`/`Hex` in 3D) using exact Bernstein certificates on
+    /// simplices and isoparametric scaled-Jacobian sampling on `Quad`, `Prism`, and `Hex` cells.
+    pub fn from_mixed_mesh(md: &MixedDiscretisation) -> Option<Self> {
+        Self::from_mixed_mesh_with_qp(md, !md.qp_edges.is_empty())
+    }
+
+    /// Like [`CurvedSummary::from_mixed_mesh`], allowing explicit quarter-point interior sampling.
+    pub fn from_mixed_mesh_with_qp(md: &MixedDiscretisation, want_qp: bool) -> Option<Self> {
+        if !md.has_curved() {
+            return None;
+        }
+        match md.dim {
+            2 => {
+                let cm = md.to_cell_mesh::<2>().ok()?;
+                curved_summary_from_cell_mesh_2d(&cm, md)
+            }
+            3 => {
+                let cm = md.to_cell_mesh::<3>().ok()?;
+                curved_summary_from_cell_mesh_3d(&cm, md, want_qp)
+            }
+            _ => None,
+        }
+    }
+
+    /// Summarizes curved/quarter-point geometry directly on an uncut exchange [`Mesh`].
+    pub fn from_exchange_mesh(mesh: &Mesh, want_qp: bool) -> Option<Self> {
+        match mesh {
+            Mesh::D3(cm) if !cm.edge_nodes.is_empty() || !cm.quad_face_nodes.is_empty() => {
+                let md = MixedDiscretisation::from_cell_mesh(cm).ok()?;
+                curved_summary_from_cell_mesh_3d(cm, &md, want_qp)
+            }
+            Mesh::D2(cm) if !cm.edge_nodes.is_empty() || !cm.quad_face_nodes.is_empty() => {
+                let md = MixedDiscretisation::from_cell_mesh(cm).ok()?;
+                curved_summary_from_cell_mesh_2d(cm, &md)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn curved_summary_from_cell_mesh_3d(
+    cm: &CellMesh<3>,
+    md: &MixedDiscretisation,
+    want_qp: bool,
+) -> Option<CurvedSummary> {
+    let curved_cells: Vec<usize> = (0..cm.n_cells())
+        .filter(|&c| md.cell_is_curved(c))
+        .collect();
+    if curved_cells.is_empty() {
+        return None;
+    }
+    let mut tmp_tet_mesh: Option<(crate::mesh::SimplexMesh, Vec<Option<usize>>)> = None;
+    let min_sj = curved_cells
+        .iter()
+        .map(|&c| {
+            if cm.types[c] == CellType::Tet && (want_qp || md.cell_is_qp(c)) {
+                let (sm, tet_idx_of) = tmp_tet_mesh.get_or_insert_with(|| {
+                    let pts: Vec<f64> = cm.points.iter().flatten().copied().collect();
+                    let mut tet_cells = Vec::new();
+                    let mut tet_labels = Vec::new();
+                    let mut tet_idx_of = vec![None; cm.n_cells()];
+                    for (ci, slot) in tet_idx_of.iter_mut().enumerate() {
+                        if cm.types[ci] == CellType::Tet {
+                            *slot = Some(tet_labels.len());
+                            tet_cells.extend_from_slice(cm.cell(ci));
+                            tet_labels.push(cm.label[ci]);
+                        }
+                    }
+                    let mut s = crate::mesh::SimplexMesh::new(
+                        3,
+                        pts,
+                        tet_cells,
+                        tet_labels,
+                        Vec::new(),
+                        Vec::new(),
+                    );
+                    s.set_edge_nodes(&cm.edge_nodes);
+                    if !cm.qp_edges.is_empty() {
+                        s.set_qp_edges(&cm.qp_edges);
+                    }
+                    (s, tet_idx_of)
+                });
+                if let Some(ti) = tet_idx_of[c] {
+                    if sm.cell_is_qp(ti) || !sm.has_qp() {
+                        crate::meshing::curve3::scaled_jacobian_min_interior_q8(sm, ti)
+                    } else {
+                        mixed_cell_scaled_jacobian_min(cm, md, c)
+                    }
+                } else {
+                    mixed_cell_scaled_jacobian_min(cm, md, c)
+                }
+            } else if cm.types[c] == CellType::Tet {
+                // Exact parity with `curve3::scaled_jacobian_min_tet` (Bernstein certificate)
+                let vs = cm.cell(c);
+                let v = [
+                    cm.points[vs[0] as usize],
+                    cm.points[vs[1] as usize],
+                    cm.points[vs[2] as usize],
+                    cm.points[vs[3] as usize],
+                ];
+                let mut x = crate::fem::CurvedTet::straight(v).x;
+                const TET_E: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+                for (k, &(i, j)) in TET_E.iter().enumerate() {
+                    if let Some(q) = cm.edge_node(vs[i], vs[j]) {
+                        x[4 + k] = q;
+                    }
+                }
+                let ct = crate::fem::CurvedTet::new(x);
+                crate::meshing::curve3::scaled_jacobian_min_tet(&ct)
+            } else {
+                mixed_cell_scaled_jacobian_min(cm, md, c)
+            }
+        })
+        .fold(f64::INFINITY, f64::min);
+    Some(CurvedSummary {
+        edges: md.edge_nodes.len(),
+        cells: curved_cells.len(),
+        min_scaled_jacobian: if min_sj.is_finite() { min_sj } else { 1.0 },
+    })
+}
+
+fn curved_summary_from_cell_mesh_2d(
+    cm: &CellMesh<2>,
+    md: &MixedDiscretisation,
+) -> Option<CurvedSummary> {
+    let curved_cells: Vec<usize> = (0..cm.n_cells())
+        .filter(|&c| md.cell_is_curved(c))
+        .collect();
+    if curved_cells.is_empty() {
+        return None;
+    }
+    let min_sj = curved_cells
+        .iter()
+        .map(|&c| {
+            if cm.types[c] == CellType::Tri {
+                let vs = cm.cell(c);
+                let v = [
+                    cm.points[vs[0] as usize],
+                    cm.points[vs[1] as usize],
+                    cm.points[vs[2] as usize],
+                ];
+                let mid = |i: usize, j: usize| -> [f64; 2] {
+                    cm.edge_node(vs[i], vs[j])
+                        .unwrap_or_else(|| [0.5 * (v[i][0] + v[j][0]), 0.5 * (v[i][1] + v[j][1])])
+                };
+                let m = [mid(0, 1), mid(1, 2), mid(2, 0)];
+                if md.cell_is_qp(c) {
+                    crate::meshing::curve2::scaled_jacobian_min_interior_2d_tri(&v, &m)
+                } else {
+                    crate::meshing::curve2::certify_curved_tri_bernstein(
+                        &v,
+                        &m,
+                        crate::meshing::curve3::MIN_SCALED_JACOBIAN,
+                    )
+                    .1
+                }
+            } else {
+                mixed_cell_scaled_jacobian_min(cm, md, c)
+            }
+        })
+        .fold(f64::INFINITY, f64::min);
+    Some(CurvedSummary {
+        edges: md.edge_nodes.len(),
+        cells: curved_cells.len(),
+        min_scaled_jacobian: if min_sj.is_finite() { min_sj } else { 1.0 },
+    })
 }
 
 fn cell_type_key(t: CellType) -> &'static str {
@@ -342,6 +552,284 @@ fn collect_pml_warnings(ev: &Evaluated) -> Vec<String> {
     out
 }
 
+#[inline]
+fn dist3_pts(a: [f64; 3], b: [f64; 3]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+#[inline]
+fn dist2_pts(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+#[inline]
+fn quad_edge_pt<const D: usize>(
+    pa: [f64; D],
+    pm: [f64; D],
+    pb: [f64; D],
+    w_a: f64,
+    w_m: f64,
+    w_b: f64,
+) -> [f64; D] {
+    let mut out = [0.0; D];
+    for k in 0..D {
+        out[k] = w_a * pa[k] + w_m * pm[k] + w_b * pb[k];
+    }
+    out
+}
+
+/// Estimates the largest chord/quadratic-to-surface sagitta/deviation (in metres) across boundary
+/// facets when `eval` carries geometry surfaces/edges.
+pub fn mesh_max_surface_deviation(mesh: &Mesh, labels: &LabelMap, eval: &Evaluated) -> Option<f64> {
+    let has_outward_pml = eval
+        .pml_regions()
+        .iter()
+        .any(|p| p.mode == PmlGrowMode::Outward);
+    let mut edges_by_label: BTreeMap<i32, Vec<u32>> = BTreeMap::new();
+
+    match mesh {
+        Mesh::D3(cm) => {
+            let cx = eval.complex();
+            if cx.faces.is_empty() || cm.n_facets() == 0 {
+                return None;
+            }
+            let project_face = |fid: u32, p: [f64; 3]| -> [f64; 3] {
+                cx.facet_surface_hit(fid, p)
+                    .map(|h| h.p)
+                    .unwrap_or_else(|| cx.facet_project(fid, p))
+            };
+            let mut max_dev = 0.0_f64;
+            let mut checked_any = false;
+            for f in 0..cm.n_facets() {
+                let fv = cm.facet(f);
+                if fv.len() < 3 {
+                    continue;
+                }
+                let flab = cm.facet_label[f];
+                let fids = edges_by_label
+                    .entry(flab)
+                    .or_insert_with(|| labels.edges_of_label(flab));
+                if fids.is_empty() {
+                    continue;
+                }
+                let nfv = fv.len();
+                let mut max_edge = 0.0_f64;
+                for k in 0..nfv {
+                    let pa = cm.points[fv[k] as usize];
+                    let pb = cm.points[fv[(k + 1) % nfv] as usize];
+                    max_edge = max_edge.max(dist3_pts(pa, pb));
+                }
+                let mut best_fid = None;
+                let mut best_v_dist = f64::INFINITY;
+                for &fid in fids.iter() {
+                    let mut vd = 0.0_f64;
+                    for &vi in fv {
+                        let pt = cm.points[vi as usize];
+                        let q = project_face(fid, pt);
+                        vd = vd.max(dist3_pts(pt, q));
+                    }
+                    if vd < best_v_dist {
+                        best_v_dist = vd;
+                        best_fid = Some(fid);
+                    }
+                }
+                let Some(fid) = best_fid else {
+                    continue;
+                };
+                if has_outward_pml && max_edge > 0.0 && best_v_dist > 0.25 * max_edge {
+                    // Skip extruded outward-PML outer wall facets whose label came from an inner box face.
+                    continue;
+                }
+                checked_any = true;
+                max_dev = max_dev.max(best_v_dist);
+
+                let mut mids: [[f64; 3]; 4] = [[0.0; 3]; 4];
+                let mut any_curved = false;
+                for k in 0..nfv {
+                    let va = fv[k];
+                    let vb = fv[(k + 1) % nfv];
+                    let pa = cm.points[va as usize];
+                    let pb = cm.points[vb as usize];
+                    if let Some(pm) = cm.edge_node(va, vb) {
+                        any_curved = true;
+                        if k < 4 {
+                            mids[k] = pm;
+                        }
+                        for sample in [
+                            pm,
+                            quad_edge_pt(pa, pm, pb, 0.375, 0.75, -0.125),
+                            quad_edge_pt(pa, pm, pb, -0.125, 0.75, 0.375),
+                        ] {
+                            let q = project_face(fid, sample);
+                            max_dev = max_dev.max(dist3_pts(sample, q));
+                        }
+                    } else {
+                        let mid = [
+                            0.5 * (pa[0] + pb[0]),
+                            0.5 * (pa[1] + pb[1]),
+                            0.5 * (pa[2] + pb[2]),
+                        ];
+                        if k < 4 {
+                            mids[k] = mid;
+                        }
+                        let q = project_face(fid, mid);
+                        max_dev = max_dev.max(dist3_pts(mid, q));
+                    }
+                }
+                if nfv == 3 {
+                    let (p0, p1, p2) = (
+                        cm.points[fv[0] as usize],
+                        cm.points[fv[1] as usize],
+                        cm.points[fv[2] as usize],
+                    );
+                    let cen = if any_curved {
+                        let mut c = [0.0; 3];
+                        for k in 0..3 {
+                            c[k] = (4.0 / 9.0) * (mids[0][k] + mids[1][k] + mids[2][k])
+                                - (1.0 / 9.0) * (p0[k] + p1[k] + p2[k]);
+                        }
+                        c
+                    } else {
+                        [
+                            (p0[0] + p1[0] + p2[0]) / 3.0,
+                            (p0[1] + p1[1] + p2[1]) / 3.0,
+                            (p0[2] + p1[2] + p2[2]) / 3.0,
+                        ]
+                    };
+                    let q = project_face(fid, cen);
+                    max_dev = max_dev.max(dist3_pts(cen, q));
+                } else if nfv == 4 {
+                    let qn = [fv[0], fv[1], fv[2], fv[3]];
+                    let cen = cm.quad_face_node(qn).unwrap_or_else(|| {
+                        let mut c = [0.0; 3];
+                        for &vi in fv {
+                            let p = cm.points[vi as usize];
+                            c[0] += 0.25 * p[0];
+                            c[1] += 0.25 * p[1];
+                            c[2] += 0.25 * p[2];
+                        }
+                        c
+                    });
+                    let q = project_face(fid, cen);
+                    max_dev = max_dev.max(dist3_pts(cen, q));
+                }
+            }
+            (checked_any && max_dev.is_finite()).then_some(max_dev)
+        }
+        Mesh::D2(cm) => {
+            if eval.edges().is_empty() || cm.n_facets() == 0 {
+                return None;
+            }
+            let closest_edge = |eid: u32, p: [f64; 2]| -> [f64; 2] {
+                let (q, _) = eval.edge_closest(eid, [p[0], 0.0, p[1]]);
+                [q[0], q[2]]
+            };
+            let mut max_dev = 0.0_f64;
+            let mut checked_any = false;
+            for f in 0..cm.n_facets() {
+                let fv = cm.facet(f);
+                if fv.len() < 2 {
+                    continue;
+                }
+                let flab = cm.facet_label[f];
+                let eids = edges_by_label
+                    .entry(flab)
+                    .or_insert_with(|| labels.edges_of_label(flab));
+                if eids.is_empty() {
+                    continue;
+                }
+                let (va, vb) = (fv[0], fv[1]);
+                let pa = cm.points[va as usize];
+                let pb = cm.points[vb as usize];
+                let edge_len = dist2_pts(pa, pb);
+                let mut best_eid = None;
+                let mut best_v_dist = f64::INFINITY;
+                for &eid in eids.iter() {
+                    let da = dist2_pts(pa, closest_edge(eid, pa));
+                    let db = dist2_pts(pb, closest_edge(eid, pb));
+                    let vd = da.max(db);
+                    if vd < best_v_dist {
+                        best_v_dist = vd;
+                        best_eid = Some(eid);
+                    }
+                }
+                let Some(eid) = best_eid else {
+                    continue;
+                };
+                if has_outward_pml && edge_len > 0.0 && best_v_dist > 0.25 * edge_len {
+                    continue;
+                }
+                checked_any = true;
+                max_dev = max_dev.max(best_v_dist);
+                if let Some(pm) = cm.edge_node(va, vb) {
+                    for sample in [
+                        pm,
+                        quad_edge_pt(pa, pm, pb, 0.375, 0.75, -0.125),
+                        quad_edge_pt(pa, pm, pb, -0.125, 0.75, 0.375),
+                    ] {
+                        let q = closest_edge(eid, sample);
+                        max_dev = max_dev.max(dist2_pts(sample, q));
+                    }
+                } else {
+                    let mid = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
+                    let q = closest_edge(eid, mid);
+                    max_dev = max_dev.max(dist2_pts(mid, q));
+                }
+            }
+            (checked_any && max_dev.is_finite()).then_some(max_dev)
+        }
+    }
+}
+
+fn infer_mesher_provenance(
+    eval: &Evaluated,
+    labels: &LabelMap,
+    plan: &MeshPlan,
+    active_domains: Option<&[String]>,
+    warnings: &[String],
+) -> (String, String, Option<String>) {
+    if eval.list.dim == 2 {
+        let name = match plan.mesher {
+            Mesher::Simple => "cdt2d",
+            Mesher::Adaptive(_) => "adapt2d",
+        };
+        return (name.to_string(), name.to_string(), None);
+    }
+
+    let use_structured = plan.pml.is_structured(!eval.pml_regions().is_empty());
+    if crate::meshing::uses_prismatic_stack_mesher_with_active(
+        eval,
+        plan,
+        use_structured,
+        active_domains,
+    ) {
+        return ("sheet3d".to_string(), "sheet3d".to_string(), None);
+    }
+
+    let mut fallback_reason = warnings.iter().find_map(|w| {
+        w.strip_prefix("cdt3d fallback to lattice mesher: ")
+            .map(str::to_string)
+    });
+
+    if let Some(plc) = eval.tagged_plc() {
+        if !plc.tris.is_empty() {
+            if let Some(reason) = fallback_reason.take() {
+                return ("cdt3d".to_string(), "lattice".to_string(), Some(reason));
+            }
+            if let Err(wt_err) = plc.watertight_check() {
+                return (
+                    "cdt3d".to_string(),
+                    "lattice".to_string(),
+                    Some(format!("watertight_check failed: {wt_err}")),
+                );
+            }
+            return ("cdt3d".to_string(), "cdt3d".to_string(), None);
+        }
+    }
+    let _ = labels;
+    ("lattice".to_string(), "lattice".to_string(), None)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn summarise_native_mesh(
     mesh: &Mesh,
@@ -352,6 +840,33 @@ pub(crate) fn summarise_native_mesh(
     pml_rep: Option<&PmlReport>,
     sizes: &[Option<f64>],
     base_warnings: &[String],
+) -> MeshReport {
+    summarise_native_mesh_with_bl(
+        mesh,
+        labels,
+        eval,
+        plan,
+        adapt,
+        pml_rep,
+        None,
+        sizes,
+        base_warnings,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn summarise_native_mesh_with_bl(
+    mesh: &Mesh,
+    labels: &LabelMap,
+    eval: &Evaluated,
+    plan: &MeshPlan,
+    adapt: Option<&AdaptReport>,
+    pml_rep: Option<&PmlReport>,
+    bl_rep: Option<&crate::meshing::bl3d::BlReport>,
+    sizes: &[Option<f64>],
+    base_warnings: &[String],
+    active_domains: Option<&[String]>,
 ) -> MeshReport {
     let (dim, vertices, cells, facets, cell_labels, element_counts) = match mesh {
         Mesh::D2(cm) => {
@@ -448,14 +963,22 @@ pub(crate) fn summarise_native_mesh(
     let mut warnings = base_warnings.to_vec();
     if dim == 2 {
         for rule in eval.size_rules() {
+            let name = eval
+                .list
+                .features
+                .iter()
+                .find(|f| f.id == rule.feature)
+                .map_or(String::new(), |f| f.name.clone());
+            if rule.boundary_layers.is_some()
+                || rule.first_layer.is_some()
+                || rule.growth_ratio.is_some()
+            {
+                warnings.push(format!(
+                    "size rule '{name}': boundary_layers/first_layer/growth_ratio apply to 3D surfaces and are ignored in 2D"
+                ));
+            }
             if rule.min_layers.is_some() && rule.entities.kind != geom::select::EntityKind::Regions
             {
-                let name = eval
-                    .list
-                    .features
-                    .iter()
-                    .find(|f| f.id == rule.feature)
-                    .map_or(String::new(), |f| f.name.clone());
                 warnings.push(format!(
                     "size rule '{name}': min_layers in 2D applies only to `region(...)` selections and is ignored on edges/vertices"
                 ));
@@ -487,6 +1010,17 @@ pub(crate) fn summarise_native_mesh(
                     "size rule '{name}': max_deviation applies to curved faces or edges, not to regions or vertices, and is ignored here"
                 ));
             }
+            if matches!(
+                rule.entities.kind,
+                geom::select::EntityKind::Edges | geom::select::EntityKind::Vertices
+            ) && (rule.boundary_layers.is_some()
+                || rule.first_layer.is_some()
+                || rule.growth_ratio.is_some())
+            {
+                warnings.push(format!(
+                    "size rule '{name}': boundary-layer extrusion applies to 3D faces or regions, not to edges or vertices, and is ignored here"
+                ));
+            }
         }
         if let Mesh::D3(cm) = mesh {
             for w in
@@ -499,140 +1033,29 @@ pub(crate) fn summarise_native_mesh(
         }
     }
 
-    let curved = match mesh {
-        Mesh::D3(cm) if !cm.edge_nodes.is_empty() => {
-            if let Ok(md) = MixedDiscretisation::from_cell_mesh(cm) {
-                let want_qp = !cm.qp_edges.is_empty()
-                    || plan.opts.singular_edges.as_deref() == Some("quarter_point");
-                let curved_cells: Vec<usize> = (0..cm.n_cells())
-                    .filter(|&c| md.cell_is_curved(c))
-                    .collect();
-                let mut tmp_tet_mesh: Option<(crate::mesh::SimplexMesh, Vec<Option<usize>>)> = None;
-                let min_sj = curved_cells
-                    .iter()
-                    .map(|&c| {
-                        if cm.types[c] == CellType::Tet && (want_qp || md.cell_is_qp(c)) {
-                            let (sm, tet_idx_of) = tmp_tet_mesh.get_or_insert_with(|| {
-                                let pts: Vec<f64> = cm.points.iter().flatten().copied().collect();
-                                let mut tet_cells = Vec::new();
-                                let mut tet_labels = Vec::new();
-                                let mut tet_idx_of = vec![None; cm.n_cells()];
-                                for (ci, slot) in tet_idx_of.iter_mut().enumerate() {
-                                    if cm.types[ci] == CellType::Tet {
-                                        *slot = Some(tet_labels.len());
-                                        tet_cells.extend_from_slice(cm.cell(ci));
-                                        tet_labels.push(cm.label[ci]);
-                                    }
-                                }
-                                let mut s = crate::mesh::SimplexMesh::new(
-                                    3,
-                                    pts,
-                                    tet_cells,
-                                    tet_labels,
-                                    Vec::new(),
-                                    Vec::new(),
-                                );
-                                s.set_edge_nodes(&cm.edge_nodes);
-                                if !cm.qp_edges.is_empty() {
-                                    s.set_qp_edges(&cm.qp_edges);
-                                }
-                                (s, tet_idx_of)
-                            });
-                            if let Some(ti) = tet_idx_of[c] {
-                                if sm.cell_is_qp(ti) || !sm.has_qp() {
-                                    crate::meshing::curve3::scaled_jacobian_min_interior_q8(sm, ti)
-                                } else {
-                                    mixed_cell_scaled_jacobian_min(cm, &md, c)
-                                }
-                            } else {
-                                mixed_cell_scaled_jacobian_min(cm, &md, c)
-                            }
-                        } else if cm.types[c] == CellType::Tet {
-                            // Exact parity with `curve3::scaled_jacobian_min_tet` (Bernstein certificate)
-                            let vs = cm.cell(c);
-                            let v = [
-                                cm.points[vs[0] as usize],
-                                cm.points[vs[1] as usize],
-                                cm.points[vs[2] as usize],
-                                cm.points[vs[3] as usize],
-                            ];
-                            let mut x = crate::fem::CurvedTet::straight(v).x;
-                            const TET_E: [(usize, usize); 6] =
-                                [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
-                            for (k, &(i, j)) in TET_E.iter().enumerate() {
-                                if let Some(q) = cm.edge_node(vs[i], vs[j]) {
-                                    x[4 + k] = q;
-                                }
-                            }
-                            let ct = crate::fem::CurvedTet::new(x);
-                            crate::meshing::curve3::scaled_jacobian_min_tet(&ct)
-                        } else {
-                            mixed_cell_scaled_jacobian_min(cm, &md, c)
-                        }
-                    })
-                    .fold(f64::INFINITY, f64::min);
-                Some(CurvedSummary {
-                    edges: md.edge_nodes.len(),
-                    cells: curved_cells.len(),
-                    min_scaled_jacobian: if min_sj.is_finite() { min_sj } else { 1.0 },
-                })
-            } else {
-                None
-            }
-        }
-        Mesh::D2(cm) if !cm.edge_nodes.is_empty() => {
-            if let Ok(md) = MixedDiscretisation::from_cell_mesh(cm) {
-                let curved_cells: Vec<usize> = (0..cm.n_cells())
-                    .filter(|&c| md.cell_is_curved(c))
-                    .collect();
-                if !curved_cells.is_empty() {
-                    let min_sj = curved_cells
-                        .iter()
-                        .map(|&c| {
-                            if cm.types[c] == CellType::Tri {
-                                let vs = cm.cell(c);
-                                let v = [
-                                    cm.points[vs[0] as usize],
-                                    cm.points[vs[1] as usize],
-                                    cm.points[vs[2] as usize],
-                                ];
-                                let mid = |i: usize, j: usize| -> [f64; 2] {
-                                    cm.edge_node(vs[i], vs[j]).unwrap_or_else(|| {
-                                        [0.5 * (v[i][0] + v[j][0]), 0.5 * (v[i][1] + v[j][1])]
-                                    })
-                                };
-                                let m = [mid(0, 1), mid(1, 2), mid(2, 0)];
-                                if md.cell_is_qp(c) {
-                                    crate::meshing::curve2::scaled_jacobian_min_interior_2d_tri(
-                                        &v, &m,
-                                    )
-                                } else {
-                                    crate::meshing::curve2::certify_curved_tri_bernstein(
-                                        &v,
-                                        &m,
-                                        crate::meshing::curve3::MIN_SCALED_JACOBIAN,
-                                    )
-                                    .1
-                                }
-                            } else {
-                                mixed_cell_scaled_jacobian_min(cm, &md, c)
-                            }
-                        })
-                        .fold(f64::INFINITY, f64::min);
-                    Some(CurvedSummary {
-                        edges: md.edge_nodes.len(),
-                        cells: curved_cells.len(),
-                        min_scaled_jacobian: if min_sj.is_finite() { min_sj } else { 1.0 },
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-        _ => None,
+    let want_qp = match mesh {
+        Mesh::D3(cm) => !cm.qp_edges.is_empty(),
+        Mesh::D2(cm) => !cm.qp_edges.is_empty(),
+    } || plan.opts.singular_edges.as_deref() == Some("quarter_point");
+    let curved = CurvedSummary::from_exchange_mesh(mesh, want_qp);
+
+    let (dihedrals, metric_dihedrals, angles_2d) = match mesh {
+        Mesh::D3(cm) => (
+            mesh_dihedral_stats(cm),
+            crate::mesh::quality::mesh_metric_dihedral_stats(
+                cm,
+                bl_rep.map(|r| r.cell_metrics.as_slice()),
+            ),
+            None,
+        ),
+        Mesh::D2(cm) => (None, None, mesh_angle_stats_2d(cm)),
     };
+    let bl_clamped_fraction = bl_rep
+        .filter(|r| r.total_bl_verts > 0)
+        .map(|r| r.bl_clamped_fraction);
+    let (mesher_requested, mesher_used, fallback_reason) =
+        infer_mesher_provenance(eval, labels, plan, active_domains, &warnings);
+    let max_surface_deviation = mesh_max_surface_deviation(mesh, labels, eval);
 
     MeshReport {
         dim,
@@ -646,6 +1069,14 @@ pub(crate) fn summarise_native_mesh(
         min_pml_scaled_jacobian,
         pml_warnings,
         curved,
+        dihedrals,
+        metric_dihedrals,
+        bl_clamped_fraction,
+        angles_2d,
+        mesher_requested: Some(mesher_requested),
+        mesher_used: Some(mesher_used),
+        fallback_reason,
+        max_surface_deviation,
         warnings,
     }
 }
@@ -661,7 +1092,16 @@ pub fn summarise_swept_mesh(
 ) -> MeshReport {
     let mut plan = MeshPlan::simple(1.0);
     plan.opts.curved = curved;
-    summarise_native_mesh(mesh, labels, eval, &plan, None, None, &[], base_warnings)
+    let mut rep = summarise_native_mesh(mesh, labels, eval, &plan, None, None, &[], base_warnings);
+    let sweep_tag = if eval.list.dim == 2 && rep.dim == 3 {
+        "sweep2d"
+    } else {
+        "sweep3d"
+    };
+    rep.mesher_requested = Some(sweep_tag.to_string());
+    rep.mesher_used = Some(sweep_tag.to_string());
+    rep.fallback_reason = None;
+    rep
 }
 
 /// Meshes `list` as `req` asks (any dimension) and reports what came out.
@@ -669,8 +1109,18 @@ pub fn mesh_request(
     list: &FeatureList,
     req: &MeshRequest,
 ) -> Result<(MeshedGeom, MeshReport), String> {
+    let empty = BTreeMap::new();
+    mesh_request_with_assets(list, req, &empty)
+}
+
+/// Like [`mesh_request`], resolving `Op::ImportPlc` assets from `plc_assets`.
+pub fn mesh_request_with_assets(
+    list: &FeatureList,
+    req: &MeshRequest,
+    plc_assets: &BTreeMap<String, geom::surface3::TaggedPlc>,
+) -> Result<(MeshedGeom, MeshReport), String> {
     let plan = req.plan();
-    let (g, adapt, pml_rep) = match &req.waves {
+    let (g, adapt, pml_rep, bl_rep) = match &req.waves {
         Some(w) => {
             let pml_relax = if req.resolved_pml_mode() == PmlModeRequest::Inline {
                 w.pml_relax
@@ -682,11 +1132,13 @@ pub fn mesh_request(
                 pml_relax,
                 eigen_headroom: w.eigen_headroom,
             };
-            crate::meshing::mesh_for_sizing_with_pml_report(list, &plan, &w.sizing, &sz)?
+            crate::meshing::mesh_for_sizing_with_reports_and_assets(
+                list, &plan, &w.sizing, &sz, plc_assets,
+            )?
         }
         None => {
-            let ev = crate::meshing::geomdrive::evaluate(list)?;
-            crate::meshing::mesh_evaluated_with_pml_report(ev, &plan)?
+            let ev = crate::meshing::geomdrive::evaluate_with_assets(list, plc_assets)?;
+            crate::meshing::mesh_evaluated_with_reports(ev, &plan)?
         }
     };
     let sizes: Vec<Option<f64>> = match &req.waves {
@@ -705,15 +1157,17 @@ pub fn mesh_request(
         None => vec![],
     };
     let ex = g.into_exchange_mesh()?;
-    let report = summarise_native_mesh(
+    let report = summarise_native_mesh_with_bl(
         &ex,
         &g.labels,
         &g.eval,
         &plan,
         adapt.as_ref(),
         pml_rep.as_ref(),
+        bl_rep.as_ref(),
         &sizes,
         &g.warnings,
+        None,
     );
     Ok((g, report))
 }
@@ -733,6 +1187,17 @@ pub fn mesh_request_native_active(
     req: &MeshRequest,
     active_domains: Option<&[String]>,
 ) -> Result<NativeMeshTuple, String> {
+    let empty = BTreeMap::new();
+    mesh_request_native_active_with_assets(list, req, active_domains, &empty)
+}
+
+/// Like [`mesh_request_native_active`], resolving `Op::ImportPlc` assets from `plc_assets`.
+pub fn mesh_request_native_active_with_assets(
+    list: &FeatureList,
+    req: &MeshRequest,
+    active_domains: Option<&[String]>,
+    plc_assets: &BTreeMap<String, geom::surface3::TaggedPlc>,
+) -> Result<NativeMeshTuple, String> {
     let plan = req.plan();
     match &req.waves {
         Some(w) => {
@@ -746,16 +1211,17 @@ pub fn mesh_request_native_active(
                 pml_relax,
                 eigen_headroom: w.eigen_headroom,
             };
-            crate::meshing::mesh_for_sizing_native_with_active(
+            crate::meshing::mesh_for_sizing_native_with_assets_and_active(
                 list,
                 &plan,
                 &w.sizing,
                 &sz,
                 active_domains,
+                plc_assets,
             )
         }
         None => {
-            let ev = crate::meshing::geomdrive::evaluate(list)?;
+            let ev = crate::meshing::geomdrive::evaluate_with_assets(list, plc_assets)?;
             crate::meshing::mesh_evaluated_native_report_with_active(ev, &plan, active_domains)
         }
     }
@@ -826,6 +1292,9 @@ pub fn request_schema() -> Value {
     props.insert("singular_edges".into(), json!({ "type": ["string", "null"], "enum": ["none", "quarter_point", null], "description": "3D sheet mesher: edge singularity enrichment ('none' or 'quarter_point')" }));
     props.insert("quarter_point_xi".into(), json!({ "type": ["number", "null"], "minimum": 0.25, "maximum": 0.5, "description": "3D sheet mesher: Barsoum quarter-point mid-edge parameter in [0.25, 0.50] (default 0.25)" }));
     props.insert("corner_grading".into(), json!({ "type": "boolean", "default": false, "description": "3D sheet mesher: radical corner grading toward sharp 2D sheet corners" }));
+    props.insert("boundary_layers".into(), json!({ "type": ["integer", "null"], "minimum": 1, "description": "3D boundary-layer prism inflation: number of prism layers (>= 1) on exterior walls" }));
+    props.insert("first_layer".into(), json!({ "type": ["number", "null"], "exclusiveMinimum": 0, "description": "3D boundary-layer prism inflation: thickness of the first prism layer in metres (> 0)" }));
+    props.insert("growth_ratio".into(), json!({ "type": ["number", "null"], "minimum": 1.0, "description": "3D boundary-layer prism inflation: geometric growth ratio (>= 1.0) between consecutive layers (default 1.2)" }));
     props.insert("waves".into(), waves_schema);
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -879,6 +1348,35 @@ pub fn report_schema() -> Value {
             "curved": { "type": ["object", "null"], "required": ["edges", "cells", "min_scaled_jacobian"], "additionalProperties": false,
                 "description": "the curved edges of a 3D mesh made with `curved`; absent for a straight-sided mesh",
                 "properties": { "edges": { "type": "integer", "minimum": 0 }, "cells": { "type": "integer", "minimum": 0 }, "min_scaled_jacobian": { "type": "number" } } },
+            "dihedrals": { "type": ["object", "null"], "required": ["min_deg", "max_deg", "sliver_count", "worst_cell_xyz"], "additionalProperties": false,
+                "description": "3D dihedral angle quality summary across Tet/Prism/Hex cells (sliver threshold: min < 5 deg or max > 175 deg); absent on 2D meshes",
+                "properties": {
+                    "min_deg": { "type": "number" },
+                    "max_deg": { "type": "number" },
+                    "sliver_count": { "type": "integer", "minimum": 0 },
+                    "worst_cell_xyz": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                } },
+            "metric_dihedrals": { "type": ["object", "null"], "required": ["min_deg", "max_deg", "sliver_count", "worst_cell_xyz"], "additionalProperties": false,
+                "description": "3D anisotropic metric-space dihedral quality summary across mixed/BL meshes (Tet/Prism/Hex); absent when no prisms or BL metrics exist",
+                "properties": {
+                    "min_deg": { "type": "number" },
+                    "max_deg": { "type": "number" },
+                    "sliver_count": { "type": "integer", "minimum": 0 },
+                    "worst_cell_xyz": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                } },
+            "bl_clamped_fraction": { "type": ["number", "null"], "minimum": 0, "maximum": 1, "description": "fraction of boundary-layer surface vertices whose stack height was clamped by medial clearance (<= 0.35 * d_medial); absent when BL inflation did not run" },
+            "angles_2d": { "type": ["object", "null"], "required": ["min_deg", "max_deg", "poor_count", "worst_cell_xyz"], "additionalProperties": false,
+                "description": "2D interior corner angle quality summary across Tri/Quad cells (poor threshold: angle < 10 deg or > 165 deg), with worst_cell_xyz in [x, 0, z] wafer coordinates; absent on 3D meshes",
+                "properties": {
+                    "min_deg": { "type": "number" },
+                    "max_deg": { "type": "number" },
+                    "poor_count": { "type": "integer", "minimum": 0 },
+                    "worst_cell_xyz": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                } },
+            "mesher_requested": { "type": ["string", "null"] },
+            "mesher_used": { "type": ["string", "null"] },
+            "fallback_reason": { "type": ["string", "null"] },
+            "max_surface_deviation": { "type": ["number", "null"], "minimum": 0 },
             "warnings": { "type": "array", "items": { "type": "string" }, "description": "requests the mesher could not honour; absent when none" }
         }
     })
@@ -930,5 +1428,35 @@ mod tests {
         let curved = rep.curved.expect("CurvedSummary present on QP tet");
         assert_eq!(curved.cells, 1);
         assert!(curved.min_scaled_jacobian > 0.0 && curved.min_scaled_jacobian <= 1.0);
+    }
+
+    #[test]
+    fn curved_summary_from_mixed_mesh_handles_curved_tet_and_prism() {
+        let cm = CellMesh::<3> {
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0],
+                [0.25, 0.25, 2.0],
+            ],
+            types: vec![CellType::Prism, CellType::Tet],
+            offsets: vec![0, 6, 10],
+            conn: vec![0, 1, 2, 3, 4, 5, 3, 4, 5, 6],
+            label: vec![1, 1],
+            facet_offsets: vec![0],
+            facet_conn: Vec::new(),
+            facet_label: Vec::new(),
+            edge_nodes: vec![([0, 1], [0.5, -0.05, 0.0]), ([3, 4], [0.5, -0.05, 1.0])],
+            quad_face_nodes: Vec::new(),
+            qp_edges: Vec::new(),
+        };
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let cs = CurvedSummary::from_mixed_mesh(&md).expect("CurvedSummary on curved Tet+Prism");
+        assert_eq!(cs.edges, 2);
+        assert_eq!(cs.cells, 2);
+        assert!(cs.min_scaled_jacobian > 0.0 && cs.min_scaled_jacobian <= 1.0);
     }
 }

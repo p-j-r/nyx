@@ -1854,9 +1854,23 @@ pub fn run_prepared(
                 mesh.n_cells()
             ));
             let res = match problem.study {
-                Study::Eme { .. } => solve_eme(mesh, problem),
+                Study::Eme { .. } => {
+                    if !mesh.is_pure_simplex() {
+                        return Err(Error::unsupported(
+                            "EME requires a pure-simplex mesh without Quad, Prism, or Hex cells",
+                        ));
+                    }
+                    solve_eme(mesh, problem)
+                }
                 Study::Dgtd(_) => run_dgtd(mesh, problem),
-                Study::Fdtd(..) => run_fdtd(mesh, problem),
+                Study::Fdtd(..) => {
+                    if !mesh.is_pure_simplex() {
+                        return Err(Error::unsupported(
+                            "FDTD requires a pure-simplex mesh without Quad, Prism, or Hex cells",
+                        ));
+                    }
+                    run_fdtd(mesh, problem)
+                }
                 _ => unreachable!(),
             }
             .map_err(Error::from_kernel)?;
@@ -1895,7 +1909,7 @@ pub fn run_prepared(
                     }
                     Study::Cavity { .. } => {
                         if problem.dispersive_qnm.is_some() {
-                            let d = discretise(mesh)?;
+                            let d = nyx_physics::discretise_simplex_only(mesh, "dispersive QNM cavity solver")?;
                             validate_port_contacts_3d(&d, problem).map_err(Error::invalid)?;
                             (solve_dispersive_qnm(&d, problem), false)
                         } else if problem.cavity_solver == "ams_jd" {
@@ -1909,12 +1923,12 @@ pub fn run_prepared(
                     Study::Driven { .. } => (solve_driven_mixed(mesh, &mixed, problem), true),
                     Study::Eme { .. } => (solve_eme(mesh, problem), false),
                     Study::NonlinearDriven(_) => {
-                        let d = discretise(mesh)?;
+                        let d = nyx_physics::discretise_simplex_only(mesh, "nonlinear driven EM solver")?;
                         validate_port_contacts_3d(&d, problem).map_err(Error::invalid)?;
                         (solve_nonlinear_driven(&d, problem), false)
                     }
                     Study::NonlinearModes(_) => {
-                        let d = discretise(mesh)?;
+                        let d = nyx_physics::discretise_simplex_only(mesh, "nonlinear waveguide modes solver")?;
                         (solve_nonlinear_modes(&d, problem), false)
                     }
                     Study::Dgtd(_) => (run_dgtd(mesh, problem), !mesh.is_pure_simplex()),

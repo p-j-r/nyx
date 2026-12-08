@@ -106,6 +106,8 @@ pub struct Outcome {
     pub printed: Vec<String>,
     /// engine commands the script sent
     pub calls: u64,
+    /// inline PNG images attached via the engine side-channel during this run
+    pub images: Vec<nyx_engine::InlineImage>,
 }
 
 /// The script worker program: named by `NYX_SCRIPT_WORKER`, else `nyx-script-worker` next to the running program

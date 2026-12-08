@@ -493,6 +493,9 @@ fn morrison_lewis_corner_exponents_and_babuska_grading_floor() {
         singular_edges: Some("quarter_point".into()),
         quarter_point_xi: Some(0.25),
         corner_grading: true,
+        boundary_layers: None,
+        first_layer: None,
+        growth_ratio: None,
     };
     let val = serde_json::to_value(&req).unwrap();
     assert_eq!(val["singular_edges"], "quarter_point");

@@ -436,7 +436,7 @@ impl Engine {
             return Ok(m);
         }
         let sizing = self.sizing();
-        let mut m = self.mesher.mesh(&self.project.geometry, &self.project.mesh, sizing.as_ref())?;
+        let mut m = crate::meshing::mesh_project(&*self.mesher, &self.project, &self.project.mesh, sizing.as_ref())?;
         if let Some(active) = &self.project.mesh.active_domains {
             m = m.restrict_to_active(active)?;
         }
@@ -459,7 +459,7 @@ impl Engine {
             } else {
                 None
             };
-            let mut m = self.mesher.mesh(&self.project.geometry, &settings, sizing.as_ref())?;
+            let mut m = crate::meshing::mesh_project(&*self.mesher, &self.project, &settings, sizing.as_ref())?;
             if let Some(active) = &settings.active_domains {
                 m = m.restrict_to_active(active)?;
             }
@@ -1300,6 +1300,7 @@ pub(crate) fn run_optimize_core(
     };
 
     let base_geometry = engine.project.geometry.clone();
+    let base_plc_assets = engine.project.plc_assets.clone();
     let base_mesh_settings = engine.project.mesh_for(&target).clone();
     let mesher = engine.mesher.clone();
 
@@ -1397,7 +1398,11 @@ pub(crate) fn run_optimize_core(
                     geometry::set_param(&mut geom_cand, name, &json!(x_cand[*offset]))?;
                 }
             }
-            let mut m = mesher.mesh(&geom_cand, &base_mesh_settings, None)?;
+            let mut m = if base_plc_assets.is_empty() {
+                mesher.mesh(&geom_cand, &base_mesh_settings, None)?
+            } else {
+                mesher.mesh_with_assets(&geom_cand, &base_plc_assets, &base_mesh_settings, None)?
+            };
             if let Some(active) = &base_mesh_settings.active_domains {
                 m = m.restrict_to_active(active)?;
             }

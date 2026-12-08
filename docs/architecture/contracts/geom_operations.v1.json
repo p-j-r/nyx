@@ -563,6 +563,237 @@
   },
   {
     "dims": [
+      2
+    ],
+    "doc": "Inserts circular tangent arc blends of `radius` at all (`corners` empty) or selected 0-based corners of a 2D closed profile.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "the 2D closed profile feature",
+        "name": "target",
+        "required": true,
+        "type": "Feature"
+      },
+      {
+        "default": null,
+        "doc": "fillet arc radius in metres (> 0)",
+        "name": "radius",
+        "required": true,
+        "type": "Expr"
+      },
+      {
+        "default": [],
+        "doc": "0-based corner indices to fillet (empty: all corners)",
+        "name": "corners",
+        "required": false,
+        "type": "Indices"
+      }
+    ],
+    "group": "build",
+    "kind": "Fillet2d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "corners": {
+          "default": [],
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "0-based corner indices to fillet (empty: all corners)",
+          "type": "array"
+        },
+        "radius": {
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "fillet arc radius in metres (> 0)"
+        },
+        "target": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 2D closed profile feature"
+        }
+      },
+      "required": [
+        "target",
+        "radius"
+      ],
+      "type": "object"
+    },
+    "title": "2D fillet",
+    "tool": "add_fillet2d"
+  },
+  {
+    "dims": [
+      2
+    ],
+    "doc": "Inserts symmetric linear bevels of `dist` at all (`corners` empty) or selected 0-based corners of a 2D closed profile.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "the 2D closed profile feature",
+        "name": "target",
+        "required": true,
+        "type": "Feature"
+      },
+      {
+        "default": null,
+        "doc": "chamfer setback distance in metres (> 0)",
+        "name": "dist",
+        "required": true,
+        "type": "Expr"
+      },
+      {
+        "default": [],
+        "doc": "0-based corner indices to chamfer (empty: all corners)",
+        "name": "corners",
+        "required": false,
+        "type": "Indices"
+      }
+    ],
+    "group": "build",
+    "kind": "Chamfer2d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "corners": {
+          "default": [],
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "0-based corner indices to chamfer (empty: all corners)",
+          "type": "array"
+        },
+        "dist": {
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "chamfer setback distance in metres (> 0)"
+        },
+        "target": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 2D closed profile feature"
+        }
+      },
+      "required": [
+        "target",
+        "dist"
+      ],
+      "type": "object"
+    },
+    "title": "2D chamfer",
+    "tool": "add_chamfer2d"
+  },
+  {
+    "dims": [
+      2
+    ],
+    "doc": "Exact 2D offset of a closed 2D profile by signed `delta` (`> 0` outward, `< 0` inward) with `join` style and self-intersection trimming.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "the 2D closed profile feature",
+        "name": "target",
+        "required": true,
+        "type": "Feature"
+      },
+      {
+        "default": null,
+        "doc": "signed offset distance in metres (> 0 outward, < 0 inward)",
+        "name": "delta",
+        "required": true,
+        "type": "Expr"
+      },
+      {
+        "default": "Round",
+        "doc": "corner join style: `Miter`, `Round` (default), or `Bevel`",
+        "name": "join",
+        "required": false,
+        "type": "OffsetJoin"
+      }
+    ],
+    "group": "build",
+    "kind": "Offset2d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "delta": {
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "signed offset distance in metres (> 0 outward, < 0 inward)"
+        },
+        "join": {
+          "default": "Round",
+          "enum": [
+            "Miter",
+            "Round",
+            "Bevel",
+            "miter",
+            "round",
+            "bevel"
+          ],
+          "title": "corner join style: `Miter`, `Round` (default), or `Bevel`"
+        },
+        "target": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 2D closed profile feature"
+        }
+      },
+      "required": [
+        "target",
+        "delta"
+      ],
+      "type": "object"
+    },
+    "title": "2D offset",
+    "tool": "add_offset2d"
+  },
+  {
+    "dims": [
       3
     ],
     "doc": "An axis-aligned box (3D). Face roles: xmin xmax ymin ymax zmin zmax.",
@@ -635,7 +866,7 @@
     "dims": [
       3
     ],
-    "doc": "A cylinder (3D) from `base` along +z. Face roles: side bottom top.",
+    "doc": "A cylinder (3D) from `base` along `axis` (default Z). Face roles: side, bottom, top (`ymin`/`ymax` when swept along Y).",
     "fields": [
       {
         "default": null,
@@ -646,7 +877,7 @@
       },
       {
         "default": "Z",
-        "doc": "this build: z only",
+        "doc": "cylinder axis (`X`, `Y`, or `Z`, default `Z`)",
         "name": "axis",
         "required": false,
         "type": "Axis"
@@ -678,7 +909,7 @@
             "Y",
             "Z"
           ],
-          "title": "this build: z only"
+          "title": "cylinder axis (`X`, `Y`, or `Z`, default `Z`)"
         },
         "base": {
           "items": {
@@ -736,7 +967,7 @@
     "dims": [
       3
     ],
-    "doc": "A sphere (3D). One face, `surface`; it must not touch any other face.",
+    "doc": "A sphere (3D). One face, `surface`; supports 3D Booleans and transverse intersections (grazing tangency is refused).",
     "fields": [
       {
         "default": null,
@@ -801,7 +1032,7 @@
     "dims": [
       3
     ],
-    "doc": "A cone frustum (3D) along the axis from `base`; either radius may be 0. Faces side, bottom, top.",
+    "doc": "A cone frustum (3D) along `axis` (default Z) from `base`; either radius may be 0. Faces side, bottom, top; supports 3D Booleans and flush/transverse intersections (grazing tangency is refused).",
     "fields": [
       {
         "default": null,
@@ -812,7 +1043,7 @@
       },
       {
         "default": "Z",
-        "doc": "the axis of the cone",
+        "doc": "the axis of the cone (`X`, `Y`, or `Z`, default `Z`)",
         "name": "axis",
         "required": false,
         "type": "Axis"
@@ -851,7 +1082,7 @@
             "Y",
             "Z"
           ],
-          "title": "the axis of the cone"
+          "title": "the axis of the cone (`X`, `Y`, or `Z`, default `Z`)"
         },
         "base": {
           "items": {
@@ -922,7 +1153,7 @@
     "dims": [
       3
     ],
-    "doc": "A full turn of a Rect or Polygon profile about the axis through `center` (3D). The profile's (x, y) are the radius (>= 0) and the height.",
+    "doc": "A full or partial turn (`0 < |angle_deg| <= 360`, starting at `start_deg`) of a straight or curved 2D profile about `axis` (default Z) through `center` (3D). The profile's (x, y) are the radius (>= 0) and height along the axis; supports 3D Booleans and flush/transverse intersections.",
     "fields": [
       {
         "default": null,
@@ -933,7 +1164,7 @@
       },
       {
         "default": "Z",
-        "doc": "the axis of revolution",
+        "doc": "the axis of revolution (`X`, `Y`, or `Z`, default `Z`)",
         "name": "axis",
         "required": false,
         "type": "Axis"
@@ -944,6 +1175,20 @@
         "name": "center",
         "required": true,
         "type": "Exprs(3)"
+      },
+      {
+        "default": 360.0,
+        "doc": "sweep angle in degrees (0 < |angle_deg| <= 360, default 360)",
+        "name": "angle_deg",
+        "required": false,
+        "type": "Expr"
+      },
+      {
+        "default": 0.0,
+        "doc": "starting azimuth angle in degrees (default 0)",
+        "name": "start_deg",
+        "required": false,
+        "type": "Expr"
       }
     ],
     "group": "build",
@@ -951,6 +1196,19 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "angle_deg": {
+          "default": 360.0,
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "sweep angle in degrees (0 < |angle_deg| <= 360, default 360)"
+        },
         "axis": {
           "default": "Z",
           "enum": [
@@ -958,7 +1216,7 @@
             "Y",
             "Z"
           ],
-          "title": "the axis of revolution"
+          "title": "the axis of revolution (`X`, `Y`, or `Z`, default `Z`)"
         },
         "center": {
           "items": {
@@ -988,6 +1246,19 @@
             }
           ],
           "title": "the 2D profile feature"
+        },
+        "start_deg": {
+          "default": 0.0,
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "starting azimuth angle in degrees (default 0)"
         }
       },
       "required": [
@@ -1003,7 +1274,7 @@
     "dims": [
       3
     ],
-    "doc": "A torus along `axis` (default z, 3D). One face, `surface`.",
+    "doc": "A torus along `axis` (default Z, 3D). One face, `surface`; supports 3D Booleans and transverse intersections (grazing tangency is refused).",
     "fields": [
       {
         "default": null,
@@ -1014,7 +1285,7 @@
       },
       {
         "default": "Z",
-        "doc": "symmetry axis",
+        "doc": "symmetry axis (`X`, `Y`, or `Z`, default `Z`)",
         "name": "axis",
         "required": false,
         "type": "Axis"
@@ -1046,7 +1317,7 @@
             "Y",
             "Z"
           ],
-          "title": "symmetry axis"
+          "title": "symmetry axis (`X`, `Y`, or `Z`, default `Z`)"
         },
         "center": {
           "items": {
@@ -1564,7 +1835,7 @@
       2,
       3
     ],
-    "doc": "Moves, rotates, mirrors or scales a feature; the steps apply in order.",
+    "doc": "Moves, rotates, mirrors or scales (uniform `Scale` or anisotropic `ScaleAniso`) a feature; the steps apply in order.",
     "fields": [
       {
         "default": null,
@@ -1575,7 +1846,7 @@
       },
       {
         "default": null,
-        "doc": "list of steps in the serde form of TStep",
+        "doc": "list of steps in the serde form of TStep (including Translate, Rotate, Mirror, Scale, ScaleAniso)",
         "name": "steps",
         "required": true,
         "type": "Steps"
@@ -1600,12 +1871,12 @@
         },
         "steps": {
           "items": {
-            "description": "{\"Translate\": [dx, dy, dz]} | {\"Rotate\": {axis, deg, about}} | {\"Mirror\": {axis, at}} | {\"Scale\": {factor, about}}",
+            "description": "{\"Translate\": [dx, dy, dz]} | {\"Rotate\": {axis, deg, about}} | {\"Mirror\": {axis, at}} | {\"Scale\": {factor, about}} | {\"ScaleAniso\": {factors, about}}",
             "maxProperties": 1,
             "minProperties": 1,
             "type": "object"
           },
-          "title": "list of steps in the serde form of TStep",
+          "title": "list of steps in the serde form of TStep (including Translate, Rotate, Mirror, Scale, ScaleAniso)",
           "type": "array"
         }
       },
@@ -1842,6 +2113,414 @@
     },
     "title": "Intersection",
     "tool": "add_intersect"
+  },
+  {
+    "dims": [
+      2,
+      3
+    ],
+    "doc": "Non-destructively imprints `tool` curves (2D) or faces/sheet/solid (3D) onto `target`, creating conformal boundary patches or internal baffles while preserving target volume/area.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "the target feature to imprint onto",
+        "name": "target",
+        "required": true,
+        "type": "Feature"
+      },
+      {
+        "default": null,
+        "doc": "the tool curve, sheet, or solid feature",
+        "name": "tool",
+        "required": true,
+        "type": "Feature"
+      }
+    ],
+    "group": "build",
+    "kind": "Imprint",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the target feature to imprint onto"
+        },
+        "tool": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the tool curve, sheet, or solid feature"
+        }
+      },
+      "required": [
+        "target",
+        "tool"
+      ],
+      "type": "object"
+    },
+    "title": "Imprint",
+    "tool": "add_imprint"
+  },
+  {
+    "dims": [
+      2,
+      3
+    ],
+    "doc": "Non-destructively partitions `target` along `tool`, keeping all resulting pieces separated by shared conformal interfaces.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "the feature to partition",
+        "name": "target",
+        "required": true,
+        "type": "Feature"
+      },
+      {
+        "default": null,
+        "doc": "the cutting curve, sheet, or solid feature",
+        "name": "tool",
+        "required": true,
+        "type": "Feature"
+      }
+    ],
+    "group": "build",
+    "kind": "Split",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the feature to partition"
+        },
+        "tool": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the cutting curve, sheet, or solid feature"
+        }
+      },
+      "required": [
+        "target",
+        "tool"
+      ],
+      "type": "object"
+    },
+    "title": "Split",
+    "tool": "add_split"
+  },
+  {
+    "dims": [
+      3
+    ],
+    "doc": "Applies symmetric equal-distance planar bevel chamfers along selected planar creases of a 3D solid.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "the 3D solid feature to chamfer",
+        "name": "target",
+        "required": true,
+        "type": "Feature"
+      },
+      {
+        "default": null,
+        "doc": "selector of planar creases to chamfer (e.g. `creases(extreme(+z))`)",
+        "name": "edges",
+        "required": true,
+        "type": "Selector"
+      },
+      {
+        "default": null,
+        "doc": "symmetric chamfer setback distance [m] (> 0)",
+        "name": "dist",
+        "required": true,
+        "type": "Expr"
+      }
+    ],
+    "group": "build",
+    "kind": "Chamfer3d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "dist": {
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "symmetric chamfer setback distance [m] (> 0)"
+        },
+        "edges": {
+          "description": "selector text, e.g. `outer & plane(x = 0)`",
+          "title": "selector of planar creases to chamfer (e.g. `creases(extreme(+z))`)",
+          "type": "string"
+        },
+        "target": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 3D solid feature to chamfer"
+        }
+      },
+      "required": [
+        "target",
+        "edges",
+        "dist"
+      ],
+      "type": "object"
+    },
+    "title": "3D Chamfer",
+    "tool": "add_chamfer3d"
+  },
+  {
+    "dims": [
+      3
+    ],
+    "doc": "Applies constant-radius rolling-ball fillets along planar creases (`Cylinder3`), coaxial cylinder-plane rims (`Torus3`), and 3-edge convex corners (`Sphere3`).",
+    "fields": [
+      {
+        "default": null,
+        "doc": "the 3D solid feature to fillet",
+        "name": "target",
+        "required": true,
+        "type": "Feature"
+      },
+      {
+        "default": null,
+        "doc": "selector of creases to round (e.g. `creases(extreme(+z))`)",
+        "name": "edges",
+        "required": true,
+        "type": "Selector"
+      },
+      {
+        "default": null,
+        "doc": "fillet radius [m] (> 0)",
+        "name": "radius",
+        "required": true,
+        "type": "Expr"
+      }
+    ],
+    "group": "build",
+    "kind": "Fillet3d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "edges": {
+          "description": "selector text, e.g. `outer & plane(x = 0)`",
+          "title": "selector of creases to round (e.g. `creases(extreme(+z))`)",
+          "type": "string"
+        },
+        "radius": {
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "fillet radius [m] (> 0)"
+        },
+        "target": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 3D solid feature to fillet"
+        }
+      },
+      "required": [
+        "target",
+        "edges",
+        "radius"
+      ],
+      "type": "object"
+    },
+    "title": "3D Fillet",
+    "tool": "add_fillet3d"
+  },
+  {
+    "dims": [
+      3
+    ],
+    "doc": "Hollows a convex/analytic 3D solid inward to uniform wall `thickness`, optionally leaving selected planar faces open.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "the convex/analytic 3D solid feature to hollow",
+        "name": "target",
+        "required": true,
+        "type": "Feature"
+      },
+      {
+        "default": null,
+        "doc": "inward wall thickness [m] (> 0)",
+        "name": "thickness",
+        "required": true,
+        "type": "Expr"
+      },
+      {
+        "default": null,
+        "doc": "optional selector of planar faces to open (omit or null for closed hollow shell)",
+        "name": "open_faces",
+        "required": false,
+        "type": "OptSelector"
+      }
+    ],
+    "group": "build",
+    "kind": "Shell",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "open_faces": {
+          "default": null,
+          "description": "optional selector text, e.g. `extreme(+z)`",
+          "title": "optional selector of planar faces to open (omit or null for closed hollow shell)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "the name of an earlier feature (or its id)",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the convex/analytic 3D solid feature to hollow"
+        },
+        "thickness": {
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "inward wall thickness [m] (> 0)"
+        }
+      },
+      "required": [
+        "target",
+        "thickness"
+      ],
+      "type": "object"
+    },
+    "title": "3D Shell",
+    "tool": "add_shell"
+  },
+  {
+    "dims": [
+      3
+    ],
+    "doc": "Watertight closed 3D surface mesh imported from STL/MSH/OBJ and referenced by content-addressed `asset_hash` in `project.plc_assets`.",
+    "fields": [
+      {
+        "default": null,
+        "doc": "content-addressed BLAKE3 hash of the normalized TaggedPlc asset in `project.plc_assets`",
+        "name": "asset_hash",
+        "required": true,
+        "type": "Text"
+      },
+      {
+        "default": "",
+        "doc": "prefix for logical imported face selector roles",
+        "name": "name_prefix",
+        "required": false,
+        "type": "Text"
+      },
+      {
+        "default": 1.0,
+        "doc": "additional uniform coordinate multiplier applied to the stored asset (default 1.0)",
+        "name": "unit_scale",
+        "required": false,
+        "type": "Expr"
+      }
+    ],
+    "group": "shape",
+    "kind": "ImportPlc",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_hash": {
+          "title": "content-addressed BLAKE3 hash of the normalized TaggedPlc asset in `project.plc_assets`",
+          "type": "string"
+        },
+        "name_prefix": {
+          "default": "",
+          "title": "prefix for logical imported face selector roles",
+          "type": "string"
+        },
+        "unit_scale": {
+          "default": 1.0,
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "additional uniform coordinate multiplier applied to the stored asset (default 1.0)"
+        }
+      },
+      "required": [
+        "asset_hash"
+      ],
+      "type": "object"
+    },
+    "title": "Imported 3D PLC",
+    "tool": "add_import_plc"
   },
   {
     "dims": [
@@ -2352,7 +3031,7 @@
       2,
       3
     ],
-    "doc": "Sets the element size near the selected boundaries or regions.",
+    "doc": "Sets the element size or 3D boundary-layer prism stack near the selected boundaries or regions.",
     "fields": [
       {
         "default": null,
@@ -2384,6 +3063,27 @@
       },
       {
         "default": null,
+        "doc": "number of 3D boundary-layer prism layers (>= 1)",
+        "name": "boundary_layers",
+        "required": false,
+        "type": "Expr"
+      },
+      {
+        "default": null,
+        "doc": "first 3D boundary-layer thickness in metres (> 0)",
+        "name": "first_layer",
+        "required": false,
+        "type": "Expr"
+      },
+      {
+        "default": null,
+        "doc": "3D boundary-layer thickness growth ratio (>= 1.0)",
+        "name": "growth_ratio",
+        "required": false,
+        "type": "Expr"
+      },
+      {
+        "default": null,
         "doc": "optional axis-aligned box `[min, max]` scoping this size rule spatially (with graded transition outside)",
         "name": "box",
         "required": false,
@@ -2395,6 +3095,19 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "boundary_layers": {
+          "default": null,
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "number of 3D boundary-layer prism layers (>= 1)"
+        },
         "box": {
           "default": null,
           "description": "two corners [min, max] in metres: [x, z] (2D) or [x, y, z] (3D)",
@@ -2418,6 +3131,32 @@
           "minItems": 2,
           "title": "optional axis-aligned box `[min, max]` scoping this size rule spatially (with graded transition outside)",
           "type": "array"
+        },
+        "first_layer": {
+          "default": null,
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "first 3D boundary-layer thickness in metres (> 0)"
+        },
+        "growth_ratio": {
+          "default": null,
+          "description": "a number in metres (or the unit of the field) or an expression over the model parameters",
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "3D boundary-layer thickness growth ratio (>= 1.0)"
         },
         "h": {
           "default": null,

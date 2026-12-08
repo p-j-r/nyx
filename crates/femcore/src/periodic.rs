@@ -105,6 +105,146 @@ pub fn match_vertices(mesh: &SimplexMesh, p: &Periodic) -> Result<Match, String>
     match_vertices_with_translation(mesh, p, None)
 }
 
+fn collect_local_edge_spacings(mesh: &SimplexMesh, facets: &[usize], verts: &[u32]) -> Vec<f64> {
+    let d = mesh.dim;
+    let mut spacings = vec![f64::INFINITY; verts.len()];
+    for &fc in facets {
+        let fv = mesh.facet(fc);
+        for i in 0..fv.len() {
+            for j in (i + 1)..fv.len() {
+                let (a, b) = (fv[i], fv[j]);
+                let pa = mesh.point(a as usize);
+                let pb = mesh.point(b as usize);
+                let len = (0..d)
+                    .map(|k| {
+                        let dk = pb[k] - pa[k];
+                        dk * dk
+                    })
+                    .sum::<f64>()
+                    .sqrt();
+                if len > 0.0 && len.is_finite() {
+                    if let Ok(ia) = verts.binary_search(&a) {
+                        spacings[ia] = spacings[ia].min(len);
+                    }
+                    if let Ok(ib) = verts.binary_search(&b) {
+                        spacings[ib] = spacings[ib].min(len);
+                    }
+                }
+            }
+        }
+    }
+    spacings
+}
+
+struct DestBvhNode {
+    lo: [f64; 3],
+    hi: [f64; 3],
+    left: usize,
+    right: usize,
+    start: usize,
+    end: usize,
+}
+
+struct DestBvh {
+    items: Vec<([f64; 3], u32)>,
+    nodes: Vec<DestBvhNode>,
+}
+
+impl DestBvh {
+    fn build(mesh: &SimplexMesh, dv: &[u32]) -> Self {
+        let d = mesh.dim.min(3);
+        let mut items: Vec<([f64; 3], u32)> = dv
+            .iter()
+            .map(|&v| {
+                let p = mesh.point(v as usize);
+                let mut pt = [0.0; 3];
+                pt[..d].copy_from_slice(&p[..d]);
+                (pt, v)
+            })
+            .collect();
+        let mut nodes = Vec::with_capacity(items.len().saturating_mul(2).max(1));
+        if !items.is_empty() {
+            let n = items.len();
+            Self::build_node(&mut items, &mut nodes, 0, n);
+        }
+        Self { items, nodes }
+    }
+
+    fn build_node(
+        items: &mut [([f64; 3], u32)],
+        nodes: &mut Vec<DestBvhNode>,
+        start: usize,
+        end: usize,
+    ) -> usize {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for (p, _) in &items[start..end] {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        let idx = nodes.len();
+        nodes.push(DestBvhNode {
+            lo,
+            hi,
+            left: usize::MAX,
+            right: usize::MAX,
+            start,
+            end,
+        });
+        if end - start <= 8 {
+            return idx;
+        }
+        let mut axis = 0usize;
+        let mut best_span = hi[0] - lo[0];
+        for k in 1..3 {
+            let sp = hi[k] - lo[k];
+            if sp > best_span {
+                best_span = sp;
+                axis = k;
+            }
+        }
+        let mid = start + (end - start) / 2;
+        items[start..end].select_nth_unstable_by(mid - start, |a, b| {
+            a.0[axis].total_cmp(&b.0[axis]).then(a.1.cmp(&b.1))
+        });
+        let left = Self::build_node(items, nodes, start, mid);
+        let right = Self::build_node(items, nodes, mid, end);
+        nodes[idx].left = left;
+        nodes[idx].right = right;
+        idx
+    }
+
+    fn query_box(&self, qlo: [f64; 3], qhi: [f64; 3], out: &mut Vec<u32>) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = Vec::with_capacity(32);
+        stack.push(0usize);
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni];
+            if node.hi[0] < qlo[0]
+                || node.lo[0] > qhi[0]
+                || node.hi[1] < qlo[1]
+                || node.lo[1] > qhi[1]
+                || node.hi[2] < qlo[2]
+                || node.lo[2] > qhi[2]
+            {
+                continue;
+            }
+            if node.left == usize::MAX {
+                for &(_, v) in &self.items[node.start..node.end] {
+                    out.push(v);
+                }
+            } else {
+                stack.push(node.left);
+                stack.push(node.right);
+            }
+        }
+    }
+}
+
 /// Matches the vertices of the source boundaries to those of the destination boundaries, using an
 /// explicit CAD `translation` vector when supplied rather than inferring `shift` solely from vertex centroids.
 pub fn match_vertices_with_translation(
@@ -172,44 +312,35 @@ pub fn match_vertices_with_translation(
                 })
                 .collect()
         };
-    let tol = 1e-6 * extent;
-    let cell = 4.0 * tol;
-    let key = |p: &[f64]| -> Vec<i64> { p.iter().map(|x| (x / cell).floor() as i64).collect() };
-    let mut grid: HashMap<Vec<i64>, Vec<u32>> = HashMap::new();
-    for &v in &dv {
-        grid.entry(key(mesh.point(v as usize))).or_default().push(v);
-    }
+    let local_spacings = collect_local_edge_spacings(mesh, &src_facets, &sv);
+    let bvh = DestBvh::build(mesh, &dv);
     let mut map = HashMap::new();
     let mut used_dest = BTreeSet::new();
-    let mut offsets: Vec<Vec<i64>> = vec![vec![]];
-    for _ in 0..d {
-        offsets = offsets
-            .into_iter()
-            .flat_map(|o| {
-                (-1..=1).map(move |dk| {
-                    let mut n = o.clone();
-                    n.push(dk);
-                    n
-                })
-            })
-            .collect();
-    }
-    for &s in &sv {
+    let mut query_hits: Vec<u32> = Vec::new();
+    for (si, &s) in sv.iter().enumerate() {
+        let h_loc = if local_spacings[si].is_finite() {
+            local_spacings[si]
+        } else {
+            extent
+        };
+        let tol = (1e-5 * h_loc).max(1e-12 * extent).min(0.25 * h_loc);
         let target: Vec<f64> = (0..d)
             .map(|k| mesh.point(s as usize)[k] + shift[k])
             .collect();
-        let kt = key(&target);
+        let mut qlo = [0.0; 3];
+        let mut qhi = [0.0; 3];
+        for k in 0..d.min(3) {
+            qlo[k] = target[k] - tol;
+            qhi[k] = target[k] + tol;
+        }
+        query_hits.clear();
+        bvh.query_box(qlo, qhi, &mut query_hits);
         let mut candidates: Vec<(f64, u32)> = Vec::new();
-        for off in &offsets {
-            let kk: Vec<i64> = kt.iter().zip(off).map(|(a, b)| a + b).collect();
-            if let Some(l) = grid.get(&kk) {
-                for &t in l {
-                    let pt = mesh.point(t as usize);
-                    if (0..d).all(|k| (pt[k] - target[k]).abs() <= tol) {
-                        let d2 = (0..d).map(|k| (pt[k] - target[k]).powi(2)).sum::<f64>();
-                        candidates.push((d2, t));
-                    }
-                }
+        for &t in &query_hits {
+            let pt = mesh.point(t as usize);
+            if (0..d).all(|k| (pt[k] - target[k]).abs() <= tol) {
+                let d2 = (0..d).map(|k| (pt[k] - target[k]).powi(2)).sum::<f64>();
+                candidates.push((d2, t));
             }
         }
         if candidates.is_empty() {
@@ -870,51 +1001,84 @@ mod tests {
     }
 
     #[test]
-    fn match_vertices_rejects_non_bijective_mapping() {
-        // Case 1: Ambiguous match (two destination vertices within tol = 1e-6 * extent).
-        let pts_amb = vec![0.0, 0.0, 0.0, 1e-8, 0.0, 1.0, 1.0, 0.0, 1.0, 1e-8, 1.0, 1.0];
-        let mesh_amb = SimplexMesh::new(
-            2,
-            pts_amb,
-            vec![0, 2, 3],
-            vec![1],
-            vec![0, 1, 1, 2, 3, 4, 4, 5],
-            vec![10, 10, 20, 20],
-        );
+    fn match_vertices_rejects_non_bijective_and_handles_multiscale() {
         let p = Periodic {
             source: vec![10],
             dest: vec![20],
             phase: 0.0,
         };
-        let Err(err_amb) = match_vertices(&mesh_amb, &p) else {
+
+        // Case 0: Multi-scale 100 nm feature inside a 10 mm unit cell (and 1e-8 inside 1.0)
+        // must match cleanly without false ambiguity (translation-invariant).
+        for offset in [[0.0, 0.0], [123.45, -67.89]] {
+            let pts_ms = vec![
+                offset[0],
+                offset[1],
+                offset[0],
+                offset[1] + 1e-7,
+                offset[0],
+                offset[1] + 1e-2,
+                offset[0] + 1e-2,
+                offset[1],
+                offset[0] + 1e-2,
+                offset[1] + 1e-7,
+                offset[0] + 1e-2,
+                offset[1] + 1e-2,
+            ];
+            let mesh_ms = SimplexMesh::new(
+                2,
+                pts_ms,
+                vec![0, 2, 3],
+                vec![1],
+                vec![0, 1, 1, 2, 3, 4, 4, 5],
+                vec![10, 10, 20, 20],
+            );
+            let m = match_vertices_with_translation(&mesh_ms, &p, Some(&[1e-2, 0.0]))
+                .expect("100 nm periodic feature in 10 mm cell must match cleanly");
+            assert_eq!(m.map.get(&0), Some(&3));
+            assert_eq!(m.map.get(&1), Some(&4));
+            assert_eq!(m.map.get(&2), Some(&5));
+        }
+
+        // Case 1: Ambiguous match (two destination vertices within local tol ~ 5e-6 on a 0.5 edge).
+        let pts_amb = vec![0.0, 0.0, 0.0, 0.5, 0.0, 1.0, 1.0, 0.0, 1.0, 1e-9, 1.0, 1.0];
+        let mesh_amb = SimplexMesh::new(
+            2,
+            pts_amb,
+            vec![0, 2, 3],
+            vec![1],
+            vec![0, 1, 1, 2, 3, 5, 4, 5],
+            vec![10, 10, 20, 20],
+        );
+        let Err(err_amb) = match_vertices_with_translation(&mesh_amb, &p, Some(&[1.0, 0.0])) else {
             panic!("expected ambiguous periodic match to fail");
         };
         assert!(err_amb.contains("ambiguous"), "unexpected error: {err_amb}");
 
-        // Case 2: Non-bijective collision (two source vertices both uniquely pick dest vertex 3).
+        // Case 2: Non-bijective collision (two source vertices on coarse edges both uniquely pick dest vertex 3).
         let pts_col = vec![
             0.0,
             0.0,
             0.0,
-            8e-7,
+            1e-9,
             0.0,
             1.0,
             1.0,
-            4e-7,
+            5e-10,
             1.0,
             0.5,
             1.0,
-            0.5 + 4e-7,
+            0.5 + 5e-10,
         ];
         let mesh_col = SimplexMesh::new(
             2,
             pts_col,
             vec![0, 2, 3],
             vec![1],
-            vec![0, 1, 1, 2, 3, 4, 4, 5],
+            vec![0, 2, 1, 2, 3, 4, 4, 5],
             vec![10, 10, 20, 20],
         );
-        let Err(err_col) = match_vertices(&mesh_col, &p) else {
+        let Err(err_col) = match_vertices_with_translation(&mesh_col, &p, Some(&[1.0, 0.0])) else {
             panic!("expected non-bijective periodic match to fail");
         };
         assert!(

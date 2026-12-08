@@ -82,6 +82,10 @@ pub trait Domain3: Sync {
     fn periodic_axes(&self) -> Vec<PeriodicAxis3> {
         Vec::new()
     }
+    /// General periodic translation face pairs `(src_labels, dst_labels, translation)`. Empty by default.
+    fn periodic_pairs_3d(&self) -> Vec<(Vec<i32>, Vec<i32>, [f64; 3])> {
+        Vec::new()
+    }
 }
 
 /// Default cap on untrimmed lattice tetrahedra before cutting (`60_000_000`).

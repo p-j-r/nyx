@@ -40,6 +40,8 @@ pub enum Ty {
     TextList,
     /// a selector in its text form (`outer & plane(x = 0)`)
     Selector,
+    /// an optional selector in text form (or `null` for none)
+    OptSelector,
     /// a list of `xmin xmax ymin ymax zmin zmax`
     Sides,
     /// `"Above"` or `"Below"`
@@ -66,8 +68,12 @@ pub enum Ty {
     LoftSections,
     /// axial interpolation law (`"Linear"`, `"CatmullRom"`, `"CubicSplineC2"`, `"SmoothStepC2"`) for `Loft`
     LoftInterp,
-    /// ordered 2D contour segments (`ContourSeg`) for `Contour`
+    /// ordered 2D contour segments (`ContourSeg`: `Line`, `Arc`, `EllArc`, `QuadBezier`, `CubicBezier`) for `Contour`
     ContourSegs,
+    /// list of non-negative 0-based corner indices (`Vec<usize>`) for `Fillet2d`/`Chamfer2d`
+    Indices,
+    /// corner join style (`"Miter"`, `"Round"`, `"Bevel"`) for `Offset2d`
+    OffsetJoin,
     /// axis-aligned box `[[x0, z0], [x1, z1]]` (2D) or `[[x0, y0, z0], [x1, y1, z1]]` (3D)
     Box3,
 }
@@ -132,8 +138,9 @@ const SWEEP_AXIS_DOC: &str = "the axis of the sweep";
 pub fn all() -> Vec<OpDesc> {
     use Group::{Boundary, Build, Labels, Shape};
     use Ty::{
-        Axis, Bool, Box3, ContourSegs, Expr, Exprs, Feature, Features, Keep, LoftInterp, LoftSections, Naming, Pattern,
-        Pins, PmlCoord, PmlMode, Points, Regions, Rings, Selector, Sides, Spine, Steps, Text, TextList,
+        Axis, Bool, Box3, ContourSegs, Expr, Exprs, Feature, Features, Indices, Keep, LoftInterp, LoftSections, Naming,
+        OffsetJoin, Pattern, Pins, PmlCoord, PmlMode, Points, Regions, Rings, Selector, Sides, Spine, Steps, Text,
+        TextList,
     };
     let d = |kind, title, doc, group, dims, fields| OpDesc { kind, title, doc, group, dims, fields };
     vec![
@@ -169,35 +176,52 @@ pub fn all() -> Vec<OpDesc> {
         d("Contour", "Curved contour", "A closed 2D profile built from connected line, circular-arc, elliptical-arc, and Bézier segments.", Shape, &[2], vec![
             req("segs", ContourSegs, "ordered boundary segments (`Line`, `Arc`, `EllArc`, `QuadBezier`, `CubicBezier`) forming a closed loop"),
         ]),
+        d("Fillet2d", "2D fillet", "Inserts circular tangent arc blends of `radius` at all (`corners` empty) or selected 0-based corners of a 2D closed profile.", Build, &[2], vec![
+            req("target", Feature, "the 2D closed profile feature"),
+            req("radius", Expr, "fillet arc radius in metres (> 0)"),
+            opt("corners", Indices, "0-based corner indices to fillet (empty: all corners)", json!([])),
+        ]),
+        d("Chamfer2d", "2D chamfer", "Inserts symmetric linear bevels of `dist` at all (`corners` empty) or selected 0-based corners of a 2D closed profile.", Build, &[2], vec![
+            req("target", Feature, "the 2D closed profile feature"),
+            req("dist", Expr, "chamfer setback distance in metres (> 0)"),
+            opt("corners", Indices, "0-based corner indices to chamfer (empty: all corners)", json!([])),
+        ]),
+        d("Offset2d", "2D offset", "Exact 2D offset of a closed 2D profile by signed `delta` (`> 0` outward, `< 0` inward) with `join` style and self-intersection trimming.", Build, &[2], vec![
+            req("target", Feature, "the 2D closed profile feature"),
+            req("delta", Expr, "signed offset distance in metres (> 0 outward, < 0 inward)"),
+            opt("join", OffsetJoin, "corner join style: `Miter`, `Round` (default), or `Bevel`", json!("Round")),
+        ]),
         d("Box", "Box", "An axis-aligned box (3D). Face roles: xmin xmax ymin ymax zmin zmax.", Shape, &[3], vec![
             req("min", Exprs(3), "lower corner (x, y, z)"),
             req("max", Exprs(3), "upper corner (x, y, z)"),
         ]),
-        d("Cylinder", "Cylinder", "A cylinder (3D) from `base` along +z. Face roles: side bottom top.", Shape, &[3], vec![
+        d("Cylinder", "Cylinder", "A cylinder (3D) from `base` along `axis` (default Z). Face roles: side, bottom, top (`ymin`/`ymax` when swept along Y).", Shape, &[3], vec![
             req("base", Exprs(3), "centre of the bottom face"),
-            opt("axis", Axis, "this build: z only", json!("Z")),
+            opt("axis", Axis, "cylinder axis (`X`, `Y`, or `Z`, default `Z`)", json!("Z")),
             req("r", Expr, "radius"),
             req("h", Expr, "height"),
         ]),
-        d("Sphere", "Sphere", "A sphere (3D). One face, `surface`; it must not touch any other face.", Shape, &[3], vec![
+        d("Sphere", "Sphere", "A sphere (3D). One face, `surface`; supports 3D Booleans and transverse intersections (grazing tangency is refused).", Shape, &[3], vec![
             req("center", Exprs(3), "centre"),
             req("r", Expr, "radius"),
         ]),
-        d("Cone", "Cone frustum", "A cone frustum (3D) along the axis from `base`; either radius may be 0. Faces side, bottom, top.", Shape, &[3], vec![
+        d("Cone", "Cone frustum", "A cone frustum (3D) along `axis` (default Z) from `base`; either radius may be 0. Faces side, bottom, top; supports 3D Booleans and flush/transverse intersections (grazing tangency is refused).", Shape, &[3], vec![
             req("base", Exprs(3), "centre of the bottom face"),
-            opt("axis", Axis, "the axis of the cone", json!("Z")),
+            opt("axis", Axis, "the axis of the cone (`X`, `Y`, or `Z`, default `Z`)", json!("Z")),
             req("r0", Expr, "radius at the bottom"),
             req("r1", Expr, "radius at the top"),
             req("h", Expr, "height"),
         ]),
-        d("Revolve", "Revolve", "A full turn of a Rect or Polygon profile about the axis through `center` (3D). The profile's (x, y) are the radius (>= 0) and the height.", Build, &[3], vec![
+        d("Revolve", "Revolve", "A full or partial turn (`0 < |angle_deg| <= 360`, starting at `start_deg`) of a straight or curved 2D profile about `axis` (default Z) through `center` (3D). The profile's (x, y) are the radius (>= 0) and height along the axis; supports 3D Booleans and flush/transverse intersections.", Build, &[3], vec![
             req("profile", Feature, "the 2D profile feature"),
-            opt("axis", Axis, "the axis of revolution", json!("Z")),
+            opt("axis", Axis, "the axis of revolution (`X`, `Y`, or `Z`, default `Z`)", json!("Z")),
             req("center", Exprs(3), "a point on the axis"),
+            opt("angle_deg", Expr, "sweep angle in degrees (0 < |angle_deg| <= 360, default 360)", json!(360.0)),
+            opt("start_deg", Expr, "starting azimuth angle in degrees (default 0)", json!(0.0)),
         ]),
-        d("Torus", "Torus", "A torus along `axis` (default z, 3D). One face, `surface`.", Shape, &[3], vec![
+        d("Torus", "Torus", "A torus along `axis` (default Z, 3D). One face, `surface`; supports 3D Booleans and transverse intersections (grazing tangency is refused).", Shape, &[3], vec![
             req("center", Exprs(3), "centre"),
-            opt("axis", Axis, "symmetry axis", json!("Z")),
+            opt("axis", Axis, "symmetry axis (`X`, `Y`, or `Z`, default `Z`)", json!("Z")),
             req("major", Expr, "major radius"),
             req("minor", Expr, "minor radius"),
         ]),
@@ -225,9 +249,9 @@ pub fn all() -> Vec<OpDesc> {
             opt("thickness", Expr, "3D conformal metal film thickness above z in metres (must be 0 in 2D or for zero-thickness sheets)", json!(0.0)),
             opt("etch_depth", Expr, "3D substrate over-etch trench depth below z in metres (0 for unetched interface)", json!(0.0)),
         ]),
-        d("Transform", "Transform", "Moves, rotates, mirrors or scales a feature; the steps apply in order.", Build, &[2, 3], vec![
+        d("Transform", "Transform", "Moves, rotates, mirrors or scales (uniform `Scale` or anisotropic `ScaleAniso`) a feature; the steps apply in order.", Build, &[2, 3], vec![
             req("input", Feature, "the feature to transform"),
-            req("steps", Steps, "list of steps in the serde form of TStep"),
+            req("steps", Steps, "list of steps in the serde form of TStep (including Translate, Rotate, Mirror, Scale, ScaleAniso)"),
         ]),
         d("Pattern", "Pattern", "n copies of a feature, in a line or around an axis.", Build, &[2, 3], vec![
             req("input", Feature, "the feature to repeat"),
@@ -240,6 +264,34 @@ pub fn all() -> Vec<OpDesc> {
             req("b", Features, "the features removed"),
         ]),
         d("Intersect", "Intersection", "The common part of features.", Build, &[2, 3], vec![req("ids", Features, "the features to intersect")]),
+        d("Imprint", "Imprint", "Non-destructively imprints `tool` curves (2D) or faces/sheet/solid (3D) onto `target`, creating conformal boundary patches or internal baffles while preserving target volume/area.", Build, &[2, 3], vec![
+            req("target", Feature, "the target feature to imprint onto"),
+            req("tool", Feature, "the tool curve, sheet, or solid feature"),
+        ]),
+        d("Split", "Split", "Non-destructively partitions `target` along `tool`, keeping all resulting pieces separated by shared conformal interfaces.", Build, &[2, 3], vec![
+            req("target", Feature, "the feature to partition"),
+            req("tool", Feature, "the cutting curve, sheet, or solid feature"),
+        ]),
+        d("Chamfer3d", "3D Chamfer", "Applies symmetric equal-distance planar bevel chamfers along selected planar creases of a 3D solid.", Build, &[3], vec![
+            req("target", Feature, "the 3D solid feature to chamfer"),
+            req("edges", Selector, "selector of planar creases to chamfer (e.g. `creases(extreme(+z))`)"),
+            req("dist", Expr, "symmetric chamfer setback distance [m] (> 0)"),
+        ]),
+        d("Fillet3d", "3D Fillet", "Applies constant-radius rolling-ball fillets along planar creases (`Cylinder3`), coaxial cylinder-plane rims (`Torus3`), and 3-edge convex corners (`Sphere3`).", Build, &[3], vec![
+            req("target", Feature, "the 3D solid feature to fillet"),
+            req("edges", Selector, "selector of creases to round (e.g. `creases(extreme(+z))`)"),
+            req("radius", Expr, "fillet radius [m] (> 0)"),
+        ]),
+        d("Shell", "3D Shell", "Hollows a convex/analytic 3D solid inward to uniform wall `thickness`, optionally leaving selected planar faces open.", Build, &[3], vec![
+            req("target", Feature, "the convex/analytic 3D solid feature to hollow"),
+            req("thickness", Expr, "inward wall thickness [m] (> 0)"),
+            opt("open_faces", Ty::OptSelector, "optional selector of planar faces to open (omit or null for closed hollow shell)", Value::Null),
+        ]),
+        d("ImportPlc", "Imported 3D PLC", "Watertight closed 3D surface mesh imported from STL/MSH/OBJ and referenced by content-addressed `asset_hash` in `project.plc_assets`.", Shape, &[3], vec![
+            req("asset_hash", Text, "content-addressed BLAKE3 hash of the normalized TaggedPlc asset in `project.plc_assets`"),
+            opt("name_prefix", Text, "prefix for logical imported face selector roles", json!("")),
+            opt("unit_scale", Expr, "additional uniform coordinate multiplier applied to the stored asset (default 1.0)", json!(1.0)),
+        ]),
         d("Overlay", "Regions (overlay)", "The root of the model: names the regions, in painter order (last wins where they overlap). A list has one overlay. Pins fix the integer label of selected boundaries.", Labels, &[2, 3], vec![
             req("regions", Regions, "regions in painter order (last wins where they overlap): { name, input (feature name), kind (Material | Hole | Pml | Void), pinned_id }"),
             opt("pins", Pins, "label pins: { sel (selector text), id }", json!([])),
@@ -268,11 +320,14 @@ pub fn all() -> Vec<OpDesc> {
             req("sel_b", Selector, "second boundary set"),
             req("translation", Exprs(3), "the translation from A to B"),
         ]),
-        d("Size", "Mesh size", "Sets the element size near the selected boundaries or regions.", Labels, &[2, 3], vec![
+        d("Size", "Mesh size", "Sets the element size or 3D boundary-layer prism stack near the selected boundaries or regions.", Labels, &[2, 3], vec![
             req("sel", Selector, "where the size applies (selector grammar: `outer`, `name(...)`, `region(...)`, `boundary(...)`, `interface(a, b)`, `plane(axis = v)`, `in_box(min, max)` (also volumetric refinement via `touching(...)` or `in_box`), combined with `|` union, `&` intersect, `-` diff, `!` not; in 2D use (x, z) coordinates and 3-component `in_box` vectors; see docs/ux/selectors.md)"),
             opt("h", Expr, "element size", Value::Null),
             opt("max_deviation", Expr, "largest distance of a chord from its curve", Value::Null),
             opt("min_layers", Expr, "fewest element layers across a thin region", Value::Null),
+            opt("boundary_layers", Expr, "number of 3D boundary-layer prism layers (>= 1)", Value::Null),
+            opt("first_layer", Expr, "first 3D boundary-layer thickness in metres (> 0)", Value::Null),
+            opt("growth_ratio", Expr, "3D boundary-layer thickness growth ratio (>= 1.0)", Value::Null),
             opt("box", Box3, "optional axis-aligned box `[min, max]` scoping this size rule spatially (with graded transition outside)", Value::Null),
         ]),
         d("Tag", "Tag", "Gives a selection a name (a boundary group) to refer to later.", Labels, &[2, 3], vec![
@@ -292,6 +347,9 @@ pub fn kind_of(op: &Op) -> &'static str {
         Op::Polygons { .. } => "Polygons",
         Op::Contour { .. } => "Contour",
         Op::RoundedRect { .. } => "RoundedRect",
+        Op::Fillet2d { .. } => "Fillet2d",
+        Op::Chamfer2d { .. } => "Chamfer2d",
+        Op::Offset2d { .. } => "Offset2d",
         Op::Box { .. } => "Box",
         Op::Cylinder { .. } => "Cylinder",
         Op::Sphere { .. } => "Sphere",
@@ -307,6 +365,12 @@ pub fn kind_of(op: &Op) -> &'static str {
         Op::Union { .. } => "Union",
         Op::Difference { .. } => "Difference",
         Op::Intersect { .. } => "Intersect",
+        Op::Imprint { .. } => "Imprint",
+        Op::Split { .. } => "Split",
+        Op::Chamfer3d { .. } => "Chamfer3d",
+        Op::Fillet3d { .. } => "Fillet3d",
+        Op::Shell { .. } => "Shell",
+        Op::ImportPlc { .. } => "ImportPlc",
         Op::Overlay { .. } => "Overlay",
         Op::Pml { .. } => "Pml",
         Op::Cut { .. } => "Cut",
@@ -360,6 +424,9 @@ fn ty_schema(t: Ty) -> Value {
         Ty::Text => json!({ "type": "string" }),
         Ty::TextList => json!({ "type": "array", "items": { "type": "string" } }),
         Ty::Selector => json!({ "type": "string", "description": "selector text, e.g. `outer & plane(x = 0)`" }),
+        Ty::OptSelector => {
+            json!({ "type": ["string", "null"], "description": "optional selector text, e.g. `extreme(+z)`" })
+        }
         Ty::Sides => json!({ "type": "array", "items": { "enum": ["XMin", "XMax", "YMin", "YMax", "ZMin", "ZMax"] } }),
         Ty::Keep => json!({ "enum": ["Above", "Below"] }),
         Ty::Naming => json!({ "enum": ["Feature", "Region", "Numbered"] }),
@@ -389,7 +456,7 @@ fn ty_schema(t: Ty) -> Value {
         Ty::Steps => json!({
             "type": "array",
             "items": { "type": "object", "minProperties": 1, "maxProperties": 1,
-                "description": "{\"Translate\": [dx, dy, dz]} | {\"Rotate\": {axis, deg, about}} | {\"Mirror\": {axis, at}} | {\"Scale\": {factor, about}}" }
+                "description": "{\"Translate\": [dx, dy, dz]} | {\"Rotate\": {axis, deg, about}} | {\"Mirror\": {axis, at}} | {\"Scale\": {factor, about}} | {\"ScaleAniso\": {factors, about}}" }
         }),
         Ty::Pattern => json!({ "type": "object", "minProperties": 1, "maxProperties": 1,
             "description": "{\"Linear\": {\"step\": [dx, dy, dz]}} | {\"Polar\": {axis, center, total_deg}}" }),
@@ -430,6 +497,8 @@ fn ty_schema(t: Ty) -> Value {
                 "description": "{\"Line\": {p0, p1, role?}} | {\"Arc\": {center, r, a0_deg, sweep_deg, role?}} | {\"EllArc\": {center, radii, angle_deg?, a0_deg, sweep_deg, role?}} | {\"QuadBezier\": {p0, p1, p2, role?}} | {\"CubicBezier\": {p0, p1, p2, p3, role?}}"
             }
         }),
+        Ty::Indices => json!({ "type": "array", "items": { "type": "integer", "minimum": 0 } }),
+        Ty::OffsetJoin => json!({ "enum": ["Miter", "Round", "Bevel", "miter", "round", "bevel"] }),
         Ty::Box3 => json!({
             "type": "array",
             "minItems": 2,
@@ -511,6 +580,13 @@ fn convert(list: &FeatureList, f: &FieldDesc, v: &Value, kind: &str) -> GeomResu
         Ty::Feature => feature_ref(list, v, &what)?,
         Ty::Features => Value::Array(items(v)?.iter().map(|x| feature_ref(list, x, &what)).collect::<GeomResult<_>>()?),
         Ty::Selector => selector_value(v, &what)?,
+        Ty::OptSelector => {
+            if v.is_null() {
+                Value::Null
+            } else {
+                selector_value(v, &what)?
+            }
+        }
         Ty::Regions => {
             let mut out = vec![];
             for r in items(v)? {
@@ -696,8 +772,12 @@ pub fn args_of(list: &FeatureList, op: &Op) -> Value {
         let nv = match f.ty {
             Ty::Feature => name_of(&val),
             Ty::Features => Value::Array(val.as_array().into_iter().flatten().map(&name_of).collect()),
-            Ty::Selector => {
-                serde_json::from_value::<Selector>(val.clone()).map(|s| json!(s.to_string())).unwrap_or(val)
+            Ty::Selector | Ty::OptSelector => {
+                if val.is_null() {
+                    Value::Null
+                } else {
+                    serde_json::from_value::<Selector>(val.clone()).map(|s| json!(s.to_string())).unwrap_or(val)
+                }
             }
             Ty::Regions => Value::Array(
                 val.as_array()

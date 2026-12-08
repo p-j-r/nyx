@@ -727,6 +727,9 @@ fn ruppert_10_finger_idc_completes_cleanly_and_reports_steiner_cap_warning_or_st
         singular_edges: None,
         quarter_point_xi: None,
         corner_grading: false,
+        boundary_layers: None,
+        first_layer: None,
+        growth_ratio: None,
     };
 
     // 1. Default Steiner budget on 10-finger IDC completes cleanly with 0 dropped slivers & logs via Progress
@@ -830,6 +833,9 @@ fn fill_grid_1000_to_1_ratio_via_geom_completes_under_250ms_and_matches_across_t
         singular_edges: None,
         quarter_point_xi: None,
         corner_grading: false,
+        boundary_layers: None,
+        first_layer: None,
+        growth_ratio: None,
     };
 
     let t0 = std::time::Instant::now();

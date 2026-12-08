@@ -40,6 +40,9 @@ pub struct SizeRule {
     pub h: Option<f64>,
     pub max_dev: Option<f64>,
     pub min_layers: Option<f64>,
+    pub boundary_layers: Option<usize>,
+    pub first_layer: Option<f64>,
+    pub growth_ratio: Option<f64>,
     pub region_box: Option<[V3; 2]>,
 }
 
@@ -85,7 +88,7 @@ impl Evaluated {
         let mut sim = SimData::default();
         let cx_perm = crate::scene::axis_perm(scene.axis);
         for (i, r) in cx.regions.iter().enumerate() {
-            if let Some(p) = &scene.regions[r.scene_index].pml {
+            if let Some(p) = scene.regions.get(r.scene_index).and_then(|sr| sr.pml.as_ref()) {
                 sim.pml.push(PmlRegion {
                     region: i as u32,
                     parent: r.parent,
@@ -118,25 +121,59 @@ impl Evaluated {
         };
         for f in self.list.features.iter().filter(|f| !f.suppressed) {
             match &f.op {
-                Op::Size { sel, h, max_deviation, min_layers, region_box } => {
+                Op::Size {
+                    sel,
+                    h,
+                    max_deviation,
+                    min_layers,
+                    boundary_layers,
+                    first_layer,
+                    growth_ratio,
+                    region_box,
+                } => {
                     let r = self.resolve(sel)?;
                     warnings.extend(r.warnings.iter().map(|w| format!("feature '{}': {w}", f.name)));
-                    let (h, md, ml) = (
+                    let (h, md, ml, bl_raw, fl, gr) = (
                         ev_opt(h, &format!("size of '{}'", f.name))?,
                         ev_opt(max_deviation, &format!("max_deviation of '{}'", f.name))?,
                         ev_opt(min_layers, &format!("min_layers of '{}'", f.name))?,
+                        ev_opt(boundary_layers, &format!("boundary_layers of '{}'", f.name))?,
+                        ev_opt(first_layer, &format!("first_layer of '{}'", f.name))?,
+                        ev_opt(growth_ratio, &format!("growth_ratio of '{}'", f.name))?,
                     );
-                    if h.is_none() && md.is_none() && ml.is_none() {
+                    if h.is_none() && md.is_none() && ml.is_none() && bl_raw.is_none() && fl.is_none() && gr.is_none() {
                         return Err(GeomError(format!(
-                            "Size '{}' sets none of h, max_deviation or min_layers",
+                            "Size '{}' sets none of h, max_deviation, min_layers, boundary_layers, first_layer or growth_ratio",
                             f.name
                         )));
                     }
-                    if h.is_some_and(|v| v <= 0.0) || md.is_some_and(|v| v <= 0.0) || ml.is_some_and(|v| v < 1.0) {
+                    if h.is_some_and(|v| !(v > 0.0 && v.is_finite()))
+                        || md.is_some_and(|v| !(v > 0.0 && v.is_finite()))
+                        || ml.is_some_and(|v| !(v >= 1.0 && v.is_finite()))
+                    {
                         return Err(GeomError(format!(
-                            "Size '{}' needs h > 0, max_deviation > 0 and min_layers >= 1",
+                            "Size '{}' needs finite h > 0, max_deviation > 0 and min_layers >= 1",
                             f.name
                         )));
+                    }
+                    let bl = match bl_raw {
+                        Some(v) => {
+                            if !(v.is_finite() && v >= 1.0 && (v - v.round()).abs() <= 1e-9 && v <= (usize::MAX as f64))
+                            {
+                                return Err(GeomError(format!(
+                                    "Size '{}' needs boundary_layers to be a finite integer >= 1 (got {v})",
+                                    f.name
+                                )));
+                            }
+                            Some(v.round() as usize)
+                        }
+                        None => None,
+                    };
+                    if fl.is_some_and(|v| !(v > 0.0 && v.is_finite())) {
+                        return Err(GeomError(format!("Size '{}' needs first_layer > 0 and finite", f.name)));
+                    }
+                    if gr.is_some_and(|v| !(v >= 1.0 && v.is_finite())) {
+                        return Err(GeomError(format!("Size '{}' needs growth_ratio >= 1.0 and finite", f.name)));
                     }
                     let rb = if let Some([b0, b1]) = region_box {
                         let ev3 = |p: &[crate::expr::Expr; 3], what: &str| -> GeomResult<V3> {
@@ -159,6 +196,9 @@ impl Evaluated {
                         h,
                         max_dev: md,
                         min_layers: ml,
+                        boundary_layers: bl,
+                        first_layer: fl,
+                        growth_ratio: gr,
                         region_box: rb,
                     });
                 }

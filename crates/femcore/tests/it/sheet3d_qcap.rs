@@ -1040,6 +1040,9 @@ fn repro_concentric_mesh_fail_p2_fast_meshes_cleanly() {
         singular_edges: None,
         quarter_point_xi: None,
         corner_grading: false,
+        boundary_layers: None,
+        first_layer: None,
+        growth_ratio: None,
     };
     let (g_zc, _) = mesh_request(&m.list, &req_coarse)
         .expect("concentric model with z_coarsen=true must mesh cleanly");
@@ -1124,6 +1127,9 @@ fn gap_cells_refines_coplanar_gaps_symmetrically_on_both_sides() {
         singular_edges: None,
         quarter_point_xi: None,
         corner_grading: false,
+        boundary_layers: None,
+        first_layer: None,
+        growth_ratio: None,
     };
     let req_gap = MeshRequest {
         gap_cells: Some(2.5),
@@ -1351,6 +1357,9 @@ fn z_coarsen_pure_tet_watertight_3x_dof_reduction_and_sub_0_2_pct_capacitance() 
         singular_edges: None,
         quarter_point_xi: None,
         corner_grading: false,
+        boundary_layers: None,
+        first_layer: None,
+        growth_ratio: None,
     };
     let req_coarse = MeshRequest {
         z_coarsen: true,
@@ -1569,6 +1578,9 @@ fn squadds_hfss_v1_z_slab_controls_preserve_interfaces_within_15_slabs_and_abort
         singular_edges: None,
         quarter_point_xi: None,
         corner_grading: false,
+        boundary_layers: None,
+        first_layer: None,
+        growth_ratio: None,
     };
 
     // 1. Unconstrained baseline produces > 30 z-slabs due to the 200 nm JJ edge

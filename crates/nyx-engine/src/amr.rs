@@ -225,6 +225,11 @@ pub(crate) fn solve_dfs_with_amr_opts(
         }
         return Ok((initial_model, r));
     };
+    if !initial_model.mesh().is_pure_simplex() {
+        return Err(Error::unsupported(
+            "electrostatic multi-pass AMR (`adapt_passes > 1`) requires a pure-simplex mesh without Quad, Prism, or Hex cells",
+        ));
+    }
 
     let req = build_mesh_request(&project.mesh, None)?;
     let plan = req.plan();
@@ -338,7 +343,7 @@ pub(crate) fn solve_dfs_with_amr_opts(
         }
 
         // Adapt mesh for pass `pass_idx + 1`
-        let sm_cur = current_model.solver_mesh();
+        let sm_cur = current_model.try_solver_mesh()?;
         let _s = femcore::progress::stage(format!(
             "electrostatic AMR pass {pass_idx}/{}: adapting mesh ({:?})",
             amr.passes, resolved_mode
@@ -370,7 +375,8 @@ pub(crate) fn solve_dfs_with_amr_opts(
                     .as_ref()
                     .ok_or_else(|| Error::invalid("Sheet2dZ requires a 3D stack geometry"))?;
                 let (m2_next, _) = adapt_overlay_2d(&st.overlay, m2, &met2, &a2).map_err(Error::Invalid)?;
-                let ev_next = femcore::meshing::geomdrive::evaluate(&project.geometry).map_err(Error::Invalid)?;
+                let ev_next = femcore::meshing::geomdrive::evaluate_with_assets(&project.geometry, &project.plc_assets)
+                    .map_err(Error::Invalid)?;
                 let g_next =
                     extrude_overlay_2d_with_plan(ev_next, &m2_next, &plan, None, None).map_err(Error::Invalid)?;
                 m2_opt = Some(m2_next);
@@ -665,11 +671,7 @@ pub(crate) fn solve_ems_cavity_with_amr(
 
     let effective_retain = retain_amr_data || project.mesh.retain_amr_data;
     let passes = project.mesh.adapt_passes.unwrap_or(1);
-    if passes <= 1
-        || project.mesh.sweep.is_some()
-        || !initial_model.mesh().is_pure_simplex()
-        || initial_model.mesh().dim() != 3
-    {
+    if passes <= 1 || project.mesh.sweep.is_some() || initial_model.mesh().dim() != 3 {
         let mut r = crate::solve::solve_one_single(
             registry,
             project,
@@ -682,6 +684,11 @@ pub(crate) fn solve_ems_cavity_with_amr(
         )?;
         finalize_amr_indicators(&mut r, None, effective_retain)?;
         return Ok((initial_model, r));
+    }
+    if !initial_model.mesh().is_pure_simplex() {
+        return Err(Error::unsupported(
+            "Maxwell cavity AMR (`adapt_passes > 1`) requires a pure-simplex mesh without Quad, Prism, or Hex cells",
+        ));
     }
 
     let p = crate::physics_for(registry, "ems")?;
@@ -712,7 +719,7 @@ pub(crate) fn solve_ems_cavity_with_amr(
             crate::solve::build_solve_ctx(registry, &current_model, p, spec, library, progress, done, chain_models)?;
         let pre_audit = crate::material_warnings::preflight(p, spec, &ctx, project.strict_material_range)?;
         let problem = nyx_ems::decode(spec, &ctx)?;
-        let sm_cur = current_model.solver_mesh();
+        let sm_cur = current_model.try_solver_mesh()?;
         let n_cells = sm_cur.n_cells();
 
         let _installed = femcore::progress::install(progress);
@@ -896,11 +903,7 @@ pub(crate) fn solve_ems_driven_with_amr_opts(
 
     let effective_retain = retain_amr_data || project.mesh.retain_amr_data;
     let passes = project.mesh.adapt_passes.unwrap_or(1);
-    if passes <= 1
-        || project.mesh.sweep.is_some()
-        || !initial_model.mesh().is_pure_simplex()
-        || initial_model.mesh().dim() != 3
-    {
+    if passes <= 1 || project.mesh.sweep.is_some() || initial_model.mesh().dim() != 3 {
         let mut r = crate::solve::solve_one_single(
             registry,
             project,
@@ -913,6 +916,11 @@ pub(crate) fn solve_ems_driven_with_amr_opts(
         )?;
         finalize_amr_indicators(&mut r, None, effective_retain)?;
         return Ok((initial_model, r));
+    }
+    if !initial_model.mesh().is_pure_simplex() {
+        return Err(Error::unsupported(
+            "Maxwell driven DWR AMR (`adapt_passes > 1`) requires a pure-simplex mesh without Quad, Prism, or Hex cells",
+        ));
     }
 
     let p = crate::physics_for(registry, "ems")?;
@@ -938,7 +946,7 @@ pub(crate) fn solve_ems_driven_with_amr_opts(
         if progress.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let sm_cur = current_model.solver_mesh();
+        let sm_cur = current_model.try_solver_mesh()?;
         let n_cells = sm_cur.n_cells();
         let mut result = {
             let _s = femcore::progress::stage(format!(
@@ -1082,11 +1090,7 @@ pub(crate) fn solve_sms_with_amr(
                 && !initial_model.evaluated().pml_regions().is_empty()));
     let allow_structured_2d_dwr =
         use_dwr && initial_model.mesh().dim() == 2 && !initial_model.evaluated().pml_regions().is_empty();
-    if passes <= 1
-        || has_upstream
-        || project.mesh.sweep.is_some()
-        || (!initial_model.mesh().is_pure_simplex() && !allow_structured_2d_dwr)
-    {
+    if passes <= 1 || has_upstream || project.mesh.sweep.is_some() {
         let mut r = crate::solve::solve_one_single(
             registry,
             project,
@@ -1099,6 +1103,11 @@ pub(crate) fn solve_sms_with_amr(
         )?;
         finalize_amr_indicators(&mut r, None, effective_retain)?;
         return Ok((initial_model, r));
+    }
+    if !initial_model.mesh().is_pure_simplex() && !allow_structured_2d_dwr {
+        return Err(Error::unsupported(
+            "structural mechanics AMR (`adapt_passes > 1`) requires a pure-simplex mesh (or 2D structured-PML DWR) without 3D Prism or Hex cells",
+        ));
     }
     let goal_str = project.mesh.adapt_goal.as_deref().unwrap_or("auto");
 
@@ -1147,7 +1156,7 @@ pub(crate) fn solve_sms_with_amr(
             )?;
             let problem = nyx_sms::decode(spec, &ctx)?;
             let ind = if is_simplex {
-                let sm_cur = current_model.solver_mesh();
+                let sm_cur = current_model.try_solver_mesh()?;
                 nyx_sms::dwr::compute_sms_dwr_indicator(&sm_cur, &problem, &result, goal_str)
             } else {
                 let mm_cur = current_model.mixed_mesh();
@@ -1230,7 +1239,7 @@ pub(crate) fn solve_sms_with_amr(
                     }
                 }
             } else {
-                let sm_cur = current_model.solver_mesh();
+                let sm_cur = current_model.try_solver_mesh()?;
                 let g_in = MeshedGeom {
                     mesh: (*sm_cur).clone(),
                     cells: None,
@@ -1259,7 +1268,7 @@ pub(crate) fn solve_sms_with_amr(
                 }
             }
         } else {
-            let sm_cur = current_model.solver_mesh();
+            let sm_cur = current_model.try_solver_mesh()?;
             let g_in = MeshedGeom {
                 mesh: (*sm_cur).clone(),
                 cells: None,

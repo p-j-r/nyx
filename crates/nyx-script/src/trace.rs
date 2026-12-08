@@ -8,7 +8,7 @@
 //!   symbolic value) in a formula argument is replaced by its text. Written from `Engine::catalog()` and the lists below, so the stub and the
 //!   prelude cannot disagree.
 //! * `stub`: the same names as Python declarations, for the static check and for an editor.
-//! * `guard`: the static check that keeps the plan's rule. Monty 1.6.0 does not call `__bool__`, `__lt__` and its siblings, `__ne__` or
+//! * `guard`: the static check that keeps the plan's rule. Monty 1.7.0 does not call `__bool__`, `__lt__` and its siblings, `__ne__` or
 //!   `__getattr__` on an instance, so `if sym:` would silently take the true branch. The guard parses the script, finds the functions passed to
 //!   a `nyx.` call, follows which names depend on the point and refuses a branch or a comparison on one, naming `where(...)`.
 
@@ -104,14 +104,19 @@ pub fn prelude(engine: &Engine) -> String {
             "    def {n}(self, *a, **kw):\n        return _nyx_host.aio.{n}(*a, **kw)\n\n"
         ));
     }
-    s.push_str("class _NyxSpecial:\n");
+    s.push_str("\nclass _NyxSpecial:\n");
     for n in crate::special::FUNCTIONS {
         s.push_str(&format!(
             "    def {n}(self, *a, **kw):\n        return _nyx_host.special.{n}(*a, **kw)\n\n"
         ));
     }
     s.push_str("\nclass _Nyx:\n    def __init__(self):\n        self.aio = _NyxAio()\n        self.special = _NyxSpecial()\n\n");
-    s.push_str("    def call(self, *a, **kw):\n        if len(a) == 0:\n            return _nyx_host.call(**_nyx_kw(kw))\n        return _nyx_host.call(a[0], *_nyx_pos(a[1:]), **_nyx_kw(kw))\n\n");
+    s.push_str("    def call(self, *a, **kw):\n        if len(a) == 0:\n            return _nyx_host.call(**_nyx_kw(kw))\n        if a[0] == \"geometry_figure\":\n            if len(a) == 2 and type(a[1]).__name__ == \"dict\" and len(kw) == 0:\n                return _nyx_geometry_figure(**a[1])\n            if len(a) == 1:\n                return _nyx_geometry_figure(**kw)\n        if a[0] == \"mesh_figure\":\n            if len(a) == 2 and type(a[1]).__name__ == \"dict\" and len(kw) == 0:\n                return _nyx_mesh_figure(**a[1])\n            if len(a) == 1:\n                return _nyx_mesh_figure(**kw)\n        return _nyx_host.call(a[0], *_nyx_pos(a[1:]), **_nyx_kw(kw))\n\n");
+    s.push_str(
+        "    def geometry_figure(self, **kw):\n        return _nyx_geometry_figure(**kw)\n\n",
+    );
+    s.push_str("    def mesh_figure(self, **kw):\n        return _nyx_mesh_figure(**kw)\n\n");
+    s.push_str("    def transaction(self):\n        return _NyxTxn()\n\n");
     for c in engine.catalog() {
         let takes_formula = c
             .schema

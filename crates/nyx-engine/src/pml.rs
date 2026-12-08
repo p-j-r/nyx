@@ -1047,7 +1047,8 @@ impl Engine {
         };
         let allowed_keys: BTreeSet<String> = bc_desc.params.into_iter().map(|pd| pd.name).collect();
 
-        let ev = femcore::meshing::geomdrive::evaluate(&self.project.geometry).map_err(Error::Invalid)?;
+        let ev = femcore::meshing::geomdrive::evaluate_with_assets(&self.project.geometry, &self.project.plc_assets)
+            .map_err(Error::Invalid)?;
         let labels = ev.label_map().map_err(|e| Error::invalid(e.to_string()))?;
         if ev.pml_regions().is_empty() {
             return Err(Error::invalid("the geometry has no absorbing layers; add them with add_pml first"));
@@ -1180,7 +1181,8 @@ impl Engine {
         let Some(allowed_keys) = bc_allowed_keys(p, kind) else {
             return Ok(());
         };
-        let ev = femcore::meshing::geomdrive::evaluate(&self.project.geometry).map_err(Error::Invalid)?;
+        let ev = femcore::meshing::geomdrive::evaluate_with_assets(&self.project.geometry, &self.project.plc_assets)
+            .map_err(Error::Invalid)?;
         if ev.pml_regions().is_empty() {
             return Ok(());
         }
@@ -1224,7 +1226,9 @@ impl Engine {
         if !any_absorbing || !has_active_overlay(&self.project.geometry) {
             return Ok(());
         }
-        let Ok(ev) = femcore::meshing::geomdrive::evaluate(&self.project.geometry) else {
+        let Ok(ev) =
+            femcore::meshing::geomdrive::evaluate_with_assets(&self.project.geometry, &self.project.plc_assets)
+        else {
             return Ok(());
         };
         if ev.pml_regions().is_empty() {
@@ -1281,7 +1285,8 @@ impl Engine {
     /// actionable suggestions, and Christoffel backward-wave check (`has_backward_wave`, `min_projection`,
     /// `recommended_mpml_ratio`).
     pub fn pml_diagnostics(&mut self) -> Result<Value, Error> {
-        let ev = femcore::meshing::geomdrive::evaluate(&self.project.geometry).map_err(Error::Invalid)?;
+        let ev = femcore::meshing::geomdrive::evaluate_with_assets(&self.project.geometry, &self.project.plc_assets)
+            .map_err(Error::Invalid)?;
         let labels = ev.label_map().map_err(|e| Error::invalid(e.to_string()))?;
         let dim2 = self.project.geometry.dim == 2;
         let axes: &[usize] = if dim2 { &[0, 2] } else { &[0, 1, 2] };

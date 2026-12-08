@@ -13,10 +13,14 @@
 #[cfg(test)]
 use crate::fem::quad_rule_collapsed;
 use crate::fem::{quad_rule_collapsed_8, CurvedTet};
+use crate::fem_mixed::{
+    lagrange_ref_nodes, quad_rule_mixed, transfinite_quad_center, IsoparametricCell, LagrangeSpace,
+};
 use crate::mesh::cells::{CellMesh, CellType};
+use crate::mesh::mixed::{cell_local_edges, HEX_QUAD_FACES, PRISM_QUAD_FACES};
 use crate::mesh::SimplexMesh;
 use crate::meshing::mesher3d::Domain3;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// The curved edges: sorted vertex pair and the position of the mid-edge node.
 pub type EdgeNodes = Vec<([u32; 2], [f64; 3])>;
@@ -84,6 +88,7 @@ type CurvedEdgeTable = HashMap<[u32; 2], ([u32; 2], [f64; 3])>;
 fn collect_curved_candidates(
     pos: &(dyn Fn(u32) -> [f64; 3] + Sync),
     facets: &[[u32; 3]],
+    facet_labels: Option<&[i32]>,
     dom: &dyn Domain3,
 ) -> (EdgeNodes, CurvedEdgeTable) {
     let mut set: BTreeSet<[u32; 2]> = BTreeSet::new();
@@ -121,95 +126,106 @@ fn collect_curved_candidates(
     .flatten()
     .collect();
 
-    // Sync curved mid-edge projections across axis-aligned periodic boundary faces from parent (lo) to child (hi)
-    let periodic_axes = dom.periodic_axes();
-    let mut periodic_edge_parent: HashMap<[u32; 2], ([u32; 2], [f64; 3])> = HashMap::new();
-    if !periodic_axes.is_empty() && !edges.is_empty() {
-        let mut verts: BTreeSet<u32> = BTreeSet::new();
-        for &[a, b] in &edges {
-            verts.insert(a);
-            verts.insert(b);
-        }
-        let (mut blo, mut bhi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-        for &v in &verts {
-            let p = pos(v);
-            for k in 0..3 {
-                blo[k] = blo[k].min(p[k]);
-                bhi[k] = bhi[k].max(p[k]);
+    let periodic_pairs = dom.periodic_pairs_3d();
+    let periodic_edge_parent = if let (false, Some(labels), false) =
+        (periodic_pairs.is_empty(), facet_labels, edges.is_empty())
+    {
+        let (_, e_map) =
+            periodic_edge_parent_map_from_facets(pos, facets, labels, &edges, &periodic_pairs);
+        sync_periodic_edge_nodes(&edges, &mut nodes, &e_map);
+        e_map
+    } else {
+        // Sync curved mid-edge projections across axis-aligned periodic boundary faces from parent (lo) to child (hi)
+        let periodic_axes = dom.periodic_axes();
+        let mut p_map: HashMap<[u32; 2], ([u32; 2], [f64; 3])> = HashMap::new();
+        if !periodic_axes.is_empty() && !edges.is_empty() {
+            let mut verts: BTreeSet<u32> = BTreeSet::new();
+            for &[a, b] in &edges {
+                verts.insert(a);
+                verts.insert(b);
             }
-        }
-        let extent = (0..3)
-            .map(|k| bhi[k] - blo[k])
-            .fold(0.0f64, f64::max)
-            .max(1e-300);
-        let tol = 1e-10 * extent;
-        let mut per_axis: [Option<(f64, f64)>; 3] = [None; 3];
-        for pa in &periodic_axes {
-            if pa.axis < 3 && pa.hi > pa.lo {
-                per_axis[pa.axis] = Some((pa.lo, pa.hi));
-            }
-        }
-        let mut v_bits: HashMap<u32, u8> = HashMap::new();
-        for &v in &verts {
-            let p = pos(v);
-            let mut bits = 0u8;
-            for (k, slot) in per_axis.iter().enumerate() {
-                if let Some((lo, hi)) = *slot {
-                    if (p[k] - lo).abs() <= tol {
-                        bits |= 1 << (k + 3);
-                    } else if (p[k] - hi).abs() <= tol {
-                        bits |= 1 << k;
-                    }
+            let (mut blo, mut bhi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            for &v in &verts {
+                let p = pos(v);
+                for k in 0..3 {
+                    blo[k] = blo[k].min(p[k]);
+                    bhi[k] = bhi[k].max(p[k]);
                 }
             }
-            if bits != 0 {
-                v_bits.insert(v, bits);
+            let extent = (0..3)
+                .map(|k| bhi[k] - blo[k])
+                .fold(0.0f64, f64::max)
+                .max(1e-300);
+            let tol = 1e-10 * extent;
+            let mut per_axis: [Option<(f64, f64)>; 3] = [None; 3];
+            for pa in &periodic_axes {
+                if pa.axis < 3 && pa.hi > pa.lo {
+                    per_axis[pa.axis] = Some((pa.lo, pa.hi));
+                }
             }
-        }
-        let mut bverts: Vec<(u32, [f64; 3], u8)> =
-            v_bits.iter().map(|(&v, &b)| (v, pos(v), b)).collect();
-        bverts.sort_by_key(|x| x.0);
-        let find_shifted = |v: u32, shift: [f64; 3]| -> Option<u32> {
-            let pv = pos(v);
-            let target = [pv[0] - shift[0], pv[1] - shift[1], pv[2] - shift[2]];
-            bverts
-                .iter()
-                .filter(|(_, p, _)| (0..3).all(|k| (p[k] - target[k]).abs() <= tol))
-                .min_by(|a, b| {
-                    norm(sub(a.1, target))
-                        .total_cmp(&norm(sub(b.1, target)))
-                        .then_with(|| a.0.cmp(&b.0))
-                })
-                .map(|x| x.0)
-        };
-        let edge_idx: HashMap<[u32; 2], usize> =
-            edges.iter().enumerate().map(|(i, &e)| (e, i)).collect();
-        for (ei, &[a, b]) in edges.iter().enumerate() {
-            let (Some(&ba), Some(&bb)) = (v_bits.get(&a), v_bits.get(&b)) else {
-                continue;
+            let mut v_bits: HashMap<u32, u8> = HashMap::new();
+            for &v in &verts {
+                let p = pos(v);
+                let mut bits = 0u8;
+                for (k, slot) in per_axis.iter().enumerate() {
+                    if let Some((lo, hi)) = *slot {
+                        if (p[k] - lo).abs() <= tol {
+                            bits |= 1 << (k + 3);
+                        } else if (p[k] - hi).abs() <= tol {
+                            bits |= 1 << k;
+                        }
+                    }
+                }
+                if bits != 0 {
+                    v_bits.insert(v, bits);
+                }
+            }
+            let mut bverts: Vec<(u32, [f64; 3], u8)> =
+                v_bits.iter().map(|(&v, &b)| (v, pos(v), b)).collect();
+            bverts.sort_by_key(|x| x.0);
+            let find_shifted = |v: u32, shift: [f64; 3]| -> Option<u32> {
+                let pv = pos(v);
+                let target = [pv[0] - shift[0], pv[1] - shift[1], pv[2] - shift[2]];
+                bverts
+                    .iter()
+                    .filter(|(_, p, _)| (0..3).all(|k| (p[k] - target[k]).abs() <= tol))
+                    .min_by(|a, b| {
+                        norm(sub(a.1, target))
+                            .total_cmp(&norm(sub(b.1, target)))
+                            .then_with(|| a.0.cmp(&b.0))
+                    })
+                    .map(|x| x.0)
             };
-            let child_shared = (ba & bb) & 0b111;
-            if child_shared == 0 {
-                continue;
-            }
-            let mut shift = [0.0; 3];
-            for (k, slot) in per_axis.iter().enumerate() {
-                if let Some((lo, hi)) = *slot {
-                    if (child_shared & (1 << k)) != 0 {
-                        shift[k] = hi - lo;
+            let edge_idx: HashMap<[u32; 2], usize> =
+                edges.iter().enumerate().map(|(i, &e)| (e, i)).collect();
+            for (ei, &[a, b]) in edges.iter().enumerate() {
+                let (Some(&ba), Some(&bb)) = (v_bits.get(&a), v_bits.get(&b)) else {
+                    continue;
+                };
+                let child_shared = (ba & bb) & 0b111;
+                if child_shared == 0 {
+                    continue;
+                }
+                let mut shift = [0.0; 3];
+                for (k, slot) in per_axis.iter().enumerate() {
+                    if let Some((lo, hi)) = *slot {
+                        if (child_shared & (1 << k)) != 0 {
+                            shift[k] = hi - lo;
+                        }
+                    }
+                }
+                if let (Some(pa), Some(pb)) = (find_shifted(a, shift), find_shifted(b, shift)) {
+                    let pe = pair(pa, pb);
+                    if let Some(&pi) = edge_idx.get(&pe) {
+                        p_map.insert([a, b], (pe, shift));
+                        nodes[ei] =
+                            nodes[pi].map(|q| [q[0] + shift[0], q[1] + shift[1], q[2] + shift[2]]);
                     }
                 }
             }
-            if let (Some(pa), Some(pb)) = (find_shifted(a, shift), find_shifted(b, shift)) {
-                let pe = pair(pa, pb);
-                if let Some(&pi) = edge_idx.get(&pe) {
-                    periodic_edge_parent.insert([a, b], (pe, shift));
-                    nodes[ei] =
-                        nodes[pi].map(|q| [q[0] + shift[0], q[1] + shift[1], q[2] + shift[2]]);
-                }
-            }
         }
-    }
+        p_map
+    };
     let mut cand: EdgeNodes = Vec::new();
     for (e, n) in edges.iter().zip(&nodes) {
         if let Some(q) = n {
@@ -513,7 +529,7 @@ pub fn curve_edges(
     facets: &[[u32; 3]],
     dom: &dyn Domain3,
 ) -> (EdgeNodes, CurveReport) {
-    let (mut cand, periodic_edge_parent) = collect_curved_candidates(pos, facets, dom);
+    let (mut cand, periodic_edge_parent) = collect_curved_candidates(pos, facets, None, dom);
     let report =
         relax_edge_nodes_periodic_with_qp(pos, cells, &mut cand, &periodic_edge_parent, &[]);
     (cand, report)
@@ -1023,69 +1039,103 @@ pub fn scaled_jacobian_min_interior_q8(mesh: &SimplexMesh, c: usize) -> f64 {
 pub(crate) type PeriodicVertexParents = Vec<Option<(u32, [f64; 3])>>;
 pub(crate) type PeriodicEdgeParents = HashMap<[u32; 2], ([u32; 2], [f64; 3])>;
 
-/// Maps periodic boundary vertices and candidate edges `(child_edge -> (root_parent_edge, shift))`
-/// across arbitrary 3D translation pairs `(src_labels, dst_labels, shift)`, resolving multi-pair corner
-/// chains transitively to a single canonical parent edge.
-pub(crate) fn periodic_edge_parent_map(
-    mesh: &SimplexMesh,
+fn sync_periodic_edge_nodes(
+    edges: &[[u32; 2]],
+    nodes: &mut [Option<[f64; 3]>],
+    periodic_edge_parent: &PeriodicEdgeParents,
+) {
+    if periodic_edge_parent.is_empty() {
+        return;
+    }
+    let edge_idx: BTreeMap<[u32; 2], usize> =
+        edges.iter().enumerate().map(|(i, &e)| (e, i)).collect();
+    for (ci, &ce) in edges.iter().enumerate() {
+        if let Some((pe, sh)) = periodic_edge_parent.get(&ce) {
+            if let Some(&pi) = edge_idx.get(pe) {
+                nodes[ci] = nodes[pi].map(|q| [q[0] + sh[0], q[1] + sh[1], q[2] + sh[2]]);
+            }
+        }
+    }
+}
+
+fn periodic_edge_parent_map_from_facets(
+    pos: &(dyn Fn(u32) -> [f64; 3] + Sync),
+    facets: &[[u32; 3]],
+    facet_labels: &[i32],
     target_edges: &[[u32; 2]],
     periodic: &[(Vec<i32>, Vec<i32>, [f64; 3])],
 ) -> (PeriodicVertexParents, PeriodicEdgeParents) {
-    let nv = mesh.n_points();
-    let mut direct_v_parent: Vec<Option<(u32, [f64; 3])>> = vec![None; nv];
+    let mut max_vid = 0usize;
+    let mut has_v = false;
+    let (mut blo, mut bhi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    let mut record_v = |v: u32| {
+        has_v = true;
+        max_vid = max_vid.max(v as usize + 1);
+        let p = pos(v);
+        for k in 0..3 {
+            blo[k] = blo[k].min(p[k]);
+            bhi[k] = bhi[k].max(p[k]);
+        }
+    };
+    for f in facets {
+        for &v in f {
+            record_v(v);
+        }
+    }
+    for &e in target_edges {
+        record_v(e[0]);
+        record_v(e[1]);
+    }
     let mut edge_map: HashMap<[u32; 2], ([u32; 2], [f64; 3])> = HashMap::new();
-    if periodic.is_empty() || nv == 0 || mesh.dim != 3 {
-        return (direct_v_parent, edge_map);
+    if periodic.is_empty() || !has_v {
+        return (vec![None; max_vid], edge_map);
     }
 
-    let (lo, hi) = mesh.bbox();
     let extent = (0..3)
-        .map(|k| hi[k] - lo[k])
+        .map(|k| bhi[k] - blo[k])
         .fold(0.0f64, f64::max)
         .max(1e-300);
     let tol = 1e-6 * extent;
-    let cell = (4.0 * tol).max(1e-12);
-    let pt = |v: u32| -> [f64; 3] {
-        let p = mesh.point(v as usize);
-        [p[0], p[1], p[2]]
+    let cell = (4.0 * tol).max(f64::MIN_POSITIVE);
+    let clamp_coord = |v: f64| -> i64 {
+        let q = (v / cell).floor();
+        if q.is_finite() {
+            q.clamp(-1e12, 1e12) as i64
+        } else {
+            0
+        }
     };
     let grid_key = |p: [f64; 3]| -> (i64, i64, i64) {
-        (
-            (p[0] / cell).floor() as i64,
-            (p[1] / cell).floor() as i64,
-            (p[2] / cell).floor() as i64,
-        )
+        (clamp_coord(p[0]), clamp_coord(p[1]), clamp_coord(p[2]))
     };
 
-    // Keep per-pair vertex correspondences so multi-axis corner twins map accurately
-    let mut pair_maps: Vec<(HashMap<u32, u32>, [f64; 3])> = Vec::new();
+    let mut adj: BTreeMap<u32, Vec<(u32, [f64; 3])>> = BTreeMap::new();
     for (src_labs, dst_labs, shift) in periodic {
         if src_labs.is_empty() || dst_labs.is_empty() {
             continue;
         }
-        let src_set: HashSet<i32> = src_labs.iter().copied().collect();
-        let dst_set: HashSet<i32> = dst_labs.iter().copied().collect();
+        let src_set: BTreeSet<i32> = src_labs.iter().copied().collect();
+        let dst_set: BTreeSet<i32> = dst_labs.iter().copied().collect();
         let mut src_verts = BTreeSet::new();
         let mut dst_verts = BTreeSet::new();
-        for f in 0..mesh.n_facets() {
-            let lab = mesh.facet_labels[f];
+        for (fi, f) in facets.iter().enumerate() {
+            let lab = facet_labels.get(fi).copied().unwrap_or(0);
             if src_set.contains(&lab) {
-                src_verts.extend(mesh.facet(f));
+                src_verts.extend(f.iter().copied());
             }
             if dst_set.contains(&lab) {
-                dst_verts.extend(mesh.facet(f));
+                dst_verts.extend(f.iter().copied());
             }
         }
         if src_verts.is_empty() || dst_verts.is_empty() {
             continue;
         }
-        let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+        let mut grid: BTreeMap<(i64, i64, i64), Vec<u32>> = BTreeMap::new();
         for &sv in &src_verts {
-            grid.entry(grid_key(pt(sv))).or_default().push(sv);
+            grid.entry(grid_key(pos(sv))).or_default().push(sv);
         }
-        let mut vmap = HashMap::new();
         for &dv in &dst_verts {
-            let pd = pt(dv);
+            let pd = pos(dv);
             let target = [pd[0] - shift[0], pd[1] - shift[1], pd[2] - shift[2]];
             let kt = grid_key(target);
             let mut best: Option<(f64, u32)> = None;
@@ -1094,10 +1144,10 @@ pub(crate) fn periodic_edge_parent_map(
                     for dz in -1..=1 {
                         if let Some(bucket) = grid.get(&(kt.0 + dx, kt.1 + dy, kt.2 + dz)) {
                             for &sv in bucket {
-                                let ps = pt(sv);
+                                let ps = pos(sv);
                                 if (0..3).all(|k| (ps[k] - target[k]).abs() <= tol) {
                                     let d = norm(sub(ps, target));
-                                    if best.is_none_or(|(bd, _)| d < bd) {
+                                    if best.is_none_or(|(bd, bv)| d < bd || (d == bd && sv < bv)) {
                                         best = Some((d, sv));
                                     }
                                 }
@@ -1107,79 +1157,131 @@ pub(crate) fn periodic_edge_parent_map(
                 }
             }
             if let Some((_, sv)) = best {
-                vmap.insert(dv, sv);
-                direct_v_parent[dv as usize].get_or_insert((sv, *shift));
+                if sv != dv {
+                    adj.entry(sv).or_default().push((dv, *shift));
+                    adj.entry(dv)
+                        .or_default()
+                        .push((sv, [-shift[0], -shift[1], -shift[2]]));
+                }
             }
         }
-        if !vmap.is_empty() {
-            pair_maps.push((vmap, *shift));
-        }
+    }
+    for nbs in adj.values_mut() {
+        nbs.sort_by_key(|a| a.0);
+        nbs.dedup_by_key(|x| x.0);
     }
 
-    // Resolve root vertex mapping transitively across multiple periodic pairs
-    let mut root_v: Vec<Option<(u32, [f64; 3])>> = direct_v_parent.clone();
-    for v in 0..nv {
-        if root_v[v].is_none() {
+    let mut visited = vec![false; max_vid];
+    let mut orbits: Vec<Vec<(u32, [f64; 3])>> = Vec::new();
+    let mut v_orbit: BTreeMap<u32, (usize, [f64; 3])> = BTreeMap::new();
+    let mut root_v: PeriodicVertexParents = vec![None; max_vid];
+
+    for root in 0..max_vid {
+        let r = root as u32;
+        if visited[root] || !adj.contains_key(&r) {
             continue;
         }
-        let mut cur = v as u32;
-        let mut acc = [0.0; 3];
-        for _ in 0..pair_maps.len().min(6) {
-            if let Some((pv, sh)) = direct_v_parent[cur as usize] {
-                if pv == cur {
-                    break;
+        visited[root] = true;
+        let mut comp = vec![(r, [0.0; 3])];
+        let mut q = VecDeque::from([(r, [0.0; 3])]);
+        while let Some((cur, sh_cur)) = q.pop_front() {
+            if let Some(nbs) = adj.get(&cur) {
+                for &(nb, step) in nbs {
+                    if !visited[nb as usize] {
+                        let sh_nb = [
+                            sh_cur[0] + step[0],
+                            sh_cur[1] + step[1],
+                            sh_cur[2] + step[2],
+                        ];
+                        let pr = pos(r);
+                        let expected = [pr[0] + sh_nb[0], pr[1] + sh_nb[1], pr[2] + sh_nb[2]];
+                        if norm(sub(expected, pos(nb))) <= 1e-4 * extent {
+                            visited[nb as usize] = true;
+                            comp.push((nb, sh_nb));
+                            q.push_back((nb, sh_nb));
+                        }
+                    }
                 }
-                for k in 0..3 {
-                    acc[k] += sh[k];
-                }
-                cur = pv;
-            } else {
-                break;
             }
         }
-        if cur != v as u32 {
-            root_v[v] = Some((cur, acc));
+        if comp.len() >= 2 {
+            comp.sort_by_key(|&(v, _)| v);
+            let oi = orbits.len();
+            let can_root = comp[0].0;
+            let sh0 = comp[0].1;
+            for (v, sh) in &mut comp {
+                *sh = [sh[0] - sh0[0], sh[1] - sh0[1], sh[2] - sh0[2]];
+                if *v != can_root {
+                    root_v[*v as usize] = Some((can_root, *sh));
+                }
+                v_orbit.insert(*v, (oi, *sh));
+            }
+            orbits.push(comp);
         }
     }
 
-    for (vmap, shift) in &pair_maps {
-        for &ce in target_edges {
-            let ke = pair(ce[0], ce[1]);
-            if edge_map.contains_key(&ke) {
-                continue;
-            }
-            if let (Some(&sa), Some(&sb)) = (vmap.get(&ke[0]), vmap.get(&ke[1])) {
-                let mut pe = pair(sa, sb);
-                if pe != ke {
-                    let mut total_shift = *shift;
-                    // Walk any further parent links on `pe` so corners resolve directly to their root parent edge
-                    let mut hops = 0usize;
-                    while hops < pair_maps.len().min(6) {
-                        let mut advanced = false;
-                        for (vmap2, shift2) in &pair_maps {
-                            if let (Some(&na), Some(&nb)) = (vmap2.get(&pe[0]), vmap2.get(&pe[1])) {
-                                let npe = pair(na, nb);
-                                if npe != pe {
-                                    pe = npe;
-                                    for k in 0..3 {
-                                        total_shift[k] += shift2[k];
-                                    }
-                                    advanced = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if !advanced {
-                            break;
-                        }
-                        hops += 1;
-                    }
-                    edge_map.insert(ke, (pe, total_shift));
+    let edge_set: BTreeSet<[u32; 2]> = target_edges.iter().map(|&[a, b]| pair(a, b)).collect();
+    let shift_tol = 1e-5 * extent;
+    for &ce in &edge_set {
+        let (Some(&(oa, sha)), Some(&(ob, shb))) = (v_orbit.get(&ce[0]), v_orbit.get(&ce[1]))
+        else {
+            continue;
+        };
+        let mut siblings: Vec<([u32; 2], [f64; 3])> = Vec::new();
+        for &(ua, sh_ua) in &orbits[oa] {
+            let delta = [sh_ua[0] - sha[0], sh_ua[1] - sha[1], sh_ua[2] - sha[2]];
+            let want_b = [shb[0] + delta[0], shb[1] + delta[1], shb[2] + delta[2]];
+            let mut best_b: Option<(f64, u32)> = None;
+            for &(ub, sh_ub) in &orbits[ob] {
+                let d = norm(sub(sh_ub, want_b));
+                if d <= shift_tol && best_b.is_none_or(|(bd, bu)| d < bd || (d == bd && ub < bu)) {
+                    best_b = Some((d, ub));
                 }
+            }
+            if let Some((_, ub)) = best_b {
+                let ek = pair(ua, ub);
+                if ua != ub && edge_set.contains(&ek) {
+                    siblings.push((ek, sh_ua));
+                }
+            }
+        }
+        if siblings.len() >= 2 {
+            siblings.sort_by_key(|&(ek, _)| ek);
+            siblings.dedup_by_key(|x| x.0);
+            let (pe, sh_pe) = siblings[0];
+            if pe != ce {
+                let sh_to_ce = [sha[0] - sh_pe[0], sha[1] - sh_pe[1], sha[2] - sh_pe[2]];
+                edge_map.insert(ce, (pe, sh_to_ce));
             }
         }
     }
     (root_v, edge_map)
+}
+
+/// Maps periodic boundary vertices and candidate edges `(child_edge -> (root_parent_edge, shift))`
+/// across arbitrary 3D translation pairs `(src_labels, dst_labels, shift)`, resolving multi-pair corner
+/// chains transitively to a single canonical parent edge.
+pub(crate) fn periodic_edge_parent_map(
+    mesh: &SimplexMesh,
+    target_edges: &[[u32; 2]],
+    periodic: &[(Vec<i32>, Vec<i32>, [f64; 3])],
+) -> (PeriodicVertexParents, PeriodicEdgeParents) {
+    if periodic.is_empty() || mesh.n_points() == 0 || mesh.dim != 3 {
+        return (vec![None; mesh.n_points()], HashMap::new());
+    }
+    let facets: Vec<[u32; 3]> = (0..mesh.n_facets())
+        .map(|f| [mesh.facet(f)[0], mesh.facet(f)[1], mesh.facet(f)[2]])
+        .collect();
+    periodic_edge_parent_map_from_facets(
+        &|v| {
+            let p = mesh.point(v as usize);
+            [p[0], p[1], p[2]]
+        },
+        &facets,
+        &mesh.facet_labels,
+        target_edges,
+        periodic,
+    )
 }
 
 /// Resolves evaluated `PeriodicPair`s to boundary-label tuples `(src_labels, dst_labels, translation)` for 3D meshes.
@@ -1300,7 +1402,7 @@ fn collect_curved_candidates_with_complex3(
     }
     let edges: Vec<([u32; 2], Vec<i32>)> = edge_labs.into_iter().collect();
     const CURVE_CHUNK: usize = 256;
-    let nodes: Vec<Option<[f64; 3]>> = crate::par::map_chunks(&edges, CURVE_CHUNK, |slice| {
+    let mut nodes: Vec<Option<[f64; 3]>> = crate::par::map_chunks(&edges, CURVE_CHUNK, |slice| {
         slice
             .iter()
             .map(|([a, b], labs)| {
@@ -1329,16 +1431,896 @@ fn collect_curved_candidates_with_complex3(
     .into_iter()
     .flatten()
     .collect();
+    let edge_keys: Vec<[u32; 2]> = edges.iter().map(|&(e, _)| e).collect();
+    let periodic_pairs = dom.periodic_pairs_3d();
+    let periodic_edge_parent = if !periodic_pairs.is_empty() && !edge_keys.is_empty() {
+        let (_, e_map) = periodic_edge_parent_map_from_facets(
+            pos,
+            facets,
+            facet_labels,
+            &edge_keys,
+            &periodic_pairs,
+        );
+        sync_periodic_edge_nodes(&edge_keys, &mut nodes, &e_map);
+        e_map
+    } else {
+        HashMap::new()
+    };
     let mut cand: EdgeNodes = Vec::new();
     for ((e, _), n) in edges.iter().zip(&nodes) {
         if let Some(q) = n {
             cand.push((*e, *q));
         }
     }
-    (cand, HashMap::new())
+    (cand, periodic_edge_parent)
 }
 
-/// Curves boundary/interface edges of a tetrahedral [`CellMesh<3>`] using `Complex3::crease` /
+/// Evaluates minimum scaled Jacobian of any 3D cell (`Tet`, `Prism`, `Hex`) with candidate
+/// mid-edge positions `edge_pos`, returning `(certified_above_min, min_scaled_jacobian)`.
+fn mixed_cell_cert_with_edges(
+    mesh: &CellMesh<3>,
+    pts: &[[f64; 3]],
+    ci: usize,
+    edge_pos: &dyn Fn(u32, u32) -> Option<[f64; 3]>,
+) -> (bool, f64) {
+    let ct = mesh.types[ci];
+    let vs = mesh.cell(ci);
+    if ct == CellType::Tet {
+        let v = [
+            pts[vs[0] as usize],
+            pts[vs[1] as usize],
+            pts[vs[2] as usize],
+            pts[vs[3] as usize],
+        ];
+        let mut x = CurvedTet::straight(v).x;
+        let mut any = false;
+        for (k, &(i, j)) in EDGES.iter().enumerate() {
+            if let Some(q) = edge_pos(vs[i], vs[j]) {
+                x[4 + k] = q;
+                any = true;
+            }
+        }
+        if !any {
+            return (true, 1.0);
+        }
+        let ct_tet = CurvedTet::new(x);
+        return certify_curved_tet_bernstein(&ct_tet, MIN_SCALED_JACOBIAN);
+    }
+
+    let le = cell_local_edges(ct);
+    let corners: Vec<[f64; 3]> = vs.iter().map(|&v| pts[v as usize]).collect();
+    let mut nodes = corners.clone();
+    let mut edge_pts = Vec::with_capacity(le.len());
+    let mut any_curved = false;
+    for &(i, j) in le {
+        let p = if let Some(q) = edge_pos(vs[i], vs[j]) {
+            any_curved = true;
+            q
+        } else {
+            let (a, b) = (corners[i], corners[j]);
+            [
+                0.5 * (a[0] + b[0]),
+                0.5 * (a[1] + b[1]),
+                0.5 * (a[2] + b[2]),
+            ]
+        };
+        edge_pts.push(p);
+        nodes.push(p);
+    }
+
+    let qf_list: &[[usize; 4]] = match ct {
+        CellType::Prism => &PRISM_QUAD_FACES,
+        CellType::Hex => &HEX_QUAD_FACES,
+        _ => &[],
+    };
+    let mut has_qfn = false;
+    if !mesh.quad_face_nodes.is_empty() {
+        for qf in qf_list {
+            let q = [vs[qf[0]], vs[qf[1]], vs[qf[2]], vs[qf[3]]];
+            if mesh.quad_face_node(q).is_some() {
+                has_qfn = true;
+                break;
+            }
+        }
+    }
+    if !any_curved && !has_qfn {
+        let mut tmp = CellMesh::<3>::new();
+        tmp.points = corners;
+        let local_vs: Vec<u32> = (0..vs.len() as u32).collect();
+        tmp.push_cell(ct, &local_vs, mesh.label[ci]);
+        let sj = crate::mesh::quality::cell_scaled_jacobian_min(&tmp, 0);
+        return (sj.is_finite() && sj > MIN_SCALED_JACOBIAN, sj);
+    }
+
+    let geom_space = if has_qfn {
+        LagrangeSpace::Order2Tensor
+    } else {
+        LagrangeSpace::Order2Serendipity
+    };
+    if geom_space == LagrangeSpace::Order2Tensor {
+        match ct {
+            CellType::Prism => {
+                let q_edges = [[0usize, 7, 3, 6], [2, 8, 5, 7], [1, 6, 4, 8]];
+                for (lq, qf) in PRISM_QUAD_FACES.iter().enumerate() {
+                    let q = [vs[qf[0]], vs[qf[1]], vs[qf[2]], vs[qf[3]]];
+                    let p = mesh.quad_face_node(q).unwrap_or_else(|| {
+                        let c4 = qf.map(|idx| corners[idx]);
+                        let m4 = q_edges[lq].map(|ei| edge_pts[ei]);
+                        transfinite_quad_center(c4, m4)
+                    });
+                    nodes.push(p);
+                }
+            }
+            CellType::Hex => {
+                let q_edges = [
+                    [0usize, 3, 2, 1],
+                    [4, 5, 6, 7],
+                    [0, 9, 4, 8],
+                    [1, 10, 5, 9],
+                    [2, 11, 6, 10],
+                    [3, 8, 7, 11],
+                ];
+                for (lq, qf) in HEX_QUAD_FACES.iter().enumerate() {
+                    let q = [vs[qf[0]], vs[qf[1]], vs[qf[2]], vs[qf[3]]];
+                    let p = mesh.quad_face_node(q).unwrap_or_else(|| {
+                        let c4 = qf.map(|idx| corners[idx]);
+                        let m4 = q_edges[lq].map(|ei| edge_pts[ei]);
+                        transfinite_quad_center(c4, m4)
+                    });
+                    nodes.push(p);
+                }
+                let sum_c = corners.iter().fold([0.0; 3], |acc, p| {
+                    [acc[0] + p[0], acc[1] + p[1], acc[2] + p[2]]
+                });
+                nodes.push([sum_c[0] / 8.0, sum_c[1] / 8.0, sum_c[2] / 8.0]);
+            }
+            _ => {}
+        }
+    }
+
+    let iso = IsoparametricCell {
+        cell_type: ct,
+        geom_space,
+        curved: true,
+        nodes,
+    };
+    let mut eval_pts = lagrange_ref_nodes(ct, LagrangeSpace::Order2Tensor);
+    let qrule = quad_rule_mixed(ct, 4);
+    eval_pts.extend_from_slice(&qrule.pts);
+    let mut scratch_n = Vec::with_capacity(27);
+    let mut scratch_dn = Vec::with_capacity(27);
+    let inv_sqrt3 = 1.0 / 3.0_f64.sqrt();
+    let mut min_q = f64::INFINITY;
+
+    for xi in &eval_pts {
+        let je = iso.eval_into(xi, &mut scratch_n, &mut scratch_dn);
+        if !je.det.is_finite() {
+            return (false, -1.0);
+        }
+        let q = match ct {
+            CellType::Hex => {
+                let col_norm = |k: usize| {
+                    (je.j[0][k] * je.j[0][k] + je.j[1][k] * je.j[1][k] + je.j[2][k] * je.j[2][k])
+                        .sqrt()
+                };
+                let denom = col_norm(0) * col_norm(1) * col_norm(2);
+                if denom > 1e-300 {
+                    je.det / denom
+                } else {
+                    0.0
+                }
+            }
+            CellType::Prism => {
+                let j0 = [je.j[0][0], je.j[1][0], je.j[2][0]];
+                let j1 = [je.j[0][1], je.j[1][1], je.j[2][1]];
+                let j2 = [je.j[0][2], je.j[1][2], je.j[2][2]];
+                let t1 = [
+                    (2.0 * j1[0] - j0[0]) * inv_sqrt3,
+                    (2.0 * j1[1] - j0[1]) * inv_sqrt3,
+                    (2.0 * j1[2] - j0[2]) * inv_sqrt3,
+                ];
+                let sum_t2 = (j0[0] * j0[0] + j0[1] * j0[1] + j0[2] * j0[2])
+                    + (t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2]);
+                let n2 = (j2[0] * j2[0] + j2[1] * j2[1] + j2[2] * j2[2]).sqrt();
+                let denom = sum_t2 * n2;
+                if denom > 1e-300 {
+                    2.0 * je.det / denom
+                } else {
+                    0.0
+                }
+            }
+            _ => 1.0,
+        };
+        min_q = min_q.min(q);
+    }
+    let sj = if min_q.is_finite() { min_q } else { 0.0 };
+    (sj > MIN_SCALED_JACOBIAN, sj)
+}
+
+/// Propagates CAD curvature from outer boundary edges inward along parallel BL `Prism` stacks
+/// whenever the chord sagitta is comparable to the first thin prism layer thickness.
+fn propagate_bl_prism_stack_curvature(
+    mesh: &CellMesh<3>,
+    pts: &[[f64; 3]],
+    facet_edges: &BTreeSet<[u32; 2]>,
+    cand: &mut EdgeNodes,
+) {
+    if cand.is_empty() || !mesh.types.contains(&CellType::Prism) {
+        return;
+    }
+    // Map directed horizontal edge [a, b] of a Prism -> opposite parallel edge [a', b'] + prism height.
+    let mut prism_edge_step: BTreeMap<[u32; 2], Vec<([u32; 2], f64)>> = BTreeMap::new();
+    let mut tet_edge_max_h: BTreeMap<[u32; 2], f64> = BTreeMap::new();
+    for ci in 0..mesh.n_cells() {
+        let vs = mesh.cell(ci);
+        match mesh.types[ci] {
+            CellType::Prism => {
+                for &(i, j) in &[(0usize, 1usize), (1, 2), (2, 0)] {
+                    let (a0, b0) = (vs[i], vs[j]);
+                    let (a1, b1) = (vs[i + 3], vs[j + 3]);
+                    let h = 0.5
+                        * (norm(sub(pts[a1 as usize], pts[a0 as usize]))
+                            + norm(sub(pts[b1 as usize], pts[b0 as usize])));
+                    prism_edge_step
+                        .entry(pair(a0, b0))
+                        .or_default()
+                        .push((pair(a1, b1), h));
+                    prism_edge_step
+                        .entry(pair(a1, b1))
+                        .or_default()
+                        .push((pair(a0, b0), h));
+                }
+            }
+            CellType::Tet => {
+                let mut max_e = 0.0_f64;
+                for &(i, j) in &EDGES {
+                    max_e = max_e.max(norm(sub(pts[vs[j] as usize], pts[vs[i] as usize])));
+                }
+                for &(i, j) in &EDGES {
+                    let k = pair(vs[i], vs[j]);
+                    let entry = tet_edge_max_h.entry(k).or_insert(0.0);
+                    *entry = entry.max(max_e);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let cand_map: BTreeMap<[u32; 2], [f64; 3]> = cand.iter().copied().collect();
+    let mut extra: BTreeMap<[u32; 2], [f64; 3]> = BTreeMap::new();
+
+    for &(e0, q0) in cand.iter() {
+        let (pa0, pb0) = (pts[e0[0] as usize], pts[e0[1] as usize]);
+        let mid0 = [
+            0.5 * (pa0[0] + pb0[0]),
+            0.5 * (pa0[1] + pb0[1]),
+            0.5 * (pa0[2] + pb0[2]),
+        ];
+        let delta = sub(q0, mid0);
+        let d_norm = norm(delta);
+        if !(d_norm > 0.0 && d_norm.is_finite()) {
+            continue;
+        }
+
+        // Walk the unique interior prism chain from `e0`.
+        let mut chain: Vec<([u32; 2], f64)> = Vec::new();
+        let mut visited: BTreeSet<[u32; 2]> = BTreeSet::new();
+        visited.insert(e0);
+        let mut cur = e0;
+        let mut h_first = None;
+        while let Some(steps) = prism_edge_step.get(&cur) {
+            let next_opt = steps
+                .iter()
+                .find(|&&(ne, _)| !visited.contains(&ne) && !facet_edges.contains(&ne));
+            let Some(&(next_e, h_step)) = next_opt else {
+                break;
+            };
+            if h_first.is_none() {
+                h_first = Some(h_step);
+            }
+            visited.insert(next_e);
+            chain.push((next_e, h_step));
+            cur = next_e;
+        }
+        let Some(h0) = h_first else {
+            continue;
+        };
+        if d_norm < 0.20 * h0 || chain.is_empty() {
+            continue;
+        }
+        let h_stack: f64 = chain.iter().map(|&(_, h)| h).sum();
+        let h_core = tet_edge_max_h.get(&cur).copied().unwrap_or(0.0);
+        let decay_span = if h_stack < 4.0 * d_norm && h_core > 0.0 {
+            h_stack + 0.5 * h_core
+        } else {
+            h_stack
+        };
+        if !(decay_span > 0.0) {
+            continue;
+        }
+        let mut cum = 0.0;
+        let last_idx = chain.len() - 1;
+        for (idx, &(ek, hk)) in chain.iter().enumerate() {
+            cum += hk;
+            if cand_map.contains_key(&ek) {
+                continue;
+            }
+            // Keep the Tet-interface edge straight when the prism stack itself easily absorbs the sagitta.
+            if idx == last_idx && h_stack >= 4.0 * d_norm {
+                continue;
+            }
+            let w = (1.0 - cum / decay_span).clamp(0.0, 1.0);
+            if w <= 1e-6 {
+                continue;
+            }
+            let (pa, pb) = (pts[ek[0] as usize], pts[ek[1] as usize]);
+            let mid = [
+                0.5 * (pa[0] + pb[0]),
+                0.5 * (pa[1] + pb[1]),
+                0.5 * (pa[2] + pb[2]),
+            ];
+            let len = norm(sub(pb, pa));
+            let off = w * d_norm;
+            if len > 0.0 && off > MIN_OFFSET * len && off < MAX_OFFSET * len {
+                extra.entry(ek).or_insert([
+                    mid[0] + w * delta[0],
+                    mid[1] + w * delta[1],
+                    mid[2] + w * delta[2],
+                ]);
+            }
+        }
+    }
+
+    if !extra.is_empty() {
+        for (e, q) in cand.iter() {
+            extra.insert(*e, *q);
+        }
+        *cand = extra.into_iter().collect();
+    }
+}
+
+/// Deterministic mixed-cell P2 Jacobian untangler (`Tet` + `Prism` + `Hex`):
+/// 1. Attempts localized interior vertex relaxation (leaving all facet/QP vertices locked),
+/// 2. Binary-backtracks / bisects offending `edge_nodes` midpoints toward straight chord midpoints,
+///    falling back cleanly to straight (`scale = 0`) if needed so ALL curved cells strictly satisfy
+///    `scaled_jacobian > MIN_SCALED_JACOBIAN` (`0.10`).
+fn untangle_mixed_cell_mesh(
+    mesh: &mut CellMesh<3>,
+    cand: &mut EdgeNodes,
+    periodic_edge_parent: &CurvedEdgeTable,
+) -> CurveReport {
+    if cand.is_empty() {
+        return CurveReport::default();
+    }
+    let qp_set: BTreeSet<[u32; 2]> = mesh.qp_edges.iter().map(|&[a, b]| pair(a, b)).collect();
+    let index: BTreeMap<[u32; 2], usize> =
+        cand.iter().enumerate().map(|(i, (e, _))| (*e, i)).collect();
+
+    // Collect non-QP cells touching >= 1 candidate curved edge.
+    let mut curved_cells: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut edge_to_cells: Vec<Vec<usize>> = vec![Vec::new(); cand.len()];
+    for ci in 0..mesh.n_cells() {
+        let vs = mesh.cell(ci);
+        let le = cell_local_edges(mesh.types[ci]);
+        let mut is_qp = false;
+        let mut eids = Vec::new();
+        for &(i, j) in le {
+            let pr = pair(vs[i], vs[j]);
+            if qp_set.contains(&pr) {
+                is_qp = true;
+                break;
+            }
+            if let Some(&idx) = index.get(&pr) {
+                eids.push(idx);
+            }
+        }
+        if !is_qp && !eids.is_empty() {
+            let k = curved_cells.len();
+            for &ei in &eids {
+                edge_to_cells[ei].push(k);
+            }
+            curved_cells.push((ci, eids));
+        }
+    }
+
+    if curved_cells.is_empty() {
+        return CurveReport::default();
+    }
+
+    // Step 1: Try interior vertex relaxation (only touching strictly non-facet vertices) if any cell fails at s=1.0.
+    let mut locked = vec![false; mesh.n_points()];
+    for f in 0..mesh.n_facets() {
+        for &v in mesh.facet(f) {
+            if (v as usize) < locked.len() {
+                locked[v as usize] = true;
+            }
+        }
+    }
+    for &[a, b] in &qp_set {
+        if (a as usize) < locked.len() {
+            locked[a as usize] = true;
+        }
+        if (b as usize) < locked.len() {
+            locked[b as usize] = true;
+        }
+    }
+    let cand_lookup_full =
+        |a: u32, b: u32| -> Option<[f64; 3]> { index.get(&pair(a, b)).map(|&ei| cand[ei].1) };
+    let mut failing_init = Vec::new();
+    for &(ci, _) in &curved_cells {
+        if !mixed_cell_cert_with_edges(mesh, &mesh.points, ci, &cand_lookup_full).0 {
+            failing_init.push(ci);
+        }
+    }
+    if !failing_init.is_empty() {
+        let mut v_cells: Vec<Vec<usize>> = vec![Vec::new(); mesh.n_points()];
+        for c in 0..mesh.n_cells() {
+            for &v in mesh.cell(c) {
+                v_cells[v as usize].push(c);
+            }
+        }
+        let mut active_verts: BTreeSet<u32> = BTreeSet::new();
+        for &ci in &failing_init {
+            for &v in mesh.cell(ci) {
+                if !locked[v as usize] {
+                    active_verts.insert(v);
+                }
+            }
+        }
+        if !active_verts.is_empty() {
+            let mut pts = mesh.points.clone();
+            let orig_pts = pts.clone();
+            let active_vec: Vec<u32> = active_verts.into_iter().collect();
+            for _sweep in 0..6 {
+                let mut improved = false;
+                for &v in &active_vec {
+                    let cur_p = pts[v as usize];
+                    let eval_v_star = |cand_p: [f64; 3],
+                                       pts_buf: &mut Vec<[f64; 3]>|
+                     -> Option<f64> {
+                        let saved = pts_buf[v as usize];
+                        pts_buf[v as usize] = cand_p;
+                        let mut worst = f64::INFINITY;
+                        let mut valid = true;
+                        for &ci in &v_cells[v as usize] {
+                            let vs = mesh.cell(ci);
+                            if mesh.types[ci] == CellType::Tet {
+                                let vol = crate::mesh::cells::simplex_signed_measure::<3>(&[
+                                    pts_buf[vs[0] as usize],
+                                    pts_buf[vs[1] as usize],
+                                    pts_buf[vs[2] as usize],
+                                    pts_buf[vs[3] as usize],
+                                ]);
+                                let mut tmp_m = CellMesh::<3>::new();
+                                tmp_m.points = vs.iter().map(|&u| pts_buf[u as usize]).collect();
+                                tmp_m.push_cell(CellType::Tet, &[0, 1, 2, 3], mesh.label[ci]);
+                                if !(vol.is_finite()
+                                    && vol > 0.0
+                                    && crate::mesh::quality::cell_scaled_jacobian_min(&tmp_m, 0)
+                                        > 0.05)
+                                {
+                                    valid = false;
+                                    break;
+                                }
+                            } else {
+                                let mut tmp_m = CellMesh::<3>::new();
+                                tmp_m.points = vs.iter().map(|&u| pts_buf[u as usize]).collect();
+                                let local_vs: Vec<u32> = (0..vs.len() as u32).collect();
+                                tmp_m.push_cell(mesh.types[ci], &local_vs, mesh.label[ci]);
+                                if !(tmp_m.measure(0) > 0.0
+                                    && crate::mesh::quality::cell_scaled_jacobian_min(&tmp_m, 0)
+                                        > MIN_SCALED_JACOBIAN)
+                                {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                            let (_ok, sj) =
+                                mixed_cell_cert_with_edges(mesh, pts_buf, ci, &cand_lookup_full);
+                            worst = worst.min(sj);
+                        }
+                        pts_buf[v as usize] = saved;
+                        valid.then_some(worst)
+                    };
+                    let Some(mut cur_worst) = eval_v_star(cur_p, &mut pts) else {
+                        continue;
+                    };
+                    if cur_worst > MIN_SCALED_JACOBIAN + 0.05 {
+                        continue;
+                    }
+                    let mut disp = [0.0; 3];
+                    let mut w_sum = 0.0;
+                    let mut nbs: BTreeSet<u32> = BTreeSet::new();
+                    for &ci in &v_cells[v as usize] {
+                        let vs = mesh.cell(ci);
+                        for &u in vs {
+                            if u != v {
+                                nbs.insert(u);
+                            }
+                        }
+                        for &(i, j) in cell_local_edges(mesh.types[ci]) {
+                            if let Some(q) = cand_lookup_full(vs[i], vs[j]) {
+                                let (pa, pb) = (pts[vs[i] as usize], pts[vs[j] as usize]);
+                                let mid = [
+                                    0.5 * (pa[0] + pb[0]),
+                                    0.5 * (pa[1] + pb[1]),
+                                    0.5 * (pa[2] + pb[2]),
+                                ];
+                                for d in 0..3 {
+                                    disp[d] += 2.0 * (q[d] - mid[d]);
+                                }
+                                w_sum += 2.0;
+                            }
+                        }
+                    }
+                    let mut dirs = Vec::new();
+                    if w_sum > 0.0 {
+                        dirs.push(sub(
+                            [
+                                orig_pts[v as usize][0] + disp[0] / w_sum,
+                                orig_pts[v as usize][1] + disp[1] / w_sum,
+                                orig_pts[v as usize][2] + disp[2] / w_sum,
+                            ],
+                            cur_p,
+                        ));
+                    }
+                    if !nbs.is_empty() {
+                        let inv = 1.0 / (nbs.len() as f64);
+                        let mut bary = [0.0; 3];
+                        for &u in &nbs {
+                            for d in 0..3 {
+                                bary[d] += pts[u as usize][d] * inv;
+                            }
+                        }
+                        dirs.push(sub(bary, cur_p));
+                    }
+                    let mut best_p = cur_p;
+                    for dir in dirs {
+                        if norm(dir) <= 1e-15 {
+                            continue;
+                        }
+                        for &alpha in &[1.0, 0.5, 0.25, 0.125] {
+                            let cand_p = [
+                                cur_p[0] + alpha * dir[0],
+                                cur_p[1] + alpha * dir[1],
+                                cur_p[2] + alpha * dir[2],
+                            ];
+                            if let Some(sc) = eval_v_star(cand_p, &mut pts) {
+                                if sc > cur_worst + 1e-5 {
+                                    cur_worst = sc;
+                                    best_p = cand_p;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if best_p != cur_p {
+                        pts[v as usize] = best_p;
+                        improved = true;
+                    }
+                }
+                if !improved {
+                    break;
+                }
+            }
+            mesh.points = pts;
+        }
+    }
+
+    // Step 2: Binary-backtracking edge damping + straight fallback targeting `min_scaled_jacobian > 0.10`.
+    let mut scale = vec![1.0_f64; cand.len()];
+    let mut cell_sj = vec![1.0_f64; curved_cells.len()];
+    let mut active: Vec<usize> = (0..curved_cells.len()).collect();
+    let mut queued = vec![false; curved_cells.len()];
+
+    for _round in 0..64 {
+        let mut failing: Vec<usize> = Vec::new();
+        for &k in &active {
+            let ci = curved_cells[k].0;
+            let edge_pos = |a: u32, b: u32| -> Option<[f64; 3]> {
+                let &ei = index.get(&pair(a, b))?;
+                let s = scale[ei];
+                if s <= 0.0 {
+                    return None;
+                }
+                let (pa, pb) = (mesh.points[a as usize], mesh.points[b as usize]);
+                let mid = [
+                    0.5 * (pa[0] + pb[0]),
+                    0.5 * (pa[1] + pb[1]),
+                    0.5 * (pa[2] + pb[2]),
+                ];
+                let q = cand[ei].1;
+                Some([
+                    mid[0] + s * (q[0] - mid[0]),
+                    mid[1] + s * (q[1] - mid[1]),
+                    mid[2] + s * (q[2] - mid[2]),
+                ])
+            };
+            let (ok, sj) = mixed_cell_cert_with_edges(mesh, &mesh.points, ci, &edge_pos);
+            cell_sj[k] = sj;
+            if !ok {
+                failing.push(k);
+            }
+        }
+        if failing.is_empty() {
+            // Verify ALL curved cells before concluding so delayed couplings never escape.
+            let mut full_failing = Vec::new();
+            for (k, &(ci, ref eids)) in curved_cells.iter().enumerate() {
+                if !eids.iter().any(|&ei| scale[ei] > 0.0) {
+                    continue;
+                }
+                let edge_pos = |a: u32, b: u32| -> Option<[f64; 3]> {
+                    let &ei = index.get(&pair(a, b))?;
+                    let s = scale[ei];
+                    if s <= 0.0 {
+                        return None;
+                    }
+                    let (pa, pb) = (mesh.points[a as usize], mesh.points[b as usize]);
+                    let mid = [
+                        0.5 * (pa[0] + pb[0]),
+                        0.5 * (pa[1] + pb[1]),
+                        0.5 * (pa[2] + pb[2]),
+                    ];
+                    let q = cand[ei].1;
+                    Some([
+                        mid[0] + s * (q[0] - mid[0]),
+                        mid[1] + s * (q[1] - mid[1]),
+                        mid[2] + s * (q[2] - mid[2]),
+                    ])
+                };
+                let (ok, sj) = mixed_cell_cert_with_edges(mesh, &mesh.points, ci, &edge_pos);
+                cell_sj[k] = sj;
+                if !ok {
+                    full_failing.push(k);
+                }
+            }
+            if full_failing.is_empty() {
+                break;
+            }
+            failing = full_failing;
+        }
+        let mut bump: BTreeSet<usize> = BTreeSet::new();
+        for k in failing {
+            for &ei in &curved_cells[k].1 {
+                if scale[ei] > 0.0 {
+                    bump.insert(ei);
+                }
+            }
+        }
+        if bump.is_empty() {
+            break;
+        }
+        for &ei in &bump {
+            let next = scale[ei] * 0.5;
+            scale[ei] = if next < 1e-3 { 0.0 } else { next };
+        }
+        if !periodic_edge_parent.is_empty() {
+            for _sync_pass in 0..4 {
+                let mut changed = false;
+                for (ci, (ce, _)) in cand.iter().enumerate() {
+                    if let Some((pe, _)) = periodic_edge_parent.get(ce) {
+                        if let Some(&pi) = index.get(pe) {
+                            let mn = scale[ci].min(scale[pi]);
+                            if scale[ci] != mn {
+                                scale[ci] = mn;
+                                bump.insert(ci);
+                                changed = true;
+                            }
+                            if scale[pi] != mn {
+                                scale[pi] = mn;
+                                bump.insert(pi);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        active.clear();
+        for ei in bump {
+            for &k in &edge_to_cells[ei] {
+                if !queued[k] {
+                    queued[k] = true;
+                    active.push(k);
+                }
+            }
+        }
+        active.sort_unstable();
+        for &k in &active {
+            queued[k] = false;
+        }
+    }
+
+    // Materialize surviving edge nodes + optional periodic sync.
+    let mut report = CurveReport::default();
+    let mut node_by_idx: Vec<Option<[f64; 3]>> = vec![None; cand.len()];
+    for (ei, (pr, q)) in cand.iter().enumerate() {
+        let s = scale[ei];
+        if s <= 0.0 {
+            report.straightened += 1;
+            continue;
+        }
+        if s < 1.0 {
+            report.relaxed += 1;
+        }
+        let (pa, pb) = (mesh.points[pr[0] as usize], mesh.points[pr[1] as usize]);
+        let mid = [
+            0.5 * (pa[0] + pb[0]),
+            0.5 * (pa[1] + pb[1]),
+            0.5 * (pa[2] + pb[2]),
+        ];
+        node_by_idx[ei] = Some([
+            mid[0] + s * (q[0] - mid[0]),
+            mid[1] + s * (q[1] - mid[1]),
+            mid[2] + s * (q[2] - mid[2]),
+        ]);
+    }
+    if !periodic_edge_parent.is_empty() {
+        for _sync_pass in 0..4 {
+            for (ei, (ce, _)) in cand.iter().enumerate() {
+                if let Some((pe, shift)) = periodic_edge_parent.get(ce) {
+                    if let Some(&pi) = index.get(pe) {
+                        node_by_idx[ei] = node_by_idx[pi]
+                            .map(|qp| [qp[0] + shift[0], qp[1] + shift[1], qp[2] + shift[2]]);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut kept: BTreeSet<[u32; 2]> = BTreeSet::new();
+    for (ei, (pr, _)) in cand.iter().enumerate() {
+        if let Some(qn) = node_by_idx[ei] {
+            out.push((*pr, qn));
+            kept.insert(*pr);
+        }
+    }
+    report.curved_edges = out.len();
+    let mut min_sj = f64::INFINITY;
+    let mut n_cells = 0usize;
+    for (k, (_, eids)) in curved_cells.iter().enumerate() {
+        if eids.iter().any(|&ei| kept.contains(&cand[ei].0)) {
+            n_cells += 1;
+            min_sj = min_sj.min(cell_sj[k]);
+        }
+    }
+    report.curved_cells = n_cells;
+    report.min_scaled_jacobian = if min_sj.is_finite() { min_sj } else { 1.0 };
+    *cand = out;
+    report
+}
+
+/// Curves boundary/interface edges of ANY 3D [`CellMesh<3>`] (`Tet`, `Prism`, `Hex`, `Tri3`, `Quad4`),
+/// projecting onto `c3` (`Complex3::crease` / `Complex3::surface_of`) or `dom` (`Domain3`), propagating
+/// curvature along thin BL prism stacks, and untangling curved P2 Jacobians (`> MIN_SCALED_JACOBIAN`).
+pub fn curve_cell_mesh_3d(
+    mesh: &mut CellMesh<3>,
+    dom: &dyn Domain3,
+    c3: Option<&geom::complex::Complex3>,
+    labels: Option<&geom::labels::LabelMap>,
+) -> CurveReport {
+    if mesh.n_cells() == 0 || mesh.n_facets() == 0 {
+        return CurveReport::default();
+    }
+    // Collect edges & incident facet labels from BOTH Tri3 and Quad4 boundary/interface facets,
+    // plus triangulated facets for periodic edge pairing.
+    let mut edge_labs: BTreeMap<[u32; 2], Vec<i32>> = BTreeMap::new();
+    let mut tri_facets: Vec<[u32; 3]> = Vec::new();
+    let mut tri_facet_labels: Vec<i32> = Vec::new();
+    for f in 0..mesh.n_facets() {
+        let fv = mesh.facet(f);
+        let lab = mesh.facet_label[f];
+        let n = fv.len();
+        if n < 3 {
+            continue;
+        }
+        for k in 0..n {
+            edge_labs
+                .entry(pair(fv[k], fv[(k + 1) % n]))
+                .or_default()
+                .push(lab);
+        }
+        if n == 3 {
+            tri_facets.push([fv[0], fv[1], fv[2]]);
+            tri_facet_labels.push(lab);
+        } else if n == 4 {
+            tri_facets.push([fv[0], fv[1], fv[2]]);
+            tri_facet_labels.push(lab);
+            tri_facets.push([fv[0], fv[2], fv[3]]);
+            tri_facet_labels.push(lab);
+        }
+    }
+    let facet_edges: BTreeSet<[u32; 2]> = edge_labs.keys().copied().collect();
+    let edges: Vec<([u32; 2], Vec<i32>)> = edge_labs.into_iter().collect();
+    let pts = &mesh.points;
+    const CURVE_CHUNK: usize = 256;
+    let mut nodes: Vec<Option<[f64; 3]>> = crate::par::map_chunks(&edges, CURVE_CHUNK, |slice| {
+        slice
+            .iter()
+            .map(|([a, b], labs)| {
+                let (pa, pb) = (pts[*a as usize], pts[*b as usize]);
+                let mid = [
+                    0.5 * (pa[0] + pb[0]),
+                    0.5 * (pa[1] + pb[1]),
+                    0.5 * (pa[2] + pb[2]),
+                ];
+                let len = norm(sub(pb, pa));
+                if len == 0.0 {
+                    return None;
+                }
+                let q = if let Some(cx3) = c3 {
+                    match project_edge_from_complex3(cx3, labels, labs, mid, pa, pb) {
+                        Some(opt_q) => opt_q?,
+                        None => dom.classify_and_project_edge(mid, pa, pb)?,
+                    }
+                } else {
+                    dom.classify_and_project_edge(mid, pa, pb)?
+                };
+                let off = norm(sub(q, mid));
+                (off > MIN_OFFSET * len
+                    && off < MAX_OFFSET * len
+                    && q.iter().all(|x| x.is_finite()))
+                .then_some(q)
+            })
+            .collect::<Vec<_>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+
+    let edge_keys: Vec<[u32; 2]> = edges.iter().map(|&(e, _)| e).collect();
+    let periodic_pairs = dom.periodic_pairs_3d();
+    let periodic_edge_parent = if !periodic_pairs.is_empty() && !edge_keys.is_empty() {
+        let (_, e_map) = periodic_edge_parent_map_from_facets(
+            &|v| pts[v as usize],
+            &tri_facets,
+            &tri_facet_labels,
+            &edge_keys,
+            &periodic_pairs,
+        );
+        sync_periodic_edge_nodes(&edge_keys, &mut nodes, &e_map);
+        e_map
+    } else {
+        HashMap::new()
+    };
+
+    let mut cand: EdgeNodes = Vec::new();
+    for ((e, _), n) in edges.iter().zip(&nodes) {
+        if let Some(q) = n {
+            cand.push((*e, *q));
+        }
+    }
+    let present: BTreeSet<[u32; 2]> = cand.iter().map(|&(e, _)| e).collect();
+    for &(e, q) in &mesh.edge_nodes {
+        if !facet_edges.contains(&e) && !present.contains(&e) {
+            cand.push((e, q));
+        }
+    }
+
+    propagate_bl_prism_stack_curvature(mesh, &mesh.points, &facet_edges, &mut cand);
+    let report = untangle_mixed_cell_mesh(mesh, &mut cand, &periodic_edge_parent);
+    mesh.set_edge_nodes(cand);
+    report
+}
+
+/// Validates and untangles pre-existing curved `edge_nodes` on a mixed 3D [`CellMesh<3>`]
+/// (`Tet`, `Prism`, `Hex`) targeting `min_scaled_jacobian > MIN_SCALED_JACOBIAN` (`0.10`).
+pub fn untangle_curved_cell_mesh_3d(mesh: &mut CellMesh<3>) -> CurveReport {
+    if mesh.edge_nodes.is_empty() || mesh.n_cells() == 0 {
+        return CurveReport::default();
+    }
+    let mut cand = mesh.edge_nodes.clone();
+    let empty_per = HashMap::new();
+    let report = untangle_mixed_cell_mesh(mesh, &mut cand, &empty_per);
+    mesh.set_edge_nodes(cand);
+    report
+}
+
+/// Curves boundary/interface edges of a 3D [`CellMesh<3>`] using `Complex3::crease` /
 /// `Complex3::surface_of` directly when `c3` is `Some`, falling back cleanly to [`curve_boundary_edges`].
 pub fn curve_boundary_edges_with_complex3(
     mesh: &mut CellMesh<3>,
@@ -1352,7 +2334,7 @@ pub fn curve_boundary_edges_with_complex3(
     if mesh.types.iter().any(|&t| t != CellType::Tet)
         || (0..mesh.n_facets()).any(|f| mesh.facet(f).len() != 3)
     {
-        return CurveReport::default();
+        return curve_cell_mesh_3d(mesh, dom, Some(c3), labels);
     }
     let cells: Vec<[u32; 4]> = (0..mesh.n_cells())
         .map(|c| {
@@ -1477,13 +2459,13 @@ pub fn curve_solver_mesh_with_complex3(
     report
 }
 
-/// Curves the edges of the boundary and interface facets of a tetrahedral `CellMesh` (replacing its list of curved edges). Meshes with
-/// cells that are not tetrahedra or facets that are not triangles are left as they are.
+/// Curves the edges of the boundary and interface facets of a 3D `CellMesh` (`Tet`, `Prism`,
+/// `Hex`, `Tri3`, `Quad4`), replacing its list of curved edges and untangling curved P2 Jacobians.
 pub fn curve_boundary_edges(mesh: &mut CellMesh<3>, dom: &dyn Domain3) -> CurveReport {
     if mesh.types.iter().any(|&t| t != CellType::Tet)
         || (0..mesh.n_facets()).any(|f| mesh.facet(f).len() != 3)
     {
-        return CurveReport::default();
+        return curve_cell_mesh_3d(mesh, dom, None, None);
     }
     let cells: Vec<[u32; 4]> = (0..mesh.n_cells())
         .map(|c| {
@@ -1500,7 +2482,7 @@ pub fn curve_boundary_edges(mesh: &mut CellMesh<3>, dom: &dyn Domain3) -> CurveR
         .collect();
     let mut pts = mesh.points.clone();
     let (mut cand, periodic_edge_parent) =
-        collect_curved_candidates(&|v| pts[v as usize], &facets, dom);
+        collect_curved_candidates(&|v| pts[v as usize], &facets, Some(&mesh.facet_label), dom);
     if relax_interior_for_curving(&mut pts, &cells, &facets, &cand, &HashSet::new(), &[]) > 0 {
         mesh.points = pts.clone();
     }
@@ -1556,7 +2538,7 @@ pub fn curve_solver_mesh(mesh: &mut SimplexMesh, dom: &dyn Domain3) -> CurveRepo
             .collect();
         let qp_backup = mesh.qp_edge_list();
         let (mut cand, periodic_edge_parent) =
-            collect_curved_candidates(&|v| pts[v as usize], &facets, dom);
+            collect_curved_candidates(&|v| pts[v as usize], &facets, Some(&mesh.facet_labels), dom);
         if relax_interior_for_curving(
             &mut pts,
             &cells,
@@ -1610,13 +2592,16 @@ pub fn curve_solver_mesh(mesh: &mut SimplexMesh, dom: &dyn Domain3) -> CurveRepo
     if cells.is_empty() {
         return CurveReport::default();
     }
-    let facets: Vec<[u32; 3]> = (0..mesh.n_facets())
-        .filter_map(|f| {
-            let fv = mesh.facet(f);
-            let tri = [fv[0], fv[1], fv[2]];
-            tri.iter().all(|&v| phys_v[v as usize]).then_some(tri)
-        })
-        .collect();
+    let mut facets: Vec<[u32; 3]> = Vec::new();
+    let mut facet_labels: Vec<i32> = Vec::new();
+    for f in 0..mesh.n_facets() {
+        let fv = mesh.facet(f);
+        let tri = [fv[0], fv[1], fv[2]];
+        if tri.iter().all(|&v| phys_v[v as usize]) {
+            facets.push(tri);
+            facet_labels.push(mesh.facet_labels[f]);
+        }
+    }
     let existing = mesh.edge_node_list();
     let qp_backup = mesh.qp_edge_list();
     let mut pts: Vec<[f64; 3]> = (0..mesh.n_points())
@@ -1629,7 +2614,7 @@ pub fn curve_solver_mesh(mesh: &mut SimplexMesh, dom: &dyn Domain3) -> CurveRepo
         })
         .collect();
     let (mut phys_nodes, periodic_edge_parent) =
-        collect_curved_candidates(&|v| pts[v as usize], &facets, dom);
+        collect_curved_candidates(&|v| pts[v as usize], &facets, Some(&facet_labels), dom);
     if relax_interior_for_curving(
         &mut pts,
         &cells,

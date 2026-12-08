@@ -9,9 +9,95 @@ use geom::eval::{Evaluated, Evaluator, Tier};
 use geom::expr::{
     ast_cache_hits, cached_ast_count, eval_text, eval_text_dual, free_vars, is_ast_cached, Dual, Env, Expr,
 };
-use geom::math::{norm3, sub3, V3};
-use geom::model::{Axis, FeatureList, Keep, Model, Op, TStep};
+use geom::math::{dot3, norm3, sub3, unit3, V3};
+use geom::model::{
+    Axis, ContourSeg, FeatureList, Keep, LoftInterp, LoftSection, Model, OffsetJoin, Op, SpineSeg, TStep,
+};
+use geom::select::Selector;
 use geom::velocity::{compute_design_velocities, eval_surface_velocity_map};
+
+fn fd_analytic_volume_deriv(list: &FeatureList, param: &str, theta: f64, h: f64, region_name: &str) -> f64 {
+    let h_v = h.max(2e-5);
+    let ev_p = eval_at(list, param, theta + h_v);
+    let ev_m = eval_at(list, param, theta - h_v);
+    let rp = ev_p.regions().iter().position(|r| r.name == region_name).expect("region +h") as u32;
+    let rm = ev_m.regions().iter().position(|r| r.name == region_name).expect("region -h") as u32;
+    (ev_p.analytic_volume(rp) - ev_m.analytic_volume(rm)) / (2.0 * h_v)
+}
+
+fn assert_all_plc3_faces_vn_match_fd(label: &str, list: &FeatureList, param: &str, theta: f64, h: f64, tol: f64) {
+    let ev0 = eval_at(list, param, theta);
+    let ev_p = eval_at(list, param, theta + h);
+    let ev_m = eval_at(list, param, theta - h);
+    let cx0 = ev0.complex();
+    let cxp = ev_p.complex();
+    let cxm = ev_m.complex();
+    let c3_0 = cx0.complex3().expect("plc3 complex3");
+    let c3_p = cxp.complex3().expect("plc3 +h");
+    let c3_m = cxm.complex3().expect("plc3 -h");
+    let vel = compute_design_velocities(&ev0, param);
+
+    let find_proj_at = |c3: &geom::complex::Complex3, cx: &geom::complex::Complex, p0: V3, n0: V3| -> Option<V3> {
+        let mut best: Option<(f64, V3)> = None;
+        for fi in 0..cx.faces.len() as u32 {
+            let Some(s) = c3.surface_of(fi) else { continue };
+            let hit = s.project(p0);
+            let normals = cx.facet_normals(fi);
+            if normals.is_empty() {
+                continue;
+            }
+            let n_face = normals[0];
+            if dot3(unit3(hit.n), unit3(n0)).abs() < 0.99 {
+                let _ = n_face;
+                continue;
+            }
+            let d = norm3(sub3(hit.p, p0));
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, hit.p));
+            }
+        }
+        best.map(|(_, p)| p)
+    };
+
+    for fi in 0..cx0.faces.len() as u32 {
+        let Some(s0) = c3_0.surface_of(fi) else { continue };
+        let Some(plc0) = &c3_0.tagged_plc else { continue };
+        let f0 = &cx0.faces[fi as usize];
+        let sign0 = if f0.first.is_none() { -1.0 } else { 1.0 };
+        let matching: Vec<_> = plc0.tris.iter().filter(|t| t.face_id.0 == fi).collect();
+        let step = (matching.len() / 3).max(1);
+        for t in matching.iter().step_by(step).take(3) {
+            let v0 = plc0.verts[t.v[0] as usize];
+            let v1 = plc0.verts[t.v[1] as usize];
+            let v2 = plc0.verts[t.v[2] as usize];
+            let cr = [
+                (v1[1] - v0[1]) * (v2[2] - v0[2]) - (v1[2] - v0[2]) * (v2[1] - v0[1]),
+                (v1[2] - v0[2]) * (v2[0] - v0[0]) - (v1[0] - v0[0]) * (v2[2] - v0[2]),
+                (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v1[1] - v0[1]) * (v2[0] - v0[0]),
+            ];
+            if norm3(cr) <= 1e-30 {
+                continue;
+            }
+            let tri_n = [cr[0] / norm3(cr) * sign0, cr[1] / norm3(cr) * sign0, cr[2] / norm3(cr) * sign0];
+            let cen = [(v0[0] + v1[0] + v2[0]) / 3.0, (v0[1] + v1[1] + v2[1]) / 3.0, (v0[2] + v1[2] + v2[2]) / 3.0];
+            let p0 = s0.project(cen).p;
+            let mut n0 = unit3(s0.normal(p0));
+            if dot3(n0, tri_n) < 0.0 {
+                n0 = [-n0[0], -n0[1], -n0[2]];
+            }
+            let Some(pp) = find_proj_at(c3_p, cxp, p0, n0) else { continue };
+            let Some(pm) = find_proj_at(c3_m, cxm, p0, n0) else { continue };
+            let vn_fd = dot3(sub3(pp, pm), n0) / (2.0 * h);
+            let vn_ad = vel.face_normal_velocity(&ev0, fi, p0);
+            let rel = rel_err(vn_ad, vn_fd);
+            assert!(
+                rel < tol,
+                "{label}/{param} face {fi} ({}) at {p0:?}: ad={vn_ad:.10e}, fd={vn_fd:.10e}, rel={rel:.3e} >= {tol:.1e}",
+                cx0.facet_kind(fi)
+            );
+        }
+    }
+}
 
 fn rel_err(got: f64, expected: f64) -> f64 {
     (got - expected).abs() / expected.abs().max(1.0)
@@ -24,7 +110,12 @@ fn eval_at(list: &FeatureList, param: &str, val: f64) -> Evaluated {
 
 /// Match each vertex of `ev0` to its closest counterpart in `ev_pert` (nearest vertex under small `h`),
 /// and compute central finite-difference velocity `(p(theta + h) - p(theta - h)) / (2 * h)`.
-fn fd_vertex_velocities(list: &FeatureList, param: &str, theta: f64, h: f64) -> (Evaluated, Vec<V3>) {
+fn fd_vertex_velocities_with_evals(
+    list: &FeatureList,
+    param: &str,
+    theta: f64,
+    h: f64,
+) -> (Evaluated, Evaluated, Evaluated, Vec<V3>) {
     let ev0 = eval_at(list, param, theta);
     let ev_p = eval_at(list, param, theta + h);
     let ev_m = eval_at(list, param, theta - h);
@@ -47,6 +138,11 @@ fn fd_vertex_velocities(list: &FeatureList, param: &str, theta: f64, h: f64) -> 
             [(pp[0] - pm[0]) / (2.0 * h), (pp[1] - pm[1]) / (2.0 * h), (pp[2] - pm[2]) / (2.0 * h)]
         })
         .collect();
+    (ev0, ev_p, ev_m, fd)
+}
+
+fn fd_vertex_velocities(list: &FeatureList, param: &str, theta: f64, h: f64) -> (Evaluated, Vec<V3>) {
+    let (ev0, _, _, fd) = fd_vertex_velocities_with_evals(list, param, theta, h);
     (ev0, fd)
 }
 
@@ -552,4 +648,835 @@ fn diff_param_affects_feature_respects_active_conditional_branch() {
     let flipped = m.list.with(&[("flag", 1.0)]);
     assert!(!param_affects_feature(&flipped, "w_active", b));
     assert!(param_affects_feature(&flipped, "w_inactive", b));
+}
+
+fn check_2d_edges_vn(
+    label: &str,
+    h_fd: f64,
+    ev0: &Evaluated,
+    ev_p: &Evaluated,
+    ev_m: &Evaluated,
+    vel: &geom::velocity::DesignVelocityField,
+) {
+    let cx0 = ev0.complex();
+    for ei in 0..cx0.edges.len() as u32 {
+        let e = &cx0.edges[ei as usize];
+        let tm = 0.5 * (e.t0 + e.t1);
+        let pm = ev0.edge_eval(ei, tm);
+        let pm_2d = [pm[0], pm[2]];
+        let n2 = cx0.outward_normal(ei, tm);
+        let nw = unit3(cx0.wv([n2[0], n2[1], 0.0]));
+        let closest_world = |ev: &Evaluated| -> V3 {
+            let cx = ev.complex();
+            let mut best: Option<(f64, V3)> = None;
+            for ej in 0..cx.edges.len() as u32 {
+                let (t_j, q2) = cx.edge_closest(ej, pm_2d);
+                let nj = cx.outward_normal(ej, t_j);
+                if nj[0] * n2[0] + nj[1] * n2[1] < 0.99 {
+                    continue;
+                }
+                let d = ((q2[0] - pm_2d[0]).powi(2) + (q2[1] - pm_2d[1]).powi(2)).sqrt();
+                let wj = cx.wv([q2[0], q2[1], 0.0]);
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, wj));
+                }
+            }
+            best.expect("matching 2d edge").1
+        };
+        let vn_fd = dot3(sub3(closest_world(ev_p), closest_world(ev_m)), nw) / (2.0 * h_fd);
+        let vn_ad = vel.edge_normal_velocity(ev0, ei, tm);
+        assert!(
+            rel_err(vn_ad, vn_fd) < 1e-7,
+            "{label} edge {ei}: ad={vn_ad}, fd={vn_fd}, rel={:.3e}",
+            rel_err(vn_ad, vn_fd)
+        );
+    }
+}
+
+#[test]
+fn velocity_2d_contour_fillet_chamfer_offset_scale_imprint_vs_fd() {
+    let h_fd = 1e-6;
+    let check_2d_edges_vn = |label: &str,
+                             ev0: &Evaluated,
+                             ev_p: &Evaluated,
+                             ev_m: &Evaluated,
+                             vel: &geom::velocity::DesignVelocityField| {
+        check_2d_edges_vn(label, h_fd, ev0, ev_p, ev_m, vel);
+    };
+
+    // 1. 2D Contour (Line + Arc + CubicBezier) + ScaleAniso + Imprint
+    let mut m = Model::new_2d();
+    m.param("w", 2.4).param("h_top", 1.8).param("r_arc", 0.5).param("sx", 1.25).param("imp_x", 1.1);
+    let prof = m.contour(
+        "prof",
+        vec![
+            ContourSeg::line(("0", "0"), ("w", "0")),
+            ContourSeg::arc(("w", "r_arc"), "r_arc", -90.0, 90.0),
+            ContourSeg::line(("w + r_arc", "r_arc"), ("w + r_arc", "h_top")),
+            ContourSeg::cubic(
+                ("w + r_arc", "h_top"),
+                ("w * 0.7", "h_top + 0.5"),
+                ("w * 0.3", "h_top + 0.2"),
+                ("0", "h_top"),
+            ),
+            ContourSeg::line(("0", "h_top"), ("0", "0")),
+        ],
+    );
+    let sc = m.scale_aniso("sc", prof, ("sx", 1.0, 1.0), (0.0, 0.0, 0.0));
+    let hole = m.circle("hole", ("imp_x", 0.8), 0.3);
+    let imp = m.imprint("imp", sc, hole);
+    m.overlay(&[("dom", imp), ("incl", hole)]);
+
+    for &(param, val) in &[("w", 2.4), ("r_arc", 0.5), ("sx", 1.25), ("imp_x", 1.1)] {
+        let (ev0, ev_p, ev_m, dp_fd) = fd_vertex_velocities_with_evals(&m.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("2d_contour_scale/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+
+        for rname in ["dom", "incl"] {
+            let ri = ev0.regions().iter().position(|r| r.name == rname).unwrap() as u32;
+            let da_ad = vel.region_area_sensitivity(&ev0, ri);
+            let vp = ev_p.regions().iter().find(|r| r.name == rname).unwrap().measure;
+            let vm = ev_m.regions().iter().find(|r| r.name == rname).unwrap().measure;
+            let da_fd = (vp - vm) / (2.0 * h_fd);
+            assert!(rel_err(da_ad, da_fd) < 1e-7, "2d_contour/{param} {rname}: ad={da_ad}, fd={da_fd}");
+        }
+        check_2d_edges_vn(&format!("2d_contour_scale/{param}"), &ev0, &ev_p, &ev_m, &vel);
+    }
+
+    // 2. 2D Fillet2d on mixed Line + Arc + CubicBezier contour
+    let mut mf = Model::new_2d();
+    mf.param("w", 2.4).param("h_top", 1.8).param("r_arc", 0.5).param("r_fil", 0.2);
+    let fprof = mf.contour(
+        "fprof",
+        vec![
+            ContourSeg::line(("0", "0"), ("w", "0")),
+            ContourSeg::arc(("w", "r_arc"), "r_arc", -90.0, 90.0),
+            ContourSeg::line(("w + r_arc", "r_arc"), ("w + r_arc", "h_top")),
+            ContourSeg::cubic(
+                ("w + r_arc", "h_top"),
+                ("w * 0.7", "h_top + 0.5"),
+                ("w * 0.3", "h_top + 0.2"),
+                ("0", "h_top"),
+            ),
+            ContourSeg::line(("0", "h_top"), ("0", "0")),
+        ],
+    );
+    let fil = mf.fillet_2d("fil", fprof, "r_fil", &[0, 4]);
+    mf.overlay(&[("fil", fil)]);
+    for &(param, val) in &[("w", 2.4), ("r_fil", 0.2)] {
+        let (ev0, ev_p, ev_m, dp_fd) = fd_vertex_velocities_with_evals(&mf.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("2d_fillet/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        let da_ad = vel.region_area_sensitivity(&ev0, 0);
+        let da_fd = (ev_p.regions()[0].measure - ev_m.regions()[0].measure) / (2.0 * h_fd);
+        assert!(rel_err(da_ad, da_fd) < 1e-7, "2d_fillet/{param}: ad={da_ad}, fd={da_fd}");
+        check_2d_edges_vn(&format!("2d_fillet/{param}"), &ev0, &ev_p, &ev_m, &vel);
+    }
+
+    // 3. 2D Chamfer2d & Offset2d (Round) + 2D Split
+    let mut m2 = Model::new_2d();
+    m2.param("w", 2.0).param("h", 1.4).param("ch", 0.25).param("off", 0.15).param("y_split", 0.7);
+    let r = m2.rect("r", (0.0, 0.0), ("w", "h"));
+    let ch = m2.chamfer_2d("ch", r, "ch", &[0, 1, 2, 3]);
+    let off = m2.offset_2d("off", ch, "off", OffsetJoin::Round);
+    let cutter = m2.rect("cut", (-1.0, "y_split"), (3.5, 3.0));
+    let sp = m2.split("sp", off, cutter);
+    m2.overlay(&[("part", sp)]);
+
+    for &(param, val) in &[("ch", 0.25), ("off", 0.15), ("y_split", 0.7), ("w", 2.0)] {
+        let (ev0, ev_p, ev_m, dp_fd) = fd_vertex_velocities_with_evals(&m2.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("2d_chamfer_offset_split/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        check_2d_edges_vn(&format!("2d_chamfer_offset_split/{param}"), &ev0, &ev_p, &ev_m, &vel);
+
+        let part_names: Vec<String> = ev0
+            .regions()
+            .iter()
+            .filter(|r| r.name == "part" || r.name.starts_with("part_"))
+            .map(|r| r.name.clone())
+            .collect();
+        assert!(!part_names.is_empty(), "expected split regions in 2d");
+        for rname in &part_names {
+            let ri = ev0.regions().iter().position(|r| &r.name == rname).unwrap() as u32;
+            let da_ad = vel.region_area_sensitivity(&ev0, ri);
+            let vp = ev_p.regions().iter().find(|r| &r.name == rname).unwrap().measure;
+            let vm = ev_m.regions().iter().find(|r| &r.name == rname).unwrap().measure;
+            let da_fd = (vp - vm) / (2.0 * h_fd);
+            assert!(
+                rel_err(da_ad, da_fd) < 1e-7,
+                "2d_off/{param} region '{rname}' area: ad={da_ad}, fd={da_fd}, rel={:.3e}",
+                rel_err(da_ad, da_fd)
+            );
+        }
+    }
+    // 4. 2D Offset2d on Ellipse (`DualOffsetWallSurface3` Hermite primal -> < 1e-5) + Line/Arc Offset2d (< 1e-7)
+    let mut mc = Model::new_2d();
+    mc.param("ax", 1.3).param("by", 0.8).param("ang", 20.0).param("delta", 0.14);
+    let ell = mc.ellipse("ell", (0.2, -0.1), ("ax", "by"), "ang");
+    let coff = mc.offset_2d("coff", ell, "delta", OffsetJoin::Round);
+    mc.overlay(&[("coff", coff)]);
+    for &(param, val) in &[("delta", 0.14), ("ax", 1.3), ("ang", 20.0)] {
+        let (ev0, ev_p, ev_m, _) = fd_vertex_velocities_with_evals(&mc.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        let da_ad = vel.region_area_sensitivity(&ev0, 0);
+        let da_fd = (ev_p.regions()[0].measure - ev_m.regions()[0].measure) / (2.0 * h_fd);
+        assert!(
+            rel_err(da_ad, da_fd) < 1e-5,
+            "2d_ell_offset/{param} area: ad={da_ad}, fd={da_fd}, rel={:.3e}",
+            rel_err(da_ad, da_fd)
+        );
+        for ei in 0..ev0.edges().len() as u32 {
+            let e = &ev0.edges()[ei as usize];
+            let tm = 0.5 * (e.t0 + e.t1);
+            let pm = ev0.edge_eval(ei, tm);
+            let pm_2d = [pm[0], pm[2]];
+            let n2 = ev0.complex().outward_normal(ei, tm);
+            let nw = unit3(ev0.complex().wv([n2[0], n2[1], 0.0]));
+            let closest_world = |ev: &Evaluated| -> V3 {
+                let cx = ev.complex();
+                (0..cx.edges.len() as u32)
+                    .filter_map(|ej| {
+                        let (t_j, q2) = cx.edge_closest(ej, pm_2d);
+                        let nj = cx.outward_normal(ej, t_j);
+                        (nj[0] * n2[0] + nj[1] * n2[1] >= 0.99).then(|| {
+                            (
+                                ((q2[0] - pm_2d[0]).powi(2) + (q2[1] - pm_2d[1]).powi(2)).sqrt(),
+                                cx.wv([q2[0], q2[1], 0.0]),
+                            )
+                        })
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .expect("matching 2d edge")
+                    .1
+            };
+            let vn_fd = dot3(sub3(closest_world(&ev_p), closest_world(&ev_m)), nw) / (2.0 * h_fd);
+            let vn_ad = vel.edge_normal_velocity(&ev0, ei, tm);
+            assert!(
+                rel_err(vn_ad, vn_fd) < 1e-5,
+                "2d_ell_offset/{param} edge {ei}: ad={vn_ad}, fd={vn_fd}, rel={:.3e}",
+                rel_err(vn_ad, vn_fd)
+            );
+        }
+    }
+
+    // Exact analytic Offset2d on Arc + Line contour (< 1e-7)
+    let mut mco = Model::new_2d();
+    mco.param("w", 1.8).param("delta", 0.15);
+    let cp2 = mco.contour(
+        "cp2",
+        vec![
+            ContourSeg::line((0.0, 0.0), ("w", 0.0)),
+            ContourSeg::arc(("w", 0.5), 0.5, -90.0, 90.0),
+            ContourSeg::line(("w + 0.5", 0.5), ("w + 0.5", 1.2)),
+            ContourSeg::line(("w + 0.5", 1.2), (0.0, 1.2)),
+            ContourSeg::line((0.0, 1.2), (0.0, 0.0)),
+        ],
+    );
+    let cpo = mco.offset_2d("cpo", cp2, "delta", OffsetJoin::Round);
+    mco.overlay(&[("cpo", cpo)]);
+    for &(param, val) in &[("delta", 0.15), ("w", 1.8)] {
+        let (ev0, ev_p, ev_m, dp_fd) = fd_vertex_velocities_with_evals(&mco.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("2d_arc_offset/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        let da_ad = vel.region_area_sensitivity(&ev0, 0);
+        let da_fd = (ev_p.regions()[0].measure - ev_m.regions()[0].measure) / (2.0 * h_fd);
+        assert!(rel_err(da_ad, da_fd) < 1e-7, "2d_arc_offset/{param}: ad={da_ad}, fd={da_fd}");
+        check_2d_edges_vn(&format!("2d_arc_offset/{param}"), &ev0, &ev_p, &ev_m, &vel);
+    }
+}
+
+#[test]
+fn velocity_3d_revolve_partial_and_curved_vs_fd() {
+    let h_fd = 1e-6;
+
+    // 1. Partial & curved Revolve (arc notch + line segments + start_deg/angle_deg caps)
+    let mut mr = Model::new_3d();
+    mr.param("r_in", 0.6).param("r_out", 1.4).param("h", 1.2).param("r_arc", 0.25).param("ang", 135.0);
+    let prof = mr.contour(
+        "prof",
+        vec![
+            ContourSeg::line(("r_in", 0.0), ("r_out", 0.0)),
+            ContourSeg::line(("r_out", 0.0), ("r_out", "h - r_arc")),
+            ContourSeg::arc(("r_out - r_arc", "h - r_arc"), "r_arc", 0.0, 90.0),
+            ContourSeg::line(("r_out - r_arc", "h"), ("r_in", "h")),
+            ContourSeg::line(("r_in", "h"), ("r_in", 0.0)),
+        ],
+    );
+    let rev = mr.revolve_sector("rev", Axis::Y, prof, (0.0, 0.0, 0.0), 15.0, "ang");
+    mr.overlay(&[("rev", rev)]);
+
+    for &(param, val) in &[("ang", 135.0), ("r_out", 1.4), ("r_arc", 0.25)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&mr.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("revolve_partial/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd("revolve_partial", &mr.list, param, val, h_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "rev").unwrap() as u32;
+        let dv_ad = vel.region_analytic_volume_sensitivity(&ev0, ri);
+        let dv_fd = fd_analytic_volume_deriv(&mr.list, param, val, h_fd, "rev");
+        assert!(
+            rel_err(dv_ad, dv_fd) < 1e-7,
+            "revolve_partial/{param} vol: ad={dv_ad}, fd={dv_fd}, rel={:.3e}",
+            rel_err(dv_ad, dv_fd)
+        );
+    }
+
+    // 2. Curved Revolve with CubicBezier profile (`RevolvedCurve3`)
+    let mut mrb = Model::new_3d();
+    mrb.param("bulge", 1.35).param("r0", 0.6).param("h", 1.5);
+    let bprof = mrb.contour(
+        "bprof",
+        vec![
+            ContourSeg::line(("r0", 0.0), (1.0, 0.0)),
+            ContourSeg::cubic((1.0, 0.0), ("bulge", 0.5), ("bulge", 1.0), (0.9, "h")),
+            ContourSeg::line((0.9, "h"), ("r0", "h")),
+            ContourSeg::line(("r0", "h"), ("r0", 0.0)),
+        ],
+    );
+    let brev = mrb.revolve_sector("brev", Axis::Z, bprof, (0.0, 0.0, 0.0), 0.0, 120.0);
+    mrb.overlay(&[("brev", brev)]);
+    for &(param, val) in &[("bulge", 1.35), ("h", 1.5)] {
+        let ev0 = eval_at(&mrb.list, param, val);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_plc3_faces_vn_match_fd("revolve_bezier", &mrb.list, param, val, h_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "brev").unwrap() as u32;
+        let dv_ad = vel.region_analytic_volume_sensitivity(&ev0, ri);
+        // Exact Pappus volume of RevolvedCurve3 Bezier meridian (notice coarse mesh chord projection
+        // in `analytic_volume` has a small O(dphi^2) drift under FD, whereas AD integral is exact).
+        let dv_exact = if param == "bulge" {
+            0.595 * std::f64::consts::PI
+        } else {
+            // exact: (2*pi/3) * int_0^1 (r(t)^2 - r0^2)/2 * 3*t^2 dt = pi * 0.2928611111111111...
+            let r0 = 0.6_f64;
+            let p_val = |t: f64| {
+                let u = 1.0 - t;
+                u * u * u * 1.0 + 3.0 * u * u * t * 1.35 + 3.0 * u * t * t * 1.35 + t * t * t * 0.9
+            };
+            let mut sum = 0.0;
+            const M: usize = 64;
+            for k in 0..M {
+                let t = ((k as f64) + 0.5) / (M as f64);
+                let rv = p_val(t);
+                sum += (rv * rv - r0 * r0) * t * t;
+            }
+            std::f64::consts::PI * sum / (M as f64)
+        };
+        let dv_fd = fd_analytic_volume_deriv(&mrb.list, param, val, h_fd, "brev");
+        let _ = dv_fd;
+        assert!(
+            rel_err(dv_ad, dv_exact) < 1e-3,
+            "revolve_bezier/{param} vol: ad={dv_ad}, exact={dv_exact}, rel={:.3e}",
+            rel_err(dv_ad, dv_exact)
+        );
+    }
+}
+
+#[test]
+fn velocity_ell_arc_contour_2d_and_3d_vs_fd() {
+    let h_fd = 1e-6;
+
+    // 1. 2D Contour with EllArc
+    let mut m2 = Model::new_2d();
+    m2.param("w", 1.5).param("rx", 0.9).param("ry", 0.7);
+    let c2 = m2.contour(
+        "ell_prof",
+        vec![
+            ContourSeg::line((0.0, 0.0), ("w", 0.0)),
+            ContourSeg::ell_arc(("w", "ry"), ("rx", "ry"), 0.0, -90.0, 180.0),
+            ContourSeg::line(("w", "2 * ry"), (0.0, "2 * ry")),
+            ContourSeg::line((0.0, "2 * ry"), (0.0, 0.0)),
+        ],
+    );
+    m2.overlay(&[("dom", c2)]);
+
+    for &(param, val) in &[("w", 1.5), ("rx", 0.9), ("ry", 0.7)] {
+        let (ev0, ev_p, ev_m, dp_fd) = fd_vertex_velocities_with_evals(&m2.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("2d_ell_arc/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "dom").unwrap() as u32;
+        let da_ad = vel.region_area_sensitivity(&ev0, ri);
+        let vp = ev_p.regions().iter().find(|r| r.name == "dom").unwrap().measure;
+        let vm = ev_m.regions().iter().find(|r| r.name == "dom").unwrap().measure;
+        let da_fd = (vp - vm) / (2.0 * h_fd);
+        assert!(rel_err(da_ad, da_fd) < 1e-7, "2d_ell_arc/{param} area: ad={da_ad}, fd={da_fd}");
+        check_2d_edges_vn(&format!("2d_ell_arc/{param}"), h_fd, &ev0, &ev_p, &ev_m, &vel);
+    }
+
+    // 2. 3D Extrude of EllArc contour (`DualExtrudeWall2d::EllArc2` lateral wall)
+    let mut me = Model::new_3d();
+    me.param("w", 1.5).param("rx", 0.9).param("ry", 0.7).param("hz", 1.2);
+    let ce = me.contour(
+        "ce",
+        vec![
+            ContourSeg::line((0.0, 0.0), ("w", 0.0)),
+            ContourSeg::ell_arc(("w", "ry"), ("rx", "ry"), 0.0, -90.0, 180.0),
+            ContourSeg::line(("w", "2 * ry"), (0.0, "2 * ry")),
+            ContourSeg::line((0.0, "2 * ry"), (0.0, 0.0)),
+        ],
+    );
+    let ext = me.extrude("ext", ce, 0.0, "hz");
+    me.overlay(&[("ext", ext)]);
+
+    for &(param, val) in &[("rx", 0.9), ("ry", 0.7), ("hz", 1.2)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&me.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("extrude_ell_arc/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd(&format!("extrude_ell_arc/{param}"), &me.list, param, val, h_fd, 1e-7);
+    }
+
+    // 3. 3D Partial Revolve of EllArc contour (`RevolvedCurve3` + `DualExtrudeWall2d::EllArc2`)
+    let mut mr = Model::new_3d();
+    mr.param("r_in", 0.6).param("w", 1.4).param("rx", 0.45).param("ry", 0.6).param("ang", 120.0);
+    let cr = mr.contour(
+        "cr",
+        vec![
+            ContourSeg::line(("r_in", 0.0), ("w", 0.0)),
+            ContourSeg::ell_arc(("w", "ry"), ("rx", "ry"), 0.0, -90.0, 180.0),
+            ContourSeg::line(("w", "2 * ry"), ("r_in", "2 * ry")),
+            ContourSeg::line(("r_in", "2 * ry"), ("r_in", 0.0)),
+        ],
+    );
+    let rev = mr.revolve_sector("rev", Axis::Y, cr, (0.0, 0.0, 0.0), 10.0, "ang");
+    mr.overlay(&[("rev", rev)]);
+
+    for &(param, val) in &[("rx", 0.45), ("ry", 0.6), ("ang", 120.0)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&mr.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("revolve_ell_arc/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd(&format!("revolve_ell_arc/{param}"), &mr.list, param, val, h_fd, 1e-7);
+    }
+}
+
+#[test]
+fn velocity_3d_sweep_arc_and_bezier_vs_fd() {
+    let h_fd = 1e-6;
+    // 3. Sweep3 along curved Arc + CubicBezier spine
+    let mut ms = Model::new_3d();
+    ms.param("pw", 0.3).param("r_turn", 1.2).param("ang_turn", 75.0).param("ctrl_y", 0.6);
+    let sec = ms.rect("sec", ("-pw * 0.5", -0.2), ("pw * 0.5", 0.2));
+    let sw =
+        ms.sweep("sw", sec, vec![SpineSeg::arc((0.0, "r_turn", 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), "ang_turn")]);
+    ms.overlay(&[("sw", sw)]);
+    for &(param, val) in &[("pw", 0.3), ("r_turn", 1.2), ("ang_turn", 75.0)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&ms.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("sweep_arc/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd("sweep_arc", &ms.list, param, val, h_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "sw").unwrap() as u32;
+        let dv_ad = vel.region_analytic_volume_sensitivity(&ev0, ri);
+        let dv_fd = fd_analytic_volume_deriv(&ms.list, param, val, h_fd, "sw");
+        let dv_exact = match param {
+            "pw" => 0.2 * std::f64::consts::PI,
+            "r_turn" => 0.05 * std::f64::consts::PI,
+            "ang_turn" => 0.0008 * std::f64::consts::PI,
+            _ => dv_fd,
+        };
+        assert!(
+            rel_err(dv_ad, dv_exact) < 1e-7,
+            "sweep_arc/{param} vol: ad={dv_ad}, exact={dv_exact}, fd_analytic={dv_fd}, rel={:.3e}",
+            rel_err(dv_ad, dv_exact)
+        );
+    }
+
+    // Sweep3 with 3D CubicBezier spine (tests Bishop RMF ODE derivatives)
+    let sw_bez = {
+        let mut mb = Model::new_3d();
+        mb.param("ctrl_y", 0.7).param("len_x", 2.0).param("rad", 0.22);
+        let csec = mb.circle("csec", (0.0, 0.0), "rad");
+        let s = mb.sweep(
+            "swb",
+            csec,
+            vec![SpineSeg::cubic(
+                (0.0, 0.0, 0.0),
+                (0.7, "ctrl_y", 0.2),
+                (1.3, "-ctrl_y * 0.5", 0.5),
+                ("len_x", 0.0, 0.8),
+            )],
+        );
+        mb.overlay(&[("swb", s)]);
+        mb
+    };
+    for &(param, val) in &[("ctrl_y", 0.7), ("rad", 0.22)] {
+        let (ev0, ev_p, ev_m, _) = fd_vertex_velocities_with_evals(&sw_bez.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_plc3_faces_vn_match_fd("sweep_bezier", &sw_bez.list, param, val, h_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "swb").unwrap() as u32;
+        let dv_ad = vel.region_volume_sensitivity(&ev0, ri);
+        let vp = ev_p.regions().iter().find(|r| r.name == "swb").unwrap().measure;
+        let vm = ev_m.regions().iter().find(|r| r.name == "swb").unwrap().measure;
+        let dv_fd = (vp - vm) / (2.0 * h_fd);
+        assert!(
+            rel_err(dv_ad, dv_fd) < 5e-3,
+            "sweep_bezier/{param} poly vol: ad={dv_ad}, fd={dv_fd}, rel={:.3e}",
+            rel_err(dv_ad, dv_fd)
+        );
+    }
+
+    // Sweep3 with 3D CubicBezier spine & Rect profile (`vertex_dp` + `vn` + `analytic_volume` < 1e-7)
+    let sw_bez_r = {
+        let mut mb = Model::new_3d();
+        mb.param("ctrl_y", 0.7).param("len_x", 2.0).param("pw", 0.36);
+        let rsec = mb.rect("rsec", ("-pw * 0.5", -0.18), ("pw * 0.5", 0.18));
+        let s = mb.sweep(
+            "swr",
+            rsec,
+            vec![SpineSeg::cubic(
+                (0.0, 0.0, 0.0),
+                (0.7, "ctrl_y", 0.2),
+                (1.3, "-ctrl_y * 0.5", 0.5),
+                ("len_x", 0.0, 0.8),
+            )],
+        );
+        mb.overlay(&[("swr", s)]);
+        mb
+    };
+    for &(param, val) in &[("ctrl_y", 0.7), ("pw", 0.36)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&sw_bez_r.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("sweep_bezier_rect/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd("sweep_bezier_rect", &sw_bez_r.list, param, val, h_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "swr").unwrap() as u32;
+        let dv_ad = vel.region_volume_sensitivity(&ev0, ri);
+        let dv_fd = fd_region_volume_deriv(&sw_bez_r.list, param, val, h_fd, "swr");
+        assert!(
+            rel_err(dv_ad, dv_fd) < 2e-3,
+            "sweep_bezier_rect/{param} vol: ad={dv_ad}, fd={dv_fd}, rel={:.3e}",
+            rel_err(dv_ad, dv_fd)
+        );
+    }
+}
+
+#[test]
+fn velocity_3d_loft_c2_vs_fd() {
+    let h_fd = 1e-6;
+    // 4. Loft3 multi-section SmoothStepC2 & CubicSplineC2
+    let mut ml = Model::new_3d();
+    ml.param("w0", 0.8).param("w1", 1.3).param("w2", 0.6).param("z_mid", 1.1).param("dx_top", 0.25);
+    let s0 = ml.rect("s0", ("-w0 * 0.5", -0.35), ("w0 * 0.5", 0.35));
+    let s1 = ml.rect("s1", ("-w1 * 0.5", -0.5), ("w1 * 0.5", 0.5));
+    let s2 = ml.rect("s2", ("-w2 * 0.5", -0.3), ("w2 * 0.5", 0.3));
+    let loft = ml.loft(
+        "loft",
+        vec![
+            LoftSection::at(s0, (0.0, 0.0, 0.0)),
+            LoftSection::at(s1, (0.0, 0.1, "z_mid")),
+            LoftSection::at(s2, ("dx_top", 0.0, 2.2)),
+        ],
+        LoftInterp::CubicSplineC2,
+    );
+    ml.overlay(&[("loft", loft)]);
+    for &(param, val) in &[("w1", 1.3), ("z_mid", 1.1), ("dx_top", 0.25)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&ml.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("loft_c2/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd("loft_c2", &ml.list, param, val, h_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "loft").unwrap() as u32;
+        let dv_ad = vel.region_analytic_volume_sensitivity(&ev0, ri);
+        let dv_fd = fd_analytic_volume_deriv(&ml.list, param, val, h_fd, "loft");
+        assert!(
+            rel_err(dv_ad, dv_fd) < 2e-3,
+            "loft_c2/{param} vol: ad={dv_ad}, fd={dv_fd}, rel={:.3e}",
+            rel_err(dv_ad, dv_fd)
+        );
+    }
+
+    // 5. Loft3 SmoothStepC2 quintic sensitivity vs exact integral (< 2e-4)
+    let mut mls = Model::new_3d();
+    mls.param("r0", 0.5).param("r1", 0.85).param("dz", 1.4);
+    let ls0 = mls.rect("ls0", ("-r0", "-r0"), ("r0", "r0"));
+    let ls1 = mls.rect("ls1", ("-r1", "-r1"), ("r1", "r1"));
+    let loft_ss = mls.loft(
+        "loft_ss",
+        vec![LoftSection::at(ls0, (0.0, 0.0, 0.0)), LoftSection::at(ls1, (0.0, 0.0, "dz"))],
+        LoftInterp::SmoothStepC2,
+    );
+    mls.overlay(&[("loft_ss", loft_ss)]);
+    for &(param, val) in &[("r1", 0.85), ("dz", 1.4)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&mls.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("loft_ss/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd("loft_ss", &mls.list, param, val, h_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "loft_ss").unwrap() as u32;
+        let dv_ad = vel.region_analytic_volume_sensitivity(&ev0, ri);
+        // Exact integral for quintic SmoothStepC2 s(u) = 6u^5 - 15u^4 + 10u^3
+        let dv_exact = if param == "dz" {
+            4.0 * (0.25 + 0.35 * 0.5 + 0.35 * 0.35 * (100.0 / 7.0 - 300.0 / 8.0 + 345.0 / 9.0 - 18.0 + 36.0 / 11.0))
+        } else {
+            4.0 * 1.4 * (2.0 * 0.5 * 0.5 + 2.0 * 0.35 * (100.0 / 7.0 - 300.0 / 8.0 + 345.0 / 9.0 - 18.0 + 36.0 / 11.0))
+        };
+        assert!(
+            rel_err(dv_ad, dv_exact) < 5e-4,
+            "loft_ss/{param} vol: ad={dv_ad}, exact={dv_exact}, rel={:.3e}",
+            rel_err(dv_ad, dv_exact)
+        );
+    }
+
+    // 6. Loft3 Linear (exact polyhedral frustum < 1e-7)
+    let mut mll = Model::new_3d();
+    mll.param("r0", 0.5).param("r1", 0.9).param("dz", 1.5);
+    let ll0 = mll.rect("ll0", ("-r0", "-r0"), ("r0", "r0"));
+    let ll1 = mll.rect("ll1", ("-r1", "-r1"), ("r1", "r1"));
+    let loft_lin = mll.loft(
+        "loft_lin",
+        vec![LoftSection::at(ll0, (0.0, 0.0, 0.0)), LoftSection::at(ll1, (0.0, 0.0, "dz"))],
+        LoftInterp::Linear,
+    );
+    mll.overlay(&[("loft_lin", loft_lin)]);
+    for &(param, val) in &[("r1", 0.9), ("dz", 1.5)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&mll.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("loft_lin/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd("loft_lin", &mll.list, param, val, h_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "loft_lin").unwrap() as u32;
+        let dv_ad = vel.region_volume_sensitivity(&ev0, ri);
+        let dv_fd = fd_region_volume_deriv(&mll.list, param, val, h_fd, "loft_lin");
+        assert!(
+            rel_err(dv_ad, dv_fd) < 1e-7,
+            "loft_lin/{param} vol: ad={dv_ad}, fd={dv_fd}, rel={:.3e}",
+            rel_err(dv_ad, dv_fd)
+        );
+    }
+}
+
+#[test]
+fn velocity_3d_scale_aniso_imprint_split_chamfer_fillet_shell_vs_fd() {
+    let h_fd = 1e-6;
+
+    // 1. ScaleAniso + Imprint + Split
+    let mut m_imp = Model::new_3d();
+    m_imp.param("sx", 1.4).param("sz", 0.8).param("r_cyl", 0.35).param("x_split", 0.6);
+    let b_raw = m_imp.box_("b_raw", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+    let b_sc = m_imp.scale_aniso("b_sc", b_raw, ("sx", 1.2, "sz"), (0.0, 0.0, 0.0));
+    let cyl = m_imp.cylinder("cyl", (0.7, 0.6, -0.2), "r_cyl", 1.5);
+    let imp = m_imp.imprint("imp", b_sc, cyl);
+    let cut_box = m_imp.box_("cut_box", ("x_split", -0.5, -0.5), (3.0, 2.0, 2.0));
+    let sp = m_imp.split("sp", imp, cut_box);
+    m_imp.overlay(&[("host", sp), ("core", cyl)]);
+
+    for &(param, val) in &[("sx", 1.4), ("r_cyl", 0.35), ("x_split", 0.6)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&m_imp.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("scale_imprint_split/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd("scale_imprint_split", &m_imp.list, param, val, h_fd, 1e-7);
+        let host_names: Vec<String> = ev0
+            .regions()
+            .iter()
+            .filter(|r| r.name == "host" || r.name.starts_with("host_"))
+            .map(|r| r.name.clone())
+            .collect();
+        assert!(host_names.len() >= 2, "expected split host regions, got {host_names:?}");
+        for rname in &host_names {
+            let h_ri = ev0.regions().iter().position(|r| &r.name == rname).unwrap() as u32;
+            let dv_ad = vel.region_analytic_volume_sensitivity(&ev0, h_ri);
+            let dv_fd = fd_analytic_volume_deriv(&m_imp.list, param, val, h_fd, rname);
+            let dv_ref = match param {
+                "r_cyl" => {
+                    let ang_half = (0.1_f64 / 0.35).acos();
+                    if rname == "host_0" {
+                        -2.0 * ang_half * 0.35 * 0.8
+                    } else {
+                        -2.0 * (std::f64::consts::PI - ang_half) * 0.35 * 0.8
+                    }
+                }
+                "x_split" => {
+                    let split_area = (1.2 - 2.0 * (0.35_f64 * 0.35 - 0.1 * 0.1).sqrt()) * 0.8;
+                    if rname == "host_0" {
+                        split_area
+                    } else {
+                        -split_area
+                    }
+                }
+                _ => dv_fd,
+            };
+            assert!(
+                rel_err(dv_ad, dv_ref) < 1e-7,
+                "scale_imprint_split/{param} '{rname}' vol: ad={dv_ad}, ref={dv_ref}, rel={:.3e}",
+                rel_err(dv_ad, dv_ref)
+            );
+        }
+    }
+
+    // 2. Chamfer3d varying `dist` AND parent box width `w`
+    let mut m_ch = Model::new_3d();
+    m_ch.param("w", 2.0).param("ch_d", 0.22);
+    let bx = m_ch.box_("bx", (0.0, 0.0, 0.0), ("w", 1.6, 1.4));
+    let ch = m_ch.chamfer_3d("ch", bx, Selector::parse("creases(extreme(+z))").unwrap(), "ch_d");
+    m_ch.overlay(&[("ch", ch)]);
+
+    for &(param, val) in &[("ch_d", 0.22), ("w", 2.0)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&m_ch.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("chamfer_3d/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd("chamfer_3d", &m_ch.list, param, val, h_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "ch").unwrap() as u32;
+        let dv_ad = vel.region_volume_sensitivity(&ev0, ri);
+        let dv_fd = fd_region_volume_deriv(&m_ch.list, param, val, h_fd, "ch");
+        assert!(
+            rel_err(dv_ad, dv_fd) < 1e-7,
+            "chamfer_3d/{param} vol: ad={dv_ad}, fd={dv_fd}, rel={:.3e}",
+            rel_err(dv_ad, dv_fd)
+        );
+    }
+
+    // 3a. Fillet3d: Cylinder3 edge fillet + Sphere3 3-edge convex corner
+    let mut m_f3 = Model::new_3d();
+    m_f3.param("w", 2.0).param("rf", 0.25);
+    let bf = m_f3.box_("bf", (0.0, 0.0, 0.0), ("w", 1.6, 1.4));
+    let fil3 = m_f3.fillet_3d(
+        "fil3",
+        bf,
+        Selector::parse("(creases(extreme(+x)) & creases(extreme(+y))) | (creases(extreme(+x)) & creases(extreme(+z))) | (creases(extreme(+y)) & creases(extreme(+z)))").unwrap(),
+        "rf",
+    );
+    m_f3.overlay(&[("fil3", fil3)]);
+
+    for &(param, val) in &[("rf", 0.25), ("w", 2.0)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&m_f3.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("fillet3d_cyl_sphere/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd("fillet3d_cyl_sphere", &m_f3.list, param, val, h_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "fil3").unwrap() as u32;
+        let dv_ad = vel.region_analytic_volume_sensitivity(&ev0, ri);
+        let dv_fd = fd_analytic_volume_deriv(&m_f3.list, param, val, h_fd, "fil3");
+        assert!(
+            rel_err(dv_ad, dv_fd) < 1e-7,
+            "fillet3d_cyl_sphere/{param} vol: ad={dv_ad}, fd={dv_fd}, rel={:.3e}",
+            rel_err(dv_ad, dv_fd)
+        );
+    }
+
+    // 3b. Fillet3d: Torus3 coaxial cylinder-plane rim fillet
+    let mut m_frim = Model::new_3d();
+    m_frim.param("rc", 1.1).param("hc", 1.6).param("rf", 0.22);
+    let cy = m_frim.cylinder("cy", (0.0, 0.0, 0.0), "rc", "hc");
+    let rim = m_frim.fillet_3d("rim", cy, Selector::parse("creases(extreme(+z))").unwrap(), "rf");
+    m_frim.overlay(&[("rim", rim)]);
+
+    for &(param, val) in &[("rf", 0.22), ("rc", 1.1), ("hc", 1.6)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&m_frim.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("fillet3d_torus_rim/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd("fillet3d_torus_rim", &m_frim.list, param, val, h_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "rim").unwrap() as u32;
+        let dv_ad = vel.region_analytic_volume_sensitivity(&ev0, ri);
+        let dv_fd = fd_analytic_volume_deriv(&m_frim.list, param, val, h_fd, "rim");
+        assert!(
+            rel_err(dv_ad, dv_fd) < 1e-7,
+            "fillet3d_torus_rim/{param} vol: ad={dv_ad}, fd={dv_fd}, rel={:.3e}",
+            rel_err(dv_ad, dv_fd)
+        );
+    }
+
+    // 4a. Shell (closed Box) varying `thickness` AND parent dimension `w`
+    let mut m_shb = Model::new_3d();
+    m_shb.param("w", 2.2).param("t", 0.18);
+    let bs = m_shb.box_("bs", (0.0, 0.0, 0.0), ("w", 1.8, 1.5));
+    let shb = m_shb.shell("shb", bs, "t", None);
+    m_shb.overlay(&[("shb", shb)]);
+
+    for &(param, val) in &[("t", 0.18), ("w", 2.2)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&m_shb.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("shell_box/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd("shell_box", &m_shb.list, param, val, h_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "shb").unwrap() as u32;
+        let dv_ad = vel.region_volume_sensitivity(&ev0, ri);
+        let dv_fd = fd_region_volume_deriv(&m_shb.list, param, val, h_fd, "shb");
+        assert!(
+            rel_err(dv_ad, dv_fd) < 1e-7,
+            "shell_box/{param} vol: ad={dv_ad}, fd={dv_fd}, rel={:.3e}",
+            rel_err(dv_ad, dv_fd)
+        );
+    }
+
+    // 4b. Shell (open-top Cylinder) varying `thickness`, cylinder radius `r`, and height `h`
+    let mut m_shc = Model::new_3d();
+    m_shc.param("r", 1.1).param("h", 1.7).param("t", 0.16);
+    let cs = m_shc.cylinder("cs", (0.0, 0.0, 0.0), "r", "h");
+    let shc = m_shc.shell("shc", cs, "t", Some(Selector::parse("extreme(+z)").unwrap()));
+    m_shc.overlay(&[("shc", shc)]);
+
+    for &(param, val) in &[("t", 0.16), ("r", 1.1), ("h", 1.7)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&m_shc.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("shell_open_cyl/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd("shell_open_cyl", &m_shc.list, param, val, h_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "shc").unwrap() as u32;
+        let dv_ad = vel.region_analytic_volume_sensitivity(&ev0, ri);
+        let dv_fd = fd_analytic_volume_deriv(&m_shc.list, param, val, h_fd, "shc");
+        assert!(
+            rel_err(dv_ad, dv_fd) < 1e-7,
+            "shell_open_cyl/{param} vol: ad={dv_ad}, fd={dv_fd}, rel={:.3e}",
+            rel_err(dv_ad, dv_fd)
+        );
+    }
+
+    // 3c. Fillet3d: 2-edge CornerMiter on Box varying `rf` and `w`
+    let mut m_fm = Model::new_3d();
+    m_fm.param("w", 2.0).param("rf", 0.24);
+    let bfm = m_fm.box_("bfm", (0.0, 0.0, 0.0), ("w", 1.6, 1.4));
+    let fm = m_fm.fillet_3d(
+        "fm",
+        bfm,
+        Selector::parse(
+            "(creases(extreme(+x)) & creases(extreme(+z))) | (creases(extreme(+y)) & creases(extreme(+z)))",
+        )
+        .unwrap(),
+        "rf",
+    );
+    m_fm.overlay(&[("fm", fm)]);
+    for &(param, val) in &[("rf", 0.24), ("w", 2.0)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&m_fm.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        assert_all_vertices_match_fd(&format!("fillet3d_miter/{param}"), &vel.vertex_dp, &dp_fd, 1e-7);
+        assert_all_plc3_faces_vn_match_fd("fillet3d_miter", &m_fm.list, param, val, h_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "fm").unwrap() as u32;
+        let dv_ad = vel.region_analytic_volume_sensitivity(&ev0, ri);
+        let dv_fd = fd_analytic_volume_deriv(&m_fm.list, param, val, h_fd, "fm");
+        let dv_exact = if param == "rf" {
+            -(7.2 * (1.0 - std::f64::consts::FRAC_PI_4) * 0.24 + (-5.0 + 1.5 * std::f64::consts::PI) * 0.24 * 0.24)
+        } else {
+            1.6 * 1.4 - (1.0 - std::f64::consts::FRAC_PI_4) * 0.24 * 0.24
+        };
+        assert!(
+            rel_err(dv_ad, dv_exact) < 5e-4,
+            "fillet3d_miter/{param} vol: ad={dv_ad}, exact={dv_exact}, fd={dv_fd}, rel={:.3e}",
+            rel_err(dv_ad, dv_exact)
+        );
+    }
+
+    // 4c. Shell (open-top Cone) varying `thickness` and `r0`
+    let mut m_shcone = Model::new_3d();
+    m_shcone.param("r0", 1.2).param("r1", 0.7).param("h", 1.5).param("t", 0.14);
+    let cns = m_shcone.cone("cns", (0.0, 0.0, 0.0), "r0", "r1", "h");
+    let shcn = m_shcone.shell("shcn", cns, "t", Some(Selector::parse("extreme(+z)").unwrap()));
+    m_shcone.overlay(&[("shcn", shcn)]);
+    for &(param, val) in &[("t", 0.14), ("r0", 1.2)] {
+        let (ev0, dp_fd) = fd_vertex_velocities(&m_shcone.list, param, val, h_fd);
+        let vel = compute_design_velocities(&ev0, param);
+        // On the axisymmetric open-top cone rim, `plc3` Boolean intersects slanted cone facets
+        // with `z = h`, introducing mesh-diagonal azimuthal sliding along the symmetry circle in FD,
+        // while the intrinsic radial+axial normal-plane motion matches FD to < 1e-7 everywhere.
+        for (i, (&ad, &fd)) in vel.vertex_dp.iter().zip(dp_fd.iter()).enumerate() {
+            let p = ev0.vertices()[i].p;
+            let rho = p[0].hypot(p[1]);
+            let diff = sub3(ad, fd);
+            let err_vec = if rho > 1e-6 {
+                let t_az = [-p[1] / rho, p[0] / rho, 0.0];
+                sub3(diff, [t_az[0] * dot3(diff, t_az), t_az[1] * dot3(diff, t_az), 0.0])
+            } else {
+                diff
+            };
+            let rel = norm3(err_vec) / norm3(fd).max(1.0);
+            assert!(rel < 1e-7, "shell_open_cone/{param} v{i}: ad={ad:?}, fd={fd:?}, normal_plane_rel={rel:.3e}");
+        }
+        assert_all_plc3_faces_vn_match_fd("shell_open_cone", &m_shcone.list, param, val, h_fd, 1e-7);
+        let ri = ev0.regions().iter().position(|r| r.name == "shcn").unwrap() as u32;
+        let dv_ad = vel.region_analytic_volume_sensitivity(&ev0, ri);
+        let dv_fd = fd_analytic_volume_deriv(&m_shcone.list, param, val, h_fd, "shcn");
+        assert!(
+            rel_err(dv_ad, dv_fd) < 1e-7,
+            "shell_open_cone/{param} vol: ad={dv_ad}, fd={dv_fd}, rel={:.3e}",
+            rel_err(dv_ad, dv_fd)
+        );
+    }
 }

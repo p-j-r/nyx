@@ -56,6 +56,12 @@ pub struct GeomMeshOpts {
     pub quarter_point_xi: Option<f64>,
     /// 3D sheet mesher: Morrison-Lewis / Babuska radical corner grading at sharp sheet corners; off by default (`false`).
     pub corner_grading: bool,
+    /// 3D boundary-layer prism inflation: number of layers (>= 1) on exterior walls; off by default (`None`).
+    pub boundary_layers: Option<usize>,
+    /// 3D boundary-layer prism inflation: first layer thickness in metres (> 0); off by default (`None`).
+    pub first_layer: Option<f64>,
+    /// 3D boundary-layer prism inflation: geometric growth ratio (>= 1.0, default `1.2`); off by default (`None`).
+    pub growth_ratio: Option<f64>,
 }
 
 impl GeomMeshOpts {
@@ -76,6 +82,9 @@ impl GeomMeshOpts {
             singular_edges: None,
             quarter_point_xi: None,
             corner_grading: false,
+            boundary_layers: None,
+            first_layer: None,
+            growth_ratio: None,
         }
     }
 }
@@ -283,8 +292,17 @@ impl MeshedGeom {
 
 /// Evaluates a feature list to the tier the mesher needs.
 pub fn evaluate(list: &FeatureList) -> Result<Evaluated, String> {
+    let empty = BTreeMap::new();
+    evaluate_with_assets(list, &empty)
+}
+
+/// Evaluates a feature list to `Tier::Complex`, resolving `Op::ImportPlc` assets from `plc_assets`.
+pub fn evaluate_with_assets(
+    list: &FeatureList,
+    plc_assets: &BTreeMap<String, geom::surface3::TaggedPlc>,
+) -> Result<Evaluated, String> {
     geom::eval::Evaluator::new()
-        .eval(list, Tier::Complex)
+        .eval_with_assets(list, Tier::Complex, plc_assets)
         .map_err(|e| e.to_string())
 }
 
@@ -474,7 +492,7 @@ pub(crate) fn synchronize_periodic_chains_2d(
     } = frame;
     let ne = cx.edges.len();
     let nv = cx.vertices.len();
-    let match_tol = 1e-4 * b_extent.max(1e-12);
+    let match_tol = 1e-4 * b_extent.max(f64::MIN_POSITIVE);
     let dist2 = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
 
     let orig_vert_pos: Vec<[f64; 2]> = cx.vertices.iter().map(|v| vert_to2(v.p)).collect();
@@ -1060,7 +1078,9 @@ pub fn mesh_geom_2d_with_skip(
     }
     let b_extent = {
         let b = ev.bounds();
-        (b.hi[0] - b.lo[0]).hypot(b.hi[2] - b.lo[2]).max(1e-12)
+        (b.hi[0] - b.lo[0])
+            .hypot(b.hi[2] - b.lo[2])
+            .max(f64::MIN_POSITIVE)
     };
     let pair_sets: Vec<(Vec<u32>, Vec<u32>, [f64; 2])> = ev
         .periodic_pairs()
@@ -1269,7 +1289,7 @@ pub fn mesh_geom_2d_with_skip(
         let label = labels
             .label_of_edge(i as u32)
             .ok_or_else(|| format!("edge '{}' has no boundary label", ed.name))?;
-        if ed.is_sheet() {
+        if ed.is_sheet() || (ed.is_imprint() && ed.left == ed.right && ed.left.is_some()) {
             sheet_labels.insert(label);
         }
         chains.push(Chain {

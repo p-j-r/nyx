@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-const EXPECTED_COMMAND_COUNT: usize = 134;
-const EXPECTED_CATALOG_HASH: &str = "b3:95ddb3886a79035dda2f7a857912368c";
+const EXPECTED_COMMAND_COUNT: usize = 152;
+const EXPECTED_CATALOG_HASH: &str = "b3:d9a31ae1e3c00747e3d38c06e2ec351d";
 
 #[derive(Debug, Serialize)]
 pub struct ApiArgument {
@@ -253,6 +253,8 @@ fn categorize_command(name: &str) -> &'static str {
     match name {
         "add_absorbing_layer"
         | "add_box"
+        | "add_chamfer2d"
+        | "add_chamfer3d"
         | "add_chip_stack"
         | "add_circle"
         | "add_cone"
@@ -263,7 +265,12 @@ fn categorize_command(name: &str) -> &'static str {
         | "add_difference"
         | "add_ellipse"
         | "add_extrude"
+        | "add_fillet2d"
+        | "add_fillet3d"
+        | "add_import_plc"
+        | "add_imprint"
         | "add_intersect"
+        | "add_offset2d"
         | "add_overlay"
         | "add_pattern"
         | "add_periodic"
@@ -273,17 +280,27 @@ fn categorize_command(name: &str) -> &'static str {
         | "add_rect"
         | "add_revolve"
         | "add_rounded_rect"
+        | "add_shell"
         | "add_sheet"
         | "add_size"
         | "add_sphere"
+        | "add_split"
         | "add_tag"
         | "add_torus"
         | "add_transform"
         | "add_union"
+        | "align"
+        | "geometry_clearance"
         | "geometry_names"
+        | "geometry_probe"
+        | "export_gds"
+        | "export_glb"
+        | "export_step"
         | "import_gds"
+        | "import_plc"
         | "list_operations"
         | "mesh_build"
+        | "place_on"
         | "pml_diagnostics"
         | "remove_feature"
         | "remove_param"
@@ -324,8 +341,8 @@ fn categorize_command(name: &str) -> &'static str {
         | "sweep_table" => "Solving & Sweeps",
 
         "analyse" | "circuit_export" | "circuit_inspect" | "confinement" | "driven_sparams"
-        | "extremum" | "field" | "field_op" | "figure" | "integrate" | "line_cut"
-        | "list_analyses" | "overlap" | "probe" | "result_field" | "result_info"
+        | "export_vtu" | "extremum" | "field" | "field_op" | "figure" | "integrate"
+        | "line_cut" | "list_analyses" | "overlap" | "probe" | "result_field" | "result_info"
         | "vvuq_export" => "Analyses & Fields",
 
         "check_project" | "export_results" | "open_results" | "project_info" | "project_json"

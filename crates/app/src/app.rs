@@ -3720,6 +3720,9 @@ fn mesh_settings_args(m: &MeshSettings) -> Value {
         adapt_goal,
         retain_amr_data,
         active_domains,
+        boundary_layers,
+        first_layer,
+        growth_ratio,
     } = m;
     json!({
         "h": h,
@@ -3752,6 +3755,9 @@ fn mesh_settings_args(m: &MeshSettings) -> Value {
         "adapt_goal": adapt_goal,
         "retain_amr_data": retain_amr_data,
         "active_domains": active_domains,
+        "boundary_layers": boundary_layers,
+        "first_layer": first_layer,
+        "growth_ratio": growth_ratio,
     })
 }
 

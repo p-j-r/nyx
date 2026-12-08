@@ -73,6 +73,24 @@ pub fn is_destructive(name: &str) -> bool {
     ) || name.starts_with("remove_")
 }
 
+fn is_disk_write_command(cmd: &str, args: &Value) -> bool {
+    matches!(
+        cmd,
+        "project_save"
+            | "export_results"
+            | "export_step"
+            | "export_vtu"
+            | "export_glb"
+            | "export_gds"
+            | "circuit_export"
+            | "macromodel_export"
+            | "vvuq_export"
+            | "store_save"
+            | "sweep_export"
+    ) || (cmd == "figure" && args.get("path").is_some_and(|v| !v.is_null()))
+        || (cmd == "sweep_run" && args.get("checkpoint_path").is_some_and(|v| !v.is_null()))
+}
+
 /// Scans `src` for calls to destructive commands (`nyx.<cmd>(...)` or `nyx.call("<cmd>", ...)`).
 /// Returns deduplicated command names in source order, or an empty `Vec` on parse error.
 pub fn destructive_commands(src: &str) -> Vec<String> {
@@ -346,6 +364,9 @@ fn repl_config(engine: &Engine, limits: &Limits) -> Result<ReplConfig, String> {
 fn nyx_module(engine: &Engine) -> NamedValues {
     let mut names: Vec<String> = engine.catalog().into_iter().map(|c| c.name).collect();
     names.push("call".to_string());
+    names.push("_txn_begin".to_string());
+    names.push("_txn_commit".to_string());
+    names.push("_txn_rollback".to_string());
     let mut attrs: Vec<(MontyObject, MontyObject)> = names
         .iter()
         .map(|n| {
@@ -576,6 +597,13 @@ fn poll_once(engine: &mut Engine, p: &Poll) -> Polled {
     }
 }
 
+#[derive(Clone)]
+struct TxnFrame {
+    snap: nyx_engine::EngineSnapshot,
+    armed: bool,
+    is_outer_atomic: bool,
+}
+
 /// A Monty session that outlives a script.
 pub struct Kernel {
     pool: Pool,
@@ -597,6 +625,8 @@ pub struct Kernel {
     extra_roots: Vec<PathBuf>,
     /// the engine's path roots before the run that is still going, to put back
     roots_before: Option<Vec<PathBuf>>,
+    /// stack of active opt-in rollback frames (`atomic=true` outer frame and nested `with nyx.transaction():` scopes)
+    txns: Vec<TxnFrame>,
 }
 
 /// Appends as much of `text` as fits within `cap` bytes of `out`, snapping down to a UTF-8 character boundary.
@@ -669,6 +699,7 @@ impl Kernel {
             allow_destructive: true,
             extra_roots: Vec::new(),
             roots_before: None,
+            txns: Vec::new(),
         })
     }
 
@@ -723,6 +754,26 @@ impl Kernel {
         wait: Option<Duration>,
         allow_destructive: bool,
     ) -> Result<Step, RunError> {
+        self.run_with_atomic(engine, name, src, params, wait, allow_destructive, false)
+    }
+
+    /// Feeds `src` to the session with optional two-tier CoW rollback (`atomic`).
+    ///
+    /// When `atomic` is `true`, both [`Engine::snapshot_state`] and the pre-script worker dump are captured
+    /// before execution. Any error rolls back `Engine` and drops the dirty worker so the next turn restores
+    /// from the pre-script dump, UNLESS a `POLLABLE` command started or a disk-writing export succeeded
+    /// (which immediately auto-commits and disarms all active transactions).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_atomic(
+        &mut self,
+        engine: &mut Engine,
+        name: &str,
+        src: &str,
+        params: Option<&Value>,
+        wait: Option<Duration>,
+        allow_destructive: bool,
+        atomic: bool,
+    ) -> Result<Step, RunError> {
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         // a branch on a value of the point in a function given as a formula (S6): refused before anything runs, with the line. It reads this
         // script only: a function defined by an earlier script and given as a formula here is not seen
@@ -732,6 +783,18 @@ impl Kernel {
         if let Some(w) = self.waiting() {
             return Err(RunError::new(format!("a script is still running, waiting for {w}: continue it with script_wait, or abandon it with script_wait cancel")));
         }
+        if atomic {
+            // Ensure pre-script VM dump matches idle worker state (or force prelude init on fresh session).
+            if let Some(ref mut s) = self.session {
+                if let Ok(d) = s.dump() {
+                    self.dump = Some(d);
+                }
+            } else if self.dump.is_none() {
+                let s = self.open_session(engine).map_err(RunError::new)?;
+                self.session = Some(s);
+            }
+        }
+        engine.clear_inline_images();
         self.active_script_name = name.to_string();
         self.calls = 0;
         self.allow_destructive = allow_destructive;
@@ -748,11 +811,59 @@ impl Kernel {
         self.roots_before = Some(before);
         // the runs the script makes keep its text and hash (S4)
         engine.set_script(Some((name.to_string(), src.to_string())));
+        let base_depth = self.txns.len();
+        if atomic {
+            self.txns.push(TxnFrame {
+                snap: engine.snapshot_state(),
+                armed: true,
+                is_outer_atomic: true,
+            });
+        }
         let deadline = wait.map(|w| Instant::now() + w);
         let params = params.cloned().unwrap_or_else(|| json!({}));
         let r = self.start(engine, name, src, &params, deadline);
+        match &r {
+            Ok(Step::Done(_)) => {
+                self.txns.truncate(base_depth);
+            }
+            Ok(Step::Running(_)) => {}
+            Err(_) => {
+                let reset_vm = self.rollback_unwound_txns(engine, base_depth);
+                if reset_vm {
+                    if let Some(s) = self.session.take() {
+                        let _ = s.terminate();
+                    }
+                    self.session_suspensions = 0;
+                }
+            }
+        }
         self.after(engine, &r);
         r
+    }
+
+    fn disarm_txns(&mut self) {
+        for f in &mut self.txns {
+            f.armed = false;
+        }
+    }
+
+    fn rollback_unwound_txns(&mut self, engine: &mut Engine, base_depth: usize) -> bool {
+        let mut target_snap: Option<nyx_engine::EngineSnapshot> = None;
+        let mut outer_rolled_back = false;
+        while self.txns.len() > base_depth {
+            if let Some(frame) = self.txns.pop() {
+                if frame.armed {
+                    if frame.is_outer_atomic {
+                        outer_rolled_back = true;
+                    }
+                    target_snap = Some(frame.snap);
+                }
+            }
+        }
+        if let Some(snap) = target_snap {
+            engine.restore_state(snap);
+        }
+        outer_rolled_back
     }
 
     /// Continues the script that is waiting; at the end of `wait` it may still be.
@@ -766,6 +877,15 @@ impl Kernel {
         };
         let r = self.advance(&mut s, engine, Next::Resume, deadline);
         let r = self.settle_session(s, r);
+        if !matches!(r, Ok(Step::Running(_))) {
+            let reset_vm = self.rollback_unwound_txns(engine, 0);
+            if reset_vm {
+                if let Some(sess) = self.session.take() {
+                    let _ = sess.terminate();
+                }
+                self.session_suspensions = 0;
+            }
+        }
         self.after(engine, &r);
         r
     }
@@ -775,6 +895,7 @@ impl Kernel {
         let Some(p) = self.paused.take() else {
             return Err("no script is running".to_string());
         };
+        self.txns.clear();
         if let Paused::Call(c) = &p {
             match c.kind {
                 PollKind::Job(job) => {
@@ -791,6 +912,7 @@ impl Kernel {
         }
         self.session_suspensions = 0;
         self.restore_engine(engine);
+        engine.clear_inline_images();
         self.out.lock().unwrap_or_else(|p| p.into_inner()).clear();
         Ok(())
     }
@@ -804,6 +926,7 @@ impl Kernel {
             let _ = s.terminate();
         }
         self.dump = None;
+        self.txns.clear();
         self.session_suspensions = 0;
         self.calls = 0;
         self.futs.clear();
@@ -981,6 +1104,7 @@ impl Kernel {
             self.paused = None;
             self.cancel_futures(engine);
             self.restore_engine(engine);
+            engine.clear_inline_images();
         }
     }
 
@@ -1061,6 +1185,7 @@ impl Kernel {
                         value,
                         printed: self.take_printed(),
                         calls: self.calls,
+                        images: engine.take_inline_images(),
                     }));
                 }
                 Next::Event(TurnEvent::FunctionCall {
@@ -1077,13 +1202,18 @@ impl Kernel {
                         };
                         Next::Event(s.resume(rv, &mut on_print).map_err(|e| self.pool_fail(e))?)
                     } else {
-                        self.calls += 1;
-                        self.session_suspensions += 1;
-                        if self.calls > self.limits.calls as u64 {
-                            return Err(Fail::Fatal(format!(
-                                "call limit {} exceeded for this turn",
-                                self.limits.calls
-                            )));
+                        if !matches!(
+                            function_name.as_str(),
+                            "_txn_begin" | "_txn_commit" | "_txn_rollback"
+                        ) {
+                            self.calls += 1;
+                            self.session_suspensions += 1;
+                            if self.calls > self.limits.calls as u64 {
+                                return Err(Fail::Fatal(format!(
+                                    "call limit {} exceeded for this turn",
+                                    self.limits.calls
+                                )));
+                            }
                         }
                         match self.act(engine, &function_name, call_id, &args) {
                             Act::Value(r) => Next::Event(
@@ -1166,6 +1296,29 @@ impl Kernel {
 
     /// One command of a script.
     fn act(&mut self, engine: &mut Engine, name: &str, call_id: u32, args: &CallArgs) -> Act {
+        match name {
+            "_txn_begin" => {
+                self.txns.push(TxnFrame {
+                    snap: engine.snapshot_state(),
+                    armed: true,
+                    is_outer_atomic: false,
+                });
+                return Act::Value(Ok(Value::Null));
+            }
+            "_txn_commit" => {
+                let _ = self.txns.pop();
+                return Act::Value(Ok(Value::Null));
+            }
+            "_txn_rollback" => {
+                if let Some(frame) = self.txns.pop() {
+                    if frame.armed {
+                        engine.restore_state(frame.snap);
+                    }
+                }
+                return Act::Value(Ok(Value::Null));
+            }
+            _ => {}
+        }
         let (is_aio, base) = match name.strip_prefix("aio_") {
             Some(b) => (true, b),
             None => (false, name),
@@ -1183,14 +1336,22 @@ impl Kernel {
                 format!("{cmd}: outbound network access is refused in sandboxed script execution");
             return self.value_or_future(is_aio, call_id, Err(e));
         }
+        let is_pollable = POLLABLE.contains(&cmd.as_str());
         match start_poll(engine, &cmd, &a) {
             Ok(Some(p)) if is_aio => {
+                self.disarm_txns();
                 self.futs.insert(call_id, Fut::Poll(p));
                 Act::Future
             }
-            Ok(Some(p)) => Act::Poll(p),
+            Ok(Some(p)) => {
+                self.disarm_txns();
+                Act::Poll(p)
+            }
             Ok(None) => {
                 let r = engine.call(&cmd, &a).map_err(|e| e.to_string());
+                if r.is_ok() && (is_pollable || is_disk_write_command(&cmd, &a)) {
+                    self.disarm_txns();
+                }
                 self.value_or_future(is_aio, call_id, r)
             }
             Err(e) => self.value_or_future(is_aio, call_id, Err(e)),

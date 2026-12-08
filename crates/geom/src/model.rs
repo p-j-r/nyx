@@ -32,12 +32,28 @@ fn default_zero_expr() -> Expr {
     Expr::Num(0.0)
 }
 
+fn is_zero_expr(e: &Expr) -> bool {
+    *e == Expr::Num(0.0)
+}
+
+fn default_360_expr() -> Expr {
+    Expr::Num(360.0)
+}
+
+fn is_default_360_expr(e: &Expr) -> bool {
+    *e == Expr::Num(360.0)
+}
+
 fn default_auto_expr() -> Expr {
     Expr::Text("auto".to_string())
 }
 
 fn default_pml_grading() -> Expr {
     Expr::Num(2.0)
+}
+
+fn default_one_expr() -> Expr {
+    Expr::Num(1.0)
 }
 
 /// Whether an absorbing layer slices inward from an oversized CAD domain around a `window` (legacy mode)
@@ -206,6 +222,11 @@ pub enum TStep {
     /// uniform scale about the point `about`
     Scale {
         factor: Expr,
+        about: [Expr; 3],
+    },
+    /// anisotropic scale `[sx, sy, sz]` about the point `about` (restricted to affine-compatible primitives and aligned axes)
+    ScaleAniso {
+        factors: [Expr; 3],
         about: [Expr; 3],
     },
 }
@@ -403,6 +424,15 @@ impl ContourSeg {
         Self::QuadBezier { p0: e2(p0), p1: e2(p1), p2: e2(p2), role: None }
     }
 
+    pub fn quad_named(
+        p0: (impl Into<Expr>, impl Into<Expr>),
+        p1: (impl Into<Expr>, impl Into<Expr>),
+        p2: (impl Into<Expr>, impl Into<Expr>),
+        role: &str,
+    ) -> Self {
+        Self::QuadBezier { p0: e2(p0), p1: e2(p1), p2: e2(p2), role: Some(role.to_string()) }
+    }
+
     pub fn cubic(
         p0: (impl Into<Expr>, impl Into<Expr>),
         p1: (impl Into<Expr>, impl Into<Expr>),
@@ -410,6 +440,103 @@ impl ContourSeg {
         p3: (impl Into<Expr>, impl Into<Expr>),
     ) -> Self {
         Self::CubicBezier { p0: e2(p0), p1: e2(p1), p2: e2(p2), p3: e2(p3), role: None }
+    }
+
+    pub fn cubic_named(
+        p0: (impl Into<Expr>, impl Into<Expr>),
+        p1: (impl Into<Expr>, impl Into<Expr>),
+        p2: (impl Into<Expr>, impl Into<Expr>),
+        p3: (impl Into<Expr>, impl Into<Expr>),
+        role: &str,
+    ) -> Self {
+        Self::CubicBezier { p0: e2(p0), p1: e2(p1), p2: e2(p2), p3: e2(p3), role: Some(role.to_string()) }
+    }
+
+    pub fn line_role(
+        p0: (impl Into<Expr>, impl Into<Expr>),
+        p1: (impl Into<Expr>, impl Into<Expr>),
+        role: &str,
+    ) -> Self {
+        Self::line_named(p0, p1, role)
+    }
+
+    pub fn arc_role(
+        center: (impl Into<Expr>, impl Into<Expr>),
+        r: impl Into<Expr>,
+        a0_deg: impl Into<Expr>,
+        sweep_deg: impl Into<Expr>,
+        role: &str,
+    ) -> Self {
+        Self::arc_named(center, r, a0_deg, sweep_deg, role)
+    }
+
+    pub fn quad_role(
+        p0: (impl Into<Expr>, impl Into<Expr>),
+        p1: (impl Into<Expr>, impl Into<Expr>),
+        p2: (impl Into<Expr>, impl Into<Expr>),
+        role: &str,
+    ) -> Self {
+        Self::quad_named(p0, p1, p2, role)
+    }
+
+    pub fn cubic_role(
+        p0: (impl Into<Expr>, impl Into<Expr>),
+        p1: (impl Into<Expr>, impl Into<Expr>),
+        p2: (impl Into<Expr>, impl Into<Expr>),
+        p3: (impl Into<Expr>, impl Into<Expr>),
+        role: &str,
+    ) -> Self {
+        Self::cubic_named(p0, p1, p2, p3, role)
+    }
+
+    /// Convenience constructor converting `(p0, p1, center, ccw)` into canonical `(center, r, a0_deg, sweep_deg)`.
+    pub fn arc_from_points(p0: (f64, f64), p1: (f64, f64), center: (f64, f64), ccw: bool) -> Self {
+        Self::arc_from_points_opt(p0, p1, center, ccw, None)
+    }
+
+    /// Convenience constructor converting `(p0, p1, center, ccw, role)` into canonical `(center, r, a0_deg, sweep_deg)`.
+    pub fn arc_from_points_named(p0: (f64, f64), p1: (f64, f64), center: (f64, f64), ccw: bool, role: &str) -> Self {
+        Self::arc_from_points_opt(p0, p1, center, ccw, Some(role.to_string()))
+    }
+
+    fn arc_from_points_opt(
+        p0: (f64, f64),
+        p1: (f64, f64),
+        center: (f64, f64),
+        ccw: bool,
+        role: Option<String>,
+    ) -> Self {
+        let r0 = (p0.0 - center.0).hypot(p0.1 - center.1);
+        let r1 = (p1.0 - center.0).hypot(p1.1 - center.1);
+        let r = 0.5 * (r0 + r1);
+        let a0 = (p0.1 - center.1).atan2(p0.0 - center.0);
+        let a1 = (p1.1 - center.1).atan2(p1.0 - center.0);
+        let tau = std::f64::consts::TAU;
+        let da = (a1 - a0).rem_euclid(tau);
+        let sweep = if (p0.0 - p1.0).hypot(p0.1 - p1.1) <= 1e-12 * r.max(1e-12) {
+            if ccw {
+                tau
+            } else {
+                -tau
+            }
+        } else if ccw {
+            if da <= 1e-12 {
+                tau
+            } else {
+                da
+            }
+        } else if (tau - da) <= 1e-12 {
+            -tau
+        } else {
+            -(tau - da)
+        };
+        Self::Arc {
+            center: e2(center),
+            r: Expr::Num(r),
+            a0_deg: Expr::Num(a0.to_degrees()),
+            sweep_deg: Expr::Num(sweep.to_degrees()),
+            role,
+        }
     }
 
     pub fn role(&self) -> Option<&str> {
@@ -448,6 +575,18 @@ impl LoftSection {
     pub fn at(profile: FeatureId, origin: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>)) -> Self {
         Self { profile, origin: e3(origin), normal: None, up: None }
     }
+}
+
+/// Corner join style for [`Op::Offset2d`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum OffsetJoin {
+    #[serde(alias = "miter")]
+    Miter,
+    #[default]
+    #[serde(alias = "round")]
+    Round,
+    #[serde(alias = "bevel")]
+    Bevel,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -491,6 +630,27 @@ pub enum Op {
         max: [Expr; 2],
         r: Expr,
     },
+    /// Inserts circular tangent arc blends of `radius` at all (`corners` empty) or selected 0-based corners of a 2D closed profile.
+    Fillet2d {
+        target: FeatureId,
+        radius: Expr,
+        #[serde(default)]
+        corners: Vec<usize>,
+    },
+    /// Inserts linear bevels of `dist` at all (`corners` empty) or selected 0-based corners of a 2D closed profile.
+    Chamfer2d {
+        target: FeatureId,
+        dist: Expr,
+        #[serde(default)]
+        corners: Vec<usize>,
+    },
+    /// Exact 2D offset of a closed 2D profile by signed `delta` (`> 0` outward, `< 0` inward) with `join` and self-intersection trimming.
+    Offset2d {
+        target: FeatureId,
+        delta: Expr,
+        #[serde(default)]
+        join: OffsetJoin,
+    },
     /// 3D: axis-aligned box (roles `xmin xmax ymin ymax zmin zmax`)
     Box {
         min: [Expr; 3],
@@ -519,14 +679,17 @@ pub enum Op {
         r1: Expr,
         h: Expr,
     },
-    /// 3D: a full turn of a `Rect` or `Polygon` profile about the sweep axis through `center`. The profile's `(x, y)` are the radius
-    /// (must be >= 0) and the height along the axis. Faces `swept:<profile role>`: cone sides, cylinder walls and flat rings, with a
-    /// circle edge at every profile corner off the axis. Must lie clear of every other face.
+    /// 3D: a turn (full or partial `0 < |angle_deg| <= 360`, starting at `start_deg`) of a 2D profile about the sweep axis through `center`.
+    /// The profile's `(x, y)` are the radius (must be >= 0) and the height along the axis. Supports curved and straight profiles.
     Revolve {
         profile: FeatureId,
         #[serde(default = "z_axis")]
         axis: Axis,
         center: [Expr; 3],
+        #[serde(default = "default_360_expr", skip_serializing_if = "is_default_360_expr")]
+        angle_deg: Expr,
+        #[serde(default = "default_zero_expr", skip_serializing_if = "is_zero_expr")]
+        start_deg: Expr,
     },
     /// 3D: torus with axis (default z; one face `surface`; must not touch any other face). A z axis is not written, so lists saved
     /// before the axis existed round-trip key for key.
@@ -599,6 +762,42 @@ pub enum Op {
     Intersect {
         ids: Vec<FeatureId>,
     },
+    /// Non-destructive imprint of `tool` curves (2D) or faces/sheet/profile (3D) onto `target` preserving volume/area.
+    Imprint {
+        target: FeatureId,
+        tool: FeatureId,
+    },
+    /// Non-destructive conformal partition of `target` along `tool`, keeping all resulting pieces separated by shared conformal interfaces.
+    Split {
+        target: FeatureId,
+        tool: FeatureId,
+    },
+    /// Symmetric equal-distance planar bevel chamfer along selected planar creases of a 3D solid.
+    Chamfer3d {
+        target: FeatureId,
+        edges: Selector,
+        dist: Expr,
+    },
+    /// Scoped constant-radius rolling-ball fillet along selected creases of a 3D solid (`Cylinder3`, `Torus3`, `Sphere3`).
+    Fillet3d {
+        target: FeatureId,
+        edges: Selector,
+        radius: Expr,
+    },
+    /// Hollows a convex/analytic 3D solid inward to wall thickness `thickness`, optionally opening selected planar faces.
+    Shell {
+        target: FeatureId,
+        thickness: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        open_faces: Option<Selector>,
+    },
+    /// Watertight imported 3D surface mesh resolved by content-addressed `asset_hash` in `plc_assets`.
+    ImportPlc {
+        asset_hash: String,
+        name_prefix: String,
+        #[serde(default = "default_one_expr")]
+        unit_scale: Expr,
+    },
     /// the root: region order is painter priority, later wins
     Overlay {
         regions: Vec<RegionDef>,
@@ -649,6 +848,12 @@ pub enum Op {
         h: Option<Expr>,
         max_deviation: Option<Expr>,
         min_layers: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boundary_layers: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_layer: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        growth_ratio: Option<Expr>,
         #[serde(rename = "box", default, skip_serializing_if = "Option::is_none")]
         region_box: Option<[[Expr; 3]; 2]>,
     },
@@ -668,6 +873,9 @@ impl Op {
             Op::Polygons { .. } => "Polygons",
             Op::Contour { .. } => "Contour",
             Op::RoundedRect { .. } => "RoundedRect",
+            Op::Fillet2d { .. } => "Fillet2d",
+            Op::Chamfer2d { .. } => "Chamfer2d",
+            Op::Offset2d { .. } => "Offset2d",
             Op::Box { .. } => "Box",
             Op::Sphere { .. } => "Sphere",
             Op::Cone { .. } => "Cone",
@@ -683,6 +891,12 @@ impl Op {
             Op::Union { .. } => "Union",
             Op::Difference { .. } => "Difference",
             Op::Intersect { .. } => "Intersect",
+            Op::Imprint { .. } => "Imprint",
+            Op::Split { .. } => "Split",
+            Op::Chamfer3d { .. } => "Chamfer3d",
+            Op::Fillet3d { .. } => "Fillet3d",
+            Op::Shell { .. } => "Shell",
+            Op::ImportPlc { .. } => "ImportPlc",
             Op::Overlay { .. } => "Overlay",
             Op::Pml { .. } => "Pml",
             Op::Cut { .. } => "Cut",
@@ -697,11 +911,14 @@ impl Op {
         match self {
             Op::Rect { min, max } => min.iter().chain(max).collect(),
             Op::RoundedRect { min, max, r } => min.iter().chain(max).chain([r]).collect(),
+            Op::Fillet2d { radius, .. } => vec![radius],
+            Op::Chamfer2d { dist, .. } => vec![dist],
+            Op::Offset2d { delta, .. } => vec![delta],
             Op::Circle { center, r } => center.iter().chain([r]).collect(),
             Op::Box { min, max } => min.iter().chain(max).collect(),
             Op::Sphere { center, r } => center.iter().chain([r]).collect(),
             Op::Cone { base, r0, r1, h, .. } => base.iter().chain([r0, r1, h]).collect(),
-            Op::Revolve { center, .. } => center.iter().collect(),
+            Op::Revolve { center, angle_deg, start_deg, .. } => center.iter().chain([angle_deg, start_deg]).collect(),
             Op::Torus { center, major, minor, .. } => center.iter().chain([major, minor]).collect(),
             Op::Cylinder { base, r, h, .. } => base.iter().chain([r, h]).collect(),
             Op::Extrude { from: z0, to: z1, taper_deg, .. } => {
@@ -788,6 +1005,7 @@ impl Op {
                     TStep::Rotate { deg, about, .. } => about.iter().chain([deg]).collect(),
                     TStep::Mirror { at, .. } => vec![at],
                     TStep::Scale { factor, about } => about.iter().chain([factor]).collect(),
+                    TStep::ScaleAniso { factors, about } => about.iter().chain(factors.iter()).collect(),
                 })
                 .collect(),
             Op::Pattern { kind, n, .. } => match kind {
@@ -805,15 +1023,30 @@ impl Op {
                 v
             }
             Op::Cut { normal, offset, .. } => normal.iter().chain([offset]).collect(),
+            Op::Chamfer3d { dist, .. } => vec![dist],
+            Op::Fillet3d { radius, .. } => vec![radius],
+            Op::Shell { thickness, .. } => vec![thickness],
+            Op::ImportPlc { unit_scale, .. } => vec![unit_scale],
             Op::Periodic { translation, .. } => translation.iter().collect(),
-            Op::Size { h, max_deviation, min_layers, region_box, .. } => {
-                let mut v: Vec<&Expr> = [h, max_deviation, min_layers].into_iter().flatten().collect();
+            Op::Size {
+                h, max_deviation, min_layers, boundary_layers, first_layer, growth_ratio, region_box, ..
+            } => {
+                let mut v: Vec<&Expr> = [h, max_deviation, min_layers, boundary_layers, first_layer, growth_ratio]
+                    .into_iter()
+                    .flatten()
+                    .collect();
                 if let Some(b) = region_box {
                     v.extend(b.iter().flatten());
                 }
                 v
             }
-            Op::Union { .. } | Op::Difference { .. } | Op::Intersect { .. } | Op::Overlay { .. } | Op::Tag { .. } => {
+            Op::Union { .. }
+            | Op::Difference { .. }
+            | Op::Intersect { .. }
+            | Op::Imprint { .. }
+            | Op::Split { .. }
+            | Op::Overlay { .. }
+            | Op::Tag { .. } => {
                 vec![]
             }
         }
@@ -822,11 +1055,20 @@ impl Op {
     /// Features this operation refers to (all must come earlier in the list).
     pub fn inputs(&self) -> Vec<FeatureId> {
         match self {
-            Op::Transform { input, .. } | Op::Pattern { input, .. } | Op::Sheet { input, .. } => vec![*input],
+            Op::Transform { input, .. }
+            | Op::Pattern { input, .. }
+            | Op::Sheet { input, .. }
+            | Op::Fillet2d { target: input, .. }
+            | Op::Chamfer2d { target: input, .. }
+            | Op::Offset2d { target: input, .. }
+            | Op::Chamfer3d { target: input, .. }
+            | Op::Fillet3d { target: input, .. }
+            | Op::Shell { target: input, .. } => vec![*input],
             Op::Extrude { profile, .. } | Op::Revolve { profile, .. } | Op::Sweep { profile, .. } => vec![*profile],
             Op::Loft { sections, .. } => sections.iter().map(|s| s.profile).collect(),
             Op::Union { ids } | Op::Intersect { ids } => ids.clone(),
             Op::Difference { a, b } => std::iter::once(*a).chain(b.iter().copied()).collect(),
+            Op::Imprint { target, tool } | Op::Split { target, tool } => vec![*target, *tool],
             Op::Overlay { regions, .. } => regions.iter().map(|r| r.input).collect(),
             Op::Pml { window, .. } => window.iter().copied().filter(|&w| w != 0).collect(),
             _ => vec![],
@@ -950,6 +1192,11 @@ impl FeatureList {
                     }
                 }
                 Op::Tag { name, .. } => check_name("tag", name)?,
+                Op::ImportPlc { asset_hash, .. } => {
+                    if asset_hash.trim().is_empty() {
+                        return Err(GeomError(format!("ImportPlc '{}' needs a non-empty asset_hash", f.name)));
+                    }
+                }
                 Op::Polygon { names, .. } => {
                     for n in names {
                         check_name("polygon edge", n)?;
@@ -1098,6 +1345,24 @@ impl Model {
     ) -> FeatureId {
         self.push(name, Op::RoundedRect { min: e2(min), max: e2(max), r: r.into() })
     }
+    pub fn contour(&mut self, name: &str, segs: Vec<ContourSeg>) -> FeatureId {
+        self.push(name, Op::Contour { segs })
+    }
+    pub fn fillet_2d(
+        &mut self,
+        name: &str,
+        target: FeatureId,
+        radius: impl Into<Expr>,
+        corners: &[usize],
+    ) -> FeatureId {
+        self.push(name, Op::Fillet2d { target, radius: radius.into(), corners: corners.to_vec() })
+    }
+    pub fn chamfer_2d(&mut self, name: &str, target: FeatureId, dist: impl Into<Expr>, corners: &[usize]) -> FeatureId {
+        self.push(name, Op::Chamfer2d { target, dist: dist.into(), corners: corners.to_vec() })
+    }
+    pub fn offset_2d(&mut self, name: &str, target: FeatureId, delta: impl Into<Expr>, join: OffsetJoin) -> FeatureId {
+        self.push(name, Op::Offset2d { target, delta: delta.into(), join })
+    }
     pub fn box_(
         &mut self,
         name: &str,
@@ -1171,14 +1436,23 @@ impl Model {
     ) -> FeatureId {
         self.push(name, Op::Cone { base: e3(base), axis, r0: r0.into(), r1: r1.into(), h: h.into() })
     }
-    /// Turns a `Rect` / `Polygon` profile once about the z axis through `center` (see `Op::Revolve`).
+    /// Turns a 2D profile once about the z axis through `center` (see `Op::Revolve`).
     pub fn revolve(
         &mut self,
         name: &str,
         profile: FeatureId,
         center: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
     ) -> FeatureId {
-        self.push(name, Op::Revolve { profile, axis: Axis::Z, center: e3(center) })
+        self.push(
+            name,
+            Op::Revolve {
+                profile,
+                axis: Axis::Z,
+                center: e3(center),
+                angle_deg: default_360_expr(),
+                start_deg: default_zero_expr(),
+            },
+        )
     }
     pub fn revolve_along(
         &mut self,
@@ -1187,7 +1461,51 @@ impl Model {
         profile: FeatureId,
         center: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
     ) -> FeatureId {
-        self.push(name, Op::Revolve { profile, axis, center: e3(center) })
+        self.push(
+            name,
+            Op::Revolve {
+                profile,
+                axis,
+                center: e3(center),
+                angle_deg: default_360_expr(),
+                start_deg: default_zero_expr(),
+            },
+        )
+    }
+    /// Revolves a 2D profile by `angle_deg` (`0 < |angle_deg| <= 360`) starting at `0°` about `axis` through `center`.
+    pub fn revolve_arc(
+        &mut self,
+        name: &str,
+        axis: Axis,
+        profile: FeatureId,
+        center: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+        angle_deg: impl Into<Expr>,
+    ) -> FeatureId {
+        self.push(
+            name,
+            Op::Revolve {
+                profile,
+                axis,
+                center: e3(center),
+                angle_deg: angle_deg.into(),
+                start_deg: default_zero_expr(),
+            },
+        )
+    }
+    /// Revolves a 2D profile over `[start_deg, start_deg + angle_deg]` (`0 < |angle_deg| <= 360`) about `axis` through `center`.
+    pub fn revolve_sector(
+        &mut self,
+        name: &str,
+        axis: Axis,
+        profile: FeatureId,
+        center: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+        start_deg: impl Into<Expr>,
+        angle_deg: impl Into<Expr>,
+    ) -> FeatureId {
+        self.push(
+            name,
+            Op::Revolve { profile, axis, center: e3(center), angle_deg: angle_deg.into(), start_deg: start_deg.into() },
+        )
     }
     pub fn sphere(
         &mut self,
@@ -1394,6 +1712,18 @@ impl Model {
     ) -> FeatureId {
         self.push(name, Op::Transform { input, steps: vec![TStep::Translate(e3(d))] })
     }
+    pub fn scale_aniso(
+        &mut self,
+        name: &str,
+        input: FeatureId,
+        factors: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+        about: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
+    ) -> FeatureId {
+        self.push(
+            name,
+            Op::Transform { input, steps: vec![TStep::ScaleAniso { factors: e3(factors), about: e3(about) }] },
+        )
+    }
     pub fn linear_pattern(
         &mut self,
         name: &str,
@@ -1411,6 +1741,27 @@ impl Model {
     }
     pub fn intersect(&mut self, name: &str, ids: &[FeatureId]) -> FeatureId {
         self.push(name, Op::Intersect { ids: ids.to_vec() })
+    }
+    pub fn imprint(&mut self, name: &str, target: FeatureId, tool: FeatureId) -> FeatureId {
+        self.push(name, Op::Imprint { target, tool })
+    }
+    pub fn split(&mut self, name: &str, target: FeatureId, tool: FeatureId) -> FeatureId {
+        self.push(name, Op::Split { target, tool })
+    }
+    pub fn chamfer_3d(&mut self, name: &str, target: FeatureId, edges: Selector, dist: impl Into<Expr>) -> FeatureId {
+        self.push(name, Op::Chamfer3d { target, edges, dist: dist.into() })
+    }
+    pub fn fillet_3d(&mut self, name: &str, target: FeatureId, edges: Selector, radius: impl Into<Expr>) -> FeatureId {
+        self.push(name, Op::Fillet3d { target, edges, radius: radius.into() })
+    }
+    pub fn shell(
+        &mut self,
+        name: &str,
+        target: FeatureId,
+        thickness: impl Into<Expr>,
+        open_faces: Option<Selector>,
+    ) -> FeatureId {
+        self.push(name, Op::Shell { target, thickness: thickness.into(), open_faces })
     }
     /// Material regions in painter order (later wins).
     pub fn overlay(&mut self, regions: &[(&str, FeatureId)]) -> FeatureId {
@@ -1512,9 +1863,6 @@ impl Model {
     pub fn cut(&mut self, name: &str, normal: (f64, f64, f64), offset: impl Into<Expr>, keep: Keep) -> FeatureId {
         self.push(name, Op::Cut { normal: e3(normal), offset: offset.into(), keep })
     }
-    pub fn contour(&mut self, name: &str, segs: Vec<ContourSeg>) -> FeatureId {
-        self.push(name, Op::Contour { segs })
-    }
     pub fn periodic(
         &mut self,
         name: &str,
@@ -1532,7 +1880,19 @@ impl Model {
         max_deviation: Option<Expr>,
         min_layers: Option<Expr>,
     ) -> FeatureId {
-        self.push(name, Op::Size { sel, h, max_deviation, min_layers, region_box: None })
+        self.push(
+            name,
+            Op::Size {
+                sel,
+                h,
+                max_deviation,
+                min_layers,
+                boundary_layers: None,
+                first_layer: None,
+                growth_ratio: None,
+                region_box: None,
+            },
+        )
     }
     #[allow(clippy::too_many_arguments)]
     pub fn size_in_box(
@@ -1545,10 +1905,86 @@ impl Model {
         min: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
         max: (impl Into<Expr>, impl Into<Expr>, impl Into<Expr>),
     ) -> FeatureId {
-        self.push(name, Op::Size { sel, h, max_deviation, min_layers, region_box: Some([e3(min), e3(max)]) })
+        self.push(
+            name,
+            Op::Size {
+                sel,
+                h,
+                max_deviation,
+                min_layers,
+                boundary_layers: None,
+                first_layer: None,
+                growth_ratio: None,
+                region_box: Some([e3(min), e3(max)]),
+            },
+        )
+    }
+    pub fn size_boundary_layers(
+        &mut self,
+        name: &str,
+        sel: Selector,
+        boundary_layers: Option<Expr>,
+        first_layer: Option<Expr>,
+        growth_ratio: Option<Expr>,
+    ) -> FeatureId {
+        self.push(
+            name,
+            Op::Size {
+                sel,
+                h: None,
+                max_deviation: None,
+                min_layers: None,
+                boundary_layers,
+                first_layer,
+                growth_ratio,
+                region_box: None,
+            },
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn size_with_boundary_layers(
+        &mut self,
+        name: &str,
+        sel: Selector,
+        h: Option<Expr>,
+        max_deviation: Option<Expr>,
+        min_layers: Option<Expr>,
+        boundary_layers: Option<Expr>,
+        first_layer: Option<Expr>,
+        growth_ratio: Option<Expr>,
+    ) -> FeatureId {
+        self.push(
+            name,
+            Op::Size {
+                sel,
+                h,
+                max_deviation,
+                min_layers,
+                boundary_layers,
+                first_layer,
+                growth_ratio,
+                region_box: None,
+            },
+        )
     }
     pub fn tag(&mut self, name: &str, sel: Selector, tag: &str) -> FeatureId {
         self.push(name, Op::Tag { sel, name: tag.to_string() })
+    }
+    pub fn import_plc(
+        &mut self,
+        name: &str,
+        asset_hash: &str,
+        name_prefix: &str,
+        unit_scale: impl Into<Expr>,
+    ) -> FeatureId {
+        self.push(
+            name,
+            Op::ImportPlc {
+                asset_hash: asset_hash.to_string(),
+                name_prefix: name_prefix.to_string(),
+                unit_scale: unit_scale.into(),
+            },
+        )
     }
 
     /// Lowers a trapezoidal/arched airbridge spanning between inner landing edges `p0` and `p1`

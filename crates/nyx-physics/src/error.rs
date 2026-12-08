@@ -37,6 +37,8 @@ impl Error {
     pub fn from_kernel(text: String) -> Error {
         if text == "cancelled" {
             Error::Cancelled
+        } else if let Some(rest) = text.strip_prefix("unsupported: ") {
+            Error::Unsupported(rest.to_owned())
         } else if text.contains("NaN or infinity") || text.contains("NaN or infinite") {
             Error::NonFinite(text)
         } else {
@@ -46,6 +48,10 @@ impl Error {
 
     pub fn invalid(text: impl Into<String>) -> Error {
         Error::Invalid(text.into())
+    }
+
+    pub fn unsupported(text: impl Into<String>) -> Error {
+        Error::Unsupported(text.into())
     }
 }
 

@@ -333,6 +333,218 @@
     "title": "Remove a model parameter"
   },
   {
+    "access": "edit",
+    "name": "place_on",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "align": {
+          "oneOf": [
+            {
+              "enum": [
+                "center",
+                "min",
+                "max",
+                "none"
+              ],
+              "type": "string"
+            },
+            {
+              "items": {
+                "enum": [
+                  "center",
+                  "min",
+                  "max",
+                  "none"
+                ],
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "object"
+            }
+          ]
+        },
+        "clearance": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ]
+        },
+        "face": {
+          "enum": [
+            "xmin",
+            "xmax",
+            "ymin",
+            "ymax",
+            "zmin",
+            "zmax"
+          ],
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "on": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        }
+      },
+      "required": [
+        "target",
+        "on"
+      ],
+      "type": "object"
+    },
+    "title": "Place a feature onto a reference feature's face"
+  },
+  {
+    "access": "edit",
+    "name": "align",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "axes": {
+          "oneOf": [
+            {
+              "enum": [
+                "x",
+                "y",
+                "z",
+                "xy",
+                "xz",
+                "yz",
+                "xyz",
+                "all"
+              ],
+              "type": "string"
+            },
+            {
+              "items": {
+                "enum": [
+                  "x",
+                  "y",
+                  "z"
+                ],
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ]
+        },
+        "mode": {
+          "oneOf": [
+            {
+              "enum": [
+                "min",
+                "center",
+                "max"
+              ],
+              "type": "string"
+            },
+            {
+              "properties": {
+                "target": {
+                  "enum": [
+                    "min",
+                    "center",
+                    "max"
+                  ],
+                  "type": "string"
+                },
+                "to": {
+                  "enum": [
+                    "min",
+                    "center",
+                    "max"
+                  ],
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "offset": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              },
+              "maxItems": 3,
+              "minItems": 2,
+              "type": "array"
+            }
+          ]
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "to": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        }
+      },
+      "required": [
+        "target",
+        "to"
+      ],
+      "type": "object"
+    },
+    "title": "Align a feature's bounding box to another feature"
+  },
+  {
     "access": "read",
     "name": "geometry_names",
     "schema": {
@@ -342,6 +554,53 @@
       "type": "object"
     },
     "title": "Evaluate the geometry and list its names"
+  },
+  {
+    "access": "read",
+    "name": "geometry_clearance",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "sel_a": {
+          "type": "string"
+        },
+        "sel_b": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sel_a",
+        "sel_b"
+      ],
+      "type": "object"
+    },
+    "title": "Exact minimum clearance between two selectors"
+  },
+  {
+    "access": "read",
+    "name": "geometry_probe",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "points": {
+          "items": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 3,
+            "minItems": 2,
+            "type": "array"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "points"
+      ],
+      "type": "object"
+    },
+    "title": "Probe regions and SDF bounds at sample points"
   },
   {
     "access": "read",
@@ -749,6 +1008,51 @@
   },
   {
     "access": "edit",
+    "name": "import_plc",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "crease_angle_deg": {
+          "type": "number"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "region": {
+          "type": "string"
+        },
+        "relative_weld_tol": {
+          "type": "number"
+        },
+        "unit_scale": {
+          "type": "number"
+        },
+        "up_axis": {
+          "default": "Z",
+          "enum": [
+            "Z",
+            "Y",
+            "X"
+          ],
+          "type": "string"
+        },
+        "weld_tol": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "path",
+        "unit_scale"
+      ],
+      "type": "object"
+    },
+    "title": "Import 3D CAD surface mesh"
+  },
+  {
+    "access": "edit",
     "name": "add_lattice",
     "schema": {
       "additionalProperties": false,
@@ -1073,6 +1377,13 @@
             "null"
           ]
         },
+        "boundary_layers": {
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "corner_grading": {
           "type": "boolean"
         },
@@ -1086,7 +1397,21 @@
             "null"
           ]
         },
+        "first_layer": {
+          "exclusiveMinimum": 0,
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "gap_cells": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "growth_ratio": {
+          "minimum": 1.0,
           "type": [
             "number",
             "null"
@@ -3924,6 +4249,139 @@
   },
   {
     "access": "expensive",
+    "name": "export_step",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "product_name": {
+          "type": "string"
+        },
+        "schema": {
+          "enum": [
+            "ap242",
+            "ap214"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "title": "Export 3D CAD B-Rep geometry to STEP"
+  },
+  {
+    "access": "expensive",
+    "name": "export_vtu",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "compressed": {
+          "type": "boolean"
+        },
+        "include_quality": {
+          "type": "boolean"
+        },
+        "p2": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "physics": {
+          "type": "string"
+        },
+        "solution": {
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "title": "Export mesh and solved fields to ParaView VTU"
+  },
+  {
+    "access": "expensive",
+    "name": "export_glb",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "physics": {
+          "type": "string"
+        },
+        "source": {
+          "enum": [
+            "geometry",
+            "mesh"
+          ],
+          "type": "string"
+        },
+        "z_scale": {
+          "exclusiveMinimum": 0.0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "title": "Export 3D model or mesh surface to binary glTF 2.0"
+  },
+  {
+    "access": "expensive",
+    "name": "export_gds",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "dbu_m": {
+          "exclusiveMinimum": 0.0,
+          "type": "number"
+        },
+        "lib_name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "physics": {
+          "type": "string"
+        },
+        "threshold": {
+          "exclusiveMaximum": 1.0,
+          "exclusiveMinimum": 0.0,
+          "type": "number"
+        },
+        "topology_datatype": {
+          "maximum": 32767,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "topology_layer": {
+          "maximum": 32767,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "title": "Export 2D layout or layer stack to binary GDSII"
+  },
+  {
+    "access": "expensive",
     "name": "vvuq_export",
     "schema": {
       "additionalProperties": false,
@@ -4259,6 +4717,32 @@
         "family": {
           "type": "string"
         },
+        "focus": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "properties": {
+                "bounds": {
+                  "items": {
+                    "type": "number"
+                  },
+                  "maxItems": 6,
+                  "minItems": 6,
+                  "type": "array"
+                },
+                "target": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            }
+          ]
+        },
+        "inline": {
+          "type": "boolean"
+        },
         "isosurfaces": {
           "items": {
             "type": "number"
@@ -4272,7 +4756,8 @@
             "slice3d",
             "cutaway3d",
             "isosurface3d",
-            "mesh3d"
+            "mesh3d",
+            "quad"
           ],
           "type": "string"
         },
@@ -4286,6 +4771,18 @@
             "type": "integer"
           },
           "type": "array"
+        },
+        "overlay": {
+          "enum": [
+            "regions",
+            "bcs",
+            "ports",
+            "pml",
+            "quality",
+            "lambda_per_h",
+            "curved_jacobian"
+          ],
+          "type": "string"
         },
         "panel_width": {
           "type": "number"
@@ -4349,6 +4846,14 @@
             }
           ]
         },
+        "source": {
+          "enum": [
+            "result",
+            "mesh",
+            "geometry"
+          ],
+          "type": "string"
+        },
         "warp": {
           "minimum": 0,
           "type": "number"
@@ -4358,15 +4863,15 @@
             "type": "number"
           },
           "type": "array"
+        },
+        "z_scale": {
+          "type": "number"
         }
       },
-      "required": [
-        "physics",
-        "path"
-      ],
+      "required": [],
       "type": "object"
     },
-    "title": "Draw the modes or 3D fields of a result"
+    "title": "Draw geometry, mesh, or result fields"
   },
   {
     "access": "expensive",
@@ -5510,6 +6015,156 @@
   },
   {
     "access": "edit",
+    "name": "add_fillet2d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "corners": {
+          "default": [],
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "0-based corner indices to fillet (empty: all corners)",
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "radius": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "fillet arc radius in metres (> 0)"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 2D closed profile feature"
+        }
+      },
+      "required": [
+        "target",
+        "radius"
+      ],
+      "type": "object"
+    },
+    "title": "2D fillet"
+  },
+  {
+    "access": "edit",
+    "name": "add_chamfer2d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "corners": {
+          "default": [],
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "0-based corner indices to chamfer (empty: all corners)",
+          "type": "array"
+        },
+        "dist": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "chamfer setback distance in metres (> 0)"
+        },
+        "name": {
+          "type": "string"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 2D closed profile feature"
+        }
+      },
+      "required": [
+        "target",
+        "dist"
+      ],
+      "type": "object"
+    },
+    "title": "2D chamfer"
+  },
+  {
+    "access": "edit",
+    "name": "add_offset2d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "delta": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "signed offset distance in metres (> 0 outward, < 0 inward)"
+        },
+        "join": {
+          "default": "Round",
+          "enum": [
+            "Miter",
+            "Round",
+            "Bevel",
+            "miter",
+            "round",
+            "bevel"
+          ],
+          "title": "corner join style: `Miter`, `Round` (default), or `Bevel`"
+        },
+        "name": {
+          "type": "string"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 2D closed profile feature"
+        }
+      },
+      "required": [
+        "target",
+        "delta"
+      ],
+      "type": "object"
+    },
+    "title": "2D offset"
+  },
+  {
+    "access": "edit",
     "name": "add_box",
     "schema": {
       "additionalProperties": false,
@@ -5571,7 +6226,7 @@
             "Y",
             "Z"
           ],
-          "title": "this build: z only"
+          "title": "cylinder axis (`X`, `Y`, or `Z`, default `Z`)"
         },
         "base": {
           "items": {
@@ -5682,7 +6337,7 @@
             "Y",
             "Z"
           ],
-          "title": "the axis of the cone"
+          "title": "the axis of the cone (`X`, `Y`, or `Z`, default `Z`)"
         },
         "base": {
           "items": {
@@ -5753,6 +6408,18 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "angle_deg": {
+          "default": 360.0,
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "sweep angle in degrees (0 < |angle_deg| <= 360, default 360)"
+        },
         "axis": {
           "default": "Z",
           "enum": [
@@ -5760,7 +6427,7 @@
             "Y",
             "Z"
           ],
-          "title": "the axis of revolution"
+          "title": "the axis of revolution (`X`, `Y`, or `Z`, default `Z`)"
         },
         "center": {
           "items": {
@@ -5791,6 +6458,18 @@
             }
           ],
           "title": "the 2D profile feature"
+        },
+        "start_deg": {
+          "default": 0.0,
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "starting azimuth angle in degrees (default 0)"
         }
       },
       "required": [
@@ -5814,7 +6493,7 @@
             "Y",
             "Z"
           ],
-          "title": "symmetry axis"
+          "title": "symmetry axis (`X`, `Y`, or `Z`, default `Z`)"
         },
         "center": {
           "items": {
@@ -6209,7 +6888,7 @@
             "minProperties": 1,
             "type": "object"
           },
-          "title": "list of steps in the serde form of TStep",
+          "title": "list of steps in the serde form of TStep (including Translate, Rotate, Mirror, Scale, ScaleAniso)",
           "type": "array"
         }
       },
@@ -6372,6 +7051,262 @@
       "type": "object"
     },
     "title": "Intersection"
+  },
+  {
+    "access": "edit",
+    "name": "add_imprint",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the target feature to imprint onto"
+        },
+        "tool": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the tool curve, sheet, or solid feature"
+        }
+      },
+      "required": [
+        "target",
+        "tool"
+      ],
+      "type": "object"
+    },
+    "title": "Imprint"
+  },
+  {
+    "access": "edit",
+    "name": "add_split",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the feature to partition"
+        },
+        "tool": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the cutting curve, sheet, or solid feature"
+        }
+      },
+      "required": [
+        "target",
+        "tool"
+      ],
+      "type": "object"
+    },
+    "title": "Split"
+  },
+  {
+    "access": "edit",
+    "name": "add_chamfer3d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "dist": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "symmetric chamfer setback distance [m] (> 0)"
+        },
+        "edges": {
+          "title": "selector of planar creases to chamfer (e.g. `creases(extreme(+z))`)",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 3D solid feature to chamfer"
+        }
+      },
+      "required": [
+        "target",
+        "edges",
+        "dist"
+      ],
+      "type": "object"
+    },
+    "title": "3D Chamfer"
+  },
+  {
+    "access": "edit",
+    "name": "add_fillet3d",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "edges": {
+          "title": "selector of creases to round (e.g. `creases(extreme(+z))`)",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "radius": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "fillet radius [m] (> 0)"
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the 3D solid feature to fillet"
+        }
+      },
+      "required": [
+        "target",
+        "edges",
+        "radius"
+      ],
+      "type": "object"
+    },
+    "title": "3D Fillet"
+  },
+  {
+    "access": "edit",
+    "name": "add_shell",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "open_faces": {
+          "default": null,
+          "title": "optional selector of planar faces to open (omit or null for closed hollow shell)",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "title": "the convex/analytic 3D solid feature to hollow"
+        },
+        "thickness": {
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "inward wall thickness [m] (> 0)"
+        }
+      },
+      "required": [
+        "target",
+        "thickness"
+      ],
+      "type": "object"
+    },
+    "title": "3D Shell"
+  },
+  {
+    "access": "edit",
+    "name": "add_import_plc",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_hash": {
+          "title": "content-addressed BLAKE3 hash of the normalized TaggedPlc asset in `project.plc_assets`",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "name_prefix": {
+          "default": "",
+          "title": "prefix for logical imported face selector roles",
+          "type": "string"
+        },
+        "unit_scale": {
+          "default": 1.0,
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "additional uniform coordinate multiplier applied to the stored asset (default 1.0)"
+        }
+      },
+      "required": [
+        "asset_hash"
+      ],
+      "type": "object"
+    },
+    "title": "Imported 3D PLC"
   },
   {
     "access": "edit",
@@ -6712,6 +7647,18 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "boundary_layers": {
+          "default": null,
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "number of 3D boundary-layer prism layers (>= 1)"
+        },
         "box": {
           "default": null,
           "items": {
@@ -6733,6 +7680,30 @@
           "minItems": 2,
           "title": "optional axis-aligned box `[min, max]` scoping this size rule spatially (with graded transition outside)",
           "type": "array"
+        },
+        "first_layer": {
+          "default": null,
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "first 3D boundary-layer thickness in metres (> 0)"
+        },
+        "growth_ratio": {
+          "default": null,
+          "oneOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "title": "3D boundary-layer thickness growth ratio (>= 1.0)"
         },
         "h": {
           "default": null,

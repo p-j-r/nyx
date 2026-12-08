@@ -21,7 +21,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("nyx-dfs", &["nyx-physics", "femcore"]),
     ("nyx-sms", &["nyx-physics", "femcore"]),
     ("nyx-ems", &["nyx-physics", "femcore"]),
-    ("nyx-analysis", &["nyx-physics", "femcore"]), // femcore: the mesh geometry and the quadrature rule the modes are sampled with
+    ("nyx-analysis", &["nyx-physics", "femcore", "geom"]), // femcore & geom: mesh/CAD geometry and quadrature rules for analyses and figures
     ("nyx-store", &[]),
     ("nyx-storage", &[]),
     (

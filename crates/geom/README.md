@@ -44,11 +44,9 @@ let si_box = lm.boundary("BOX|Si");                             // Vec<i32>
 let walls = ev.select_labels(&Selector::parse("outer")?)?;
 ```
 
-## 3D: three paths
+## 3D: layer stack, planar, and exact tagged-PLC (`plc3`)
 
-Prismatic models (boxes, cylinders and extrusions along one axis) use the layer stack below. Models with a rotation about x or y, a tapered extrusion or a
-slanted `Cut` use the polyhedral path (`planar.rs`): convex planar solids combined by Booleans, arranged plane by plane. Spheres and tori are
-edge-less bodies added to the prismatic stack. Curved surfaces that would have to be split along intersection curves are refused.
+Prismatic models (boxes, cylinders and extrusions along one axis) use the layer stack below. Purely polyhedral models with a rotation about x or y, a tapered convex polygon extrusion, or a slanted `Cut` use the polyhedral path (`planar.rs`). General 3D models — mixed axes across `Cylinder`/`Extrude`/`Cone`/`Torus`/`Revolve`, Boolean-combined or intersecting curved bodies (`Sphere`, `Cone`, `Cylinder`, `Torus`, `Revolve`), Bishop `Sweep`s, `Loft`s, rotated curved solids, or 3D `Sheet`s with out-of-plane transforms — evaluate through the exact-predicate tagged-PLC kernel (`plc3.rs`) with Tier-1 analytic surface–surface intersection (SSI). Grazing tangency and features within the undecidable tolerance band are refused with an explicit diagnostic.
 
 ## 3D: layer stacks, edges and curved bodies
 
@@ -82,14 +80,14 @@ are added as edge-less closed faces when they are clear of everything else (see 
 
 ## Limits worth knowing
 
-* Prismatic 3D only (see above); everything else is refused with a message.
+* General 3D CSG over boxes, cylinders (X/Y/Z), cones, spheres, tori, revolves, tapered extrusions, Bishop sweeps, lofts, and conformal sheets is supported across `stack`, `planar`, and `plc3`; grazing tangency (e.g. a tangent sphere–plane or sphere–sphere contact) and near-coincident geometry are refused with a diagnostic.
 * Tolerances are relative to the model size, so features closer than `64 * 1e-9 L` (about `6e-8 L`) to something else are refused; in a layer stack
   the z levels follow the same rule.
 
 * A line whose direction passes through the vertical flips its canonical direction (so `left` and `right` swap); a model swept through
   that angle changes its topology signature.
 * Ellipse intersections are found numerically (720 samples per curve); two roots closer than a sample interval can be missed.
-* `robust` predicates are not used: all decisions are tolerance based on interned geometry.
+* Pure-Rust Shewchuk adaptive exact floating-point predicates (`orient2d`, `orient3d`, `incircle` in `predicates.rs`) back 2D ordering/point-in-polygon (`arrange.rs`) and 3D exact arrangement (`plc3.rs`), paired with relative tolerance bands (`tol = 1e-9 * L`) for snapping and grazing-tangency checks.
 
 ## Performance (release, one core; `cargo run --release --example geom_bench`)
 

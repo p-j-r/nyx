@@ -25,7 +25,7 @@ flowchart LR
   nyx-dfs --> nyx-physics & femcore
   nyx-sms --> nyx-physics & femcore
   nyx-ems --> nyx-physics & femcore
-  nyx-analysis --> nyx-physics & femcore
+  nyx-analysis --> nyx-physics & femcore & geom
   nyx-engine --> nyx-physics & nyx-dfs & nyx-sms & nyx-ems & nyx-analysis & nyx-store & nyx-storage & femcore & geom
   nyx-install --> nyx-connect & nyx-store
   nyx-mcp --> nyx-engine & nyx-script

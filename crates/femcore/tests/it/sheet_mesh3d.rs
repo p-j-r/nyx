@@ -297,6 +297,9 @@ fn sheet_edge_size_rule_refines_perimeter_and_grades_z_slabs_without_warnings() 
         singular_edges: None,
         quarter_point_xi: None,
         corner_grading: false,
+        boundary_layers: None,
+        first_layer: None,
+        growth_ratio: None,
     };
     let (g_coarse, rep_coarse) = mesh_request(&coarse_m.list, &req).unwrap();
     let (g_fine, rep_fine) = mesh_request(&fine_m.list, &req).unwrap();
@@ -402,6 +405,9 @@ fn suspended_airbridge_sheet_preserved_under_structured_pml_for_both_z_coarsen_m
             singular_edges: None,
             quarter_point_xi: None,
             corner_grading: false,
+            boundary_layers: None,
+            first_layer: None,
+            growth_ratio: None,
         };
         let (g, rep) =
             mesh_request(&m.list, &req).unwrap_or_else(|e| panic!("z_coarsen={z_coarsen}: {e}"));
@@ -574,6 +580,9 @@ fn circular_disk_sheet3d_curved_mid_edge_projection_populates_valid_curved_tets(
         singular_edges: None,
         quarter_point_xi: None,
         corner_grading: false,
+        boundary_layers: None,
+        first_layer: None,
+        growth_ratio: None,
     };
     let (g_straight, rep_straight) = mesh_request(&m.list, &straight_req).unwrap();
     assert!(!g_straight.mesh.has_curved());

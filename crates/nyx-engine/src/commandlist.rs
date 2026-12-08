@@ -459,25 +459,29 @@ impl Engine {
                 }
                 name => {
                     // a command that reads a result has to have one to read
-                    if matches!(
-                        name,
-                        "result_info"
-                            | "result_field"
-                            | "analyse"
-                            | "eme_sweep"
-                            | "figure"
-                            | "export_results"
-                            | "field"
-                            | "field_op"
-                            | "integrate"
-                            | "extremum"
-                            | "probe"
-                            | "line_cut"
-                            | "slice_grid"
-                            | "overlap"
-                            | "confinement"
-                    ) && !results_unknown
-                    {
+                    let needs_result = if name == "figure" {
+                        matches!(l.args.get("source").and_then(Value::as_str), None | Some("result"))
+                            && l.args.get("source").is_none_or(|v| v.is_null() || v.is_string())
+                    } else {
+                        matches!(
+                            name,
+                            "result_info"
+                                | "result_field"
+                                | "analyse"
+                                | "eme_sweep"
+                                | "export_results"
+                                | "field"
+                                | "field_op"
+                                | "integrate"
+                                | "extremum"
+                                | "probe"
+                                | "line_cut"
+                                | "slice_grid"
+                                | "overlap"
+                                | "confinement"
+                        )
+                    };
+                    if needs_result && !results_unknown {
                         if let Some(ps) = physics_arg(&l.args) {
                             if let Some(p) = ps.iter().find(|p| !solved.contains(*p)) {
                                 report.problems.push(problem(format!(
@@ -485,6 +489,9 @@ impl Engine {
                                 )));
                                 continue;
                             }
+                        } else if name == "figure" {
+                            report.problems.push(problem("`figure` with `source: \"result\"` needs `physics`".into()));
+                            continue;
                         }
                     }
                     match access.get(name) {

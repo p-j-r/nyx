@@ -77,6 +77,9 @@ fn mesh_args(m: &MeshSettings) -> Value {
     put("quarter_point_xi", json!(m.quarter_point_xi), json!(d.quarter_point_xi));
     put("corner_grading", json!(m.corner_grading), json!(d.corner_grading));
     put("adapt_goal", json!(m.adapt_goal), json!(d.adapt_goal));
+    put("boundary_layers", json!(m.boundary_layers), json!(d.boundary_layers));
+    put("first_layer", json!(m.first_layer), json!(d.first_layer));
+    put("growth_ratio", json!(m.growth_ratio), json!(d.growth_ratio));
     put("sweep", json!(m.sweep), json!(d.sweep));
     put("sweep_axis", json!(m.sweep_axis), json!(d.sweep_axis));
     Value::Object(a)

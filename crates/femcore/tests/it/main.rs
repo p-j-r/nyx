@@ -6,12 +6,15 @@
 mod common;
 
 mod adapt3d;
+mod adversarial_mesh3d;
 mod anisotropic;
+mod bl3d_curve3;
 mod curved;
 mod electro_amr;
 mod expr_grammar;
 mod face_size;
 mod frame;
+mod fuzz_import_plc;
 mod g2a1_circular_face_mesh;
 mod geom_meshes;
 mod linalg_contract;
@@ -26,6 +29,7 @@ mod mesh3d;
 mod mesh3d_features;
 mod meshers;
 mod meshing;
+mod mis_parallel_3d;
 mod nonlinear_material;
 mod option15_joint_acceptance;
 mod periodic_mesh3d;

@@ -136,6 +136,15 @@ pub struct MeshSettings {
     /// absorbing layers of a solid-mechanics problem) and still exchange fields by canonical region name. `None` meshes every region
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_domains: Option<Vec<String>>,
+    /// 3D boundary-layer inflation: global number of prism layers (`>= 1`) applied to exterior boundaries
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_layers: Option<usize>,
+    /// 3D boundary-layer inflation: first prism layer thickness in metres (`> 0`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_layer: Option<f64>,
+    /// 3D boundary-layer inflation: layer thickness geometric growth ratio (`>= 1.0`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub growth_ratio: Option<f64>,
 }
 
 impl Default for MeshSettings {
@@ -171,6 +180,9 @@ impl Default for MeshSettings {
             retain_amr_data: false,
             adapt_goal: None,
             active_domains: None,
+            boundary_layers: None,
+            first_layer: None,
+            growth_ratio: None,
         }
     }
 }
@@ -214,6 +226,15 @@ fn check_mesh_settings(s: &MeshSettings) -> Result<(), String> {
     }
     if s.z_growth_ratio.is_some_and(|zr| !(zr > 1.0 && zr.is_finite())) {
         return Err("`z_growth_ratio` must be a finite number strictly greater than 1.0".into());
+    }
+    if s.boundary_layers.is_some_and(|bl| bl < 1) {
+        return Err("`boundary_layers` must be an integer >= 1".into());
+    }
+    if s.first_layer.is_some_and(|fl| !(fl > 0.0 && fl.is_finite())) {
+        return Err("`first_layer` must be a positive finite number".into());
+    }
+    if s.growth_ratio.is_some_and(|gr| !(gr >= 1.0 && gr.is_finite())) {
+        return Err("`growth_ratio` must be a finite number >= 1.0".into());
     }
     if let Some(a) = &s.active_domains {
         if a.is_empty() || a.iter().any(|n| n.trim().is_empty()) {
@@ -477,6 +498,9 @@ pub struct Project {
     /// when true, marks an in-memory scratch project that suppresses automatic workspace creation (`auto_store`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ephemeral: bool,
+    /// content-addressed watertight CAD surface PLC assets keyed by BLAKE3 digest (`b3:...`) referenced by `Op::ImportPlc`
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub plc_assets: std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
 }
 
 impl Project {
@@ -494,6 +518,7 @@ impl Project {
             strict_material_range: false,
             coupled_loop: None,
             ephemeral: false,
+            plc_assets: Default::default(),
         }
     }
 
@@ -633,7 +658,7 @@ impl Project {
         let has_overlay =
             self.geometry.features.iter().any(|f| !f.suppressed && matches!(f.op, geom::model::Op::Overlay { .. }));
         let evaluated = if has_overlay && !self.physics.is_empty() {
-            let ev = femcore::meshing::geomdrive::evaluate(&self.geometry)
+            let ev = femcore::meshing::geomdrive::evaluate_with_assets(geometry, &self.plc_assets)
                 .map_err(|e| Error::invalid(format!("geometry: {e}")))?;
             let labels = ev.label_map().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
             Some((ev, labels))
@@ -647,7 +672,7 @@ impl Project {
         if let Some(aux) = self.coupled_loop.as_ref().and_then(|c| c.auxiliary.as_ref()) {
             let p = crate::physics_for(registry, &aux.physics)?;
             let eval_aux = if has_overlay && evaluated.is_none() {
-                let ev = femcore::meshing::geomdrive::evaluate(&self.geometry)
+                let ev = femcore::meshing::geomdrive::evaluate_with_assets(geometry, &self.plc_assets)
                     .map_err(|e| Error::invalid(format!("geometry: {e}")))?;
                 let labels = ev.label_map().map_err(|e| Error::invalid(format!("geometry: {e}")))?;
                 Some((ev, labels))

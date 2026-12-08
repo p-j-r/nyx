@@ -10,6 +10,7 @@ description = "Finite-element core: meshes, meshing and adaptation, linear algeb
 
 [dependencies]
 geom = { path = "../geom" }
+flate2 = { workspace = true }
 faer = "0.24"
 num-complex = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -52,6 +53,7 @@ name = "spmv_formats"
 required-features = ["extra-solvers"]
 [dev-dependencies]
 proptest = "1"
+bolero = "0.13"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
