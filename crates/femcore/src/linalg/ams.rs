@@ -25,8 +25,8 @@
 
 use crate::linalg::amg::{
     chebyshev_smooth, chebyshev_smooth_f32, estimate_dinv_a_spectral_radius, f32_safe_scale,
-    gauss_seidel, gauss_seidel_f32, resolve_smoother_kind, Amg, AmgF32, AmgOptions, CsrF32,
-    ScratchPool, SmootherKind,
+    gauss_seidel, gauss_seidel_f32, resolve_smoother_kind, resolve_smoother_kind_for, Amg, AmgF32,
+    AmgOptions, CsrF32, ScratchPool, SmootherKind,
 };
 use crate::linalg::csr::Csr;
 #[cfg(feature = "gpu-linalg")]
@@ -133,7 +133,7 @@ impl<T: FaerScalar> Ams<T> {
             .into_iter()
             .map(|d| if d == T::ZERO { T::ONE } else { T::ONE / d })
             .collect();
-        let (mut smoother, mut auto_fallback) = resolve_smoother_kind(opts.smoother, ne);
+        let (mut smoother, mut auto_fallback) = resolve_smoother_kind_for::<T>(opts.smoother, ne);
         let lmax = if matches!(smoother, SmootherKind::Chebyshev { .. }) {
             let est = estimate_dinv_a_spectral_radius(a, &inv_diag);
             if auto_fallback && (!est.is_finite() || est <= 0.0) {

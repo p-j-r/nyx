@@ -428,6 +428,7 @@ except RuntimeError as e:
             "n_modes",
             "f_search",
             "azimuthal_order",
+            "prestress",
             "damping",
             "min_freq_hz",
             "solver"
