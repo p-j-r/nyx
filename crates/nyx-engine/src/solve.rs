@@ -2759,8 +2759,7 @@ mod planar_v3_tests {
             &json!({ "physics": "ems", "region": "si", "material": { "eps_r": 11.45, "loss_tangent": 2.0e-4 } }),
         )
         .unwrap();
-        e.call("set_material", &json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0 } }))
-            .unwrap();
+        e.call("set_material", &json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0 } })).unwrap();
         e.call("add_condition", &json!({ "physics": "ems", "on": "pad1", "kind": "pec", "params": {} })).unwrap();
         e.call("add_condition", &json!({ "physics": "ems", "on": "pad2", "kind": "pec", "params": {} })).unwrap();
         e.call(
@@ -2793,18 +2792,9 @@ mod planar_v3_tests {
         let lib = e.library().unwrap();
         let progress = Arc::new(Progress::new());
         let empty_models = BTreeMap::new();
-        let ctx = build_solve_ctx_with_project(
-            &reg,
-            &placeholder,
-            p,
-            spec,
-            &lib,
-            &progress,
-            &[],
-            &empty_models,
-            Some(&proj),
-        )
-        .expect("build_solve_ctx_with_project constructs PlanarModel for ems::planar_ie");
+        let ctx =
+            build_solve_ctx_with_project(&reg, &placeholder, p, spec, &lib, &progress, &[], &empty_models, Some(&proj))
+                .expect("build_solve_ctx_with_project constructs PlanarModel for ems::planar_ie");
         let pm = ctx.planar_model.expect("Ctx::planar_model attached");
         assert!(pm.stack.bottom_pec && pm.stack.top_pec, "ems::planar_ie sets bottom/top enclosure PEC");
         assert!(pm.stack.box_bounds.is_some(), "ems::planar_ie populates box_bounds");
@@ -2820,21 +2810,37 @@ mod planar_v3_tests {
         // `order != 1`, `adapt_passes > 1`, and unsupported BCs skip PlanarModel (`Ok(None)`) cleanly.
         let mut bad_order = spec.clone();
         bad_order.order = 2;
-        assert!(
-            build_solve_ctx_with_project(&reg, &placeholder, p, &bad_order, &lib, &progress, &[], &empty_models, Some(&proj))
-                .unwrap()
-                .planar_model
-                .is_none()
-        );
+        assert!(build_solve_ctx_with_project(
+            &reg,
+            &placeholder,
+            p,
+            &bad_order,
+            &lib,
+            &progress,
+            &[],
+            &empty_models,
+            Some(&proj)
+        )
+        .unwrap()
+        .planar_model
+        .is_none());
 
         let mut bad_adapt = spec.clone();
         bad_adapt.study.params["adapt_passes"] = json!(2);
-        assert!(
-            build_solve_ctx_with_project(&reg, &placeholder, p, &bad_adapt, &lib, &progress, &[], &empty_models, Some(&proj))
-                .unwrap()
-                .planar_model
-                .is_none()
-        );
+        assert!(build_solve_ctx_with_project(
+            &reg,
+            &placeholder,
+            p,
+            &bad_adapt,
+            &lib,
+            &progress,
+            &[],
+            &empty_models,
+            Some(&proj)
+        )
+        .unwrap()
+        .planar_model
+        .is_none());
 
         for kind in ["radiation", "pml", "open", "waveport", "diffraction_port", "periodic", "pmc", "sheet_2d"] {
             let mut bad_bc = spec.clone();

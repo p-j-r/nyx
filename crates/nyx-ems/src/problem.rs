@@ -3084,9 +3084,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             let enable_pole_deflation = sp.boolean("enable_pole_deflation")?;
             let near_radius_i = sp.integer("near_radius")?;
             if !(1..=8).contains(&near_radius_i) {
-                return Err(Error::invalid(format!(
-                    "planar_ie: near_radius must lie in [1, 8] (got {near_radius_i})"
-                )));
+                return Err(Error::invalid(format!("planar_ie: near_radius must lie in [1, 8] (got {near_radius_i})")));
             }
             let near_radius = near_radius_i as usize;
             let tol = sp.number("tol")?;
@@ -3714,7 +3712,8 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             "pml" => {
                 if matches!(study, Study::PlanarIe(_)) {
                     return Err(Error::Unsupported(
-                        "planar_ie uses a layered cavity box Green's function and does not support volumetric 'pml'".into(),
+                        "planar_ie uses a layered cavity box Green's function and does not support volumetric 'pml'"
+                            .into(),
                     ));
                 }
                 let x_dir = pml_dir(&p.text("x")?);
@@ -3916,7 +3915,8 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             "pmc" => {
                 if matches!(study, Study::PlanarIe(_)) {
                     return Err(Error::Unsupported(
-                        "planar_ie encloses the stack in grounded PEC walls and does not support 'pmc' boundaries".into(),
+                        "planar_ie encloses the stack in grounded PEC walls and does not support 'pmc' boundaries"
+                            .into(),
                     ));
                 }
                 pmc.extend(r.labels);
@@ -3950,9 +3950,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             }
             "symmetry" => {
                 if matches!(study, Study::PlanarIe(_)) {
-                    return Err(Error::Unsupported(
-                        "planar_ie does not support midplane 'symmetry' boundaries".into(),
-                    ));
+                    return Err(Error::Unsupported("planar_ie does not support midplane 'symmetry' boundaries".into()));
                 }
                 match p.text("parity")?.as_str() {
                     "even" | "" => pmc.extend(r.labels),
@@ -4256,10 +4254,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 });
             }
             "lumped_jj" => {
-                if !matches!(
-                    study,
-                    Study::Cavity { .. } | Study::Driven { .. } | Study::Dgtd(_) | Study::PlanarIe(_)
-                ) {
+                if !matches!(study, Study::Cavity { .. } | Study::Driven { .. } | Study::Dgtd(_) | Study::PlanarIe(_)) {
                     return Err(Error::invalid(format!(
                         "a lumped_jj condition belongs to the cavity, driven, or planar_ie study, not to '{}'",
                         study.kind()
@@ -4851,9 +4846,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             }
             "diffraction_port" => {
                 if matches!(study, Study::PlanarIe(_)) {
-                    return Err(Error::Unsupported(
-                        "planar_ie does not support 'diffraction_port' conditions".into(),
-                    ));
+                    return Err(Error::Unsupported("planar_ie does not support 'diffraction_port' conditions".into()));
                 }
                 if !matches!(study, Study::Driven { .. } | Study::Dgtd(_)) {
                     return Err(Error::invalid(format!(

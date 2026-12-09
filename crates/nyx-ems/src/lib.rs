@@ -130,8 +130,7 @@ pub use problem::{
     LumpedElementTopology, LumpedJjBc, LumpedPortBc, LumpedPortSource, PlanarIeSpec, Problem, Sheet2dBc, Study,
     SurfaceImpedanceBc, Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc, BLOCH_BANDS_POL_CHOICES,
     CAVITY_SOLVER_CHOICES, DRIVEN_SOLVER_CHOICES, DRIVEN_SWEEP_MODE_CHOICES, IBC_MODE_CHOICES,
-    PLANAR_IE_SOLVER_CHOICES, PLANAR_IE_SWEEP_MODE_CHOICES, SYMMETRY_CHOICES, TD_BACKEND_CHOICES,
-    TD_PRECISION_CHOICES,
+    PLANAR_IE_SOLVER_CHOICES, PLANAR_IE_SWEEP_MODE_CHOICES, SYMMETRY_CHOICES, TD_BACKEND_CHOICES, TD_PRECISION_CHOICES,
 };
 pub use qnm::{
     assemble_dispersive_qnm, solve_dispersive_qnm, solve_dispersive_qnm_modes, DispersiveQnmAssembly,

@@ -113,8 +113,7 @@ fn build_two_island_spec(solver: &str, sweep_mode: &str, include_lossy_ibc: bool
         "grid_ny": 64,
         "tol": 1e-9,
     });
-    spec.materials
-        .insert("sapphire".into(), MaterialAssign::Props([("eps_r".into(), 9.8)].into()));
+    spec.materials.insert("sapphire".into(), MaterialAssign::Props([("eps_r".into(), 9.8)].into()));
     spec.bcs.push(BcSpec {
         on: "sheet1".into(),
         kind: "lumped_branch".into(),
@@ -237,8 +236,7 @@ fn planar_ie_rejects_unsupported_configurations_without_3d_fallback() {
     let base_spec = || {
         let mut s = ProblemSpec::new("ems", 1, "planar_ie");
         s.study.params = json!({ "f_min": 2e9, "f_max": 5e9, "n_points": 3 });
-        s.materials
-            .insert("sapphire".into(), MaterialAssign::Props([("eps_r".into(), 9.8)].into()));
+        s.materials.insert("sapphire".into(), MaterialAssign::Props([("eps_r".into(), 9.8)].into()));
         s
     };
 
@@ -495,12 +493,7 @@ fn planar_ie_zero_ulp_determinism_across_threads() {
         );
         let bytes = std::fs::read(&out_path).unwrap();
         let _ = std::fs::remove_file(&out_path);
-        bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|&c| u64::from_le_bytes(c))
-            .collect()
+        bytes.as_chunks::<8>().0.iter().map(|&c| u64::from_le_bytes(c)).collect()
     };
 
     let bits_1 = run_child("1");

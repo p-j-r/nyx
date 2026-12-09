@@ -18,6 +18,7 @@ use crate::problem::{
     BranchTerminalGeom, LumpedElementBc, LumpedElementTopology, PlanarIeSpec, Problem, Study, SurfaceImpedanceBc,
     Symmetry,
 };
+use crate::C0;
 use femcore::linalg::aaa::{adaptive_aaa_sample, AdaptiveAaaConfig};
 use femcore::linalg::csr::{CCoo, Coo, RCsr, C};
 use femcore::linalg::driver::DirectSolver;
@@ -30,10 +31,12 @@ use femcore::linalg::prom::{s_matrix_passivity_and_reciprocity, s_to_z_and_y_che
 use femcore::linalg::scalar::{Scalar, C64};
 use femcore::par as fem_par;
 use femcore::planar::{wilton, DielectricLayer, LayeredStack, PlanarModel, StaticGreenTable};
-use crate::C0;
 use femcore::progress;
 use nyx_physics::lumped::{branch_divergence_column, compute_pad_weights, PadProjection, TouchstoneNetwork};
-use nyx_physics::{DiagnosticSeverity, DiagnosticWarning, DrivenPortData, Field, FieldFrame, Scalar as PhysScalar, Solution, SolveResult};
+use nyx_physics::{
+    DiagnosticSeverity, DiagnosticWarning, DrivenPortData, Field, FieldFrame, Scalar as PhysScalar, Solution,
+    SolveResult,
+};
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::time::Instant;
@@ -387,7 +390,9 @@ fn validate_problem_for_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result
         return Err(format!("planar_ie requires Study::PlanarIe, got '{}'", problem.study.kind()));
     };
     if cfg.adapt_passes > 1 {
-        return Err("unsupported: planar_ie is a fixed-panel 2.5D MoM solver and does not support 'adapt_passes > 1'".into());
+        return Err(
+            "unsupported: planar_ie is a fixed-panel 2.5D MoM solver and does not support 'adapt_passes > 1'".into()
+        );
     }
     if problem.order != 1 {
         return Err(format!(
@@ -396,7 +401,9 @@ fn validate_problem_for_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result
         ));
     }
     if !problem.radiation.is_empty() {
-        return Err("unsupported: planar_ie encloses the stack in grounded PEC walls and does not support 'radiation'".into());
+        return Err(
+            "unsupported: planar_ie encloses the stack in grounded PEC walls and does not support 'radiation'".into()
+        );
     }
     if !problem.materials.pml.is_empty() {
         return Err("unsupported: planar_ie does not support volumetric 'pml'".into());
@@ -408,7 +415,9 @@ fn validate_problem_for_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result
         return Err("unsupported: planar_ie does not support Floquet 'periodic' boundaries".into());
     }
     if !problem.open.is_empty() {
-        return Err("unsupported: planar_ie requires a closed PEC package box and does not support 'open' boundaries".into());
+        return Err(
+            "unsupported: planar_ie requires a closed PEC package box and does not support 'open' boundaries".into()
+        );
     }
     if !problem.pmc.is_empty() {
         return Err("unsupported: planar_ie encloses the stack in grounded PEC walls and does not support 'pmc'".into());
@@ -428,9 +437,7 @@ fn validate_problem_for_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result
         );
     };
     if !pm.stack.bottom_pec || !pm.stack.top_pec {
-        return Err(
-            "unsupported: planar_ie requires both bottom_pec = true and top_pec = true on LayeredStack".into(),
-        );
+        return Err("unsupported: planar_ie requires both bottom_pec = true and top_pec = true on LayeredStack".into());
     }
     if !(x1 > x0 && y1 > y0) {
         return Err(format!("invalid PEC box_bounds [{x0}, {x1}] x [{y0}, {y1}]"));
@@ -451,13 +458,7 @@ fn round_pow2_clamped(val: f64, lo: usize, hi: usize) -> usize {
     p.clamp(lo, hi)
 }
 
-fn choose_initial_grid_dims(
-    a: f64,
-    b: f64,
-    tris: &[TriGeom2d],
-    req_nx: usize,
-    req_ny: usize,
-) -> (usize, usize) {
+fn choose_initial_grid_dims(a: f64, b: f64, tris: &[TriGeom2d], req_nx: usize, req_ny: usize) -> (usize, usize) {
     if req_nx > 0 && req_ny > 0 {
         return (req_nx, req_ny);
     }
@@ -468,13 +469,18 @@ fn choose_initial_grid_dims(
     let base_cell = (h_typ * 1.35).max(a.min(b) / (DEFAULT_GRID_MAX_N as f64));
     let auto_nx = round_pow2_clamped(a / base_cell, DEFAULT_GRID_MIN_N, DEFAULT_GRID_MAX_N);
     let auto_ny = round_pow2_clamped(b / base_cell, DEFAULT_GRID_MIN_N, DEFAULT_GRID_MAX_N);
-    (
-        if req_nx > 0 { req_nx } else { auto_nx },
-        if req_ny > 0 { req_ny } else { auto_ny },
-    )
+    (if req_nx > 0 { req_nx } else { auto_nx }, if req_ny > 0 { req_ny } else { auto_ny })
 }
 
-fn build_triangle_stencil(verts: [[f64; 2]; 3], centroid: [f64; 2], dx: f64, dy: f64, mx: usize, my: usize, weight_fn: impl Fn([f64; 2]) -> f64) -> Stencil3x3 {
+fn build_triangle_stencil(
+    verts: [[f64; 2]; 3],
+    centroid: [f64; 2],
+    dx: f64,
+    dy: f64,
+    mx: usize,
+    my: usize,
+    weight_fn: impl Fn([f64; 2]) -> f64,
+) -> Stencil3x3 {
     let icx = (((centroid[0] / dx) - 0.5).round() as isize).clamp(1, (mx - 2) as isize) as usize;
     let icy = (((centroid[1] / dy) - 0.5).round() as isize).clamp(1, (my - 2) as isize) as usize;
     let xc = (icx as f64 + 0.5) * dx;
@@ -738,10 +744,7 @@ fn eval_tri_pair_exact_static(
                             c_a_sing_scale * (i1[0] + (p_m[0] - hj.opp_xy[0]) * i0) * inv_area_j,
                             c_a_sing_scale * (i1[1] + (p_m[1] - hj.opp_xy[1]) * i0) * inv_area_j,
                         ];
-                        let rwg_reg = [
-                            reg_ax_base[0] - hj.opp_xy[0] * reg_a0,
-                            reg_ax_base[1] - hj.opp_xy[1] * reg_a0,
-                        ];
+                        let rwg_reg = [reg_ax_base[0] - hj.opp_xy[0] * reg_a0, reg_ax_base[1] - hj.opp_xy[1] * reg_a0];
                         // Note ti.area cancels 1/hi.area in outer integral: dA_i = ti.area * wqi.
                         let contrib = (wqi * ti.area)
                             * fj_scale
@@ -775,22 +778,19 @@ fn resolve_branch_pads(
     sorted_areas.sort_by(|x, y| x.total_cmp(y));
     let h_typ = (2.0 * sorted_areas[sorted_areas.len() / 2].max(1e-30)).sqrt();
 
-    let project_pt = |pt3: [f64; 3], u3: [f64; 3], radius_m: f64, width_m: f64| -> Result<(PadProjection, bool), String> {
-        let p = [pt3[0] - box_origin[0], pt3[1] - box_origin[1]];
-        let d_wall = p[0].abs().min((a - p[0]).abs()).min(p[1].abs()).min((b - p[1]).abs());
-        let d_tri = tris
-            .iter()
-            .map(|t| dist_sq_point_to_tri_2d(p, t.verts))
-            .fold(f64::INFINITY, f64::min)
-            .sqrt();
-        let wall_tol = (1e-6 * a.min(b)).max(1e-12);
-        if d_wall <= wall_tol && d_tri > wall_tol {
-            return Ok((PadProjection { tri_indices: Vec::new(), weights: Vec::new() }, true));
-        }
-        let pad = compute_pad_weights(&centroids3, &areas, [p[0], p[1], 0.0], u3, width_m, radius_m)
-            .map_err(|e| e.to_string())?;
-        Ok((pad, false))
-    };
+    let project_pt =
+        |pt3: [f64; 3], u3: [f64; 3], radius_m: f64, width_m: f64| -> Result<(PadProjection, bool), String> {
+            let p = [pt3[0] - box_origin[0], pt3[1] - box_origin[1]];
+            let d_wall = p[0].abs().min((a - p[0]).abs()).min(p[1].abs()).min((b - p[1]).abs());
+            let d_tri = tris.iter().map(|t| dist_sq_point_to_tri_2d(p, t.verts)).fold(f64::INFINITY, f64::min).sqrt();
+            let wall_tol = (1e-6 * a.min(b)).max(1e-12);
+            if d_wall <= wall_tol && d_tri > wall_tol {
+                return Ok((PadProjection { tri_indices: Vec::new(), weights: Vec::new() }, true));
+            }
+            let pad = compute_pad_weights(&centroids3, &areas, [p[0], p[1], 0.0], u3, width_m, radius_m)
+                .map_err(|e| e.to_string())?;
+            Ok((pad, false))
+        };
 
     if let Some(g) = geom {
         if let (Some(s), Some(e)) = (g.start, g.end) {
@@ -814,9 +814,8 @@ fn resolve_branch_pads(
     }
 
     // Label-based resolution when explicit start/end coordinates are omitted.
-    let mut matching_tris: Vec<usize> = (0..n_tris)
-        .filter(|&t| tris[t].sheet_label.is_some_and(|l| labels.contains(&l)))
-        .collect();
+    let mut matching_tris: Vec<usize> =
+        (0..n_tris).filter(|&t| tris[t].sheet_label.is_some_and(|l| labels.contains(&l))).collect();
     if matching_tris.is_empty() {
         return Err(format!(
             "lumped condition '{name}' (labels {labels:?}) matched no sheet triangles in PlanarModel and has no explicit start/end coordinates"
@@ -825,10 +824,8 @@ fn resolve_branch_pads(
     matching_tris.sort_unstable();
     let dnorm2d = direction[0].hypot(direction[1]).max(1e-15);
     let u2 = [direction[0] / dnorm2d, direction[1] / dnorm2d];
-    let proj: Vec<(f64, usize)> = matching_tris
-        .iter()
-        .map(|&t| (tris[t].centroid[0] * u2[0] + tris[t].centroid[1] * u2[1], t))
-        .collect();
+    let proj: Vec<(f64, usize)> =
+        matching_tris.iter().map(|&t| (tris[t].centroid[0] * u2[0] + tris[t].centroid[1] * u2[1], t)).collect();
     let s_min = proj.iter().map(|x| x.0).fold(f64::INFINITY, f64::min);
     let s_max = proj.iter().map(|x| x.0).fold(f64::NEG_INFINITY, f64::max);
     let span = s_max - s_min;
@@ -915,7 +912,10 @@ fn eval_branch_z(branch: &AssembledBranch, branches: &[AssembledBranch], omega: 
             } else {
                 let z_s = eval_series_rlc_z(r_s, l_s, c_s, omega)?;
                 if z_s.norm_sqr() <= 1e-60 {
-                    return Err(format!("pi_network branch '{}' series impedance shorted at f={freq_hz} Hz", branch.name));
+                    return Err(format!(
+                        "pi_network branch '{}' series impedance shorted at f={freq_hz} Hz",
+                        branch.name
+                    ));
                 }
                 C64::ONE / z_s
             };
@@ -940,10 +940,7 @@ fn eval_branch_z(branch: &AssembledBranch, branches: &[AssembledBranch], omega: 
             let s = net.s_matrix_at(freq_hz);
             let z0 = if *z0_ohm > 0.0 { *z0_ohm } else { net.z0_ohm };
             let z0s = vec![z0; net.n_ports];
-            let s_c: Vec<Vec<C64>> = s
-                .iter()
-                .map(|row| row.iter().map(|&v| C64::new(v.re, v.im)).collect())
-                .collect();
+            let s_c: Vec<Vec<C64>> = s.iter().map(|row| row.iter().map(|&v| C64::new(v.re, v.im)).collect()).collect();
             let (_, z_mat, _, _) = s_to_z_and_y_checked(&s_c, &z0s);
             let z_p = z_mat[*sub_port][*sub_port];
             let _ = branches;
@@ -958,10 +955,7 @@ fn eval_branch_2x2_offdiag(branch: &AssembledBranch, omega: f64) -> Option<C64> 
         let s = net.s_matrix_at(freq_hz);
         let z0 = if *z0_ohm > 0.0 { *z0_ohm } else { net.z0_ohm };
         let z0s = [z0, z0];
-        let s_c: Vec<Vec<C64>> = s
-            .iter()
-            .map(|row| row.iter().map(|&v| C64::new(v.re, v.im)).collect())
-            .collect();
+        let s_c: Vec<Vec<C64>> = s.iter().map(|row| row.iter().map(|&v| C64::new(v.re, v.im)).collect()).collect();
         let (_, z_mat, _, _) = s_to_z_and_y_checked(&s_c, &z0s);
         let other = 1 - *sub_port;
         let z_off = z_mat[*sub_port][other];
@@ -991,19 +985,13 @@ fn detect_box_poles(
 ) -> Vec<DetectedBoxPole> {
     let f_lo = (f_min * (1.0 - pole_margin_frac)).max(1.0);
     let f_hi = f_max * (1.0 + pole_margin_frac);
-    let n_max = stack
-        .layers
-        .iter()
-        .map(|l| (l.eps_r.max(1.0) * l.mu_r.max(1.0)).sqrt())
-        .fold(1.0_f64, f64::max);
+    let n_max = stack.layers.iter().map(|l| (l.eps_r.max(1.0) * l.mu_r.max(1.0)).sqrt()).fold(1.0_f64, f64::max);
     let k_cutoff_max = (2.0 * PI * f_hi * n_max / C0) * 1.25;
     let mx_cap = ((k_cutoff_max * a / PI).ceil() as usize + 1).min(mx_grid.min(24));
     let my_cap = ((k_cutoff_max * b / PI).ceil() as usize + 1).min(my_grid.min(24));
 
     let n_scan = 48usize;
-    let scan_freqs: Vec<f64> = (0..=n_scan)
-        .map(|i| f_lo + (f_hi - f_lo) * (i as f64) / (n_scan as f64))
-        .collect();
+    let scan_freqs: Vec<f64> = (0..=n_scan).map(|i| f_lo + (f_hi - f_lo) * (i as f64) / (n_scan as f64)).collect();
 
     let n_tris = tri_comp.len();
     let dx = a / (mx_grid as f64);
@@ -1079,7 +1067,11 @@ fn detect_box_poles(
     let refine_root = |kt: f64, mut f_a: f64, mut f_b: f64, is_te: bool| -> Option<f64> {
         let eval_im = |f: f64| -> f64 {
             let imp = stack.spectral_te_tm_impedances(kt, 2.0 * PI * f);
-            if is_te { imp.y_te.im } else { imp.y_tm.im }
+            if is_te {
+                imp.y_te.im
+            } else {
+                imp.y_tm.im
+            }
         };
         let mut ya = eval_im(f_a);
         let yb = eval_im(f_b);
@@ -1121,50 +1113,49 @@ fn detect_box_poles(
                 continue;
             }
 
-            let samples: Vec<_> = scan_freqs
-                .iter()
-                .map(|&f| (f, stack.spectral_te_tm_impedances(kt, 2.0 * PI * f)))
-                .collect();
+            let samples: Vec<_> =
+                scan_freqs.iter().map(|&f| (f, stack.spectral_te_tm_impedances(kt, 2.0 * PI * f))).collect();
 
             let mut dd_freqs_seen: Vec<f64> = Vec::new();
-            let mut try_push_dd_pole = |out_list: &mut Vec<DetectedBoxPole>, wp: f64, imp_0_y_re: f64, dy_dw_im: f64| {
-                if mx == 0 || my == 0 || (mx - 1) >= mx_grid || (my - 1) >= my_grid {
-                    return;
-                }
-                if dd_freqs_seen.iter().any(|&seen_wp| (seen_wp - wp).abs() <= 1e-4 * wp) {
-                    return;
-                }
-                let imp_m = stack.spectral_te_tm_impedances(kt, wp * (1.0 - 1e-4));
-                let imp_p = stack.spectral_te_tm_impedances(kt, wp * (1.0 + 1e-4));
-                let r_m = (1.0 - (1.0 - 1e-4_f64).powi(2)) * imp_m.g_phi.re;
-                let r_p = (1.0 - (1.0 + 1e-4_f64).powi(2)) * imp_p.g_phi.re;
-                let residue = 0.5 * (r_m + r_p);
-                if residue.is_finite() && residue.abs() > 1e-30 {
-                    let (u_hat, u_norm) = build_dd_mode_u(mx - 1, my - 1);
-                    if u_norm > 0.0 {
-                        dd_freqs_seen.push(wp);
-                        let gamma_loss = if lossless_boxed {
-                            0.0
-                        } else {
-                            (imp_0_y_re / (0.5 * wp * dy_dw_im).abs().max(1e-30)).max(0.0)
-                        };
-                        out_list.push(DetectedBoxPole {
-                            kind: PoleKind::Tm,
-                            mx_idx: mx - 1,
-                            my_idx: my - 1,
-                            omega_p: wp,
-                            residue,
-                            gamma_loss,
-                            mode_u_hat: u_hat,
-                            u_norm,
-                            mode_vx_hat: Vec::new(),
-                            vx_norm: 0.0,
-                            mode_vy_hat: Vec::new(),
-                            vy_norm: 0.0,
-                        });
+            let mut try_push_dd_pole =
+                |out_list: &mut Vec<DetectedBoxPole>, wp: f64, imp_0_y_re: f64, dy_dw_im: f64| {
+                    if mx == 0 || my == 0 || (mx - 1) >= mx_grid || (my - 1) >= my_grid {
+                        return;
                     }
-                }
-            };
+                    if dd_freqs_seen.iter().any(|&seen_wp| (seen_wp - wp).abs() <= 1e-4 * wp) {
+                        return;
+                    }
+                    let imp_m = stack.spectral_te_tm_impedances(kt, wp * (1.0 - 1e-4));
+                    let imp_p = stack.spectral_te_tm_impedances(kt, wp * (1.0 + 1e-4));
+                    let r_m = (1.0 - (1.0 - 1e-4_f64).powi(2)) * imp_m.g_phi.re;
+                    let r_p = (1.0 - (1.0 + 1e-4_f64).powi(2)) * imp_p.g_phi.re;
+                    let residue = 0.5 * (r_m + r_p);
+                    if residue.is_finite() && residue.abs() > 1e-30 {
+                        let (u_hat, u_norm) = build_dd_mode_u(mx - 1, my - 1);
+                        if u_norm > 0.0 {
+                            dd_freqs_seen.push(wp);
+                            let gamma_loss = if lossless_boxed {
+                                0.0
+                            } else {
+                                (imp_0_y_re / (0.5 * wp * dy_dw_im).abs().max(1e-30)).max(0.0)
+                            };
+                            out_list.push(DetectedBoxPole {
+                                kind: PoleKind::Tm,
+                                mx_idx: mx - 1,
+                                my_idx: my - 1,
+                                omega_p: wp,
+                                residue,
+                                gamma_loss,
+                                mode_u_hat: u_hat,
+                                u_norm,
+                                mode_vx_hat: Vec::new(),
+                                vx_norm: 0.0,
+                                mode_vy_hat: Vec::new(),
+                                vy_norm: 0.0,
+                            });
+                        }
+                    }
+                };
 
             // Check TE poles (`Im(y_te)` crosses upward `- -> +` cleanly without a `+-inf` pole jump).
             if (mx >= 1 && mx <= mx_grid && my >= 1 && my <= my_grid)
@@ -1261,19 +1252,12 @@ fn pole_delta_and_inv(pole: &DetectedBoxPole, omega: f64) -> (C64, C64) {
     let r = omega / pole.omega_p;
     let denom = C64::new(1.0 - r * r, pole.gamma_loss * r);
     let inv = denom.scale(1.0 / pole.residue);
-    let g_p = if denom.norm_sqr() > 1e-24 {
-        C64::new(pole.residue, 0.0) / denom
-    } else {
-        C64::ZERO
-    };
+    let g_p = if denom.norm_sqr() > 1e-24 { C64::new(pole.residue, 0.0) / denom } else { C64::ZERO };
     (g_p, inv)
 }
 
 /// Computes `g_reg = g_total - g_pole` safely even directly at `omega == pole.omega_p`.
-fn eval_spectral_bin_weights(
-    asm: &PlanarIeAssembly,
-    omega: f64,
-) -> (Vec<C64>, Vec<C64>, Vec<C64>) {
+fn eval_spectral_bin_weights(asm: &PlanarIeAssembly, omega: f64) -> (Vec<C64>, Vec<C64>, Vec<C64>) {
     let inv_dx_dy = 1.0 / (asm.dx * asm.dy);
     let (mx, my) = (asm.mx, asm.my);
     let (a, b) = (asm.a, asm.b);
@@ -1389,25 +1373,27 @@ fn build_dense_system_matrix(asm: &PlanarIeAssembly, omega: f64) -> Result<Vec<C
     let (s_i, s_q, s_b, s_beta, s_gamma) = asm.scales(omega);
 
     let (w_dd, w_nd, w_dn) = eval_spectral_bin_weights(asm, omega);
-    let build_table_pair = |parity: BoxParity2d, weights: &[C64]| -> (StaticGridGreenTable, Option<StaticGridGreenTable>) {
-        let re_w: Vec<f64> = weights.iter().map(|v| v.re).collect();
-        let tab_re = StaticGridGreenTable::new(parity, asm.mx, asm.my, &re_w);
-        let has_im = !asm.lossless_boxed && weights.iter().any(|v| v.im.abs() > 0.0);
-        let tab_im = has_im.then(|| {
-            let im_w: Vec<f64> = weights.iter().map(|v| v.im).collect();
-            StaticGridGreenTable::new(parity, asm.mx, asm.my, &im_w)
-        });
-        (tab_re, tab_im)
-    };
+    let build_table_pair =
+        |parity: BoxParity2d, weights: &[C64]| -> (StaticGridGreenTable, Option<StaticGridGreenTable>) {
+            let re_w: Vec<f64> = weights.iter().map(|v| v.re).collect();
+            let tab_re = StaticGridGreenTable::new(parity, asm.mx, asm.my, &re_w);
+            let has_im = !asm.lossless_boxed && weights.iter().any(|v| v.im.abs() > 0.0);
+            let tab_im = has_im.then(|| {
+                let im_w: Vec<f64> = weights.iter().map(|v| v.im).collect();
+                StaticGridGreenTable::new(parity, asm.mx, asm.my, &im_w)
+            });
+            (tab_re, tab_im)
+        };
     let (tab_p_re, tab_p_im) = build_table_pair(BoxParity2d::DD, &w_dd);
     let (tab_nd_re, tab_nd_im) = build_table_pair(BoxParity2d::ND, &w_nd);
     let (tab_dn_re, tab_dn_im) = build_table_pair(BoxParity2d::DN, &w_dn);
 
-    let eval_tab = |tre: &StaticGridGreenTable, tim: Option<&StaticGridGreenTable>, si: &Stencil3x3, sj: &Stencil3x3| -> C64 {
-        let re = eval_grid_pair_bilinear(tre, si, sj);
-        let im = tim.map_or(0.0, |t| eval_grid_pair_bilinear(t, si, sj));
-        C64::new(re, im)
-    };
+    let eval_tab =
+        |tre: &StaticGridGreenTable, tim: Option<&StaticGridGreenTable>, si: &Stencil3x3, sj: &Stencil3x3| -> C64 {
+            let re = eval_grid_pair_bilinear(tre, si, sj);
+            let im = tim.map_or(0.0, |t| eval_grid_pair_bilinear(t, si, sj));
+            C64::new(re, im)
+        };
 
     // Assemble dense `n_tris x n_tris` scalar potential P_other.
     let n_t = asm.tris.len();
@@ -1665,7 +1651,14 @@ impl<'a> PlanarIeOperator<'a> {
     }
 
     /// Evaluates `y = P_other * F * q_red` (`n_qred`), plus optionally `P_other` on any vector.
-    fn apply_p_other(&self, x_q: &[C64], out_q: &mut [C64], buf_full: &mut [C64], buf_grid: &mut [C64], out_full: &mut [C64]) {
+    fn apply_p_other(
+        &self,
+        x_q: &[C64],
+        out_q: &mut [C64],
+        buf_full: &mut [C64],
+        buf_grid: &mut [C64],
+        out_full: &mut [C64],
+    ) {
         self.asm.expand_charge_c(x_q, buf_full);
         let n_t = self.asm.tris.len();
         let n_grid = self.asm.mx * self.asm.my;
@@ -1821,9 +1814,8 @@ impl<'a> LinearOperator<C64> for PlanarIeOperator<'a> {
             for (&c_idx, &v) in bcols.iter().zip(bvals) {
                 sum_b += x_b[c_idx as usize].scale(v);
             }
-            cont_q[rq] = sum_e.scale(-s_q * s_i)
-                + sum_b.scale(s_q * s_b)
-                + x_q[rq] * C64::new(0.0, -self.omega * s_q * s_q);
+            cont_q[rq] =
+                sum_e.scale(-s_q * s_i) + sum_b.scale(s_q * s_b) + x_q[rq] * C64::new(0.0, -self.omega * s_q * s_q);
         }
         let mut p_cont = vec![C64::ZERO; n_q];
         self.apply_p_other(&cont_q, &mut p_cont, &mut buf_full, &mut gx, &mut out_full);
@@ -1985,18 +1977,12 @@ impl PlanarLocalPrecond {
                 let rows1: Vec<(usize, f64)> = if let Some(r1) = asm.tri_to_qred[t] {
                     vec![(r1, 1.0)]
                 } else {
-                    (0..n_q)
-                        .filter(|&r| asm.tri_comp[asm.qred_to_tri[r]] == c1)
-                        .map(|r| (r, -1.0))
-                        .collect()
+                    (0..n_q).filter(|&r| asm.tri_comp[asm.qred_to_tri[r]] == c1).map(|r| (r, -1.0)).collect()
                 };
                 let cols2: Vec<(usize, f64)> = if let Some(r2) = asm.tri_to_qred[t2] {
                     vec![(r2, 1.0)]
                 } else {
-                    (0..n_q)
-                        .filter(|&r| asm.tri_comp[asm.qred_to_tri[r]] == c2)
-                        .map(|r| (r, -1.0))
-                        .collect()
+                    (0..n_q).filter(|&r| asm.tri_comp[asm.qred_to_tri[r]] == c2).map(|r| (r, -1.0)).collect()
                 };
                 if rows1.len() <= 8 && cols2.len() <= 8 {
                     for &(r1, s1) in &rows1 {
@@ -2116,11 +2102,7 @@ impl PlanarLocalPrecond {
             }
         }
         let n_poles = b_cols.len();
-        let y_cols = if n_poles > 0 {
-            sp_solver.try_solve_many(&b_cols)?
-        } else {
-            Vec::new()
-        };
+        let y_cols = if n_poles > 0 { sp_solver.try_solve_many(&b_cols)? } else { Vec::new() };
         let mut s_pole = vec![C64::ZERO; n_poles * n_poles];
         for i in 0..n_poles {
             for j in 0..n_poles {
@@ -2190,10 +2172,8 @@ pub fn assemble_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result<PlanarI
             [(v3[1][0] - x0).clamp(0.0, a), (v3[1][1] - y0).clamp(0.0, b)],
             [(v3[2][0] - x0).clamp(0.0, a), (v3[2][1] - y0).clamp(0.0, b)],
         ];
-        let centroid = [
-            (verts[0][0] + verts[1][0] + verts[2][0]) / 3.0,
-            (verts[0][1] + verts[1][1] + verts[2][1]) / 3.0,
-        ];
+        let centroid =
+            [(verts[0][0] + verts[1][0] + verts[2][0]) / 3.0, (verts[0][1] + verts[1][1] + verts[2][1]) / 3.0];
         areas_sorted.push(p.area);
         tris.push(TriGeom2d { verts, centroid, area: p.area, sheet_label: p.sheet_label });
     }
@@ -2232,10 +2212,8 @@ pub fn assemble_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result<PlanarI
     let dy = b / (my as f64);
 
     // Build scalar stencils `tri_stencils_phi`.
-    let tri_stencils_phi: Vec<Stencil3x3> = tris
-        .iter()
-        .map(|t| build_triangle_stencil(t.verts, t.centroid, dx, dy, mx, my, |_| 1.0))
-        .collect();
+    let tri_stencils_phi: Vec<Stencil3x3> =
+        tris.iter().map(|t| build_triangle_stencil(t.verts, t.centroid, dx, dy, mx, my, |_| 1.0)).collect();
 
     // Collect interior RWGs + PEC wall-touching half-RWGs cleanly.
     let mut edges: Vec<EdgeSlot> = Vec::new();
@@ -2266,7 +2244,8 @@ pub fn assemble_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result<PlanarI
 
     for e in &pm.edges {
         let opp_p = [(pm.vertices[e.opp_plus][0] - x0).clamp(0.0, a), (pm.vertices[e.opp_plus][1] - y0).clamp(0.0, b)];
-        let opp_m = [(pm.vertices[e.opp_minus][0] - x0).clamp(0.0, a), (pm.vertices[e.opp_minus][1] - y0).clamp(0.0, b)];
+        let opp_m =
+            [(pm.vertices[e.opp_minus][0] - x0).clamp(0.0, a), (pm.vertices[e.opp_minus][1] - y0).clamp(0.0, b)];
         let e_idx = edges.len();
         let h_plus = make_half(e.t_plus, opp_p, 1.0, e.length);
         let h_minus = make_half(e.t_minus, opp_m, -1.0, e.length);
@@ -2322,11 +2301,8 @@ pub fn assemble_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result<PlanarI
     let n_grid = mx * my;
 
     // Sparse projection matrices `w_*_to_grid` (`nrows = n_tris / n_edges`, `ncols = n_grid` for fast forward/adjoint!).
-    let w_phi_to_grid = assemble_stencil_csr(
-        n_tris,
-        n_grid,
-        tri_stencils_phi.iter().map(|st| stencil_to_grid_entries(st, my)),
-    );
+    let w_phi_to_grid =
+        assemble_stencil_csr(n_tris, n_grid, tri_stencils_phi.iter().map(|st| stencil_to_grid_entries(st, my)));
     let w_ax_to_grid = assemble_stencil_csr(
         n_edges,
         n_grid,
@@ -2713,11 +2689,8 @@ pub fn assemble_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result<PlanarI
 
     let r_cut = ((spec.near_radius + 2) as f64) * dx.max(dy);
     let r_cut_sq = r_cut * r_cut;
-    let (z_lo, z_hi) = pm
-        .stack
-        .layers
-        .iter()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), l| (lo.min(l.z0), hi.max(l.z1)));
+    let (z_lo, z_hi) =
+        pm.stack.layers.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), l| (lo.min(l.z0), hi.max(l.z1)));
     let h_tot = (z_hi - z_lo).abs().max(1e-12);
     let rho_min = 1e-6 * h_ref.min(h_tot).max(1e-12);
     let rho_max = r_cut.max(20.0 * h_tot).max(10.0 * rho_min);
@@ -3067,12 +3040,9 @@ pub fn solve_planar_ie_system(asm: &PlanarIeAssembly) -> Result<PlanarIeSweep, S
     let mut gcrodr_state: Option<GcroDr<C64>> = None;
     let mut worst_rel = 0.0_f64;
     let mut total_iters = 0usize;
-    let mut backend_name = if asm.solver_choice == "gcrodr" || asm.n_sys() > MAX_DENSE_LBLT_DOFS {
-        "GcroDrPfft"
-    } else {
-        "DenseSymLblt"
-    }
-    .to_string();
+    let mut backend_name =
+        if asm.solver_choice == "gcrodr" || asm.n_sys() > MAX_DENSE_LBLT_DOFS { "GcroDrPfft" } else { "DenseSymLblt" }
+            .to_string();
 
     let use_aaa = p_ports >= 1
         && asm.spec.sweep_mode != "uniform"
@@ -3100,14 +3070,11 @@ pub fn solve_planar_ie_system(asm: &PlanarIeAssembly) -> Result<PlanarIeSweep, S
         })?;
         let s_mats: Vec<Vec<Vec<C64>>> = res.matrices;
         // Pick closest anchor to midband/dip for field reconstruction.
-        if let Some((best_bits, x_best)) = hdm_x_cache
-            .iter()
-            .min_by(|(a_b, _), (b_b, _)| {
-                let fa = f64::from_bits(**a_b);
-                let fb = f64::from_bits(**b_b);
-                (fa - rep_freq_hz).abs().total_cmp(&(fb - rep_freq_hz).abs())
-            })
-        {
+        if let Some((best_bits, x_best)) = hdm_x_cache.iter().min_by(|(a_b, _), (b_b, _)| {
+            let fa = f64::from_bits(**a_b);
+            let fb = f64::from_bits(**b_b);
+            (fa - rep_freq_hz).abs().total_cmp(&(fb - rep_freq_hz).abs())
+        }) {
             rep_freq_hz = f64::from_bits(*best_bits);
             rep_x_opt = Some(x_best.clone());
         }
@@ -3172,10 +3139,7 @@ pub fn solve_planar_ie_system(asm: &PlanarIeAssembly) -> Result<PlanarIeSweep, S
         diag_warnings.push(DiagnosticWarning {
             code: "planar_ie_grid_density_bumped".into(),
             severity: DiagnosticSeverity::Info,
-            message: format!(
-                "high-density panel guard refined FFT grid to {}x{}",
-                asm.mx, asm.my
-            ),
+            message: format!("high-density panel guard refined FFT grid to {}x{}", asm.mx, asm.my),
         });
     }
 
@@ -3290,14 +3254,7 @@ pub fn planar_ie_fields(asm: &PlanarIeAssembly, sweep: &PlanarIeSweep) -> Result
         ("n_rwg_dofs".into(), PhysScalar::Num(asm.n_edges as f64)),
         ("n_charge_dofs".into(), PhysScalar::Num(asm.n_qred as f64)),
         ("n_pole_dofs".into(), PhysScalar::Num(asm.n_pole_dofs() as f64)),
-        FieldFrame {
-            lateral: 0,
-            normal: 2,
-            propagation: 1,
-            left_handed: false,
-            outside: Vec::new(),
-        }
-        .scalar(),
+        FieldFrame { lateral: 0, normal: 2, propagation: 1, left_handed: false, outside: Vec::new() }.scalar(),
     ];
 
     let log = vec![format!(
@@ -3368,12 +3325,10 @@ pub fn assemble_planar_ie_efie_matrix_at(asm: &PlanarIeAssembly, freq_hz: f64) -
     let (tp_re, tp_im) = build_pair(BoxParity2d::DD, &w_dd);
     let (tnd_re, tnd_im) = build_pair(BoxParity2d::ND, &w_nd);
     let (tdn_re, tdn_im) = build_pair(BoxParity2d::DN, &w_dn);
-    let eval_tab = |tre: &StaticGridGreenTable, tim: Option<&StaticGridGreenTable>, si: &Stencil3x3, sj: &Stencil3x3| {
-        C64::new(
-            eval_grid_pair_bilinear(tre, si, sj),
-            tim.map_or(0.0, |t| eval_grid_pair_bilinear(t, si, sj)),
-        )
-    };
+    let eval_tab =
+        |tre: &StaticGridGreenTable, tim: Option<&StaticGridGreenTable>, si: &Stencil3x3, sj: &Stencil3x3| {
+            C64::new(eval_grid_pair_bilinear(tre, si, sj), tim.map_or(0.0, |t| eval_grid_pair_bilinear(t, si, sj)))
+        };
 
     let mut p_full = vec![C64::ZERO; n_t * n_t];
     for i in 0..n_t {
@@ -3456,11 +3411,11 @@ pub fn assemble_planar_ie_efie_matrix_at(asm: &PlanarIeAssembly, freq_hz: f64) -
 mod tests {
     use super::*;
     use crate::{BranchTerminalGeom, Problem, Study};
+    use femcore::linalg::dense::Dense;
+    use femcore::linalg::driver::svd_c64_dense;
+    use femcore::linalg::fft2d::transform_2d_c64;
     use femcore::mesh::SimplexMesh;
     use femcore::planar::{DielectricLayer, LayeredStack, PlanarModelOptions};
-    use femcore::linalg::driver::svd_c64_dense;
-    use femcore::linalg::dense::Dense;
-    use femcore::linalg::fft2d::transform_2d_c64;
     use femcore::testkit::rect;
     use nyx_physics::DrivenPortData;
     use std::collections::BTreeSet;
@@ -3546,14 +3501,8 @@ mod tests {
             top_tan_delta: 0.0,
             box_bounds: Some(([0.0, box_a], [0.0, box_b])),
         };
-        PlanarModel::from_mesh_2d(
-            &mesh2d,
-            &BTreeSet::from([1, 2]),
-            stack,
-            true,
-            &PlanarModelOptions::default(),
-        )
-        .unwrap()
+        PlanarModel::from_mesh_2d(&mesh2d, &BTreeSet::from([1, 2]), stack, true, &PlanarModelOptions::default())
+            .unwrap()
     }
 
     fn sapphire_microstrip_layers() -> (Vec<DielectricLayer>, f64) {
@@ -3658,14 +3607,8 @@ mod tests {
             let rel = (wd.re - ws).abs() / ws.abs().max(1e-30);
             max_l_spec_err = max_l_spec_err.max(rel);
         }
-        assert!(
-            max_phi_spec_err < 1e-12,
-            "g_phi(1 Hz) vs spectral_static_green rel err={max_phi_spec_err:e}"
-        );
-        assert!(
-            max_l_spec_err < 1e-12,
-            "g_a(1 Hz) vs mu_dual spectral_static_green rel err={max_l_spec_err:e}"
-        );
+        assert!(max_phi_spec_err < 1e-12, "g_phi(1 Hz) vs spectral_static_green rel err={max_phi_spec_err:e}");
+        assert!(max_l_spec_err < 1e-12, "g_a(1 Hz) vs mu_dual spectral_static_green rel err={max_l_spec_err:e}");
 
         // 1d. Verify P-FFT `W^T G_grid_stat W + Z_near_P == Z_exact_near_P` to machine precision (< 1e-13).
         let n_t = asm.tris.len();
@@ -3714,7 +3657,8 @@ mod tests {
                 tan_delta: 0.0,
             },
         ];
-        let pm_wide = make_shifted_rect_planar_model(0.118, 0.124, 0.02, 0.008, 2, 1, big_box, big_box, wide_layers, h_gnd);
+        let pm_wide =
+            make_shifted_rect_planar_model(0.118, 0.124, 0.02, 0.008, 2, 1, big_box, big_box, wide_layers, h_gnd);
         let mut spec_wide = default_planar_spec(1e9, 2e9, 2);
         spec_wide.grid_nx = 256;
         spec_wide.grid_ny = 256;
@@ -3744,28 +3688,14 @@ mod tests {
             let dense = Dense::from_fn(n, n, |r, c| z[r * n + c]);
             let (_, s, _) = svd_c64_dense(&dense).unwrap();
             let kappa = s[0] / s[n - 1].max(1e-30);
-            assert!(
-                kappa < 1e4,
-                "unloaded A-EFIE condition number blew up at {freq_hz} Hz: kappa_2 = {kappa:.3e}"
-            );
+            assert!(kappa < 1e4, "unloaded A-EFIE condition number blew up at {freq_hz} Hz: kappa_2 = {kappa:.3e}");
         }
     }
 
     #[test]
     fn unit_3_exact_lossless_passivity_and_port_unitarity() {
         let (layers, z_s) = sapphire_microstrip_layers();
-        let pm = make_shifted_rect_planar_model(
-            8e-3,
-            18e-3,
-            24e-3,
-            4e-3,
-            8,
-            2,
-            40e-3,
-            40e-3,
-            layers,
-            z_s,
-        );
+        let pm = make_shifted_rect_planar_model(8e-3, 18e-3, 24e-3, 4e-3, 8, 2, 40e-3, 40e-3, layers, z_s);
         let spec = default_planar_spec(2e9, 8e9, 7);
         let mut prob = Problem::new(Study::PlanarIe(spec), 1);
         prob.lumped_ports.push(crate::LumpedPortBc {
@@ -3855,19 +3785,7 @@ mod tests {
     #[test]
     fn unit_4_gcrodr_matches_direct_lblt_and_aaa_matches_uniform() {
         let (layers, z_s) = sapphire_microstrip_layers();
-        let pm = make_two_island_planar_model(
-            6e-3,
-            22e-3,
-            18e-3,
-            10e-3,
-            4e-3,
-            5,
-            2,
-            40e-3,
-            40e-3,
-            layers,
-            z_s,
-        );
+        let pm = make_two_island_planar_model(6e-3, 22e-3, 18e-3, 10e-3, 4e-3, 5, 2, 40e-3, 40e-3, layers, z_s);
         let mut base_prob = Problem::new(Study::PlanarIe(default_planar_spec(3e9, 8e9, 11)), 1);
         base_prob.lumped_ports.push(crate::LumpedPortBc {
             labels: Vec::new(),
