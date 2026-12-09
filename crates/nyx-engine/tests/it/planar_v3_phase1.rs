@@ -88,10 +88,16 @@ fn phase1_mesh_free_planar_bem_and_planar_stream_build_zero_tets() {
     e_bem.call("add_condition", &json!({ "physics": "dfs", "on": "vac_top.zmax", "kind": "ground" })).unwrap();
     e_bem.call("add_condition", &json!({ "physics": "dfs", "on": "vac_bot.zmin", "kind": "ground" })).unwrap();
     e_bem
-        .call("add_condition", &json!({ "physics": "dfs", "on": "pad_a", "kind": "terminal", "params": { "name": "a" } }))
+        .call(
+            "add_condition",
+            &json!({ "physics": "dfs", "on": "pad_a", "kind": "terminal", "params": { "name": "a" } }),
+        )
         .unwrap();
     e_bem
-        .call("add_condition", &json!({ "physics": "dfs", "on": "pad_b", "kind": "terminal", "params": { "name": "b" } }))
+        .call(
+            "add_condition",
+            &json!({ "physics": "dfs", "on": "pad_b", "kind": "terminal", "params": { "name": "b" } }),
+        )
         .unwrap();
 
     e_bem.call("solve_run", &json!({})).unwrap();
@@ -137,8 +143,11 @@ fn phase1_mesh_free_planar_bem_and_planar_stream_build_zero_tets() {
     .unwrap();
     e_ps.call("set_material", &json!({ "physics": "dfs", "region": "sub", "material": { "mu_r": 1.0 } })).unwrap();
     e_ps.call("set_material", &json!({ "physics": "dfs", "region": "vac", "material": { "mu_r": 1.0 } })).unwrap();
-    e_ps.call("add_condition", &json!({ "physics": "dfs", "on": "strip", "kind": "london_sheet", "params": { "L_k_sq": 2.0e-12 } }))
-        .unwrap();
+    e_ps.call(
+        "add_condition",
+        &json!({ "physics": "dfs", "on": "strip", "kind": "london_sheet", "params": { "L_k_sq": 2.0e-12 } }),
+    )
+    .unwrap();
     e_ps.call(
         "add_condition",
         &json!({
@@ -176,8 +185,11 @@ fn phase1_grounded_pec_box_planar_bem_matches_3d_fem_under_0_5_percent() {
         e.call("set_material", &json!({ "physics": "dfs", "region": "VacTop", "material": { "eps_r": 1.0 } })).unwrap();
         e.call("set_material", &json!({ "physics": "dfs", "region": "VacBot", "material": { "eps_r": 1.0 } })).unwrap();
         e.call("add_condition", &json!({ "physics": "dfs", "on": "outer", "kind": "ground" })).unwrap();
-        e.call("add_condition", &json!({ "physics": "dfs", "on": "pad", "kind": "terminal", "params": { "name": "pad" } }))
-            .unwrap();
+        e.call(
+            "add_condition",
+            &json!({ "physics": "dfs", "on": "pad", "kind": "terminal", "params": { "name": "pad" } }),
+        )
+        .unwrap();
     };
 
     // 1. Mesh-free `planar_bem` with grounded PEC enclosure (`outer = ground`)
@@ -185,7 +197,8 @@ fn phase1_grounded_pec_box_planar_bem_matches_3d_fem_under_0_5_percent() {
     let spy = CountingMesher::new();
     e_bem.set_mesher(spy.clone());
     build_pec_box_pad(&mut e_bem);
-    e_bem.call("set_mesh", &json!({ "h": 10.0e-6 })).unwrap();
+    e_bem.call("add_size", &json!({ "name": "sz_edge", "sel": "pad:edge", "h": 4.0e-6 })).unwrap();
+    e_bem.call("set_mesh", &json!({ "h": 9.0e-6 })).unwrap();
     e_bem
         .call(
             "set_study",
@@ -205,11 +218,9 @@ fn phase1_grounded_pec_box_planar_bem_matches_3d_fem_under_0_5_percent() {
     // 2. Reference enclosed-box 3D `volumetric_fem` (`order = 2`, quarter-point singular edges)
     let mut e_fem = Engine::new();
     build_pec_box_pad(&mut e_fem);
+    e_fem.call("add_size", &json!({ "name": "sz_edge", "sel": "pad:edge", "h": 6.0e-6 })).unwrap();
     e_fem
-        .call(
-            "set_mesh",
-            &json!({ "h": 14.0e-6, "singular_edges": "quarter_point", "quarter_point_xi": 0.25 }),
-        )
+        .call("set_mesh", &json!({ "h": 11.0e-6, "singular_edges": "quarter_point", "quarter_point_xi": 0.25 }))
         .unwrap();
     e_fem
         .call(
@@ -240,12 +251,9 @@ fn phase1_planar_bem_multi_layer_and_unsupported_thick_etch_audit() {
     let spy = CountingMesher::new();
     e_ml.set_mesher(spy.clone());
     e_ml.call("project_new", &json!({ "title": "Phase1 4Layer Stack", "dim": 3 })).unwrap();
-    for (name, z0, z1) in [
-        ("b1", -120.0e-6, -60.0e-6),
-        ("b2", -60.0e-6, 0.0),
-        ("b3", 0.0, 60.0e-6),
-        ("b4", 60.0e-6, 120.0e-6),
-    ] {
+    for (name, z0, z1) in
+        [("b1", -120.0e-6, -60.0e-6), ("b2", -60.0e-6, 0.0), ("b3", 0.0, 60.0e-6), ("b4", 60.0e-6, 120.0e-6)]
+    {
         e_ml.call(
             "add_box",
             &json!({ "name": name, "min": [-150.0e-6, -150.0e-6, z0], "max": [150.0e-6, 150.0e-6, z1] }),
@@ -284,8 +292,11 @@ fn phase1_planar_bem_multi_layer_and_unsupported_thick_etch_audit() {
     e_ml.call("set_material", &json!({ "physics": "dfs", "region": "Sapphire", "material": { "eps_r": 9.8 } }))
         .unwrap();
     e_ml.call("add_condition", &json!({ "physics": "dfs", "on": "outer", "kind": "ground" })).unwrap();
-    e_ml.call("add_condition", &json!({ "physics": "dfs", "on": "pad", "kind": "terminal", "params": { "name": "p" } }))
-        .unwrap();
+    e_ml.call(
+        "add_condition",
+        &json!({ "physics": "dfs", "on": "pad", "kind": "terminal", "params": { "name": "p" } }),
+    )
+    .unwrap();
 
     e_ml.call("solve_run", &json!({})).unwrap();
     assert_eq!(spy.count(), 0);
@@ -323,12 +334,18 @@ fn phase1_planar_bem_multi_layer_and_unsupported_thick_etch_audit() {
                 }),
             )
             .unwrap();
-        e_bad.call("set_material", &json!({ "physics": "dfs", "region": "Si", "material": { "eps_r": 11.45 } })).unwrap();
-        e_bad.call("set_material", &json!({ "physics": "dfs", "region": "VacTop", "material": { "eps_r": 1.0 } }))
+        e_bad
+            .call("set_material", &json!({ "physics": "dfs", "region": "Si", "material": { "eps_r": 11.45 } }))
+            .unwrap();
+        e_bad
+            .call("set_material", &json!({ "physics": "dfs", "region": "VacTop", "material": { "eps_r": 1.0 } }))
             .unwrap();
         e_bad.call("add_condition", &json!({ "physics": "dfs", "on": "outer", "kind": "ground" })).unwrap();
         e_bad
-            .call("add_condition", &json!({ "physics": "dfs", "on": "pad", "kind": "terminal", "params": { "name": "p" } }))
+            .call(
+                "add_condition",
+                &json!({ "physics": "dfs", "on": "pad", "kind": "terminal", "params": { "name": "p" } }),
+            )
             .unwrap();
 
         let err = e_bad.call("solve_run", &json!({})).unwrap_err();
