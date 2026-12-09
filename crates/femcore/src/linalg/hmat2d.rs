@@ -14,7 +14,20 @@ use crate::linalg::ksp::{Cg, CgNorm, CgOptions, ConvergedReason, Tolerances};
 use crate::linalg::linop::{LinearOperator, Preconditioner, Scaling};
 use crate::linalg::lowrank::{aca_partial, LowRank};
 use crate::linalg::par::{chunk_map, PAR_MIN_ELEMS};
+use crate::linalg::scalar::Scalar;
 use crate::linalg::vecops::{axpy, dotc};
+
+/// Scalar type stored by [`HMatrix2d`].
+///
+/// [`HMatrix2d`] symmetric half-storage assumes real (`f64`) symmetric/SPD (or Hermitian
+/// `A = A^H`) operators and MUST NOT be used silently on complex non-Hermitian symmetric
+/// (`A = A^T != A^H`) operators where [`dotc`] conjugates.
+type HMatScalar = f64;
+
+const _: () = assert!(
+    !<HMatScalar as Scalar>::IS_COMPLEX,
+    "HMatrix2d symmetric storage assumes real symmetric/SPD or Hermitian operators (dotc conjugates)"
+);
 
 /// Solves a symmetric positive-definite dense linear system `A X = B` (`A`: row-major `n x n`)
 /// for multiple right-hand sides `rhs_cols` using `faer` Cholesky (`LL^T`) with exact
@@ -190,6 +203,14 @@ enum HBlock {
 
 /// Symmetric 2D strong-admissibility hierarchical matrix (`tau <= sigma` stored once,
 /// yielding exact floating-point symmetry and deterministic `0-ULP` matvecs).
+///
+/// # Symmetry Contract
+///
+/// `HMatrix2d` symmetric upper-triangular storage assumes **real (`f64`) symmetric/SPD**
+/// (or Hermitian `A = A^H`) operators and MUST NOT be used silently on complex
+/// non-Hermitian symmetric (`A = A^T != A^H`) matrices: the lower-triangle `LowRankOff`
+/// matvec uses [`dotc`] (conjugate transpose `V U^H`), whereas `DenseDiag` / `DenseOff`
+/// mirror without conjugation (`A^T`).
 pub struct HMatrix2d {
     n: usize,
     perm: Vec<usize>,
@@ -339,6 +360,10 @@ impl HMatrix2d {
         opts: HMatrix2dOptions,
         par: bool,
     ) -> Result<Self, String> {
+        assert!(
+            !<HMatScalar as Scalar>::IS_COMPLEX,
+            "HMatrix2d symmetric storage does not support complex non-Hermitian symmetric operators"
+        );
         crate::progress::check()?;
         let n = boxes.len();
         if n > opts.max_n {
@@ -585,6 +610,18 @@ impl LinearOperator<f64> for HMatrix2d {
                     }
                 }
                 HBlock::LowRankOff { r0, c0, lr } => {
+                    // Guard: `LowRank` stores `U V^H`, so `dotc(lr.ucol(k), xr)` computes the
+                    // conjugate/Hermitian transpose `V U^H = A^H` (matching `A^T` ONLY for real
+                    // `f64` or Hermitian `A = A^H`, NEVER for complex non-Hermitian symmetric
+                    // `A = A^T != A^H` matrices).
+                    const _: () = assert!(
+                        !<HMatScalar as Scalar>::IS_COMPLEX,
+                        "HMatrix2d LowRankOff lower-triangle dotc assumes real or Hermitian symmetry"
+                    );
+                    assert!(
+                        !<HMatScalar as Scalar>::IS_COMPLEX,
+                        "HMatrix2d LowRankOff lower-triangle matvec cannot be used on complex non-Hermitian symmetric operators"
+                    );
                     let xc = &x_p[*c0..*c0 + lr.n];
                     let (yr_slice, yc_slice) = {
                         // r0 + lr.m <= c0 guaranteed by preorder cluster partitioning

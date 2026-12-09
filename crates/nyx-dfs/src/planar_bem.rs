@@ -16,6 +16,7 @@ use femcore::linalg::driver::dense_eigh;
 use femcore::linalg::hmat2d::{dense_cholesky_solve_many, HMatrix2d, HMatrix2dOptions};
 use femcore::linalg::linop::LinearOperator;
 use femcore::material;
+use femcore::planar::wilton::triangle_layer_potential_at;
 use nyx_physics::{
     CapacitanceMatrixData, Discretisation, Scalar, Solution, SolveResult, SpatialErrorEstimate, TlsMeta,
 };
@@ -111,46 +112,6 @@ pub fn layered_greens_function(rho: f64, stack: &LayeredStack) -> f64 {
         s += w_n / (rho * rho + d_n * d_n).sqrt();
     }
     c0 * s
-}
-
-/// Exact analytical surface integral `int_T dA' / sqrt(|p - r'|^2 + d^2)` over a counter-clockwise
-/// 2D triangle `tri = [v0, v1, v2]` for any observation point `p` (interior, boundary, or exterior)
-/// and vertical image offset `d >= 0` (Wilton et al. 1984 polar line-integral formula).
-fn triangle_layer_potential_at(p: [f64; 2], tri: [[f64; 2]; 3], d: f64) -> f64 {
-    let d_abs = d.abs();
-    let d2 = d_abs * d_abs;
-    let mut acc = 0.0;
-    for i in 0..3 {
-        let a = [tri[i][0] - p[0], tri[i][1] - p[1]];
-        let b = [tri[(i + 1) % 3][0] - p[0], tri[(i + 1) % 3][1] - p[1]];
-        let e = [b[0] - a[0], b[1] - a[1]];
-        let len = (e[0] * e[0] + e[1] * e[1]).sqrt();
-        if len <= 1e-30 {
-            continue;
-        }
-        let t = [e[0] / len, e[1] / len];
-        // Signed perpendicular distance to the CCW edge: positive when `p` is on the interior side
-        let h_signed = (a[0] * e[1] - a[1] * e[0]) / len;
-        let h_abs = h_signed.abs();
-        if h_abs <= 1e-30 {
-            continue;
-        }
-        let s0 = a[0] * t[0] + a[1] * t[1];
-        let s1 = b[0] * t[0] + b[1] * t[1];
-        let hd = (h_abs * h_abs + d2).sqrt();
-        let term_asinh = h_signed * ((s1 / hd).asinh() - (s0 / hd).asinh());
-        let term_atan = if d_abs > 1e-30 {
-            let r0 = (hd * hd + s0 * s0).sqrt();
-            let r1 = (hd * hd + s1 * s1).sqrt();
-            let a1 = (d_abs * s1 / (h_abs * r1)).atan() - (s1 / h_abs).atan();
-            let a0 = (d_abs * s0 / (h_abs * r0)).atan() - (s0 / h_abs).atan();
-            h_signed.signum() * d_abs * (a1 - a0)
-        } else {
-            0.0
-        };
-        acc += term_asinh + term_atan;
-    }
-    acc
 }
 
 #[derive(Clone, Debug)]

@@ -36,6 +36,7 @@ use femcore::linalg::hmat2d::{dense_cholesky_solve_many, DiagPreconditioner, HMa
 use femcore::linalg::ksp::{Cg, CgNorm, CgOptions, ConvergedReason, Tolerances};
 use femcore::linalg::linop::LinearOperator;
 use femcore::mesh::mixed::MixedDiscretisation;
+use femcore::planar::wilton::triangle_layer_potential_at;
 use femcore::props::LinearSolver;
 use femcore::vvuq::{SourceField, UniformSource};
 use nyx_physics::{
@@ -392,31 +393,6 @@ fn solve_cross_section(mesh: &Discretisation, spec: &Problem) -> Result<SolveRes
 
 // ------------------------------------------------------------------ 2) 2D planar_stream
 
-/// Exact analytical integral `int_T dA' / |p - r'|` for an interior point `p` inside triangle `tri = [v0, v1, v2]`
-/// in 2D polar coordinates `(r, theta)` around `p`, where `int_0^{R(theta)} (1/r) r dr = R(theta)` cancels the `1/r`
-/// singularity identically.
-fn triangle_potential_at(p: [f64; 2], tri: [[f64; 2]; 3]) -> f64 {
-    let mut acc = 0.0;
-    for i in 0..3 {
-        let a = [tri[i][0] - p[0], tri[i][1] - p[1]];
-        let b = [tri[(i + 1) % 3][0] - p[0], tri[(i + 1) % 3][1] - p[1]];
-        let e = [b[0] - a[0], b[1] - a[1]];
-        let len = (e[0] * e[0] + e[1] * e[1]).sqrt();
-        if len <= 1e-30 {
-            continue;
-        }
-        let t = [e[0] / len, e[1] / len];
-        let h_perp = (a[0] * e[1] - a[1] * e[0]).abs() / len;
-        if h_perp <= 1e-30 {
-            continue;
-        }
-        let s0 = a[0] * t[0] + a[1] * t[1];
-        let s1 = b[0] * t[0] + b[1] * t[1];
-        acc += h_perp * ((s1 / h_perp).asinh() - (s0 / h_perp).asinh()).abs();
-    }
-    acc
-}
-
 const PLANAR_STREAM_HMAT_THRESHOLD: usize = 512;
 
 struct PlanarStreamSystem {
@@ -639,7 +615,7 @@ fn solve_planar_stream_with_threshold(
     for c in 0..nc {
         let mut pot_self = 0.0;
         for q in 0..nq {
-            pot_self += q_w[c * nq + q] * triangle_potential_at(q_pts[c * nq + q], cell_tris[c]);
+            pot_self += q_w[c * nq + q] * triangle_layer_potential_at(q_pts[c * nq + q], cell_tris[c], 0.0);
         }
         let area_c = geo.vol[c].max(1e-30);
         kernel_avg.push(bs_pref * (pot_self / (area_c * area_c)));

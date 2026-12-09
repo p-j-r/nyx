@@ -1265,6 +1265,12 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
 
     let mut init_warnings: Vec<DiagnosticWarning> = Vec::new();
     collect_sheet2d_fref_warnings(&problem.sheet_2d, freqs_hz.as_ref(), f_min, f_max, &mut init_warnings);
+    init_warnings.extend(crate::ibc::check_surface_impedance_asymmetric_3d(
+        mesh,
+        &problem.surface_impedance,
+        &problem.pec,
+        mats.eps_0.as_ref(),
+    ));
     let mut auto_ams_fallback = false;
     let mut solver = solver;
     let (lo, hi) = mesh.bbox();
@@ -3747,8 +3753,12 @@ pub fn solve_driven_with_options(
         out.rom_sweep_seconds
     )];
     log.extend(waveport_log_lines(&asm));
+    log.extend(crate::ibc::surface_impedance_log_lines(&asm.surface_impedance));
     for w in &out.diag.warnings {
-        if matches!(w.code.as_str(), "ams_fgmres_fallback" | "auto_direct_oom_blr_fallback") {
+        if matches!(
+            w.code.as_str(),
+            "ams_fgmres_fallback" | "auto_direct_oom_blr_fallback" | "surface_impedance_two_sided_asymmetric"
+        ) {
             log.push(w.message.clone());
         }
     }
@@ -4195,8 +4205,12 @@ pub fn solve_driven_mixed_with_options(
         out.rom_sweep_seconds
     )];
     log.extend(waveport_log_lines(&asm));
+    log.extend(crate::ibc::surface_impedance_log_lines(&asm.surface_impedance));
     for w in &out.diag.warnings {
-        if matches!(w.code.as_str(), "ams_fgmres_fallback" | "auto_direct_oom_blr_fallback") {
+        if matches!(
+            w.code.as_str(),
+            "ams_fgmres_fallback" | "auto_direct_oom_blr_fallback" | "surface_impedance_two_sided_asymmetric"
+        ) {
             log.push(w.message.clone());
         }
     }
@@ -4400,6 +4414,12 @@ pub fn assemble_emw_driven_mixed(
 
     let mut init_warnings: Vec<DiagnosticWarning> = Vec::new();
     collect_sheet2d_fref_warnings(&problem.sheet_2d, freqs_hz.as_ref(), f_min, f_max, &mut init_warnings);
+    init_warnings.extend(crate::ibc::check_surface_impedance_asymmetric_3d_mixed(
+        mesh,
+        &problem.surface_impedance,
+        &problem.pec,
+        mats.eps_0.as_ref(),
+    ));
     let mut auto_ams_fallback = false;
     let mut solver = solver;
     let (lo, hi) = mesh.bbox();
@@ -5049,5 +5069,75 @@ mod tests {
         let d2_an = disp.d2eval_scalar(c(w0, 0.0));
         assert!((d1_an - d1_fd).norm() < 1e-6 * d1_fd.norm());
         assert!((d2_an - d2_fd).norm() < 1e-5 * d2_fd.norm());
+    }
+
+    #[test]
+    fn driven_logs_film_model_provenance_and_warns_two_sided_asymmetric_interface() {
+        let base = femcore::testkit::block_split_z(0.02286, 0.025, 0.01016, 0.00508, 0.007, 2);
+        let iface_label = 99i32;
+        let face_to_cells = femcore::fem::build_face_to_cells_3d(&base);
+        let mut facets = base.facets.clone();
+        let mut facet_labels = base.facet_labels.clone();
+        let mut iface_count = 0usize;
+        for (key, adj) in &face_to_cells {
+            if adj.len() == 2 && base.cell_labels[adj[0].0] != base.cell_labels[adj[1].0] {
+                facets.extend_from_slice(key);
+                facet_labels.push(iface_label);
+                iface_count += 1;
+            }
+        }
+        assert!(iface_count > 0, "split mesh has interior interface triangles");
+        let mesh = femcore::mesh::SimplexMesh::new(
+            3,
+            base.points,
+            base.cells,
+            base.cell_labels,
+            facets,
+            facet_labels,
+        );
+
+        let make_prob = |eps_dom1: f64, eps_dom2: f64, film_model: &str| {
+            let mut p = base_driven_problem("direct", None);
+            p.order = 1;
+            p.materials.set(1, "eps_r", eps_dom1);
+            p.materials.set(2, "eps_r", eps_dom2);
+            p.surface_impedance.push(SurfaceImpedanceBc {
+                labels: vec![iface_label],
+                l_k_sq: 20.0e-12,
+                r_s: 1.0e-3,
+                f_ref: 9.5e9,
+                film_model: film_model.to_string(),
+                ..Default::default()
+            });
+            p
+        };
+
+        // 1. Asymmetric air/substrate with default "two_sided"
+        let res_asym = solve_driven(&mesh, &make_prob(11.45, 1.0, "two_sided")).unwrap();
+        assert!(
+            res_asym.log.iter().any(|l| l.contains("surface_impedance") && l.contains("film_model=\"two_sided\"")),
+            "expected film_model=\"two_sided\" in driven log, got {:?}",
+            res_asym.log
+        );
+        let warns_asym = &res_asym.diagnostics.as_ref().unwrap().warnings;
+        assert!(
+            warns_asym.iter().any(|w| {
+                w.code == "surface_impedance_two_sided_asymmetric" && w.severity == DiagnosticSeverity::Info
+            }),
+            "expected surface_impedance_two_sided_asymmetric Info diagnostic in driven, got {warns_asym:?}"
+        );
+
+        // 2. Asymmetric air/substrate with "thin_limit" emits provenance without asymmetric warning
+        let res_thin = solve_driven(&mesh, &make_prob(11.45, 1.0, "thin_limit")).unwrap();
+        assert!(
+            res_thin.log.iter().any(|l| l.contains("surface_impedance") && l.contains("film_model=\"thin_limit\"")),
+            "expected film_model=\"thin_limit\" in driven log, got {:?}",
+            res_thin.log
+        );
+        let warns_thin = &res_thin.diagnostics.as_ref().unwrap().warnings;
+        assert!(
+            !warns_thin.iter().any(|w| w.code == "surface_impedance_two_sided_asymmetric"),
+            "unexpected asymmetric warning for thin_limit: {warns_thin:?}"
+        );
     }
 }
