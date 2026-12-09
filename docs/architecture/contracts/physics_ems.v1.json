@@ -3537,6 +3537,38 @@
         "name": "Hz",
         "unit": "A/m"
       }
+    ],
+    "planar_ie": [
+      {
+        "components": [],
+        "doc": "magnitude of normalized sheet surface current density, scaled to a maximum of 1",
+        "name": "|E|",
+        "unit": "a.u."
+      },
+      {
+        "components": [],
+        "doc": "magnitude of sheet surface current density",
+        "name": "|J_s|",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of x-directed sheet surface current",
+        "name": "Re Jsx",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of y-directed sheet surface current",
+        "name": "Re Jsy",
+        "unit": "A/m"
+      },
+      {
+        "components": [],
+        "doc": "real part of panel charge",
+        "name": "Re q",
+        "unit": "C"
+      }
     ]
   },
   "id": "ems",
@@ -7957,6 +7989,128 @@
               "kind"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "2.5D full-wave layered planar MoM solver using frequency-balanced A-EFIE, 2D DST/DCT Precorrected-FFT in a grounded PEC box, Weinstein-Aronszajn box-pole deflation, Adaptive AAA sweeps, and right-preconditioned GcroDr.",
+            "properties": {
+              "kind": {
+                "const": "planar_ie"
+              },
+              "params": {
+                "additionalProperties": false,
+                "properties": {
+                  "aaa_tol": {
+                    "default": 0.001,
+                    "description": "AAA sweep tolerance. relative S-matrix Frobenius tolerance for Adaptive AAA sweeps",
+                    "minimum": 2.2250738585072014e-308,
+                    "type": "number"
+                  },
+                  "adapt_passes": {
+                    "default": 1,
+                    "description": "Adaptive refinement passes. adaptive mesh passes (fixed-panel planar_ie supports adapt_passes = 1 only)",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "enable_pole_deflation": {
+                    "default": true,
+                    "description": "Deflate box cavity poles. deflate rectangular cavity box TE/TM poles via Weinstein-Aronszajn bordering",
+                    "type": "boolean"
+                  },
+                  "f_max": {
+                    "default": 8000000000.0,
+                    "description": "Stop frequency [Hz]. maximum sweep frequency (>= f_min, required unless freqs_hz is given)",
+                    "minimum": 2.2250738585072014e-308,
+                    "type": "number"
+                  },
+                  "f_min": {
+                    "default": 4000000000.0,
+                    "description": "Start frequency [Hz]. minimum sweep frequency (required unless freqs_hz is given)",
+                    "minimum": 2.2250738585072014e-308,
+                    "type": "number"
+                  },
+                  "freqs_hz": {
+                    "default": [],
+                    "description": "Explicit frequencies [Hz]. optional explicit ascending frequency grid in Hz; overrides f_min, f_max, and n_points when non-empty",
+                    "items": {
+                      "type": "number"
+                    },
+                    "type": "array"
+                  },
+                  "grid_nx": {
+                    "default": 0,
+                    "description": "P-FFT grid Nx. optional power-of-two x grid count (0 = automatic)",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "grid_ny": {
+                    "default": 0,
+                    "description": "P-FFT grid Ny. optional power-of-two y grid count (0 = automatic)",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "max_hdm_solves": {
+                    "default": 24,
+                    "description": "Maximum HDM solves. maximum full-order HDM evaluations allowed in Adaptive AAA",
+                    "maximum": 64,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "n_points": {
+                    "default": 201,
+                    "description": "Frequency points. number of uniformly spaced frequencies in [f_min, f_max]",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "near_radius": {
+                    "default": 2,
+                    "description": "Near-field precorrection radius. FFT cell radius for analytical Wilton static precorrection",
+                    "maximum": 8,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "pole_margin_frac": {
+                    "default": 0.2,
+                    "description": "Box pole scan margin. fractional sweep margin scanned for box cavity poles in [0, 5]",
+                    "maximum": 5.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "solver": {
+                    "default": "auto",
+                    "description": "Linear solver backend. linear solver dispatch ('auto', 'direct', or 'gcrodr')",
+                    "enum": [
+                      "auto",
+                      "direct",
+                      "gcrodr"
+                    ],
+                    "type": "string"
+                  },
+                  "sweep_mode": {
+                    "default": "auto",
+                    "description": "Sweep acceleration mode. frequency sweep acceleration mode ('auto', 'adaptive_aaa', or 'uniform')",
+                    "enum": [
+                      "auto",
+                      "adaptive_aaa",
+                      "uniform"
+                    ],
+                    "type": "string"
+                  },
+                  "tol": {
+                    "default": 1e-7,
+                    "description": "Iterative tolerance. relative residual tolerance for matrix-free GcroDr",
+                    "minimum": 2.2250738585072014e-308,
+                    "type": "number"
+                  }
+                },
+                "required": [],
+                "type": "object"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
           }
         ]
       }
@@ -10111,6 +10265,211 @@
           },
           "label": "Midplane symmetry",
           "name": "symmetry",
+          "required": false,
+          "unit": ""
+        }
+      ]
+    },
+    {
+      "dims": "three",
+      "doc": "2.5D full-wave layered planar MoM solver using frequency-balanced A-EFIE, 2D DST/DCT Precorrected-FFT in a grounded PEC box, Weinstein-Aronszajn box-pole deflation, Adaptive AAA sweeps, and right-preconditioned GcroDr.",
+      "kind": "planar_ie",
+      "name": "2.5D layered planar integral equation",
+      "params": [
+        {
+          "doc": "minimum sweep frequency (required unless freqs_hz is given)",
+          "kind": {
+            "default": 4000000000.0,
+            "max": null,
+            "min": 2.2250738585072014e-308,
+            "type": "number"
+          },
+          "label": "Start frequency",
+          "name": "f_min",
+          "required": false,
+          "unit": "Hz"
+        },
+        {
+          "doc": "maximum sweep frequency (>= f_min, required unless freqs_hz is given)",
+          "kind": {
+            "default": 8000000000.0,
+            "max": null,
+            "min": 2.2250738585072014e-308,
+            "type": "number"
+          },
+          "label": "Stop frequency",
+          "name": "f_max",
+          "required": false,
+          "unit": "Hz"
+        },
+        {
+          "doc": "number of uniformly spaced frequencies in [f_min, f_max]",
+          "kind": {
+            "default": 201,
+            "max": null,
+            "min": 1,
+            "type": "integer"
+          },
+          "label": "Frequency points",
+          "name": "n_points",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "optional explicit ascending frequency grid in Hz; overrides f_min, f_max, and n_points when non-empty",
+          "kind": {
+            "default": [],
+            "type": "numbers"
+          },
+          "label": "Explicit frequencies",
+          "name": "freqs_hz",
+          "required": false,
+          "unit": "Hz"
+        },
+        {
+          "doc": "frequency sweep acceleration mode ('auto', 'adaptive_aaa', or 'uniform')",
+          "kind": {
+            "default": "auto",
+            "options": [
+              "auto",
+              "adaptive_aaa",
+              "uniform"
+            ],
+            "type": "choice"
+          },
+          "label": "Sweep acceleration mode",
+          "name": "sweep_mode",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "relative S-matrix Frobenius tolerance for Adaptive AAA sweeps",
+          "kind": {
+            "default": 0.001,
+            "max": null,
+            "min": 2.2250738585072014e-308,
+            "type": "number"
+          },
+          "label": "AAA sweep tolerance",
+          "name": "aaa_tol",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "maximum full-order HDM evaluations allowed in Adaptive AAA",
+          "kind": {
+            "default": 24,
+            "max": 64,
+            "min": 1,
+            "type": "integer"
+          },
+          "label": "Maximum HDM solves",
+          "name": "max_hdm_solves",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "linear solver dispatch ('auto', 'direct', or 'gcrodr')",
+          "kind": {
+            "default": "auto",
+            "options": [
+              "auto",
+              "direct",
+              "gcrodr"
+            ],
+            "type": "choice"
+          },
+          "label": "Linear solver backend",
+          "name": "solver",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "optional power-of-two x grid count (0 = automatic)",
+          "kind": {
+            "default": 0,
+            "max": null,
+            "min": 0,
+            "type": "integer"
+          },
+          "label": "P-FFT grid Nx",
+          "name": "grid_nx",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "optional power-of-two y grid count (0 = automatic)",
+          "kind": {
+            "default": 0,
+            "max": null,
+            "min": 0,
+            "type": "integer"
+          },
+          "label": "P-FFT grid Ny",
+          "name": "grid_ny",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "fractional sweep margin scanned for box cavity poles in [0, 5]",
+          "kind": {
+            "default": 0.2,
+            "max": 5.0,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Box pole scan margin",
+          "name": "pole_margin_frac",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "deflate rectangular cavity box TE/TM poles via Weinstein-Aronszajn bordering",
+          "kind": {
+            "default": true,
+            "type": "bool"
+          },
+          "label": "Deflate box cavity poles",
+          "name": "enable_pole_deflation",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "FFT cell radius for analytical Wilton static precorrection",
+          "kind": {
+            "default": 2,
+            "max": 8,
+            "min": 1,
+            "type": "integer"
+          },
+          "label": "Near-field precorrection radius",
+          "name": "near_radius",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "relative residual tolerance for matrix-free GcroDr",
+          "kind": {
+            "default": 1e-7,
+            "max": null,
+            "min": 2.2250738585072014e-308,
+            "type": "number"
+          },
+          "label": "Iterative tolerance",
+          "name": "tol",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "adaptive mesh passes (fixed-panel planar_ie supports adapt_passes = 1 only)",
+          "kind": {
+            "default": 1,
+            "max": null,
+            "min": 1,
+            "type": "integer"
+          },
+          "label": "Adaptive refinement passes",
+          "name": "adapt_passes",
           "required": false,
           "unit": ""
         }

@@ -37,6 +37,7 @@ pub mod modes;
 pub mod modes_complex;
 pub mod nonlinear;
 pub mod optical;
+pub mod planar_ie;
 pub mod ports;
 pub mod problem;
 pub mod qnm;
@@ -117,15 +118,19 @@ pub use nonlinear::{
     NONLINEAR_SOLVER_CHOICES,
 };
 pub use optical::{solve_optical, solve_optical_wafer};
+pub use planar_ie::{
+    assemble_planar_ie, assemble_planar_ie_dense_matrix_at, assemble_planar_ie_efie_matrix_at, planar_ie_fields,
+    solve_planar_ie, solve_planar_ie_system, PlanarIeAssembly, PlanarIeSweep,
+};
 pub use ports::{
     assemble_lumped_ports_3d, assemble_waveports_3d, validate_port_contacts_3d, AssembledLumpedPort, AssembledWavePort,
 };
 pub use problem::{
-    decode, symmetry_facet_flags, BlochBandsSpec, BlochKPoint, DiffractionPortBc, LumpedElementBc,
-    LumpedElementTopology, LumpedJjBc, LumpedPortBc, LumpedPortSource, Problem, Sheet2dBc, Study, SurfaceImpedanceBc,
-    Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc, BLOCH_BANDS_POL_CHOICES, CAVITY_SOLVER_CHOICES,
-    DRIVEN_SOLVER_CHOICES, DRIVEN_SWEEP_MODE_CHOICES, IBC_MODE_CHOICES, SYMMETRY_CHOICES, TD_BACKEND_CHOICES,
-    TD_PRECISION_CHOICES,
+    decode, symmetry_facet_flags, BlochBandsSpec, BlochKPoint, BranchTerminalGeom, DiffractionPortBc, LumpedElementBc,
+    LumpedElementTopology, LumpedJjBc, LumpedPortBc, LumpedPortSource, PlanarIeSpec, Problem, Sheet2dBc, Study,
+    SurfaceImpedanceBc, Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc, BLOCH_BANDS_POL_CHOICES,
+    CAVITY_SOLVER_CHOICES, DRIVEN_SOLVER_CHOICES, DRIVEN_SWEEP_MODE_CHOICES, IBC_MODE_CHOICES,
+    PLANAR_IE_SOLVER_CHOICES, PLANAR_IE_SWEEP_MODE_CHOICES, SYMMETRY_CHOICES, TD_BACKEND_CHOICES, TD_PRECISION_CHOICES,
 };
 pub use qnm::{
     assemble_dispersive_qnm, solve_dispersive_qnm, solve_dispersive_qnm_modes, DispersiveQnmAssembly,
@@ -828,6 +833,48 @@ impl Physics for Ems {
                         "opt-in activation for material [nonlinear] chi^(2)/chi^(3) Kerr, SHG, QPM, and TPA/FCA terms (false auto-skips library [nonlinear] blocks for linear speed)",
                     ),
                     sym_param(),
+                ],
+            },
+            StudyDesc {
+                kind: "planar_ie".into(),
+                name: "2.5D layered planar integral equation".into(),
+                doc: "2.5D full-wave layered planar MoM solver using frequency-balanced A-EFIE, 2D DST/DCT Precorrected-FFT in a grounded PEC box, Weinstein-Aronszajn box-pole deflation, Adaptive AAA sweeps, and right-preconditioned GcroDr.".into(),
+                dims: Dims::Three,
+                params: vec![
+                    ParamDesc::number("f_min", "Start frequency", "Hz", 4.0e9, "minimum sweep frequency (required unless freqs_hz is given)").range(Some(f64::MIN_POSITIVE), None),
+                    ParamDesc::number("f_max", "Stop frequency", "Hz", 8.0e9, "maximum sweep frequency (>= f_min, required unless freqs_hz is given)").range(Some(f64::MIN_POSITIVE), None),
+                    ParamDesc::integer("n_points", "Frequency points", 201, 1, "number of uniformly spaced frequencies in [f_min, f_max]"),
+                    ParamDesc::numbers("freqs_hz", "Explicit frequencies", "Hz", "optional explicit ascending frequency grid in Hz; overrides f_min, f_max, and n_points when non-empty"),
+                    ParamDesc::choice(
+                        "sweep_mode",
+                        "Sweep acceleration mode",
+                        &PLANAR_IE_SWEEP_MODE_CHOICES,
+                        "auto",
+                        "frequency sweep acceleration mode ('auto', 'adaptive_aaa', or 'uniform')",
+                    ),
+                    ParamDesc::number(
+                        "aaa_tol",
+                        "AAA sweep tolerance",
+                        "",
+                        1.0e-3,
+                        "relative S-matrix Frobenius tolerance for Adaptive AAA sweeps",
+                    )
+                    .range(Some(f64::MIN_POSITIVE), None),
+                    ParamDesc::integer("max_hdm_solves", "Maximum HDM solves", 24, 1, "maximum full-order HDM evaluations allowed in Adaptive AAA").range(Some(1.0), Some(64.0)),
+                    ParamDesc::choice(
+                        "solver",
+                        "Linear solver backend",
+                        &PLANAR_IE_SOLVER_CHOICES,
+                        "auto",
+                        "linear solver dispatch ('auto', 'direct', or 'gcrodr')",
+                    ),
+                    ParamDesc::integer("grid_nx", "P-FFT grid Nx", 0, 0, "optional power-of-two x grid count (0 = automatic)").range(Some(0.0), None),
+                    ParamDesc::integer("grid_ny", "P-FFT grid Ny", 0, 0, "optional power-of-two y grid count (0 = automatic)").range(Some(0.0), None),
+                    ParamDesc::number("pole_margin_frac", "Box pole scan margin", "", 0.20, "fractional sweep margin scanned for box cavity poles in [0, 5]").range(Some(0.0), Some(5.0)),
+                    ParamDesc::boolean("enable_pole_deflation", "Deflate box cavity poles", true, "deflate rectangular cavity box TE/TM poles via Weinstein-Aronszajn bordering"),
+                    ParamDesc::integer("near_radius", "Near-field precorrection radius", 2, 1, "FFT cell radius for analytical Wilton static precorrection").range(Some(1.0), Some(8.0)),
+                    ParamDesc::number("tol", "Iterative tolerance", "", 1.0e-7, "relative residual tolerance for matrix-free GcroDr").range(Some(f64::MIN_POSITIVE), None),
+                    ParamDesc::integer("adapt_passes", "Adaptive refinement passes", 1, 1, "adaptive mesh passes (fixed-panel planar_ie supports adapt_passes = 1 only)").range(Some(1.0), None),
                 ],
             },
         ]
@@ -1625,6 +1672,13 @@ impl Physics for Ems {
                 FieldDesc::new("Re Ey", "a.u.", &[], "real part of the y component (along the propagation)"),
                 FieldDesc::new("Re Ez", "a.u.", &[], "real part of the surface-normal component"),
             ],
+            "planar_ie" => vec![
+                FieldDesc::new("|E|", "a.u.", &[], "magnitude of normalized sheet surface current density, scaled to a maximum of 1"),
+                FieldDesc::new("|J_s|", "A/m", &[], "magnitude of sheet surface current density"),
+                FieldDesc::new("Re Jsx", "A/m", &[], "real part of x-directed sheet surface current"),
+                FieldDesc::new("Re Jsy", "A/m", &[], "real part of y-directed sheet surface current"),
+                FieldDesc::new("Re q", "C", &[], "real part of panel charge"),
+            ],
             _ => vec![],
         }
     }
@@ -1647,7 +1701,7 @@ impl Physics for Ems {
             "bloch" | "bloch_bands" => {
                 vec![FieldLink::new("ems.E", "optical_field").with_default_solution(nyx_physics::DefaultSolution::First)]
             }
-            "eme" | "nonlinear_driven" | "nonlinear_modes" | "dgtd" | "fdtd" => {
+            "eme" | "nonlinear_driven" | "nonlinear_modes" | "dgtd" | "fdtd" | "planar_ie" => {
                 vec![FieldLink::new("ems.E", "optical_field")]
             }
             _ => self.exports(),
@@ -1733,6 +1787,9 @@ impl Physics for Ems {
     }
 
     fn validate(&self, spec: &ProblemSpec, mesh: &Mesh) -> Result<(), Error> {
+        if spec.study.kind == "planar_ie" {
+            return validate_mesh_free_planar_spec(spec, mesh.first_non_finite(), mesh.dim());
+        }
         let max_order = if spec.study.kind == "dgtd" { 3 } else { 2 };
         if !(1..=max_order).contains(&spec.order) {
             return Err(Error::Unsupported(format!("ems supports element order 1 and 2, not {}", spec.order)));
@@ -1763,6 +1820,9 @@ impl Physics for Ems {
     }
 
     fn validate_prepared(&self, spec: &ProblemSpec, mesh: &PreparedMesh) -> Result<(), Error> {
+        if spec.study.kind == "planar_ie" {
+            return validate_mesh_free_planar_spec(spec, mesh.mesh().first_non_finite(), mesh.dim());
+        }
         let max_order = if spec.study.kind == "dgtd" { 3 } else { 2 };
         if !(1..=max_order).contains(&spec.order) {
             return Err(Error::Unsupported(format!("ems supports element order 1 and 2, not {}", spec.order)));
@@ -1815,7 +1875,7 @@ impl Physics for Ems {
                 (f_hi, 1.0)
             }
             "cavity" | "axisymmetric_modes" | "bloch_bands" => (sp.number("f_search").unwrap_or(0.0), 1.5),
-            "driven" | "dgtd" => {
+            "driven" | "dgtd" | "planar_ie" => {
                 let f_hi = sp
                     .optional_numbers("freqs_hz")
                     .ok()
@@ -1865,8 +1925,11 @@ impl Physics for Ems {
         let prepared = ctx.ensure_prepared(mesh);
         self.validate_prepared(spec, &prepared)?;
         let mut problem = decode(spec, ctx)?;
-        problem.apply_transferred_inputs(mesh, ctx)?;
-        run_prepared(&prepared, &problem, &ctx.progress)
+        if spec.study.kind != "planar_ie" {
+            problem.apply_transferred_inputs(mesh, ctx)?;
+        }
+        let pm_ref = ctx.planar_model.as_deref();
+        run_prepared_with_planar_model(&prepared, &problem, &ctx.progress, pm_ref)
     }
 
     fn sensitivity(
@@ -1880,11 +1943,65 @@ impl Physics for Ems {
     }
 }
 
+fn validate_mesh_free_planar_spec(
+    spec: &ProblemSpec,
+    non_finite_pt: Option<(usize, usize)>,
+    mesh_dim: usize,
+) -> Result<(), Error> {
+    if spec.order != 1 {
+        return Err(Error::Unsupported(format!(
+            "planar_ie uses lowest-order RWG/pulse planar bases (order = 1), not order {}",
+            spec.order
+        )));
+    }
+    if let Some((i, k)) = non_finite_pt {
+        return Err(Error::NonFinite(format!(
+            "the mesh has a non-finite coordinate (point {i}, axis {k}): NaN or infinity in the geometry"
+        )));
+    }
+    if mesh_dim != 3 {
+        return Err(Error::invalid(format!(
+            "the study 'planar_ie' needs a 3D mesh/model context, this one is {mesh_dim}D"
+        )));
+    }
+    if spec.study.params.get("adapt_passes").and_then(|v| v.as_i64()).unwrap_or(1) > 1 {
+        return Err(Error::Unsupported(
+            "planar_ie is a fixed-panel 2.5D MoM solver and does not support 'adapt_passes > 1'".into(),
+        ));
+    }
+    for bc in &spec.bcs {
+        if matches!(
+            bc.kind.as_str(),
+            "pml"
+                | "radiation"
+                | "waveport"
+                | "diffraction_port"
+                | "floquet_port"
+                | "periodic"
+                | "open"
+                | "pmc"
+                | "sheet_2d"
+                | "symmetry"
+                | "plane_wave"
+                | "gaussian_beam"
+                | "astigmatic_gaussian_beam"
+                | "thin_lens_beam"
+                | "dipole"
+        ) {
+            return Err(Error::Unsupported(format!(
+                "planar_ie uses a layered grounded PEC box Green's function and does not support '{}' conditions",
+                bc.kind
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Solves a typed problem: checks the numbers, runs the kernel of the study under `progress` (stage log, cancellation) and appends the
 /// stage log to the result. `Physics::solve` is this after `decode`; code that already has mesh numbers calls it directly.
 pub fn run(mesh: &Mesh, problem: &Problem, progress: &Arc<Progress>) -> Result<SolveResult, Error> {
     let prepared = PreparedMesh::from_mesh(mesh.clone());
-    run_prepared(&prepared, problem, progress)
+    run_prepared_with_planar_model(&prepared, problem, progress, None)
 }
 
 /// Cached variant of [`run`] skipping `MixedDiscretisation` for `Fdtd`/`Dgtd`/`Eme` and reusing
@@ -1893,6 +2010,16 @@ pub fn run_prepared(
     prepared: &PreparedMesh,
     problem: &Problem,
     progress: &Arc<Progress>,
+) -> Result<SolveResult, Error> {
+    run_prepared_with_planar_model(prepared, problem, progress, None)
+}
+
+/// Cached variant of [`run_prepared`] accepting an explicit [`femcore::planar::PlanarModel`] for `Study::PlanarIe`.
+pub fn run_prepared_with_planar_model(
+    prepared: &PreparedMesh,
+    problem: &Problem,
+    progress: &Arc<Progress>,
+    planar_model: Option<&femcore::planar::PlanarModel>,
 ) -> Result<SolveResult, Error> {
     let _installed = progress::install(progress);
     let first_line = progress.log().len();
@@ -1917,7 +2044,20 @@ pub fn run_prepared(
         }
     }
     let (mut result, check_mixed): (SolveResult, Option<std::sync::Arc<MixedDiscretisation>>) =
-        if matches!(problem.study, Study::Eme { .. } | Study::Dgtd(_) | Study::Fdtd(..)) {
+        if matches!(problem.study, Study::PlanarIe(_)) {
+            let Some(pm) = planar_model else {
+                return Err(Error::Unsupported(
+                    "planar_ie requires a PlanarModel via Ctx::planar_model or run_prepared_with_planar_model".into(),
+                ));
+            };
+            let _s = progress::stage(format!(
+                "solving 2.5D planar_ie via A-EFIE P-FFT ({} sheet panels, {} RWG edges)",
+                pm.panels.len(),
+                pm.edges.len(),
+            ));
+            let res = solve_planar_ie(pm, problem).map_err(Error::from_kernel)?;
+            (res, None)
+        } else if matches!(problem.study, Study::Eme { .. } | Study::Dgtd(_) | Study::Fdtd(..)) {
             prepared.check_geometry_only()?;
             let _s = progress::stage(format!(
                 "solving EM waves (time-domain / EME) on a {}D mesh of {} cells",
@@ -2004,6 +2144,7 @@ pub fn run_prepared(
                     }
                     Study::Dgtd(_) => (run_dgtd(mesh, problem), !mesh.is_pure_simplex()),
                     Study::Fdtd(..) => (run_fdtd(mesh, problem), false),
+                    Study::PlanarIe(_) => unreachable!("planar_ie handled above"),
                 };
                 (res.map_err(Error::from_kernel)?, is_native_mixed.then_some(mixed))
             } else {
@@ -2025,6 +2166,7 @@ pub fn run_prepared(
                     Study::NonlinearModes(_) => solve_nonlinear_modes(&d, problem),
                     Study::Dgtd(_) => run_dgtd(mesh, problem),
                     Study::Fdtd(..) => run_fdtd(mesh, problem),
+                    Study::PlanarIe(_) => unreachable!("planar_ie handled above"),
                 }
                 .map_err(Error::from_kernel)?;
                 (res, None)

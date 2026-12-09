@@ -209,6 +209,12 @@ fn kernel_stage_api_is_public() {
     );
     let _ = (nyx_ems::assemble_dgtd, nyx_ems::solve_dgtd, nyx_ems::dgtd_fields);
     let _ = (nyx_ems::assemble_fdtd, nyx_ems::solve_fdtd, nyx_ems::fdtd_fields);
+    let _ = (
+        nyx_ems::assemble_planar_ie,
+        nyx_ems::solve_planar_ie_system,
+        nyx_ems::planar_ie_fields,
+        nyx_ems::solve_planar_ie,
+    );
     // the one-call kernels of the studies, the run and the decoder
     let _ = (
         nyx_ems::solve_waveguide,

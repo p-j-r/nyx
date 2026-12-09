@@ -43,6 +43,7 @@ pub mod eps;
 pub mod equilibrate;
 pub mod expm;
 pub mod faer_glue;
+pub mod fft2d;
 pub mod gpu;
 pub mod gpu_ctx;
 #[cfg(feature = "gpu-linalg")]

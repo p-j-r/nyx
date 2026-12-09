@@ -56,12 +56,44 @@ pub(crate) fn write_snapshot_confined(
                 }
             }
         }
+        let physics = snapshot.results.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>();
+        let mode = if parallel { crate::h5io::H5Mode::Parallel } else { crate::h5io::H5Mode::Serial };
+        let _ = atomic;
+        if snapshot.model.mesh().n_cells() == 0 && snapshot.own_models.values().all(|m| m.mesh().n_cells() == 0) {
+            let empty = femcore::mesh::SimplexMesh::new(
+                snapshot.model.mesh().dim(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+            let own_empty = std::collections::BTreeMap::new();
+            let root = crate::h5io::write_results_mode_with_physics_meshes(
+                p,
+                mode,
+                &snapshot.project,
+                &empty,
+                &own_empty,
+                &refs,
+                Some(&snapshot.checks),
+                Some(&snapshot.materials),
+            )
+            .map_err(Error::invalid)?;
+            if !root {
+                return Ok(
+                    json!({ "path": path_str, "writer": "parallel", "written_by_this_process": false, "physics": physics }),
+                );
+            }
+            let xdmf = crate::h5io::write_xdmf_confined(p, &empty, &refs, path_roots).map_err(Error::invalid)?;
+            return Ok(
+                json!({ "path": path_str, "xdmf": xdmf, "bytes": crate::h5io::file_bytes(p), "physics": physics, "writer": if parallel { "parallel" } else { "serial" } }),
+            );
+        }
         let (mesh, own_mixed_meshes) =
             crate::meshing::snapshot_mixed_mesh(&snapshot.model, &refs, &snapshot.own_models);
         let own_mesh_refs: std::collections::BTreeMap<String, &femcore::mesh::MixedDiscretisation> =
             own_mixed_meshes.iter().map(|(c, m)| (c.clone(), m.as_ref())).collect();
-        let mode = if parallel { crate::h5io::H5Mode::Parallel } else { crate::h5io::H5Mode::Serial };
-        let _ = atomic;
         let root = crate::h5io::write_results_mode_mixed(
             p,
             mode,
@@ -73,7 +105,6 @@ pub(crate) fn write_snapshot_confined(
             Some(&snapshot.materials),
         )
         .map_err(Error::invalid)?;
-        let physics = snapshot.results.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>();
         if !root {
             // another process of an MPI run writes the XDMF file and reports
             return Ok(

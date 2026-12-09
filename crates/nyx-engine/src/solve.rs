@@ -2228,6 +2228,7 @@ pub(crate) fn is_mesh_free_planar_study(spec: &ProblemSpec) -> bool {
     match (spec.physics.as_str(), spec.study.kind.as_str()) {
         ("dfs", "electrostatic") => formulation == Some("planar_bem"),
         ("dfs", "magnetostatic") => formulation == Some("planar_stream"),
+        ("ems", "planar_ie") => true,
         _ => false,
     }
 }
@@ -2291,11 +2292,25 @@ fn extract_planar_layer_props(
                 0.0
             }
         } else {
-            mats.get(d, "tan_delta").unwrap_or(0.0)
+            mats.get(d, "tan_delta").or_else(|| mats.get(d, "loss_tangent")).unwrap_or(0.0)
         };
         layer_props.insert(d, LayerPropInput { eps_r, mu_r, tan_delta });
     }
     Ok(layer_props)
+}
+
+fn has_explicit_branch_coords(params: &Value) -> bool {
+    let vec3 = |k: &str| -> Option<[f64; 3]> {
+        let arr = params.get(k)?.as_array()?;
+        if arr.len() != 3 {
+            return None;
+        }
+        Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?])
+    };
+    match (vec3("start"), vec3("end")) {
+        (Some(s), Some(e)) => !(s == [0.0; 3] && e == [0.0; 3]),
+        _ => false,
+    }
 }
 
 fn classify_planar_bcs(
@@ -2315,13 +2330,34 @@ fn classify_planar_bcs(
         label_to_faces.entry(b.id).or_default().extend(b.entities.iter().map(|&e| e as usize));
     }
 
+    let is_planar_ie = spec.physics == "ems" && spec.study.kind == "planar_ie";
     let mut sheet_labels = BTreeSet::new();
-    let mut bottom_pec = false;
-    let mut top_pec = false;
-    let mut side_walls_pec = false;
+    let mut bottom_pec = is_planar_ie;
+    let mut top_pec = is_planar_ie;
+    let mut side_walls_pec = is_planar_ie;
 
     for bc in &spec.bcs {
         let resolved = ctx.resolver.boundaries(&bc.on)?;
+        if is_planar_ie {
+            let wants_sheet = match bc.kind.as_str() {
+                "pec" | "surface_impedance" => true,
+                "lumped_port" | "lumped_jj" | "lumped_element" | "lumped_branch" => {
+                    !has_explicit_branch_coords(&bc.params)
+                }
+                _ => false,
+            };
+            if !wants_sheet {
+                continue;
+            }
+            for lab in resolved {
+                let Some(face_ids) = label_to_faces.get(&lab) else { continue };
+                if face_ids.iter().any(|&fi| cx.faces.get(fi).is_some_and(|f| f.is_sheet())) {
+                    sheet_labels.insert(lab);
+                }
+            }
+            continue;
+        }
+
         let always_sheet = matches!(bc.kind.as_str(), "terminal" | "current_terminal" | "london_sheet" | "flux_loop");
         let zero_pot = bc.kind == "ground"
             || (matches!(bc.kind.as_str(), "potential" | "voltage")
@@ -2364,7 +2400,36 @@ fn try_build_planar_model_for_ctx(
     library: &Arc<femcore::material::Library>,
     project: Option<&Project>,
 ) -> Result<Option<PlanarModel>, Error> {
-    if spec.bcs.iter().any(|bc| matches!(bc.kind.as_str(), "far_field" | "infinite_element" | "open")) {
+    let is_planar_ie = spec.physics == "ems" && spec.study.kind == "planar_ie";
+    if is_planar_ie {
+        if spec.order != 1 {
+            return Ok(None);
+        }
+        if spec.bcs.iter().any(|bc| {
+            matches!(
+                bc.kind.as_str(),
+                "radiation"
+                    | "pml"
+                    | "open"
+                    | "infinite_element"
+                    | "far_field"
+                    | "waveport"
+                    | "diffraction_port"
+                    | "floquet_port"
+                    | "periodic"
+                    | "pmc"
+                    | "sheet_2d"
+                    | "symmetry"
+                    | "plane_wave"
+                    | "gaussian_beam"
+                    | "astigmatic_gaussian_beam"
+                    | "thin_lens_beam"
+                    | "dipole"
+            )
+        }) {
+            return Ok(None);
+        }
+    } else if spec.bcs.iter().any(|bc| matches!(bc.kind.as_str(), "far_field" | "infinite_element" | "open")) {
         return Ok(None);
     }
     if spec.study.params.get("adapt_passes").and_then(Value::as_u64).is_some_and(|n| n > 1) {
@@ -2394,6 +2459,11 @@ fn try_build_planar_model_for_ctx(
         (wr.sizing.expand_wildcards(&names), ps)
     });
     let waves = expanded_waves.as_ref().map(|(sz, ps)| (sz, ps));
+    let pm_opts = if is_planar_ie {
+        PlanarModelOptions { generate_box_walls: false, target_wall_panels: 0 }
+    } else {
+        PlanarModelOptions::default()
+    };
 
     let pm = PlanarModel::from_evaluated(
         ev.as_ref(),
@@ -2405,7 +2475,7 @@ fn try_build_planar_model_for_ctx(
         bottom_pec,
         top_pec,
         side_walls_pec,
-        &PlanarModelOptions::default(),
+        &pm_opts,
     )
     .map_err(|e| match e {
         PlanarBuildError::Unsupported(msg) => Error::Unsupported(msg),
@@ -2643,5 +2713,159 @@ mod planar_v3_tests {
         .expect("planar_stream Ctx::planar_model");
         let ps_pm = ps_ctx.planar_model.expect("planar_stream PlanarModel attached");
         assert!(!ps_pm.panels.is_empty() && !ps_pm.edges.is_empty());
+    }
+
+    #[test]
+    fn planar_ie_ctx_enclosure_zero_wall_panels_gap_exclusion_and_bypass_audit() {
+        let mut e = Engine::new();
+        e.call("project_new", &json!({ "title": "Unit PlanarIe Ctx", "dim": 3 })).unwrap();
+        e.call(
+            "add_box",
+            &json!({ "name": "si_box", "min": [-200.0e-6, -600.0e-6, -200.0e-6], "max": [200.0e-6, 600.0e-6, 0.0] }),
+        )
+        .unwrap();
+        e.call(
+            "add_box",
+            &json!({ "name": "air_box", "min": [-200.0e-6, -600.0e-6, 0.0], "max": [200.0e-6, 600.0e-6, 200.0e-6] }),
+        )
+        .unwrap();
+        e.call("add_rect", &json!({ "name": "pad1_2d", "min": [-40.0e-6, -450.0e-6], "max": [40.0e-6, -30.0e-6] }))
+            .unwrap();
+        e.call("add_sheet", &json!({ "name": "pad1", "input": "pad1_2d", "z": 0.0 })).unwrap();
+        e.call("add_rect", &json!({ "name": "pad2_2d", "min": [-40.0e-6, 30.0e-6], "max": [40.0e-6, 450.0e-6] }))
+            .unwrap();
+        e.call("add_sheet", &json!({ "name": "pad2", "input": "pad2_2d", "z": 0.0 })).unwrap();
+        e.call("add_rect", &json!({ "name": "gap_2d", "min": [-40.0e-6, -30.0e-6], "max": [40.0e-6, 30.0e-6] }))
+            .unwrap();
+        e.call("add_sheet", &json!({ "name": "gap_sheet", "input": "gap_2d", "z": 0.0 })).unwrap();
+        e.call(
+            "add_overlay",
+            &json!({ "regions": [{ "name": "si", "input": "si_box" }, { "name": "air", "input": "air_box" }] }),
+        )
+        .unwrap();
+        e.call("set_mesh", &json!({ "h": 40.0e-6 })).unwrap();
+        e.call(
+            "add_physics",
+            &json!({
+                "physics": "ems",
+                "study": "planar_ie",
+                "order": 1,
+                "study_params": { "f_min": 3.0e9, "f_max": 9.0e9, "n_points": 5 }
+            }),
+        )
+        .unwrap();
+        e.call(
+            "set_material",
+            &json!({ "physics": "ems", "region": "si", "material": { "eps_r": 11.45, "loss_tangent": 2.0e-4 } }),
+        )
+        .unwrap();
+        e.call("set_material", &json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0 } })).unwrap();
+        e.call("add_condition", &json!({ "physics": "ems", "on": "pad1", "kind": "pec", "params": {} })).unwrap();
+        e.call("add_condition", &json!({ "physics": "ems", "on": "pad2", "kind": "pec", "params": {} })).unwrap();
+        e.call(
+            "add_condition",
+            &json!({
+                "physics": "ems",
+                "on": "gap_sheet",
+                "kind": "lumped_branch",
+                "params": {
+                    "name": "p1",
+                    "model": "thevenin_port",
+                    "Z_0": 50.0,
+                    "start": [0.0, -40.0e-6, 0.0],
+                    "end": [0.0, 40.0e-6, 0.0],
+                    "width_m": 80.0e-6
+                }
+            }),
+        )
+        .unwrap();
+
+        let proj = e.project().clone();
+        assert!(targets_all_mesh_free_planar(&proj, &["ems".to_string()]));
+        let placeholder = build_planar_placeholder(&proj).expect("zero-cell planar_ie placeholder");
+        assert_eq!(placeholder.mesh().n_cells(), 0);
+        assert_eq!(placeholder.mesh().dim(), 3);
+
+        let reg = crate::registry();
+        let p = physics_for(&reg, "ems").unwrap();
+        let spec = proj.spec("ems").unwrap();
+        let lib = e.library().unwrap();
+        let progress = Arc::new(Progress::new());
+        let empty_models = BTreeMap::new();
+        let ctx =
+            build_solve_ctx_with_project(&reg, &placeholder, p, spec, &lib, &progress, &[], &empty_models, Some(&proj))
+                .expect("build_solve_ctx_with_project constructs PlanarModel for ems::planar_ie");
+        let pm = ctx.planar_model.expect("Ctx::planar_model attached");
+        assert!(pm.stack.bottom_pec && pm.stack.top_pec, "ems::planar_ie sets bottom/top enclosure PEC");
+        assert!(pm.stack.box_bounds.is_some(), "ems::planar_ie populates box_bounds");
+        assert!(pm.wall_panels.is_empty(), "ems::planar_ie skips 3D box wall panels cleanly");
+        assert!((pm.stack.layers[0].eps_r - 11.45).abs() < 1e-12);
+        assert!((pm.stack.layers[0].tan_delta - 2.0e-4).abs() < 1e-12);
+        // Critical: `gap_sheet` has explicit start/end on lumped_branch, so it MUST NOT be in `sheet_labels`!
+        let sheet_names: BTreeSet<&str> = pm.sheet_names.values().map(String::as_str).collect();
+        assert!(sheet_names.contains("pad1") && sheet_names.contains("pad2"));
+        assert!(!sheet_names.contains("gap_sheet"), "gap_sheet must not be shorted into PEC sheet_labels");
+        assert_eq!(pm.component_tris.len(), 2, "pad1 and pad2 must remain two disjoint islands across gap_sheet");
+
+        // `order != 1`, `adapt_passes > 1`, and unsupported BCs skip PlanarModel (`Ok(None)`) cleanly.
+        let mut bad_order = spec.clone();
+        bad_order.order = 2;
+        assert!(build_solve_ctx_with_project(
+            &reg,
+            &placeholder,
+            p,
+            &bad_order,
+            &lib,
+            &progress,
+            &[],
+            &empty_models,
+            Some(&proj)
+        )
+        .unwrap()
+        .planar_model
+        .is_none());
+
+        let mut bad_adapt = spec.clone();
+        bad_adapt.study.params["adapt_passes"] = json!(2);
+        assert!(build_solve_ctx_with_project(
+            &reg,
+            &placeholder,
+            p,
+            &bad_adapt,
+            &lib,
+            &progress,
+            &[],
+            &empty_models,
+            Some(&proj)
+        )
+        .unwrap()
+        .planar_model
+        .is_none());
+
+        for kind in ["radiation", "pml", "open", "waveport", "diffraction_port", "periodic", "pmc", "sheet_2d"] {
+            let mut bad_bc = spec.clone();
+            bad_bc.bcs.push(nyx_physics::BcSpec {
+                on: if kind == "pml" { "air".into() } else { "pad1".into() },
+                kind: kind.into(),
+                params: json!({}),
+            });
+            assert!(
+                build_solve_ctx_with_project(
+                    &reg,
+                    &placeholder,
+                    p,
+                    &bad_bc,
+                    &lib,
+                    &progress,
+                    &[],
+                    &empty_models,
+                    Some(&proj),
+                )
+                .unwrap()
+                .planar_model
+                .is_none(),
+                "expected None PlanarModel for unsupported bc '{kind}'"
+            );
+        }
     }
 }
