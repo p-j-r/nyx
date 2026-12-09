@@ -1912,11 +1912,7 @@ fn assemble_emw_eigen_at(
     let Study::Cavity { n_modes, f_search } = problem.study.clone() else {
         return Err("EM waves on a 3D mesh use the cavity study".into());
     };
-    if problem
-        .lumped_elements
-        .iter()
-        .any(|le| le.topology == crate::problem::LumpedElementTopology::TabulatedSParam)
-    {
+    if problem.lumped_elements.iter().any(|le| le.topology == crate::problem::LumpedElementTopology::TabulatedSParam) {
         return Err("tabulated_sparam lumped_element requires study='driven', not 'cavity'".into());
     }
     validate_port_contacts_3d(mesh, problem)?;
@@ -3882,11 +3878,7 @@ fn assemble_emw_eigen_mixed_at(
     let Study::Cavity { n_modes, f_search } = problem.study.clone() else {
         return Err("EM waves on a 3D mesh use the cavity study".into());
     };
-    if problem
-        .lumped_elements
-        .iter()
-        .any(|le| le.topology == crate::problem::LumpedElementTopology::TabulatedSParam)
-    {
+    if problem.lumped_elements.iter().any(|le| le.topology == crate::problem::LumpedElementTopology::TabulatedSParam) {
         return Err("tabulated_sparam lumped_element requires study='driven', not 'cavity'".into());
     }
     validate_port_contacts_3d_mixed(mesh, problem)?;

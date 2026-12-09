@@ -998,9 +998,10 @@ impl DrivenAssembly {
                 let y = match el.bc.topology {
                     LumpedElementTopology::PiNetwork => single_pi_floating_shunt_y(&el.bc, omega_val),
                     LumpedElementTopology::TabulatedSParam => {
-                        let net = el.bc.effective_touchstone().ok_or_else(|| {
-                            format!("lumped_element '{}' has no Touchstone network", el.bc.name)
-                        })?;
+                        let net = el
+                            .bc
+                            .effective_touchstone()
+                            .ok_or_else(|| format!("lumped_element '{}' has no Touchstone network", el.bc.name))?;
                         let f_hz = omega_val / (2.0 * PI);
                         match term.kind {
                             FreqDepLumpedKind::OnePort => net.y11_at(f_hz).map_err(|e| e.to_string())?,
@@ -1076,7 +1077,11 @@ impl DrivenAssembly {
         self.assemble_matrix_at_with_c(omega, None)
     }
 
-    pub(crate) fn assemble_matrix_at_with_c_checked(&self, omega: f64, c_override: Option<&CCsr>) -> Result<CCsr, String> {
+    pub(crate) fn assemble_matrix_at_with_c_checked(
+        &self,
+        omega: f64,
+        c_override: Option<&CCsr>,
+    ) -> Result<CCsr, String> {
         let coeffs = self.term_coeffs_checked(omega)?;
         let mut mat = self.terms_hat[0].scaled(coeffs[0].0);
         for (m, &(alpha, _, _)) in coeffs.iter().enumerate().skip(1) {

@@ -741,13 +741,7 @@ impl LumpedJjBc {
         let inv_l = jj_inv_l_tot(l_j_res, self.e_l_hz);
         let l_j_h = if inv_l > 0.0 { 1.0 / inv_l } else { 0.0 };
         let e_j_hz = if l_j_h > 0.0 { jj_flux_scale() / l_j_h } else { 0.0 };
-        BranchModel::JosephsonJunction {
-            l_j_h,
-            c_j_f: self.c_j.max(0.0),
-            r_j_ohm: 0.0,
-            e_j_hz,
-            squid_flux_phi0: 0.0,
-        }
+        BranchModel::JosephsonJunction { l_j_h, c_j_f: self.c_j.max(0.0), r_j_ohm: 0.0, e_j_hz, squid_flux_phi0: 0.0 }
     }
 }
 
@@ -2643,9 +2637,7 @@ fn decode_passive_lumped_element(
     match topology {
         LumpedElementTopology::Parallel | LumpedElementTopology::Series => {
             if r_ohm == 0.0 && l_h == 0.0 && c_f == 0.0 {
-                return Err(Error::invalid(format!(
-                    "{kind} '{name}' requires at least one positive R, L, or C value"
-                )));
+                return Err(Error::invalid(format!("{kind} '{name}' requires at least one positive R, L, or C value")));
             }
         }
         LumpedElementTopology::PiNetwork => {
@@ -2714,11 +2706,7 @@ fn decode_passive_lumped_element(
     })
 }
 
-fn decode_port_z0_and_source(
-    kind: &str,
-    name: &str,
-    p: &Params<'_>,
-) -> Result<(f64, Option<LumpedPortSource>), Error> {
+fn decode_port_z0_and_source(kind: &str, name: &str, p: &Params<'_>) -> Result<(f64, Option<LumpedPortSource>), Error> {
     let z0 = if p.has("Z_0") && p.has("z0_ohm") {
         let a = p.number("Z_0")?;
         let b = p.number("z0_ohm")?;
@@ -2753,9 +2741,7 @@ fn decode_port_z0_and_source(
         let v_amp = p.number("v_source")?;
         let phase_deg = p.number("v_source_phase_deg")?;
         if !v_amp.is_finite() || !phase_deg.is_finite() {
-            return Err(Error::invalid(format!(
-                "{kind} '{name}': v_source and v_source_phase_deg must be finite"
-            )));
+            return Err(Error::invalid(format!("{kind} '{name}': v_source and v_source_phase_deg must be finite")));
         }
         let phase_rad = phase_deg.to_radians();
         let z_source = if p.has("z_source") {
@@ -2774,7 +2760,13 @@ fn decode_port_z0_and_source(
     Ok((z0, source))
 }
 
-fn decode_jj_bc(kind: &str, name: String, labels: Vec<i32>, direction: [f64; 3], p: &Params<'_>) -> Result<LumpedJjBc, Error> {
+fn decode_jj_bc(
+    kind: &str,
+    name: String,
+    labels: Vec<i32>,
+    direction: [f64; 3],
+    p: &Params<'_>,
+) -> Result<LumpedJjBc, Error> {
     let l_j_in = p.number("L_j")?;
     let e_j_in = p.number("E_j_Hz")?;
     let c_j = p.number("C_j")?;
@@ -2799,19 +2791,7 @@ fn decode_jj_bc(kind: &str, name: String, labels: Vec<i32>, direction: [f64; 3],
             "{kind} '{name}': unknown formulation '{formulation}' (expected 'rank1' or 'distributed_sheet')"
         )));
     }
-    Ok(LumpedJjBc {
-        labels,
-        name,
-        l_j,
-        e_j_hz,
-        c_j,
-        e_l_hz,
-        phi_ext_rad,
-        n_g,
-        squid_asymmetry,
-        direction,
-        formulation,
-    })
+    Ok(LumpedJjBc { labels, name, l_j, e_j_hz, c_j, e_l_hz, phi_ext_rad, n_g, squid_asymmetry, direction, formulation })
 }
 
 /// Reads the envelope. The structural checks against the descriptors (`validate_spec`) are the engine's job; this resolves names and
@@ -4268,7 +4248,9 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     }
                     "thevenin_port" => {
                         if raw_name.trim().is_empty() {
-                            return Err(Error::invalid("lumped_branch model='thevenin_port' requires a non-empty 'name'"));
+                            return Err(Error::invalid(
+                                "lumped_branch model='thevenin_port' requires a non-empty 'name'",
+                            ));
                         }
                         if lumped_ports.iter().any(|lp| lp.name == raw_name)
                             || waveports.iter().any(|wp| wp.name == raw_name)
