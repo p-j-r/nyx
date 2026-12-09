@@ -22,10 +22,11 @@ decisions:
 
 ## Entry Points
 - `crates/femcore/src/meshing/{mod,request,geomdrive,geomdrive3,mesher,mesher3d,cdt3d,adapt3d,curve3,singularity,physics_size,refine3d}.rs`
-- `crates/femcore/src/meshing/sheet3d/mod.rs` · `crates/femcore/src/mesh/{cells,mixed,exchange,mod}.rs`
+- `crates/femcore/src/meshing/sheet3d/mod.rs` · `crates/femcore/src/mesh/{cells,mixed,exchange,mod}.rs` · `crates/femcore/src/planar/{mod,stack,wilton,model}.rs`
 
 ## Invariants
 - Canonical exchange mesh: `femcore::mesh::Mesh` (`CellMesh<D>`, 1-based domain & boundary labels, sparse `edge_nodes` / `quad_face_nodes` / `qp_edges`).
+- `femcore::planar::{PlanarModel, LayeredStack, StaticGreenTable, wilton}` builds mesh-free 2D conformal overlay sheet triangulations (`build_sized_overlay_mesh_2d`), generalized $M$-layer static Green's tables, and coarse PEC enclosure wall panels directly from `Evaluated` + `LabelMap` without generating 3D tetrahedra (`PlanarBuildError::Unsupported` on `thickness > 0`, `etch_depth > 0`, non-prismatic, or non-coplanar sheets).
 - `mesh_request_native_active` / `mesh_for_sizing_native_with_active` pre-filter inactive 3D domains before volumetric meshing (`skip` mask) and omit `WorkMesh`/`TaggedTopo3` construction under `Mesher::Simple`.
 - `pml_box` provides structured 3D Cartesian PML sweeps directly over native `CellMesh<3>` (legacy `pml3.rs` wrapper retired in Stage 3A).
 - Curved non-QP tets pass 20-coeff Bernstein scaled-Jacobian certification (`> 0.10`); QP elements pass interior Q8 positivity (`> 0`).

@@ -131,6 +131,31 @@ impl MeshedModel {
         })
     }
 
+    /// Constructs a zero-cell placeholder [`MeshedModel`] holding `eval` and `labels` for mesh-free planar studies.
+    pub fn from_planar_placeholder(eval: Arc<Evaluated>, labels: LabelMap) -> Result<MeshedModel, Error> {
+        let mesh = match eval.list.dim {
+            2 => Mesh::D2(femcore::mesh::cells::CellMesh::<2>::new()),
+            3 => Mesh::D3(femcore::mesh::cells::CellMesh::<3>::new()),
+            dim => return Err(Error::invalid(format!("unsupported geometry dimension {dim} for planar placeholder"))),
+        };
+        let mesh = Arc::new(mesh);
+        let prepared = Arc::new(nyx_physics::PreparedMesh::new(mesh.clone()));
+        Ok(MeshedModel {
+            mesh,
+            prepared,
+            eval,
+            labels,
+            sweep_axis: None,
+            ends: None,
+            ends_3d: None,
+            report: None,
+            amr_adapted: false,
+            solver: std::sync::OnceLock::new(),
+            mixed: std::sync::OnceLock::new(),
+            canonical_blake3: std::sync::OnceLock::new(),
+        })
+    }
+
     /// From the mesh the mesher made (the solver mesh of femcore) to the exchange mesh the physics are given.
     pub fn new(
         mesh: femcore::mesh::SimplexMesh,
