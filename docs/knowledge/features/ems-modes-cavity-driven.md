@@ -19,7 +19,7 @@ do_not_touch:
   - crates/nyx-dfs/src
   - crates/nyx-sms/src
 tests:
-  - cargo test --release -p nyx-ems --locked --test contracts --test closed_forms --test driven_prom --test kicq_cpw_bcs
+  - cargo test --release -p nyx-ems --locked --test contracts --test closed_forms --test driven_prom --test kicq_cpw_bcs --test lumped_branch_pi_sparam
 decisions:
   - ../decisions/0001-wafer-frame.md
   - ../decisions/0010-golden-and-vvuq-oracles.md
@@ -32,8 +32,9 @@ decisions:
 - 3D Cavity & Driven: `crates/nyx-ems/src/{cavity,driven,ports,rom,ibc,excitation,floquet_port}.rs`
 
 ## Invariants
-- Explicit study selection (`modes`, `axisymmetric_modes`, `cavity`, `driven`); non-reciprocal gyrotropic/Hall problems dispatch automatically to general `LuColamd` + biorthogonal left eigenvectors.
-- Hermite Tangential Galerkin + isometric-QR `ImageProm` (`rom.rs`, `driven.rs`) reuses octave sub-band factorizations and retains up to 8 frequency field solutions; `Study::Driven` supports `sweep_mode` (`"auto"`, `"prom"`, `"adaptive_aaa"`, `"uniform"`) and `aaa_tol`, automatically dispatching large dispersive `sheet_2d` sweeps to `femcore::linalg::aaa`.
+- Explicit study selection (`modes`, `axisymmetric_modes`, `cavity`, `driven`); non-reciprocal gyrotropic/Hall problems or non-reciprocal `.s2p` `tabulated_sparam` networks dispatch automatically to general `LuColamd` (rejected under `solver="lblt"`).
+- Hermite Tangential Galerkin + isometric-QR `ImageProm` (`rom.rs`, `driven.rs`) reuses octave sub-band factorizations and retains up to 8 frequency field solutions; `Study::Driven` supports `sweep_mode` (`"auto"`, `"prom"`, `"adaptive_aaa"`, `"uniform"`) and `aaa_tol`, dispatching `sheet_2d`, `tabulated_sparam`, and mixed frequency-dependent shunts to `femcore::linalg::aaa`.
+- `lumped_element` & `lumped_branch` support parallel/series RLC, `PiNetwork` (`single` 1-port Kron reduction + 2-slot `cpw_even` crossover capacitance/arch inductance calibrated from `geom::model::Model::stepped_airbridge`), and `tabulated_sparam` (`.s1p`/`.s2p`, rejected with `Error::Unsupported` in `cavity`); passive RLC/`PiNetwork` elements unlock `CircuitRom` extraction in `driven` PROM (kept `None` only for `tabulated_sparam`, auxiliary, or `adaptive_aaa`).
 - `surface_impedance` logs resolved `film_model` (`two_sided`/`kerr`/`thin_limit`) in `SolveResult::log` and emits `surface_impedance_two_sided_asymmetric` `Info` diagnostics when `"two_sided"` is applied to asymmetric media interfaces.
 - Native mixed Nédélec (`edge_mixed`) preserves `||K G||_inf < 1e-13`, `C_4v` doublet degeneracy, `exclude_static`, `symmetry` mirror BCs, and 2D/swept `curved` P2 geometry.
 - `cavity.rs` uses flattened `Ned3::cell_dofs`, two-phase bounded-partition static-pattern CSR assembly (`assemble_complex` / `assemble_complex_6`), and `&DomainTable` material evaluation.
