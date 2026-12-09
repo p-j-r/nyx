@@ -230,6 +230,8 @@ pub struct Ctx<'a> {
     pub transferred_input_lists: BTreeMap<String, Vec<(TransferredField, f64)>>,
     /// optional raw CAD feature list for conformal FDTD subpixel discretization without tessellation (`PCBC-11`)
     pub geom_feature_list: Option<femcore::geom::model::FeatureList>,
+    /// optional mesh-free M-layer planar model bundle (`Phase 1` planar MoM/BEM without 3D tetrahedra)
+    pub planar_model: Option<Arc<femcore::planar::PlanarModel>>,
 }
 
 impl<'a> Ctx<'a> {
@@ -248,6 +250,7 @@ impl<'a> Ctx<'a> {
             input_lists: BTreeMap::new(),
             transferred_input_lists: BTreeMap::new(),
             geom_feature_list: None,
+            planar_model: None,
         }
     }
 
@@ -495,5 +498,32 @@ mod tests {
             let want = f_lin(sdc[3 * i], sdc[3 * i + 1], sdc[3 * i + 2]);
             assert!((back.values[i] - want).abs() < 1e-11);
         }
+    }
+
+    #[test]
+    fn ctx_planar_model_defaults_to_none_and_accepts_arc_bundle() {
+        struct DummyRes;
+        impl LabelResolver for DummyRes {
+            fn domains(&self, _: &str) -> Result<Vec<i32>, Error> {
+                Ok(Vec::new())
+            }
+            fn boundaries(&self, _: &str) -> Result<Vec<i32>, Error> {
+                Ok(Vec::new())
+            }
+        }
+        let mut ctx = Ctx::new(&DummyRes);
+        assert!(ctx.planar_model.is_none());
+
+        let rect = femcore::testkit::rect(100.0e-6, 100.0e-6, 2, 2);
+        let model = femcore::planar::PlanarModel::from_mesh_2d(
+            &rect,
+            &std::collections::BTreeSet::new(),
+            femcore::planar::LayeredStack::three_layer(1.0, 11.45, 1.0, 500.0e-6, true),
+            false,
+            &femcore::planar::PlanarModelOptions::default(),
+        )
+        .unwrap();
+        ctx.planar_model = Some(Arc::new(model));
+        assert!(ctx.planar_model.as_ref().is_some_and(|m| m.n_panels() == rect.n_cells()));
     }
 }
