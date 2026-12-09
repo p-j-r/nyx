@@ -51,6 +51,7 @@ use femcore::edge_mixed::{
 use femcore::fem::{geometry, CurvedTet};
 use femcore::fem_mixed::lagrange_nloc;
 use femcore::fields::{local_bary, node_average, node_average_mixed, CellFields};
+use femcore::linalg::aaa::{adaptive_aaa_sample, AdaptiveAaaConfig};
 use femcore::linalg::ams::{assemble_shifted_curl_curl, AmsFgmresOptions, AmsFgmresSolver, AmsP2Topology};
 use femcore::linalg::csr::{c, CCsr, Coo, RCsr, C};
 use femcore::linalg::driver::{backward_residual_many, dense_eigh, DirectSolveCheck};
@@ -756,6 +757,8 @@ pub struct DrivenAssembly {
     pub(crate) init_warnings: Vec<DiagnosticWarning>,
     pub(crate) ams_max_it_override: Option<usize>,
     pub blr_tol: f64,
+    pub sweep_mode: String,
+    pub aaa_tol: f64,
     pub d_ruiz: Vec<f64>,
     /// Affine operator terms $\hat{\mathbf{A}}_m = \mathbf{D} \mathbf{A}_m \mathbf{D}$ ($m = 0 \dots 3 + P_{\text{wave}} - 1$):
     /// `[K_tot, C_tot, M_tot, W_0, ..., W_{P_wave - 1}]` (size `n_sys() x n_sys()`).
@@ -1102,10 +1105,18 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         seed_freqs_hz,
         solver,
         blr_tol,
+        sweep_mode,
+        aaa_tol,
     } = problem.study.clone()
     else {
         return Err("assemble_emw_driven requires a Driven study".into());
     };
+    if !crate::problem::DRIVEN_SWEEP_MODE_CHOICES.contains(&sweep_mode.as_str()) {
+        return Err(format!("driven study: unknown sweep_mode '{sweep_mode}'"));
+    }
+    if !aaa_tol.is_finite() || aaa_tol <= 0.0 {
+        return Err(format!("driven study requires finite aaa_tol > 0 (got {aaa_tol})"));
+    }
     let (f_min, f_max, n_points) = if let Some(fs) = freqs_hz.as_ref().filter(|v| !v.is_empty()) {
         (fs[0], fs[fs.len() - 1], fs.len())
     } else {
@@ -1671,6 +1682,8 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
             init_warnings,
             ams_max_it_override: None,
             blr_tol,
+            sweep_mode,
+            aaa_tol,
             d_ruiz,
             terms_hat: t_eq,
             ams_data: None,
@@ -1745,6 +1758,8 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         init_warnings,
         ams_max_it_override: None,
         blr_tol,
+        sweep_mode,
+        aaa_tol,
         d_ruiz,
         terms_hat,
         ams_data,
@@ -3005,12 +3020,51 @@ fn eval_driven_sweep_pass(
     let mut rep_freq_idx = n_points / 2;
     let mut rep_x_red: Vec<C> = vec![c(0.0, 0.0); asm.nred];
 
+    enum DrivenSweepTier {
+        Prom(f64),
+        AdaptiveAaa(f64),
+        UniformHdm,
+    }
     let is_dispersive_multi = asm.is_sheet2d_dispersive_multi(freqs_hz);
-    let eff_prom_tol = asm.prom_tol.filter(|_| p_ports > 0 && !is_dispersive_multi);
-    let mut diag =
-        crate::diag::EmsDiag::new(if eff_prom_tol.is_some() { "prom_hermite_galerkin" } else { "direct_lu" });
+    let tier = match asm.sweep_mode.as_str() {
+        "uniform" => DrivenSweepTier::UniformHdm,
+        "prom" => {
+            if p_ports == 0 {
+                DrivenSweepTier::UniformHdm
+            } else if !is_dispersive_multi {
+                DrivenSweepTier::Prom(asm.prom_tol.unwrap_or(asm.aaa_tol))
+            } else if n_points > 7 {
+                DrivenSweepTier::AdaptiveAaa(asm.aaa_tol)
+            } else {
+                DrivenSweepTier::UniformHdm
+            }
+        }
+        "adaptive_aaa" => {
+            if p_ports > 0 && n_points > 7 {
+                DrivenSweepTier::AdaptiveAaa(asm.aaa_tol)
+            } else {
+                DrivenSweepTier::UniformHdm
+            }
+        }
+        "auto" => {
+            if let Some(tol) = asm.prom_tol.filter(|_| p_ports > 0 && !is_dispersive_multi) {
+                DrivenSweepTier::Prom(tol)
+            } else if is_dispersive_multi && asm.prom_tol.is_some() && p_ports > 0 && n_points > 7 {
+                DrivenSweepTier::AdaptiveAaa(asm.aaa_tol)
+            } else {
+                DrivenSweepTier::UniformHdm
+            }
+        }
+        other => return Err(format!("unknown driven sweep_mode '{other}'")),
+    };
+    let init_solver_kind = match tier {
+        DrivenSweepTier::Prom(_) => "prom_hermite_galerkin",
+        DrivenSweepTier::AdaptiveAaa(_) => "adaptive_aaa_loewner",
+        DrivenSweepTier::UniformHdm => "direct_lu",
+    };
+    let mut diag = crate::diag::EmsDiag::new(init_solver_kind);
     diag.warnings.extend(asm.init_warnings.iter().cloned());
-    if is_dispersive_multi && asm.prom_tol.is_some() {
+    if matches!(tier, DrivenSweepTier::UniformHdm) && is_dispersive_multi && asm.prom_tol.is_some() {
         diag.warnings.push(DiagnosticWarning {
             code: "sheet2d_dispersive_hdm_fallback".into(),
             severity: DiagnosticSeverity::Info,
@@ -3058,7 +3112,7 @@ fn eval_driven_sweep_pass(
         _ => None,
     };
 
-    if let Some(tol) = eff_prom_tol {
+    if let DrivenSweepTier::Prom(tol) = tier {
         let mut solver = EmsPromSolver::new(asm);
         let mut min_s_metric = f64::INFINITY;
         const SWEEP_CHUNK: usize = 32;
@@ -3249,6 +3303,223 @@ fn eval_driven_sweep_pass(
             }
             hdm_solves += n_points;
         }
+    } else if let DrivenSweepTier::AdaptiveAaa(aaa_tol) = tier {
+        let mut solver: Option<DrivenLinearSolver> = None;
+        let mut per_freq_res: Vec<f64> = Vec::new();
+        let mut worst_bw = 0.0_f64;
+        let mut sampled_x0: BTreeMap<u64, Vec<C>> = BTreeMap::new();
+        let seeds = seed_override.unwrap_or(&asm.seed_freqs_hz);
+        // Reserve 1 solve slot for rep_x_red recovery when the peak frequency wasn't directly sampled,
+        // keeping total HDM solves <= asm.max_hdm_solves whenever budget >= 8.
+        let aaa_max_samples = if !keep_all_port_fields && asm.max_hdm_solves >= 8 {
+            asm.max_hdm_solves - 1
+        } else {
+            asm.max_hdm_solves
+        };
+        let aaa_cfg = AdaptiveAaaConfig {
+            tol: aaa_tol,
+            max_samples: aaa_max_samples,
+            n_seed: 7,
+            seed_freqs_hz: seeds.to_vec(),
+        };
+        let aaa_out = adaptive_aaa_sample(freqs_hz, p_ports, &aaa_cfg, |f_hz| {
+            femcore::progress::check()?;
+            let omega = 2.0 * PI * f_hz;
+            let c_override = asm.c_tot_hat_at(f_hz)?;
+            let a_mat = asm.assemble_matrix_at_with_c(omega, c_override.as_ref());
+            DrivenLinearSolver::build_or_update_with_fallback(
+                &mut solver,
+                asm,
+                omega,
+                &a_mat,
+                c_override.as_ref(),
+                false,
+                &mut diag.warnings,
+            )?;
+            let mut z_wave_k = Vec::with_capacity(p_ports);
+            let mut rhs_cols = Vec::with_capacity(p_ports);
+            for port in &asm.ports {
+                let (z_wave_p, g0, _, _) = port.excitation_coeffs(omega, &asm.waveports, &asm.floquet_ports);
+                z_wave_k.push(z_wave_p);
+                rhs_cols.push(port.drive_hat().into_iter().map(|b| g0 * b).collect::<Vec<C>>());
+            }
+            let (y_cols, chk, it_opt) = DrivenLinearSolver::solve_many_checked_with_fallback(
+                &mut solver,
+                asm,
+                &a_mat,
+                &rhs_cols,
+                &mut diag.warnings,
+            )?;
+            diag.absorb_direct(&chk);
+            if let Some(its) = it_opt {
+                diag.iterations = Some(diag.iterations.map_or(its, |prev| prev + its));
+            }
+            per_freq_res.push(chk.algebraic_residual);
+            worst_bw = worst_bw.max(chk.algebraic_residual);
+            hdm_solves += 1;
+
+            let mut s_k = vec![vec![c(0.0, 0.0); p_ports]; p_ports];
+            for p in 0..p_ports {
+                let inv_sqrt_z_wave_p = inv_sqrt_2z(z_wave_k[p]);
+                for q in 0..p_ports {
+                    let v_pq = asm.ports[p].recv_dot(&y_cols[q]);
+                    let delta = if p == q { c(1.0, 0.0) } else { c(0.0, 0.0) };
+                    s_k[p][q] = v_pq * inv_sqrt_z_wave_p - delta;
+                }
+            }
+            zero_inactive_channels(asm, omega, &mut s_k);
+            let x_red0: Vec<C> =
+                y_cols[0].iter().take(asm.nred).zip(&asm.d_ruiz[..asm.nred]).map(|(&yi, &di)| yi * di).collect();
+            sampled_x0.insert(f_hz.to_bits(), x_red0);
+            Ok(s_k)
+        })?;
+        if asm.strict_prom_tol && aaa_out.max_rel_delta > aaa_tol && n_points > aaa_out.sample_count {
+            return Err(format!(
+                "Adaptive AAA max relative delta {:.3e} exceeded aaa_tol {:.3e} after {} HDM samples",
+                aaa_out.max_rel_delta, aaa_tol, aaa_out.sample_count
+            ));
+        }
+
+        let mut min_s_metric = f64::INFINITY;
+        for (k, (&w, mut s_k)) in omegas.iter().zip(aaa_out.matrices.into_iter()).enumerate() {
+            zero_inactive_channels(asm, w, &mut s_k);
+            let mut z_phys_k = Vec::with_capacity(p_ports);
+            let mut z_circ_k = Vec::with_capacity(p_ports);
+            let mut z0_pairs_k = Vec::with_capacity(p_ports);
+            for port in &asm.ports {
+                let (z_wave_p, _, _, _) = port.excitation_coeffs(w, &asm.waveports, &asm.floquet_ports);
+                let z_phys_p = port.phys_z0(z_wave_p, &asm.waveports);
+                let z_circ_p = port.circuit_z0(z_wave_p, &asm.waveports);
+                z_phys_k.push(z_phys_p);
+                z_circ_k.push(z_circ_p);
+                z0_pairs_k.push([z_circ_p, 0.0]);
+            }
+            z0_ohm.push(z0_pairs_k);
+            for (q, port_q) in asm.ports.iter().enumerate() {
+                if port_q.is_active(w, &asm.floquet_ports) {
+                    let sum2: f64 = (0..p_ports).map(|p| s_k[p][q].norm_sqr()).sum();
+                    min_col_sum2 = min_col_sum2.min(sum2);
+                    saw_active_col = true;
+                }
+            }
+            for (p, port_p) in asm.ports.iter().enumerate() {
+                if matches!(port_p.kind, DrivenPortKind::Lumped { .. }) {
+                    min_lumped_s11 = min_lumped_s11.min(s_k[p][p].norm());
+                    saw_lumped_port = true;
+                }
+            }
+            let metric = if p_ports >= 2 { s_k[1][0].norm() } else { s_k[0][0].norm() };
+            if metric < min_s_metric {
+                min_s_metric = metric;
+                rep_freq_idx = k;
+            }
+            let (pass_k, recip_k, s_out, z_out, y_out, rep) = postprocess_port_matrices(&s_k, &z_phys_k, &z_circ_k);
+            max_passivity = max_passivity.max(pass_k);
+            max_reciprocity = max_reciprocity.max(recip_k);
+            any_conv_reg |= rep.used_regularization;
+            any_conv_sing |= rep.singular_fallback;
+            max_conv_res = max_conv_res.max(rep.max_solve_residual);
+            max_conv_pivot = max_conv_pivot.max(rep.max_pivot_ratio);
+            s_matrix.push(s_out);
+            z_matrix.push(z_out);
+            y_matrix.push(y_out);
+        }
+
+        let mut fetch_port0_field = |f_hz: f64| -> Result<Vec<C>, String> {
+            if let Some(x) = sampled_x0.get(&f_hz.to_bits()) {
+                return Ok(x.clone());
+            }
+            let w = 2.0 * PI * f_hz;
+            let c_override = asm.c_tot_hat_at(f_hz)?;
+            let a_mat = asm.assemble_matrix_at_with_c(w, c_override.as_ref());
+            DrivenLinearSolver::build_or_update_with_fallback(
+                &mut solver,
+                asm,
+                w,
+                &a_mat,
+                c_override.as_ref(),
+                false,
+                &mut diag.warnings,
+            )?;
+            let (_, g0, _, _) = asm.ports[0].excitation_coeffs(w, &asm.waveports, &asm.floquet_ports);
+            let rhs0 = asm.ports[0].drive_hat().into_iter().map(|b| g0 * b).collect::<Vec<C>>();
+            let (y_cols, chk, it_opt) = DrivenLinearSolver::solve_many_checked_with_fallback(
+                &mut solver,
+                asm,
+                &a_mat,
+                &[rhs0],
+                &mut diag.warnings,
+            )?;
+            diag.absorb_direct(&chk);
+            if let Some(its) = it_opt {
+                diag.iterations = Some(diag.iterations.map_or(its, |prev| prev + its));
+            }
+            per_freq_res.push(chk.algebraic_residual);
+            worst_bw = worst_bw.max(chk.algebraic_residual);
+            hdm_solves += 1;
+            let x_red0: Vec<C> =
+                y_cols[0].iter().take(asm.nred).zip(&asm.d_ruiz[..asm.nred]).map(|(&yi, &di)| yi * di).collect();
+            sampled_x0.insert(f_hz.to_bits(), x_red0.clone());
+            Ok(x_red0)
+        };
+        if p_ports > 0 {
+            rep_x_red = fetch_port0_field(freqs_hz[rep_freq_idx])?;
+            if keep_all_port_fields {
+                for (k, &f_hz) in freqs_hz.iter().enumerate() {
+                    port_fields.push((k, fetch_port0_field(f_hz)?));
+                }
+            }
+        }
+        if let Some(m) = exc_mesh {
+            let monotonic = omegas.windows(2).all(|w| w[1] >= w[0]) || omegas.windows(2).all(|w| w[1] <= w[0]);
+            for (k, &w) in omegas.iter().enumerate() {
+                femcore::progress::check()?;
+                let c_override = asm.c_tot_hat_at(freqs_hz[k])?;
+                let a_mat = asm.assemble_matrix_at_with_c(w, c_override.as_ref());
+                DrivenLinearSolver::build_or_update_with_fallback(
+                    &mut solver,
+                    asm,
+                    w,
+                    &a_mat,
+                    c_override.as_ref(),
+                    monotonic,
+                    &mut diag.warnings,
+                )?;
+                let (preps, cols) = excitation_rhs_hat(m, asm, w)?;
+                let (y_cols, chk, _) = DrivenLinearSolver::solve_many_checked_with_fallback(
+                    &mut solver,
+                    asm,
+                    &a_mat,
+                    &cols,
+                    &mut diag.warnings,
+                )?;
+                diag.max_algebraic_residual = diag.max_algebraic_residual.max(chk.algebraic_residual);
+                exc_records.push(excitation_records(m, asm, w, &preps, &y_cols, field_freqs.contains(&k)));
+            }
+            hdm_solves += n_points;
+        }
+        symbolic_count = solver.as_ref().map_or(0, DrivenLinearSolver::symbolic_count);
+        backend_name = solver.as_ref().map_or_else(|| "None".to_string(), DrivenLinearSolver::backend_name);
+        drop(solver);
+        rom_dim = aaa_out.support_count;
+        anchor_freqs_hz = aaa_out.sample_freqs_hz;
+        max_residual = worst_bw.max(aaa_out.max_rel_delta);
+        diag.solver_kind = format!("aaa_{backend_name}");
+        diag.per_mode_residuals = per_freq_res;
+        diag.max_algebraic_residual = diag.max_algebraic_residual.max(worst_bw).max(max_conv_res);
+        diag.set_model_truncation_rel(aaa_out.max_rel_delta);
+        diag.warnings.push(DiagnosticWarning {
+            code: "adaptive_aaa_sweep".into(),
+            severity: DiagnosticSeverity::Info,
+            message: format!(
+                "Adaptive AAA/Loewner sweep converged with {} HDM solves (support={}, max_rel_delta={:.2e}, tol={:.2e}, n_points={})",
+                aaa_out.sample_count,
+                aaa_out.support_count,
+                aaa_out.max_rel_delta,
+                aaa_tol,
+                n_points,
+            ),
+        });
     } else {
         // Direct point-by-point HDM solve (prom_tol = None), reusing symbolic factorization across all frequencies
         let mut solver: Option<DrivenLinearSolver> = None;
@@ -4237,10 +4508,18 @@ pub fn assemble_emw_driven_mixed(
         seed_freqs_hz,
         solver,
         blr_tol,
+        sweep_mode,
+        aaa_tol,
     } = problem.study.clone()
     else {
         return Err("assemble_emw_driven_mixed requires a Driven study".into());
     };
+    if !crate::problem::DRIVEN_SWEEP_MODE_CHOICES.contains(&sweep_mode.as_str()) {
+        return Err(format!("driven study: unknown sweep_mode '{sweep_mode}'"));
+    }
+    if !aaa_tol.is_finite() || aaa_tol <= 0.0 {
+        return Err(format!("driven study requires finite aaa_tol > 0 (got {aaa_tol})"));
+    }
     let (f_min, f_max, n_points) = if let Some(fs) = freqs_hz.as_ref().filter(|v| !v.is_empty()) {
         (fs[0], fs[fs.len() - 1], fs.len())
     } else {
@@ -4657,6 +4936,8 @@ pub fn assemble_emw_driven_mixed(
             init_warnings,
             ams_max_it_override: None,
             blr_tol,
+            sweep_mode,
+            aaa_tol,
             d_ruiz,
             terms_hat,
             ams_data,
@@ -4824,6 +5105,8 @@ mod tests {
                 seed_freqs_hz: Vec::new(),
                 solver: solver.to_string(),
                 blr_tol: 0.0,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             2,
         );

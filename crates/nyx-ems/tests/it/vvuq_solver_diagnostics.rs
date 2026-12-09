@@ -118,6 +118,8 @@ fn ems_driven_hdm_prom_bisection_and_waveport_cutoff_diagnostics() {
             seed_freqs_hz: vec![],
             solver: "auto".into(),
             blr_tol: 0.0,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );
@@ -151,6 +153,8 @@ fn ems_driven_hdm_prom_bisection_and_waveport_cutoff_diagnostics() {
         seed_freqs_hz: vec![],
         solver: "auto".into(),
         blr_tol: 0.0,
+        sweep_mode: "auto".into(),
+        aaa_tol: 1e-3,
     };
     let asm_wp = assemble_emw_driven(&mesh, &p_prom).unwrap();
     assert!(
@@ -188,6 +192,8 @@ fn ems_driven_hdm_prom_bisection_and_waveport_cutoff_diagnostics() {
         seed_freqs_hz: vec![],
         solver: "auto".into(),
         blr_tol: 0.0,
+        sweep_mode: "auto".into(),
+        aaa_tol: 1e-3,
     };
     let asm_low = assemble_emw_driven(&mesh, &p_low_ov).unwrap();
     assert!(

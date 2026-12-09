@@ -338,6 +338,8 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
             seed_freqs_hz: vec![],
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );
@@ -464,6 +466,8 @@ fn waveguide_step_and_adiabatic_taper_match_3d_driven_within_half_percent() {
             seed_freqs_hz: vec![],
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );
@@ -562,6 +566,8 @@ fn waveguide_step_and_adiabatic_taper_match_3d_driven_within_half_percent() {
             seed_freqs_hz: vec![],
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );

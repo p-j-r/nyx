@@ -27,6 +27,8 @@ fn driven_study_1pt(freq_hz: f64) -> Study {
         seed_freqs_hz: Vec::new(),
         solver: "auto".into(),
         blr_tol: 1e-6,
+        sweep_mode: "auto".into(),
+        aaa_tol: 1e-3,
     }
 }
 

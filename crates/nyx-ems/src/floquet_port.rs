@@ -850,6 +850,8 @@ pub fn sweep_active_reflection_pairs(
                     seed_freqs_hz: Vec::new(),
                     solver: solver.clone(),
                     blr_tol,
+                    sweep_mode: "auto".into(),
+                    aaa_tol: 1e-3,
                 };
                 let res = crate::driven::solve_driven(mesh, &prob)?;
                 let data = DrivenPortData::of(&res)
@@ -947,6 +949,8 @@ mod tests {
             seed_freqs_hz: Vec::new(),
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         };
         let mut prob = Problem::new(study, 2);
         prob.materials.set(1, "eps_r", 1.0);

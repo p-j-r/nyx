@@ -339,6 +339,9 @@ pub struct ThermalExpansion {
 /// Allowed values for `Study::Driven` `solver`.
 pub const DRIVEN_SOLVER_CHOICES: [&str; 4] = ["auto", "direct", "lblt", "blr"];
 
+/// Allowed values for `Study::Driven` `sweep_mode`.
+pub const DRIVEN_SWEEP_MODE_CHOICES: [&str; 4] = ["auto", "prom", "adaptive_aaa", "uniform"];
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Study {
     Static,
@@ -373,6 +376,8 @@ pub enum Study {
         seed_freqs_hz: Vec<f64>,
         solver: String,
         blr_tol: f64,
+        sweep_mode: String,
+        aaa_tol: f64,
     },
 }
 
@@ -640,10 +645,11 @@ impl Problem {
                 return Err("the study's longitudinal wavevector is NaN or infinite".into());
             }
         }
-        if let Study::Driven { f_min, f_max, freqs_hz, prom_tol, seed_freqs_hz, blr_tol, .. } = &self.study {
+        if let Study::Driven { f_min, f_max, freqs_hz, prom_tol, seed_freqs_hz, blr_tol, aaa_tol, .. } = &self.study {
             let bad_scalar = !f_min.is_finite()
                 || !f_max.is_finite()
                 || !blr_tol.is_finite()
+                || !aaa_tol.is_finite()
                 || prom_tol.is_some_and(|t| !t.is_finite())
                 || freqs_hz.as_ref().is_some_and(|fs| fs.iter().any(|x| !x.is_finite()))
                 || seed_freqs_hz.iter().any(|x| !x.is_finite());
@@ -1319,6 +1325,16 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             if !blr_tol.is_finite() || blr_tol < 0.0 {
                 return Err(Error::invalid(format!("driven study requires finite blr_tol >= 0 (got {blr_tol})")));
             }
+            let sweep_mode = sp.text("sweep_mode")?;
+            if !DRIVEN_SWEEP_MODE_CHOICES.contains(&sweep_mode.as_str()) {
+                return Err(Error::invalid(format!(
+                    "driven study: unknown sweep_mode '{sweep_mode}' (expected one of {DRIVEN_SWEEP_MODE_CHOICES:?})"
+                )));
+            }
+            let aaa_tol = sp.number("aaa_tol")?;
+            if !aaa_tol.is_finite() || aaa_tol <= 0.0 {
+                return Err(Error::invalid(format!("driven study requires finite aaa_tol > 0 (got {aaa_tol})")));
+            }
             Study::Driven {
                 f_min,
                 f_max,
@@ -1330,6 +1346,8 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 seed_freqs_hz,
                 solver,
                 blr_tol,
+                sweep_mode,
+                aaa_tol,
             }
         }
         other => return Err(Error::Unsupported(format!("sms has no study '{other}'"))),

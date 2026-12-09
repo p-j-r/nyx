@@ -31,6 +31,8 @@ fn driven_study(freq: f64) -> Study {
         seed_freqs_hz: vec![],
         solver: "auto".into(),
         blr_tol: 1e-6,
+        sweep_mode: "auto".into(),
+        aaa_tol: 1e-3,
     }
 }
 
@@ -205,6 +207,8 @@ fn periodic_slab_diffraction_port_hermite_prom_sweep() {
             seed_freqs_hz: vec![],
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );

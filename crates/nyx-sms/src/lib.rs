@@ -30,7 +30,8 @@ pub use cross_section::{
 };
 pub use problem::{
     decode, Bc, BcKind, ConductorRole, DampingMode, IeProfile, InfiniteElement, PiezoMode, Plane, Problem, Study,
-    SymmetryParity, ThermalExpansion, ThermalSource, TractionComp, DAMPING_MODE_CHOICES, EIGEN_SOLVER_CHOICES,
+    SymmetryParity, ThermalExpansion, ThermalSource, TractionComp, DAMPING_MODE_CHOICES, DRIVEN_SOLVER_CHOICES,
+    DRIVEN_SWEEP_MODE_CHOICES, EIGEN_SOLVER_CHOICES,
 };
 pub use solid::{assemble_geometric_stiffness, solve_solid, solve_solid_mixed, Setup};
 
@@ -334,6 +335,21 @@ impl Physics for Sms {
                         "relative low-rank compression tolerance for the 'blr' multifrontal LU backend",
                     )
                     .range(Some(0.0), None),
+                    ParamDesc::choice(
+                        "sweep_mode",
+                        "Sweep acceleration mode",
+                        &["auto", "prom", "adaptive_aaa", "uniform"],
+                        "auto",
+                        "frequency sweep acceleration tier ('auto', 'prom', 'adaptive_aaa', or 'uniform' point-by-point HDM)",
+                    ),
+                    ParamDesc::number(
+                        "aaa_tol",
+                        "AAA sweep tolerance",
+                        "",
+                        1e-3,
+                        "relative S-matrix Frobenius convergence tolerance for Adaptive AAA/Loewner sweeps",
+                    )
+                    .range(Some(f64::MIN_POSITIVE), None),
                 ],
             },
         ]

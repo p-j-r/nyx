@@ -427,6 +427,8 @@ pub enum Study {
         seed_freqs_hz: Vec<f64>,
         solver: String,
         blr_tol: f64,
+        sweep_mode: String,
+        aaa_tol: f64,
     },
     /// 3D eigenmode expansion (`"eme"`, ADR 140) along `+y` over a segmented / periodic `EmeGridSpec` partition
     /// with BLAKE3 cross-section deduplication, cross-power interface scattering matrices, and Redheffer star products.
@@ -501,6 +503,9 @@ pub const IBC_MODE_CHOICES: [&str; 4] = ["direct", "perturbative", "auto", "pert
 
 /// Allowed values for `Study::Driven` `solver`.
 pub const DRIVEN_SOLVER_CHOICES: [&str; 6] = ["auto", "direct", "lblt", "blr", "mixed", "ams_fgmres"];
+
+/// Allowed values for `Study::Driven` `sweep_mode`.
+pub const DRIVEN_SWEEP_MODE_CHOICES: [&str; 4] = ["auto", "prom", "adaptive_aaa", "uniform"];
 
 /// Allowed values for `Study::Fdtd` and `Study::Dgtd` `backend` (`ADR 146`).
 pub const TD_BACKEND_CHOICES: [&str; 3] = ["auto", "cpu", "gpu"];
@@ -1887,13 +1892,16 @@ impl Problem {
                 || !bb.f_search.is_finite()
                 || bb.k_path.iter().any(|k| !k.kx.is_finite() || !k.kz.is_finite()))
             .then_some("bloch_bands parameters"),
-            Study::Driven { f_min, f_max, freqs_hz, prom_tol, seed_freqs_hz, blr_tol, .. } => (!f_min.is_finite())
-                .then_some("minimum frequency")
-                .or((!f_max.is_finite()).then_some("maximum frequency"))
-                .or(prom_tol.is_some_and(|t| !t.is_finite()).then_some("PROM tolerance"))
-                .or((!blr_tol.is_finite()).then_some("BLR tolerance"))
-                .or(freqs_hz.as_ref().is_some_and(|v| v.iter().any(|f| !f.is_finite())).then_some("freqs_hz"))
-                .or(seed_freqs_hz.iter().any(|f| !f.is_finite()).then_some("seed_freqs_hz")),
+            Study::Driven { f_min, f_max, freqs_hz, prom_tol, seed_freqs_hz, blr_tol, aaa_tol, .. } => {
+                (!f_min.is_finite())
+                    .then_some("minimum frequency")
+                    .or((!f_max.is_finite()).then_some("maximum frequency"))
+                    .or(prom_tol.is_some_and(|t| !t.is_finite()).then_some("PROM tolerance"))
+                    .or((!blr_tol.is_finite()).then_some("BLR tolerance"))
+                    .or((!aaa_tol.is_finite()).then_some("AAA tolerance"))
+                    .or(freqs_hz.as_ref().is_some_and(|v| v.iter().any(|f| !f.is_finite())).then_some("freqs_hz"))
+                    .or(seed_freqs_hz.iter().any(|f| !f.is_finite()).then_some("seed_freqs_hz"))
+            }
             Study::Eme { freq, n_target, grid, y_range, port_z0_ohm, .. } => (!freq.is_finite())
                 .then_some("frequency")
                 .or((!n_target.is_finite()).then_some("target effective index"))
@@ -2491,6 +2499,16 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             if !blr_tol.is_finite() || blr_tol < 0.0 {
                 return Err(Error::invalid(format!("driven study requires finite blr_tol >= 0 (got {blr_tol})")));
             }
+            let sweep_mode = sp.text("sweep_mode")?;
+            if !DRIVEN_SWEEP_MODE_CHOICES.contains(&sweep_mode.as_str()) {
+                return Err(Error::invalid(format!(
+                    "driven study: unknown sweep_mode '{sweep_mode}' (expected one of {DRIVEN_SWEEP_MODE_CHOICES:?})"
+                )));
+            }
+            let aaa_tol = sp.number("aaa_tol")?;
+            if !aaa_tol.is_finite() || aaa_tol <= 0.0 {
+                return Err(Error::invalid(format!("driven study requires finite aaa_tol > 0 (got {aaa_tol})")));
+            }
             Study::Driven {
                 f_min,
                 f_max,
@@ -2502,6 +2520,8 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 seed_freqs_hz,
                 solver,
                 blr_tol,
+                sweep_mode,
+                aaa_tol,
             }
         }
         "eme" => {

@@ -19,6 +19,7 @@
 //! author's plan for swapping them in one by one; `docs/ports/solvers/STATUS.md` says what was measured. All parallel
 //! kernels run on the pool of `crate::par` (`NYX_THREADS`) and give the same bits for any thread count.
 
+pub mod aaa;
 #[cfg(feature = "extra-solvers")]
 pub mod ads;
 pub mod amg;

@@ -125,6 +125,8 @@ fn o5_2_piezo_and_stage_solvers_populate_physics_and_study() {
         seed_freqs_hz: Vec::new(),
         solver: "auto".into(),
         blr_tol: 1e-6,
+        sweep_mode: "auto".into(),
+        aaa_tol: 1e-3,
     };
     p_drv.bcs = vec![
         Bc { labels: vec![1], kind: BcKind::Fixed { fixed: [true; 3], values: [0.0; 3] } },

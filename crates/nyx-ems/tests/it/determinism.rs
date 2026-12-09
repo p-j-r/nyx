@@ -121,6 +121,8 @@ fn tier_a_named_cases() -> Vec<(&'static str, Vec<u64>)> {
                 seed_freqs_hz: vec![],
                 solver: "auto".into(),
                 blr_tol: 0.0,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             2,
         );
@@ -333,6 +335,8 @@ fn tier_b_over_60k_ems_cavity_and_driven_match_residual_and_qoi_across_factor_th
                 seed_freqs_hz: vec![],
                 solver: "auto".into(),
                 blr_tol: 0.0,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             2,
         );
