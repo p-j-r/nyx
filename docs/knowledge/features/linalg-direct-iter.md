@@ -20,7 +20,7 @@ decisions:
 ## Entry Points
 - Facade: `crates/femcore/src/linalg/driver/{mod,direct,eigs,dense,cancel,p2_ams}.rs`
 - Direct & sparse: `crates/femcore/src/linalg/{faer_glue,direct,csr,blr,mixed,hmat2d}.rs` (including public `dense_sym_lblt_solve` non-conjugate symmetric solver and real-SPD/Hermitian guard on `HMatrix2d`)
-- Iterative / eigensolvers / rational sweeps: `crates/femcore/src/linalg/{aaa,amg,amg_elastic,ams,arnoldi_real,eps,lobpcg,nleigs,prom,equilibrate,ksp}.rs` · `warm.rs`
+- Iterative / eigensolvers / rational sweeps / fast transforms: `crates/femcore/src/linalg/{aaa,amg,amg_elastic,ams,arnoldi_real,eps,fft2d,lobpcg,nleigs,prom,equilibrate,ksp}.rs` · `warm.rs` (including right-preconditioned `GcroDr` and 2D DST/DCT Precorrected-FFT kernels backing `ems::planar_ie`)
 - GPU & device abstraction: `crates/femcore/src/linalg/{gpu,gpu_ctx}.rs` (`gpu`); `crates/femcore/src/linalg/{device,gpu_linalg}.rs` (`gpu-linalg`)
 
 ## Invariants

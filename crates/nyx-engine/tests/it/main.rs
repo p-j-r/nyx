@@ -56,6 +56,7 @@ mod phase4_macromodel_pce;
 mod piezo_driven_network;
 mod planar_v3_phase1;
 mod planar_v3_phase2;
+mod planar_v3_phase3;
 mod pr1_engine_fixes;
 mod pr2_capabilities_regression;
 mod pr2_engine_ext;

@@ -488,21 +488,44 @@ fn write_snapshot_h5(
     #[cfg_attr(not(unix), allow(unused_variables))] file_mode: u32,
 ) -> Result<(), String> {
     let refs: Vec<(String, &SolveResult)> = s.results.iter().map(|(c, r)| (c.clone(), r.as_ref())).collect();
-    let (primary_mesh, own_mixed_meshes) = crate::meshing::snapshot_mixed_mesh(&s.model, &refs, &s.own_models);
-    let own_mesh_refs: BTreeMap<String, &femcore::mesh::MixedDiscretisation> =
-        own_mixed_meshes.iter().map(|(c, m)| (c.clone(), m.as_ref())).collect();
     let h5_path = dir.join("results.h5");
-    crate::h5io::write_results_mixed(
-        &h5_path,
-        &s.project,
-        &primary_mesh,
-        &own_mesh_refs,
-        &refs,
-        crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
-        save_fields,
-        Some(&s.checks),
-        Some(&s.materials),
-    )?;
+    if s.model.mesh().n_cells() == 0 && s.own_models.values().all(|m| m.mesh().n_cells() == 0) {
+        let empty = femcore::mesh::SimplexMesh::new(
+            s.model.mesh().dim(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let own_empty = BTreeMap::new();
+        crate::h5io::write_results_with_physics_meshes(
+            &h5_path,
+            &s.project,
+            &empty,
+            &own_empty,
+            &refs,
+            crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
+            save_fields,
+            Some(&s.checks),
+            Some(&s.materials),
+        )?;
+    } else {
+        let (primary_mesh, own_mixed_meshes) = crate::meshing::snapshot_mixed_mesh(&s.model, &refs, &s.own_models);
+        let own_mesh_refs: BTreeMap<String, &femcore::mesh::MixedDiscretisation> =
+            own_mixed_meshes.iter().map(|(c, m)| (c.clone(), m.as_ref())).collect();
+        crate::h5io::write_results_mixed(
+            &h5_path,
+            &s.project,
+            &primary_mesh,
+            &own_mesh_refs,
+            &refs,
+            crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
+            save_fields,
+            Some(&s.checks),
+            Some(&s.materials),
+        )?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
