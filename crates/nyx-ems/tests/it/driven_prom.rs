@@ -517,7 +517,7 @@ fn driven_study_and_port_condition_validation_checks() {
         params: json!({ "name": "p1", "Z_0": 50.0 }),
     });
     let err = Ems.solve(&exchange2, &bad_modes, &mut Ctx::new(&BlockResolver)).unwrap_err();
-    assert!(err.to_string().contains("belongs to the cavity or driven study"), "{err}");
+    assert!(err.to_string().contains("belongs to the cavity, driven, or planar_ie study"), "{err}");
 
     let mut ok_cav = ProblemSpec::new("ems", 1, "cavity");
     ok_cav.study.params = json!({ "f_search": 10e9, "n_modes": 1 });

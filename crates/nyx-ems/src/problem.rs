@@ -458,6 +458,10 @@ pub enum Study {
     /// dielectric/PEC averaging, Drude/Lorentz ADEs, CPML/Absorber/Bloch boundaries, FEM-seeded `ModeSource` /
     /// `ModeMonitor`, DFT/time monitors, and Prony `ResonanceFinder`.
     Fdtd(Box<crate::fdtd::FdtdStudyConfig>),
+    /// 2.5D full-wave layered planar MoM solver (`"planar_ie"`, Phase 3B) via frequency-balanced A-EFIE,
+    /// 2D DST/DCT Precorrected-FFT in a grounded rectangular PEC enclosure, Weinstein-Aronszajn box-pole
+    /// deflation, Adaptive AAA sweeps, and right-preconditioned `GcroDr`.
+    PlanarIe(PlanarIeSpec),
 }
 
 impl Study {
@@ -475,10 +479,11 @@ impl Study {
             Study::NonlinearModes(_) => "nonlinear_modes",
             Study::Dgtd(_) => "dgtd",
             Study::Fdtd(..) => "fdtd",
+            Study::PlanarIe(_) => "planar_ie",
         }
     }
 
-    /// Reference frequency of the study (Hz): `freq` for `Modes`, `Bloch`, `Eme`, `NonlinearDriven`, and `NonlinearModes`, `f_search` for `AxisymmetricModes` and `Cavity`, midband for `Driven`, `Dgtd`, and `Fdtd`.
+    /// Reference frequency of the study (Hz): `freq` for `Modes`, `Bloch`, `Eme`, `NonlinearDriven`, and `NonlinearModes`, `f_search` for `AxisymmetricModes` and `Cavity`, midband for `Driven`, `Dgtd`, `Fdtd`, and `PlanarIe`.
     pub fn reference_freq(&self) -> f64 {
         match *self {
             Study::Modes { freq, .. } | Study::Bloch { freq, .. } | Study::Eme { freq, .. } => freq,
@@ -495,6 +500,7 @@ impl Study {
             }
             Study::Dgtd(ref cfg) => cfg.reference_freq(),
             Study::Fdtd(ref cfg) => cfg.reference_freq_hz(),
+            Study::PlanarIe(ref cfg) => cfg.reference_freq(),
         }
     }
 }
@@ -507,6 +513,83 @@ pub const DRIVEN_SOLVER_CHOICES: [&str; 6] = ["auto", "direct", "lblt", "blr", "
 
 /// Allowed values for `Study::Driven` `sweep_mode`.
 pub const DRIVEN_SWEEP_MODE_CHOICES: [&str; 4] = ["auto", "prom", "adaptive_aaa", "uniform"];
+
+/// Allowed values for `Study::PlanarIe` `solver`.
+pub const PLANAR_IE_SOLVER_CHOICES: [&str; 3] = ["auto", "direct", "gcrodr"];
+
+/// Allowed values for `Study::PlanarIe` `sweep_mode`.
+pub const PLANAR_IE_SWEEP_MODE_CHOICES: [&str; 3] = ["auto", "adaptive_aaa", "uniform"];
+
+/// Configuration for the 2.5D full-wave layered planar MoM solver (`Study::PlanarIe`, `"planar_ie"`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanarIeSpec {
+    pub f_min: f64,
+    pub f_max: f64,
+    pub n_points: usize,
+    pub freqs_hz: Option<Vec<f64>>,
+    pub sweep_mode: String,
+    pub aaa_tol: f64,
+    pub max_hdm_solves: usize,
+    pub solver: String,
+    pub grid_nx: usize,
+    pub grid_ny: usize,
+    pub pole_margin_frac: f64,
+    pub enable_pole_deflation: bool,
+    pub near_radius: usize,
+    pub tol: f64,
+    pub adapt_passes: usize,
+}
+
+impl Default for PlanarIeSpec {
+    fn default() -> Self {
+        Self {
+            f_min: 4.0e9,
+            f_max: 8.0e9,
+            n_points: 201,
+            freqs_hz: None,
+            sweep_mode: "auto".to_string(),
+            aaa_tol: 1.0e-3,
+            max_hdm_solves: 24,
+            solver: "auto".to_string(),
+            grid_nx: 0,
+            grid_ny: 0,
+            pole_margin_frac: 0.20,
+            enable_pole_deflation: true,
+            near_radius: 2,
+            tol: 1.0e-7,
+            adapt_passes: 1,
+        }
+    }
+}
+
+impl PlanarIeSpec {
+    /// Returns true if all floating-point configuration fields are finite.
+    pub fn is_finite(&self) -> bool {
+        self.f_min.is_finite()
+            && self.f_max.is_finite()
+            && self.aaa_tol.is_finite()
+            && self.pole_margin_frac.is_finite()
+            && self.tol.is_finite()
+            && self.freqs_hz.as_ref().is_none_or(|fs| fs.iter().all(|f| f.is_finite()))
+    }
+
+    /// Reference midband frequency in Hz.
+    pub fn reference_freq(&self) -> f64 {
+        if let Some(fs) = self.freqs_hz.as_ref().filter(|v| !v.is_empty()) {
+            0.5 * (fs[0] + fs[fs.len() - 1])
+        } else {
+            0.5 * (self.f_min + self.f_max)
+        }
+    }
+}
+
+/// Optional explicit finite-width terminal coordinates `[x, y, z]` and width for `lumped_branch`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BranchTerminalGeom {
+    pub start: Option<[f64; 3]>,
+    pub end: Option<[f64; 3]>,
+    pub width_m: f64,
+}
 
 /// Allowed values for `Study::Fdtd` and `Study::Dgtd` `backend` (`ADR 146`).
 pub const TD_BACKEND_CHOICES: [&str; 3] = ["auto", "cpu", "gpu"];
@@ -1246,6 +1329,8 @@ pub struct Problem {
     pub min_fraction: f64,
     /// sort 2D waveguide modes by descending `Re(n_eff)` and annotate `mode class N` (`Study::Modes`, `UX-E2-1`)
     pub sort_by_neff: bool,
+    /// optional explicit finite-width terminal coordinates `[start, end, width_m]` from `lumped_branch` keyed by branch name
+    pub branch_geoms: BTreeMap<String, BranchTerminalGeom>,
 }
 
 impl Problem {
@@ -1299,6 +1384,7 @@ impl Problem {
             guided_domains: vec![],
             min_fraction: 0.0,
             sort_by_neff: false,
+            branch_geoms: BTreeMap::new(),
         }
     }
 
@@ -2074,6 +2160,7 @@ impl Problem {
                 cfg.check_finite()?;
                 None
             }
+            Study::PlanarIe(ref cfg) => (!cfg.is_finite()).then_some("planar_ie configuration"),
         };
         if let Some(what) = study_bad {
             return Err(format!("the study's {what} is NaN or infinite"));
@@ -2218,6 +2305,14 @@ impl Problem {
                         le.name
                     ));
                 }
+            }
+        }
+        for (name, bg) in &self.branch_geoms {
+            if !bg.width_m.is_finite()
+                || bg.start.is_some_and(|p| p.iter().any(|v| !v.is_finite()))
+                || bg.end.is_some_and(|p| p.iter().any(|v| !v.is_finite()))
+            {
+                return Err(format!("lumped_branch '{name}' terminal geometry contains NaN or infinity"));
             }
         }
         for wp in &self.waveports {
@@ -2660,9 +2755,9 @@ fn decode_passive_lumped_element(
                     "tabulated_sparam lumped_element requires study='driven', not 'cavity'".into(),
                 ));
             }
-            if !matches!(study, Study::Driven { .. }) {
+            if !matches!(study, Study::Driven { .. } | Study::PlanarIe(_)) {
                 return Err(Error::Unsupported(format!(
-                    "tabulated_sparam lumped_element requires study='driven', not '{}'",
+                    "tabulated_sparam lumped_element requires study='driven' or 'planar_ie', not '{}'",
                     study.kind()
                 )));
             }
@@ -2794,6 +2889,42 @@ fn decode_jj_bc(
     Ok(LumpedJjBc { labels, name, l_j, e_j_hz, c_j, e_l_hz, phi_ext_rad, n_g, squid_asymmetry, direction, formulation })
 }
 
+/// Parses frequency-sweep bounds (`freqs_hz` or `f_min`/`f_max`/`n_points`) for driven / planar_ie studies.
+fn decode_freq_sweep_bounds(study_name: &str, sp: &Params<'_>) -> Result<(Option<Vec<f64>>, f64, f64, usize), Error> {
+    let freqs_hz = sp.optional_numbers("freqs_hz")?;
+    let (f_min, f_max, n_points) = if let Some(ref fs) = freqs_hz {
+        for &f in fs {
+            if !(f > 0.0 && f.is_finite()) {
+                return Err(Error::invalid(format!(
+                    "{study_name} study requires all entries of 'freqs_hz' to be positive finite numbers (got {f})"
+                )));
+            }
+        }
+        if fs.windows(2).any(|w| w[1] < w[0]) {
+            return Err(Error::invalid(format!(
+                "{study_name} study requires 'freqs_hz' to be monotonically ascending"
+            )));
+        }
+        (fs[0], fs[fs.len() - 1], fs.len())
+    } else {
+        if !sp.has("f_min") || !sp.has("f_max") {
+            return Err(Error::invalid(format!(
+                "{study_name} study requires either non-empty 'freqs_hz' or both 'f_min' and 'f_max'"
+            )));
+        }
+        let f_min = sp.number("f_min")?;
+        let f_max = sp.number("f_max")?;
+        if !(f_min > 0.0 && f_max >= f_min) {
+            return Err(Error::invalid(format!(
+                "{study_name} study requires 0 < f_min <= f_max (got f_min = {f_min}, f_max = {f_max})"
+            )));
+        }
+        let n_points = sp.integer("n_points")?.max(1) as usize;
+        (f_min, f_max, n_points)
+    };
+    Ok((freqs_hz, f_min, f_max, n_points))
+}
+
 /// Reads the envelope. The structural checks against the descriptors (`validate_spec`) are the engine's job; this resolves names and
 /// selectors with `ctx.resolver` and refuses combinations that need the study (a Floquet pair outside the cavity study).
 pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
@@ -2845,35 +2976,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             Study::BlochBands(BlochBandsSpec { polarization: pol, kx, kz, ky, n_modes, f_search, k_path })
         }
         "driven" => {
-            let freqs_hz = sp.optional_numbers("freqs_hz")?;
-            let (f_min, f_max, n_points) = if let Some(ref fs) = freqs_hz {
-                for &f in fs {
-                    if !(f > 0.0 && f.is_finite()) {
-                        return Err(Error::invalid(format!(
-                            "driven study requires all entries of 'freqs_hz' to be positive finite numbers (got {f})"
-                        )));
-                    }
-                }
-                if fs.windows(2).any(|w| w[1] < w[0]) {
-                    return Err(Error::invalid("driven study requires 'freqs_hz' to be monotonically ascending"));
-                }
-                (fs[0], fs[fs.len() - 1], fs.len())
-            } else {
-                if !sp.has("f_min") || !sp.has("f_max") {
-                    return Err(Error::invalid(
-                        "driven study requires either non-empty 'freqs_hz' or both 'f_min' and 'f_max'",
-                    ));
-                }
-                let f_min = sp.number("f_min")?;
-                let f_max = sp.number("f_max")?;
-                if !(f_min > 0.0 && f_max >= f_min) {
-                    return Err(Error::invalid(format!(
-                        "driven study requires 0 < f_min <= f_max (got f_min = {f_min}, f_max = {f_max})"
-                    )));
-                }
-                let n_points = sp.integer("n_points")?.max(1) as usize;
-                (f_min, f_max, n_points)
-            };
+            let (freqs_hz, f_min, f_max, n_points) = decode_freq_sweep_bounds("driven", &sp)?;
             let prom_tol = sp.optional_number("prom_tol")?.filter(|&t| t > 0.0);
             let max_hdm_raw = sp.integer("max_hdm_solves")?;
             if !(1..=64).contains(&max_hdm_raw) {
@@ -2925,6 +3028,88 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 sweep_mode,
                 aaa_tol,
             }
+        }
+        "planar_ie" => {
+            let adapt_raw = sp.integer("adapt_passes")?;
+            if adapt_raw > 1 {
+                return Err(Error::Unsupported(
+                    "planar_ie is a fixed-panel 2.5D MoM solver and does not support 'adapt_passes > 1'".into(),
+                ));
+            }
+            let adapt_passes = adapt_raw.max(1) as usize;
+            let (freqs_hz, f_min, f_max, n_points) = decode_freq_sweep_bounds("planar_ie", &sp)?;
+            let sweep_mode = sp.text("sweep_mode")?;
+            if !PLANAR_IE_SWEEP_MODE_CHOICES.contains(&sweep_mode.as_str()) {
+                return Err(Error::invalid(format!(
+                    "planar_ie study: unknown sweep_mode '{sweep_mode}' (expected one of {PLANAR_IE_SWEEP_MODE_CHOICES:?})"
+                )));
+            }
+            let aaa_tol = sp.number("aaa_tol")?;
+            if !aaa_tol.is_finite() || aaa_tol <= 0.0 {
+                return Err(Error::invalid(format!("planar_ie study requires finite aaa_tol > 0 (got {aaa_tol})")));
+            }
+            let max_hdm_raw = sp.integer("max_hdm_solves")?;
+            if !(1..=64).contains(&max_hdm_raw) {
+                return Err(Error::invalid(format!(
+                    "planar_ie study requires 1 <= max_hdm_solves <= 64 (got {max_hdm_raw})"
+                )));
+            }
+            let max_hdm_solves = max_hdm_raw as usize;
+            let solver = sp.text("solver")?;
+            if !PLANAR_IE_SOLVER_CHOICES.contains(&solver.as_str()) {
+                return Err(Error::invalid(format!(
+                    "planar_ie study: unknown solver '{solver}' (expected one of {PLANAR_IE_SOLVER_CHOICES:?})"
+                )));
+            }
+            let grid_nx_i = sp.integer("grid_nx")?;
+            let grid_ny_i = sp.integer("grid_ny")?;
+            if grid_nx_i < 0 || grid_ny_i < 0 {
+                return Err(Error::invalid("planar_ie: grid_nx and grid_ny must be >= 0"));
+            }
+            let grid_nx = grid_nx_i as usize;
+            let grid_ny = grid_ny_i as usize;
+            for (k, g) in [("grid_nx", grid_nx), ("grid_ny", grid_ny)] {
+                if g > 0 && (!g.is_power_of_two() || g < 4) {
+                    return Err(Error::invalid(format!(
+                        "planar_ie: {k} must be 0 (auto) or a power of two >= 4 (got {g})"
+                    )));
+                }
+            }
+            let pole_margin_frac = sp.number("pole_margin_frac")?;
+            if !pole_margin_frac.is_finite() || !(0.0..=5.0).contains(&pole_margin_frac) {
+                return Err(Error::invalid(format!(
+                    "planar_ie: pole_margin_frac must lie in [0, 5] (got {pole_margin_frac})"
+                )));
+            }
+            let enable_pole_deflation = sp.boolean("enable_pole_deflation")?;
+            let near_radius_i = sp.integer("near_radius")?;
+            if !(1..=8).contains(&near_radius_i) {
+                return Err(Error::invalid(format!(
+                    "planar_ie: near_radius must lie in [1, 8] (got {near_radius_i})"
+                )));
+            }
+            let near_radius = near_radius_i as usize;
+            let tol = sp.number("tol")?;
+            if !tol.is_finite() || tol <= 0.0 {
+                return Err(Error::invalid(format!("planar_ie: tol must be finite > 0 (got {tol})")));
+            }
+            Study::PlanarIe(PlanarIeSpec {
+                f_min,
+                f_max,
+                n_points,
+                freqs_hz,
+                sweep_mode,
+                aaa_tol,
+                max_hdm_solves,
+                solver,
+                grid_nx,
+                grid_ny,
+                pole_margin_frac,
+                enable_pole_deflation,
+                near_radius,
+                tol,
+                adapt_passes,
+            })
         }
         "eme" => {
             let freq = sp.number("freq")?;
@@ -3511,6 +3696,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     let mut lumped_ports: Vec<LumpedPortBc> = vec![];
     let mut lumped_elements: Vec<LumpedElementBc> = vec![];
     let mut lumped_port_sources: BTreeMap<String, LumpedPortSource> = BTreeMap::new();
+    let mut branch_geoms: BTreeMap<String, BranchTerminalGeom> = BTreeMap::new();
     let mut radiation: Vec<i32> = vec![];
     let mut waveports: Vec<WavePortBc> = vec![];
     let mut sheet_2d: Vec<Sheet2dBc> = vec![];
@@ -3526,6 +3712,11 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         let p = Params::new(&r.params, &d.params);
         match r.kind.as_str() {
             "pml" => {
+                if matches!(study, Study::PlanarIe(_)) {
+                    return Err(Error::Unsupported(
+                        "planar_ie uses a layered cavity box Green's function and does not support volumetric 'pml'".into(),
+                    ));
+                }
                 let x_dir = pml_dir(&p.text("x")?);
                 let y_dir = pml_dir(&p.text("y")?);
                 let z_dir = pml_dir(&p.text("z")?);
@@ -3693,6 +3884,11 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 }
             }
             "periodic" => {
+                if matches!(study, Study::PlanarIe(_)) {
+                    return Err(Error::Unsupported(
+                        "planar_ie uses a finite rectangular PEC box and does not support 'periodic' boundaries".into(),
+                    ));
+                }
                 if !matches!(
                     study,
                     Study::Cavity { .. }
@@ -3718,6 +3914,11 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 periodic.push(Periodic { source: r.labels, dest, phase: p.number("phase")? });
             }
             "pmc" => {
+                if matches!(study, Study::PlanarIe(_)) {
+                    return Err(Error::Unsupported(
+                        "planar_ie encloses the stack in grounded PEC walls and does not support 'pmc' boundaries".into(),
+                    ));
+                }
                 pmc.extend(r.labels);
             }
             "pec" => {
@@ -3747,15 +3948,22 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 }
                 open.push(OpenBc { labels: r.labels, origin, eps_ext });
             }
-            "symmetry" => match p.text("parity")?.as_str() {
-                "even" | "" => pmc.extend(r.labels),
-                "odd" => pec.extend(r.labels),
-                other => {
-                    return Err(Error::invalid(format!(
-                        "symmetry: unknown parity '{other}' (expected 'even' or 'odd')"
-                    )))
+            "symmetry" => {
+                if matches!(study, Study::PlanarIe(_)) {
+                    return Err(Error::Unsupported(
+                        "planar_ie does not support midplane 'symmetry' boundaries".into(),
+                    ));
                 }
-            },
+                match p.text("parity")?.as_str() {
+                    "even" | "" => pmc.extend(r.labels),
+                    "odd" => pec.extend(r.labels),
+                    other => {
+                        return Err(Error::invalid(format!(
+                            "symmetry: unknown parity '{other}' (expected 'even' or 'odd')"
+                        )))
+                    }
+                }
+            }
             "surface_impedance" => {
                 let mut l_k_sq = p.number("L_k_sq")?;
                 let mut r_s = p.number("R_s")?;
@@ -4048,9 +4256,12 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 });
             }
             "lumped_jj" => {
-                if !matches!(study, Study::Cavity { .. } | Study::Driven { .. } | Study::Dgtd(_)) {
+                if !matches!(
+                    study,
+                    Study::Cavity { .. } | Study::Driven { .. } | Study::Dgtd(_) | Study::PlanarIe(_)
+                ) {
                     return Err(Error::invalid(format!(
-                        "a lumped_jj condition belongs to the cavity or driven study, not to '{}'",
+                        "a lumped_jj condition belongs to the cavity, driven, or planar_ie study, not to '{}'",
                         study.kind()
                     )));
                 }
@@ -4079,10 +4290,14 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             "lumped_port" => {
                 if !matches!(
                     study,
-                    Study::Cavity { .. } | Study::Driven { .. } | Study::NonlinearDriven(_) | Study::Dgtd(_)
+                    Study::Cavity { .. }
+                        | Study::Driven { .. }
+                        | Study::NonlinearDriven(_)
+                        | Study::Dgtd(_)
+                        | Study::PlanarIe(_)
                 ) {
                     return Err(Error::invalid(format!(
-                        "a lumped_port condition belongs to the cavity or driven study, not to '{}'",
+                        "a lumped_port condition belongs to the cavity, driven, or planar_ie study, not to '{}'",
                         study.kind()
                     )));
                 }
@@ -4114,10 +4329,14 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             "lumped_element" => {
                 if !matches!(
                     study,
-                    Study::Cavity { .. } | Study::Driven { .. } | Study::NonlinearDriven(_) | Study::Dgtd(_)
+                    Study::Cavity { .. }
+                        | Study::Driven { .. }
+                        | Study::NonlinearDriven(_)
+                        | Study::Dgtd(_)
+                        | Study::PlanarIe(_)
                 ) {
                     return Err(Error::invalid(format!(
-                        "a lumped_element condition belongs to the cavity or driven study, not to '{}'",
+                        "a lumped_element condition belongs to the cavity, driven, or planar_ie study, not to '{}'",
                         study.kind()
                     )));
                 }
@@ -4157,10 +4376,14 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             "lumped_branch" => {
                 if !matches!(
                     study,
-                    Study::Cavity { .. } | Study::Driven { .. } | Study::NonlinearDriven(_) | Study::Dgtd(_)
+                    Study::Cavity { .. }
+                        | Study::Driven { .. }
+                        | Study::NonlinearDriven(_)
+                        | Study::Dgtd(_)
+                        | Study::PlanarIe(_)
                 ) {
                     return Err(Error::invalid(format!(
-                        "a lumped_branch condition belongs to the cavity or driven study, not to '{}'",
+                        "a lumped_branch condition belongs to the cavity, driven, or planar_ie study, not to '{}'",
                         study.kind()
                     )));
                 }
@@ -4209,6 +4432,11 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     }
                     Ok(())
                 };
+                let geom_entry = (explicit_coords || width_m > 0.0).then_some(BranchTerminalGeom {
+                    start: explicit_coords.then_some(start),
+                    end: explicit_coords.then_some(end),
+                    width_m,
+                });
 
                 match model_str.as_str() {
                     "rlc" | "pi_network" | "tabulated_sparam" => {
@@ -4244,6 +4472,9 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                             &p,
                         )?;
                         validate_branch_geom(&name, el.to_branch_model())?;
+                        if let Some(g) = geom_entry {
+                            branch_geoms.insert(name.clone(), g);
+                        }
                         lumped_elements.push(el);
                     }
                     "thevenin_port" => {
@@ -4269,6 +4500,9 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                             mode,
                         };
                         validate_branch_geom(&raw_name, lp.to_branch_model())?;
+                        if let Some(g) = geom_entry {
+                            branch_geoms.insert(raw_name.clone(), g);
+                        }
                         if let Some(src) = source {
                             lumped_port_sources.insert(raw_name, src);
                         }
@@ -4300,6 +4534,9 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                         }
                         let jj = decode_jj_bc("lumped_branch", raw_name.clone(), r.labels, direction, &p)?;
                         validate_branch_geom(&raw_name, jj.to_branch_model())?;
+                        if let Some(g) = geom_entry {
+                            branch_geoms.insert(raw_name.clone(), g);
+                        }
                         lumped_jj.push(jj);
                     }
                     other => {
@@ -4310,6 +4547,11 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 }
             }
             "radiation" => {
+                if matches!(study, Study::PlanarIe(_)) {
+                    return Err(Error::Unsupported(
+                        "planar_ie uses a grounded rectangular PEC box and does not support volumetric 'radiation' boundaries".into(),
+                    ));
+                }
                 if !matches!(
                     study,
                     Study::Cavity { .. } | Study::Driven { .. } | Study::NonlinearDriven(_) | Study::Dgtd(_)
@@ -4322,6 +4564,11 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 radiation.extend(r.labels);
             }
             "waveport" => {
+                if matches!(study, Study::PlanarIe(_)) {
+                    return Err(Error::Unsupported(
+                        "planar_ie supports lumped ports/branches only and does not support volumetric 'waveport' conditions".into(),
+                    ));
+                }
                 if !matches!(
                     study,
                     Study::Driven { .. }
@@ -4390,6 +4637,11 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 waveports.push(WavePortBc { labels: r.labels, name, mode, n_eff_guess, z0_ohm, tem });
             }
             "sheet_2d" => {
+                if matches!(study, Study::PlanarIe(_)) {
+                    return Err(Error::Unsupported(
+                        "planar_ie does not support graphene/anisotropic 'sheet_2d' conditions".into(),
+                    ));
+                }
                 let mat_name = p.text("material")?;
                 let mat_trim = mat_name.trim();
                 let mut inline_sigma_uv = None;
@@ -4598,6 +4850,11 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 });
             }
             "diffraction_port" => {
+                if matches!(study, Study::PlanarIe(_)) {
+                    return Err(Error::Unsupported(
+                        "planar_ie does not support 'diffraction_port' conditions".into(),
+                    ));
+                }
                 if !matches!(study, Study::Driven { .. } | Study::Dgtd(_)) {
                     return Err(Error::invalid(format!(
                         "a diffraction_port condition belongs to the driven study, not to '{}'",
@@ -4628,6 +4885,11 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 diffraction_ports.push(DiffractionPortBc { labels: r.labels, name, m_max, n_max });
             }
             kind @ ("plane_wave" | "gaussian_beam" | "astigmatic_gaussian_beam" | "thin_lens_beam" | "dipole") => {
+                if matches!(study, Study::PlanarIe(_)) {
+                    return Err(Error::Unsupported(format!(
+                        "planar_ie does not support free-space '{kind}' excitations"
+                    )));
+                }
                 if !matches!(study, Study::Driven { .. } | Study::Dgtd(_)) {
                     return Err(Error::invalid(format!(
                         "a '{kind}' excitation belongs to the driven study, not to '{}'",
@@ -4642,6 +4904,11 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             }
             other => return Err(Error::Unsupported(format!("ems has no condition '{other}'"))),
         }
+    }
+    if matches!(study, Study::PlanarIe(_)) && !materials.pml.is_empty() {
+        return Err(Error::Unsupported(
+            "planar_ie uses a layered cavity box Green's function and does not support volumetric PML".into(),
+        ));
     }
     let ifaces = tls_interfaces_from_spec(spec, &ctx_eff);
     let tls_interfaces = (!ifaces.is_empty()).then_some(ifaces);
@@ -4700,6 +4967,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         guided_domains,
         min_fraction,
         sort_by_neff,
+        branch_geoms,
     })
 }
 

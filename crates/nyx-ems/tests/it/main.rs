@@ -45,6 +45,7 @@ mod multiphysics_wiring;
 mod nonlinear_adjoints;
 mod photonics;
 mod physics_meshing;
+mod planar_ie;
 mod pml;
 mod pml_mixed_curvilinear;
 mod pr2_ems_capabilities;
