@@ -1624,6 +1624,7 @@ pub struct EmwAssembly {
     pub lumped_ports: Vec<AssembledLumpedPort>,
     pub pert_ibc_tris: Vec<PerturbativeIbcTri>,
     pub ibc_warnings: Vec<String>,
+    pub(crate) ibc_diag_warnings: Vec<nyx_physics::DiagnosticWarning>,
     pub cell_sheet: Vec<Option<SheetCellKind>>,
     pub periodic_node_relations: Vec<(usize, usize, C)>,
     pub mu_inv: CellProp<C3>,
@@ -2396,6 +2397,8 @@ fn assemble_emw_eigen_at(
         }
     }
     lap(&mut tl, "emw3d: reduction and gradient matrix");
+    let ibc_diag_warnings =
+        crate::ibc::check_surface_impedance_asymmetric_3d(mesh, &eff_ibcs, &problem.pec, mats.eps_0.as_ref());
 
     Ok(EmwAssembly {
         order,
@@ -2430,6 +2433,7 @@ fn assemble_emw_eigen_at(
         lumped_ports,
         pert_ibc_tris,
         ibc_warnings,
+        ibc_diag_warnings,
         cell_sheet,
         periodic_node_relations,
         mu_inv: mats.mu_inv_0,
@@ -3512,7 +3516,11 @@ pub fn emw_eigen_fields(
     if !asm.pert_ibc_tris.is_empty() {
         log.push(format!("surface_impedance perturbative mode active on {} triangle(s)", asm.pert_ibc_tris.len()));
     }
+    log.extend(crate::ibc::surface_impedance_log_lines(&problem.surface_impedance));
     log.extend(asm.ibc_warnings.iter().cloned());
+    for w in &asm.ibc_diag_warnings {
+        log.push(w.message.clone());
+    }
     // the frame the polarization is read in: the (lateral, normal, propagation) axes of the problem
     scalars.push(
         nyx_physics::FieldFrame {
@@ -3528,6 +3536,7 @@ pub fn emw_eigen_fields(
         out_freqs.iter().map(|&(_, idx)| solved.residuals.get(idx).copied().unwrap_or(0.0)).collect();
     let mut diag = crate::diag::EmsDiag::new(solved.solver_kind);
     diag.record_mode_residuals(solved.solver_kind, mode_residuals, converged, Some(solved.restarts));
+    diag.warnings.extend(asm.ibc_diag_warnings.iter().cloned());
     record_static_dc_modes(&static_dc_modes, asm.pec_components, &mut scalars, &mut log, &mut diag);
     if asm.has_cqed {
         let (rom, rom_diag) =
@@ -4484,6 +4493,8 @@ fn assemble_emw_eigen_mixed_at(
         &red,
         || gradient_mixed_full(mesh, &ned),
     );
+    let ibc_diag_warnings =
+        crate::ibc::check_surface_impedance_asymmetric_3d_mixed(mesh, &eff_ibcs, &problem.pec, mats.eps_0.as_ref());
     Ok((
         EmwAssembly {
             order,
@@ -4518,6 +4529,7 @@ fn assemble_emw_eigen_mixed_at(
             lumped_ports,
             pert_ibc_tris,
             ibc_warnings,
+            ibc_diag_warnings,
             cell_sheet,
             periodic_node_relations,
             mu_inv: mats.mu_inv_0,
@@ -5013,7 +5025,11 @@ pub fn emw_eigen_fields_mixed(
     if !asm.pert_ibc_tris.is_empty() {
         log.push(format!("surface_impedance perturbative mode active on {} triangle(s)", asm.pert_ibc_tris.len()));
     }
+    log.extend(crate::ibc::surface_impedance_log_lines(&problem.surface_impedance));
     log.extend(asm.ibc_warnings.iter().cloned());
+    for w in &asm.ibc_diag_warnings {
+        log.push(w.message.clone());
+    }
     scalars.push(
         nyx_physics::FieldFrame {
             lateral: axes[0],
@@ -5028,6 +5044,7 @@ pub fn emw_eigen_fields_mixed(
         out_freqs.iter().map(|&(_, idx)| solved.residuals.get(idx).copied().unwrap_or(0.0)).collect();
     let mut diag = crate::diag::EmsDiag::new(solved.solver_kind);
     diag.record_mode_residuals(solved.solver_kind, mode_residuals, converged, Some(solved.restarts));
+    diag.warnings.extend(asm.ibc_diag_warnings.iter().cloned());
     record_static_dc_modes(&static_dc_modes, asm.pec_components, &mut scalars, &mut log, &mut diag);
     if asm.has_cqed {
         let (rom, rom_diag) = build_circuit_rom_mixed_checked(
@@ -5358,6 +5375,81 @@ mod tests {
         assert!(
             solver_kind.ends_with("_real"),
             "expected real eigensolver backend for perturbative_q, got solver_kind={solver_kind:?}"
+        );
+    }
+
+    #[test]
+    fn cavity_logs_film_model_provenance_and_warns_two_sided_asymmetric_interface() {
+        let base = femcore::testkit::block_split_z(22.86e-3, 25.0e-3, 10.16e-3, 5.08e-3, 6.0e-3, 2);
+        let iface_label = 99i32;
+        let face_to_cells = femcore::fem::build_face_to_cells_3d(&base);
+        let mut facets = base.facets.clone();
+        let mut facet_labels = base.facet_labels.clone();
+        let mut iface_count = 0usize;
+        for (key, adj) in &face_to_cells {
+            if adj.len() == 2 && base.cell_labels[adj[0].0] != base.cell_labels[adj[1].0] {
+                facets.extend_from_slice(key);
+                facet_labels.push(iface_label);
+                iface_count += 1;
+            }
+        }
+        assert!(iface_count > 0, "split mesh has interior interface triangles");
+        let mesh = femcore::mesh::SimplexMesh::new(3, base.points, base.cells, base.cell_labels, facets, facet_labels);
+
+        let te101_freq =
+            0.5 * C0 * ((1.0 / 22.86e-3_f64).powi(2) + (1.0 / 25.0e-3_f64).powi(2)).sqrt() / 2.5_f64.sqrt();
+        let make_prob = |eps_dom1: f64, eps_dom2: f64, film_model: &str| {
+            let mut p = Problem::new(Study::Cavity { n_modes: 1, f_search: 0.8 * te101_freq }, 1);
+            p.materials.set(1, "eps_r", eps_dom1);
+            p.materials.set(2, "eps_r", eps_dom2);
+            p.surface_impedance.push(crate::problem::SurfaceImpedanceBc {
+                labels: vec![iface_label],
+                l_k_sq: 20.0e-12,
+                r_s: 1.0e-3,
+                f_ref: te101_freq,
+                film_model: film_model.to_string(),
+                ibc_mode: "direct".into(),
+                ..Default::default()
+            });
+            p
+        };
+
+        // 1. Asymmetric air/substrate with default "two_sided" logs provenance and emits Info diagnostic
+        let res_asym = solve_cavity(&mesh, &make_prob(11.45, 1.0, "two_sided")).unwrap();
+        assert!(
+            res_asym.log.iter().any(|l| l.contains("surface_impedance") && l.contains("film_model=\"two_sided\"")),
+            "expected film_model=\"two_sided\" in log, got {:?}",
+            res_asym.log
+        );
+        let warns_asym = &res_asym.diagnostics.as_ref().unwrap().warnings;
+        assert!(
+            warns_asym.iter().any(|w| {
+                w.code == "surface_impedance_two_sided_asymmetric"
+                    && w.severity == nyx_physics::DiagnosticSeverity::Info
+            }),
+            "expected surface_impedance_two_sided_asymmetric Info diagnostic, got {warns_asym:?}"
+        );
+
+        // 2. Asymmetric air/substrate with "kerr" logs "kerr" and does NOT emit the two_sided warning
+        let res_kerr = solve_cavity(&mesh, &make_prob(11.45, 1.0, "kerr")).unwrap();
+        assert!(
+            res_kerr.log.iter().any(|l| l.contains("surface_impedance") && l.contains("film_model=\"kerr\"")),
+            "expected film_model=\"kerr\" in log, got {:?}",
+            res_kerr.log
+        );
+        let warns_kerr = &res_kerr.diagnostics.as_ref().unwrap().warnings;
+        assert!(
+            !warns_kerr.iter().any(|w| w.code == "surface_impedance_two_sided_asymmetric"),
+            "unexpected asymmetric two_sided warning for kerr: {warns_kerr:?}"
+        );
+
+        // 3. Symmetric air/air interface with "two_sided" does NOT emit the asymmetric warning
+        let res_sym = solve_cavity(&mesh, &make_prob(1.0, 1.0, "two_sided")).unwrap();
+        assert!(res_sym.log.iter().any(|l| l.contains("surface_impedance") && l.contains("film_model=\"two_sided\"")));
+        let warns_sym = &res_sym.diagnostics.as_ref().unwrap().warnings;
+        assert!(
+            !warns_sym.iter().any(|w| w.code == "surface_impedance_two_sided_asymmetric"),
+            "unexpected asymmetric warning on symmetric interface: {warns_sym:?}"
         );
     }
 }

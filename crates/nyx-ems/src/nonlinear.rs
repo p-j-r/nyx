@@ -456,6 +456,8 @@ fn clone_problem_at_freq(problem: &Problem, freq_hz: f64) -> Result<Problem, Str
         seed_freqs_hz: Vec::new(),
         solver: "direct".into(),
         blr_tol: 1e-6,
+        sweep_mode: "auto".into(),
+        aaa_tol: 1e-3,
     };
     // Re-evaluate library [optical] permittivity when cloning to a distinct harmonic frequency
     // (omega_m != orig_freq) so multi-harmonic SHG/SFG/DFG/OPA captures chromatic dispersion n(omega_m) != n(omega_1),

@@ -56,6 +56,10 @@ pub use floquet::{
     compute_floquet_sweep_from_matrix, magnus_ac_stark_coeffs, monodromy_quasienergies, FloquetBranchPoint,
     FloquetReport, FloquetRequest,
 };
+pub use foster::{
+    eval_foster_z_open, eval_rom_z_open, synthesize_foster_from_port_data, synthesize_foster_network, FosterMode,
+    FosterNetwork, FosterOptions, PortFosterDiagnostic, PortFosterOptions, PortFosterResult,
+};
 pub use graph::{build_circuit_graph, CircuitGraph, IndLoop, JunctionTerm};
 pub use hd::{
     default_static_hierarchy, solve_adaptive_ml_mctdh, solve_hierarchical, solve_hierarchical_targeted,

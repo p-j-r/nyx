@@ -1095,6 +1095,8 @@ fn driven_3d_mixed_pml_prom_conserves_radiated_power_and_supports_subbands() {
             seed_freqs_hz: vec![],
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );
@@ -1165,6 +1167,8 @@ fn driven_3d_mixed_pml_prom_conserves_radiated_power_and_supports_subbands() {
             seed_freqs_hz: vec![],
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         1,
     );

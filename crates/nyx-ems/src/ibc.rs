@@ -217,6 +217,153 @@ pub struct IbcJjAssembly3D {
 
 pub use femcore::fem::{build_face_to_cell_3d, build_face_to_cells_3d};
 
+/// Returns the canonical `film_model` string (`"two_sided"`, `"thin_limit"`, or `"kerr"`) for `bc`.
+pub(crate) fn resolved_film_model_str(bc: &SurfaceImpedanceBc) -> &'static str {
+    femcore::material::FilmModel::parse(&bc.film_model).unwrap_or(femcore::material::FilmModel::TwoSided).as_str()
+}
+
+/// Formats provenance log lines recording each `surface_impedance` BC's resolved `film_model`.
+pub(crate) fn surface_impedance_log_lines(ibc_bcs: &[SurfaceImpedanceBc]) -> Vec<String> {
+    ibc_bcs
+        .iter()
+        .enumerate()
+        .map(|(idx, bc)| {
+            let fm = resolved_film_model_str(bc);
+            let mat = if bc.material.trim().is_empty() {
+                String::new()
+            } else {
+                format!(", material={:?}", bc.material.trim())
+            };
+            format!(
+                "surface_impedance[{idx}] (labels {:?}, ibc_mode={:?}{mat}): film_model=\"{fm}\"",
+                bc.labels, bc.ibc_mode
+            )
+        })
+        .collect()
+}
+
+fn eps_c3_differ(a: &[[C; 3]; 3], b: &[[C; 3]; 3]) -> bool {
+    let mut scale = 1.0_f64;
+    for i in 0..3 {
+        for j in 0..3 {
+            scale = scale.max(a[i][j].norm()).max(b[i][j].norm());
+        }
+    }
+    for i in 0..3 {
+        for j in 0..3 {
+            if (a[i][j] - b[i][j]).norm() > 1.0e-9 * scale {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn iso_re_eps(t: &[[C; 3]; 3]) -> f64 {
+    (t[0][0].re + t[1][1].re + t[2][2].re) / 3.0
+}
+
+fn collect_asymmetric_two_sided_warnings<F>(
+    ibc_bcs: &[SurfaceImpedanceBc],
+    mut find_asymmetric_pair: F,
+) -> Vec<nyx_physics::DiagnosticWarning>
+where
+    F: FnMut(&SurfaceImpedanceBc) -> Option<(i32, f64, f64)>,
+{
+    let mut warnings = Vec::new();
+    for (idx, bc) in ibc_bcs.iter().enumerate() {
+        if resolved_film_model_str(bc) != "two_sided" {
+            continue;
+        }
+        if let Some((label, eps_a, eps_b)) = find_asymmetric_pair(bc) {
+            warnings.push(nyx_physics::DiagnosticWarning {
+                code: "surface_impedance_two_sided_asymmetric".into(),
+                severity: nyx_physics::DiagnosticSeverity::Info,
+                message: format!(
+                    "surface_impedance[{idx}] (labels {:?}) uses film_model \"two_sided\" (default or explicit choice) on asymmetric dielectric interface label {label} (Re(eps_r) ~ {eps_a:.4} vs {eps_b:.4})",
+                    bc.labels
+                ),
+            });
+        }
+    }
+    warnings
+}
+
+/// Detects `"two_sided"` `surface_impedance` BCs applied to interior facets separating distinct
+/// dielectric materials (`eps_side_a != eps_side_b`) on a 3D tetrahedral mesh.
+pub(crate) fn check_surface_impedance_asymmetric_3d(
+    mesh: &Discretisation,
+    ibc_bcs: &[SurfaceImpedanceBc],
+    pec_labels: &[i32],
+    eps_0: CellRef<'_, [[C; 3]; 3]>,
+) -> Vec<nyx_physics::DiagnosticWarning> {
+    if !ibc_bcs.iter().any(|bc| resolved_film_model_str(bc) == "two_sided") {
+        return Vec::new();
+    }
+    let face_to_cells = build_face_to_cells_3d(mesh);
+    collect_asymmetric_two_sided_warnings(ibc_bcs, |bc| {
+        for f in 0..mesh.n_facets() {
+            let label = mesh.facet_labels[f];
+            if pec_labels.contains(&label) || !bc.labels.contains(&label) {
+                continue;
+            }
+            let fv = mesh.facet(f);
+            let key = sorted3(fv[0], fv[1], fv[2]);
+            let Some(adj) = face_to_cells.get(&key) else {
+                continue;
+            };
+            if adj.len() < 2 {
+                continue;
+            }
+            let eps_a = eps_0.get_cell(&mesh.cell_labels, adj[0].0);
+            for &(cb, _) in &adj[1..] {
+                let eps_b = eps_0.get_cell(&mesh.cell_labels, cb);
+                if eps_c3_differ(eps_a, eps_b) {
+                    return Some((label, iso_re_eps(eps_a), iso_re_eps(eps_b)));
+                }
+            }
+        }
+        None
+    })
+}
+
+/// Detects `"two_sided"` `surface_impedance` BCs applied to interior facets separating distinct
+/// dielectric materials (`eps_side_a != eps_side_b`) on a 3D mixed-cell mesh.
+pub(crate) fn check_surface_impedance_asymmetric_3d_mixed(
+    mesh: &MixedDiscretisation,
+    ibc_bcs: &[SurfaceImpedanceBc],
+    pec_labels: &[i32],
+    eps_0: CellRef<'_, [[C; 3]; 3]>,
+) -> Vec<nyx_physics::DiagnosticWarning> {
+    if !ibc_bcs.iter().any(|bc| resolved_film_model_str(bc) == "two_sided") {
+        return Vec::new();
+    }
+    let face_to_cells = crate::mixed_ops::build_face_to_cells_3d_mixed(mesh);
+    collect_asymmetric_two_sided_warnings(ibc_bcs, |bc| {
+        for f in 0..mesh.n_facets() {
+            let label = mesh.facet_labels[f];
+            if pec_labels.contains(&label) || !bc.labels.contains(&label) {
+                continue;
+            }
+            let key = crate::mixed_ops::MixedFaceKey::from_slice(mesh.facet(f));
+            let Some(adj) = face_to_cells.get(&key) else {
+                continue;
+            };
+            if adj.len() < 2 {
+                continue;
+            }
+            let eps_a = eps_0.get_cell(&mesh.cell_labels, adj[0]);
+            for &cb in &adj[1..] {
+                let eps_b = eps_0.get_cell(&mesh.cell_labels, cb);
+                if eps_c3_differ(eps_a, eps_b) {
+                    return Some((label, iso_re_eps(eps_a), iso_re_eps(eps_b)));
+                }
+            }
+        }
+        None
+    })
+}
+
 /// Precomputed quadrature-point surface-current basis on perturbative `surface_impedance` triangles (FR-30).
 /// Each quadrature point evaluates `K_tilde = n_hat x [mu_r^-1 curl E]` (jump across both sides on interior
 /// 2-sided sheets, single-sided `n_in x (mu_r^-1 curl E)` on exterior boundary faces).

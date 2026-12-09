@@ -356,6 +356,8 @@ fn lossy_wr90_driven_waveport_s21_attenuation_and_phase() {
             seed_freqs_hz: Vec::new(),
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );
@@ -450,6 +452,8 @@ fn lumped_port_rlc_cavity_resonance_f0_ql_and_s11() {
             seed_freqs_hz: vec![f0_exact],
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );

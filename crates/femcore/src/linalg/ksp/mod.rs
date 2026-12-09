@@ -7,9 +7,9 @@
 //! * [`Gmres`]: restarted GMRES(m) with left or right preconditioning and the flexible variant
 //!   (FGMRES, needed when the preconditioner changes from step to step, e.g. inner iterations or
 //!   AMG with different cycles).
+//! * [`GcroDr`]: GMRES with Krylov-subspace recycling (always available).
 //! * Under `extra-solvers`: `Minres` (Hermitian indefinite), `Bicgstab` (general non-Hermitian),
-//!   `Cocr` (complex symmetric smoother than COCG), `Idrs` (IDR(s)), `Qmr` (quasi-minimal residual),
-//!   and `GcroDr` (GMRES with Krylov-subspace recycling).
+//!   `Cocr` (complex symmetric smoother than COCG), `Idrs` (IDR(s)), and `Qmr` (quasi-minimal residual).
 //!
 //! Defaults, norms and the convergence test follow PETSc 3.19 (`rtol 1e-5`, `atol 1e-50`,
 //! `dtol 1e4`, `max_it 10000`; CG monitors the preconditioned residual norm; GMRES restarts

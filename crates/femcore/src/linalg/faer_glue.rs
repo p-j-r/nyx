@@ -451,6 +451,102 @@ pub(crate) fn dense_lu_solve<T: FaerScalar>(a: &[T], n: usize, b: &mut [T], nrhs
     b[..n * nrhs].iter().all(|v| v.is_finite())
 }
 
+/// Solves `A X = B` for column-major `n × n` real symmetric or complex-symmetric
+/// (`A = A^T != A^H`) matrix `a` (only the lower triangle `i >= j` is read) and
+/// `n × nrhs` right-hand side `b` (overwritten in place with `X`) using non-conjugate
+/// Bunch–Kaufman `P^T L B L^T P = A`.
+///
+/// Returns `false` if `a` or `b` contains non-finite entries or if a singular pivot is encountered.
+pub fn dense_sym_lblt_solve<T: Scalar>(a: &[T], n: usize, b: &mut [T], nrhs: usize) -> bool {
+    assert!(a.len() >= n * n && b.len() >= n * nrhs);
+    if n == 0 || nrhs == 0 {
+        return true;
+    }
+    if !a[..n * n].iter().all(|v| v.is_finite()) || !b[..n * nrhs].iter().all(|v| v.is_finite()) {
+        return false;
+    }
+
+    let mut fac = a[..n * n].to_vec();
+    let mut subdiag = vec![T::ZERO; n];
+    let mut perm_fwd = vec![0u32; n];
+    let mut perm_inv = vec![0u32; n];
+    if crate::linalg::direct::dense_sym_lblt(
+        &mut fac,
+        n,
+        &mut subdiag,
+        &mut perm_fwd,
+        &mut perm_inv,
+        0,
+    )
+    .is_err()
+    {
+        return false;
+    }
+
+    let mut work = vec![T::ZERO; n];
+    for col_idx in 0..nrhs {
+        let rhs_col = &mut b[col_idx * n..(col_idx + 1) * n];
+        for i in 0..n {
+            work[i] = rhs_col[perm_fwd[i] as usize];
+        }
+
+        // 1. Forward solve: L y = P b (unit lower triangular, no conjugation).
+        for j in 0..n {
+            let xj = work[j];
+            if xj != T::ZERO {
+                let col_j = j * n;
+                for i in (j + 1)..n {
+                    work[i] -= fac[col_j + i] * xj;
+                }
+            }
+        }
+
+        // 2. Block-diagonal solve: B z = y (1×1 and 2×2 non-conjugate symmetric pivots).
+        let mut k = 0usize;
+        while k < n {
+            let b21 = subdiag[k];
+            if b21 == T::ZERO {
+                let d = fac[k * n + k];
+                if d.modulus() == 0.0 || !d.is_finite() {
+                    return false;
+                }
+                work[k] = work[k] / d;
+                k += 1;
+            } else {
+                let b11 = fac[k * n + k];
+                let b22 = fac[(k + 1) * n + k + 1];
+                let det = b11 * b22 - b21 * b21;
+                if det.modulus() == 0.0 || !det.is_finite() {
+                    return false;
+                }
+                let inv_det = T::ONE / det;
+                let y0 = work[k];
+                let y1 = work[k + 1];
+                work[k] = (b22 * y0 - b21 * y1) * inv_det;
+                work[k + 1] = (b11 * y1 - b21 * y0) * inv_det;
+                k += 2;
+            }
+        }
+
+        // 3. Backward solve: L^T w = z (unit upper triangular, plain transpose, no conjugation).
+        for j in (0..n).rev() {
+            let col_j = j * n;
+            let mut sum = work[j];
+            for i in (j + 1)..n {
+                sum -= fac[col_j + i] * work[i];
+            }
+            work[j] = sum;
+        }
+
+        // 4. Inverse permutation: x = P^T w.
+        for i in 0..n {
+            rhs_col[perm_fwd[i] as usize] = work[i];
+        }
+    }
+
+    b[..n * nrhs].iter().all(|v| v.is_finite())
+}
+
 /// `B ← L⁻¹ B` with the unit lower triangle of the packed `n × n` matrix `lu`; `B` is `n × k` column-major.
 pub(crate) fn solve_unit_lower<T: FaerScalar>(lu: &[T], n: usize, b: &mut [T], k: usize) {
     if n == 0 || k == 0 {
@@ -571,6 +667,147 @@ mod tests {
         let singular = vec![C64::ZERO; n * n];
         let mut rhs = vec![C64::ONE; n];
         assert!(!dense_lu_solve(&singular, n, &mut rhs, 1));
+    }
+
+    #[test]
+    fn dense_sym_lblt_solve_handles_indefinite_complex_sym_and_2x2_pivots() {
+        // 1. Indefinite complex-symmetric (A = A^T != A^H) multi-RHS system vs dense_lu_solve
+        let n = 6usize;
+        let mut a = vec![C64::ZERO; n * n];
+        for j in 0..n {
+            for i in j..n {
+                let v = if i == j {
+                    let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                    C64::new(sign * (0.4 + 0.3 * i as f64), 0.7 - 0.25 * i as f64)
+                } else {
+                    C64::new(
+                        ((i + 1) as f64 * 0.43 + (j + 1) as f64 * 0.19).sin(),
+                        ((i + 2 * j) as f64 * 0.31).cos() * 0.8,
+                    )
+                };
+                a[j * n + i] = v;
+                a[i * n + j] = v; // symmetric A = A^T (NOT Hermitian!)
+            }
+        }
+        let nrhs = 3usize;
+        let mut x_true = vec![C64::ZERO; n * nrhs];
+        for c in 0..nrhs {
+            for i in 0..n {
+                x_true[c * n + i] = C64::new(
+                    ((i + 1) as f64 * 0.7 + c as f64 * 1.1).cos(),
+                    ((i + 1) as f64 * 0.3 - c as f64 * 0.5).sin(),
+                );
+            }
+        }
+        let mut b_orig = vec![C64::ZERO; n * nrhs];
+        for c in 0..nrhs {
+            for i in 0..n {
+                b_orig[c * n + i] =
+                    (0..n).fold(C64::ZERO, |s, j| s + a[j * n + i] * x_true[c * n + j]);
+            }
+        }
+        let mut b_lblt = b_orig.clone();
+        let mut b_lu = b_orig.clone();
+        assert!(dense_sym_lblt_solve(&a, n, &mut b_lblt, nrhs));
+        assert!(dense_lu_solve(&a, n, &mut b_lu, nrhs));
+        for idx in 0..n * nrhs {
+            assert!(
+                (b_lblt[idx] - b_lu[idx]).norm() < 1.0e-12,
+                "complex-sym mismatch vs LU at {idx}: got {}, lu {}",
+                b_lblt[idx],
+                b_lu[idx]
+            );
+            assert!(
+                (b_lblt[idx] - x_true[idx]).norm() < 1.0e-12,
+                "complex-sym mismatch vs x_true at {idx}: got {}, want {}",
+                b_lblt[idx],
+                x_true[idx]
+            );
+        }
+
+        // 2. 2x2 Bunch-Kaufman pivot stress cases (zero diagonal, huge off-diagonal, both adjacent and swapped)
+        let stress_cases: [Vec<C64>; 2] = [
+            // Case A: zero diagonal with huge off-diagonal at (0, 1)
+            vec![
+                C64::new(0.0, 0.0),
+                C64::new(1.0e12, 5.0e11),
+                C64::new(1.0, -2.0),
+                C64::new(1.0e12, 5.0e11),
+                C64::new(0.0, 0.0),
+                C64::new(2.0, 3.0),
+                C64::new(1.0, -2.0),
+                C64::new(2.0, 3.0),
+                C64::new(3.0, -4.0),
+            ],
+            // Case B: zero diagonal at (0, 0) & (2, 2) with huge off-diagonal at (0, 2) forcing swap + 2x2 pivot
+            vec![
+                C64::new(0.0, 0.0),
+                C64::new(1.0, 1.0),
+                C64::new(1.0e12, -2.0e11),
+                C64::new(0.5, -0.3),
+                C64::new(1.0, 1.0),
+                C64::new(4.0, -1.0),
+                C64::new(2.0, 1.0),
+                C64::new(-1.0, 0.5),
+                C64::new(1.0e12, -2.0e11),
+                C64::new(2.0, 1.0),
+                C64::new(0.0, 0.0),
+                C64::new(3.0, -1.0),
+                C64::new(0.5, -0.3),
+                C64::new(-1.0, 0.5),
+                C64::new(3.0, -1.0),
+                C64::new(-2.0, 3.0),
+            ],
+        ];
+        for (case_idx, mat) in stress_cases.iter().enumerate() {
+            let m = if case_idx == 0 { 3 } else { 4 };
+            let x_want: Vec<C64> = (0..m * 2)
+                .map(|idx| C64::new(0.5 + 0.2 * idx as f64, -0.3 + 0.1 * idx as f64))
+                .collect();
+            let mut rhs = vec![C64::ZERO; m * 2];
+            for c in 0..2 {
+                for i in 0..m {
+                    rhs[c * m + i] =
+                        (0..m).fold(C64::ZERO, |s, j| s + mat[j * m + i] * x_want[c * m + j]);
+                }
+            }
+            let mut rhs_lu = rhs.clone();
+            assert!(
+                dense_sym_lblt_solve(mat, m, &mut rhs, 2),
+                "2x2 stress case {case_idx} failed"
+            );
+            assert!(dense_lu_solve(mat, m, &mut rhs_lu, 2));
+            for i in 0..m * 2 {
+                assert!(
+                    (rhs[i] - rhs_lu[i]).norm() < 1.0e-12 * rhs_lu[i].norm().max(1.0),
+                    "2x2 stress case {case_idx} mismatch vs LU at {i}: {} vs {}",
+                    rhs[i],
+                    rhs_lu[i]
+                );
+                assert!(
+                    (rhs[i] - x_want[i]).norm() < 1.0e-12 * x_want[i].norm().max(1.0),
+                    "2x2 stress case {case_idx} mismatch vs x_want at {i}: {} vs {}",
+                    rhs[i],
+                    x_want[i]
+                );
+            }
+        }
+
+        // 3. Real symmetric indefinite (f64) and singular guard
+        let a_real = [0.0_f64, 5.0, -1.0, 5.0, 0.0, 2.0, -1.0, 2.0, 3.0];
+        let x_real = [1.0_f64, -2.0, 0.5];
+        let mut b_real = [
+            a_real[0] * x_real[0] + a_real[3] * x_real[1] + a_real[6] * x_real[2],
+            a_real[1] * x_real[0] + a_real[4] * x_real[1] + a_real[7] * x_real[2],
+            a_real[2] * x_real[0] + a_real[5] * x_real[1] + a_real[8] * x_real[2],
+        ];
+        assert!(dense_sym_lblt_solve(&a_real, 3, &mut b_real, 1));
+        for i in 0..3 {
+            assert!((b_real[i] - x_real[i]).abs() < 1.0e-12);
+        }
+        let singular = vec![C64::ZERO; 9];
+        let mut rhs_sing = vec![C64::ONE; 3];
+        assert!(!dense_sym_lblt_solve(&singular, 3, &mut rhs_sing, 1));
     }
 
     #[test]

@@ -1321,6 +1321,40 @@ pub fn build_face_to_cell_3d_mixed(mesh: &MixedDiscretisation) -> HashMap<MixedF
     map
 }
 
+/// Maps every canonical 3D cell face (`Tri3` or `Quad4`) to all adjacent cell indices in ascending order.
+pub fn build_face_to_cells_3d_mixed(mesh: &MixedDiscretisation) -> HashMap<MixedFaceKey, Vec<usize>> {
+    let mut map: HashMap<MixedFaceKey, Vec<usize>> = HashMap::new();
+    for ci in 0..mesh.n_cells() {
+        let cv = mesh.cell(ci);
+        match mesh.cell_type(ci) {
+            CellType::Tet => {
+                for lf in &TET_TRI_FACES {
+                    map.entry(MixedFaceKey::from_slice(&[cv[lf[0]], cv[lf[1]], cv[lf[2]]])).or_default().push(ci);
+                }
+            }
+            CellType::Prism => {
+                for lf in &PRISM_TRI_FACES {
+                    map.entry(MixedFaceKey::from_slice(&[cv[lf[0]], cv[lf[1]], cv[lf[2]]])).or_default().push(ci);
+                }
+                for lq in &PRISM_QUAD_FACES {
+                    map.entry(MixedFaceKey::from_slice(&[cv[lq[0]], cv[lq[1]], cv[lq[2]], cv[lq[3]]]))
+                        .or_default()
+                        .push(ci);
+                }
+            }
+            CellType::Hex => {
+                for lq in &HEX_QUAD_FACES {
+                    map.entry(MixedFaceKey::from_slice(&[cv[lq[0]], cv[lq[1]], cv[lq[2]], cv[lq[3]]]))
+                        .or_default()
+                        .push(ci);
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
 /// Evaluates tangential Nedelec basis vectors `psi_{s,||} = w_s - (w_s . n) n` at quadrature points on 3D facet `f`
 /// (`Tri3` or `Quad4`, straight or curved). Returns `(ci, area, n_out_avg, bnd_dofs, quad_points_x, quad_weights, psi_q)`.
 pub fn eval_facet_tangential_basis_3d_mixed(

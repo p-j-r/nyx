@@ -7,14 +7,16 @@
 use crate::engine::{Engine, Pending};
 use crate::jobs::{JobId, JobOutput, Lane, Submit};
 use nyx_analysis::circuit::fem_bridge::{build_circuit_spec_from_fem, FemBridgeOptions, FemJunctionOverlay};
-use nyx_analysis::circuit::foster::FosterOptions;
+use nyx_analysis::circuit::foster::{synthesize_foster_from_port_data, FosterOptions, PortFosterOptions};
 use nyx_analysis::circuit::{
     export_circuit, inspect_circuit_with_rom, quantize_circuit, sweep_circuit, BodeFanoRequest, CircuitHandleState,
     CircuitInspectQuery, CircuitSweepAxis, CircuitSweepRequest, CoherenceRequest, CsmBlockSpec, DepritRequest,
     FloquetRequest, InstantonRequest, KrotovOptions, OpenSystemRequest, TimeEvolveRequest, TlsInterfaceInput,
 };
 use nyx_analysis::epr::{jj_flux_scale, E_CHARGE, PLANCK_H};
-use nyx_physics::{CapacitanceMatrixData, CircuitRom, CircuitSpec, Error, FluxGrouping, InductanceMatrixData, TlsMeta};
+use nyx_physics::{
+    CapacitanceMatrixData, CircuitRom, CircuitSpec, DrivenPortData, Error, FluxGrouping, InductanceMatrixData, TlsMeta,
+};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -470,29 +472,51 @@ impl Engine {
         } else {
             None
         };
-        let rom =
-            if let Some(s) = fem.get("em_slot").and_then(Value::as_str) {
-                let res = self.resolve_fem_slot("em_slot", s)?;
-                Some(CircuitRom::of(res).ok_or_else(|| {
-                    Error::invalid(format!("slot '{s}' does not contain a passive CircuitRom payload"))
-                })?)
+        let mut foster = FosterOptions::default();
+        let mut port_foster = PortFosterOptions::default();
+        if let Some(mm) = fem.get("max_modes").and_then(Value::as_u64) {
+            foster.max_modes = mm.max(1) as usize;
+            port_foster.max_modes = foster.max_modes;
+        }
+        if let Some(fmin) = fem.get("f_min_ghz").and_then(Value::as_f64) {
+            foster.f_min_hz = fmin.max(0.0) * 1.0e9;
+            port_foster.f_min_hz = foster.f_min_hz;
+        } else if let Some(fmin) = fem.get("f_min_hz").and_then(Value::as_f64) {
+            foster.f_min_hz = fmin.max(0.0);
+            port_foster.f_min_hz = foster.f_min_hz;
+        }
+        if let Some(fmax) = fem.get("f_max_ghz").and_then(Value::as_f64) {
+            foster.f_max_hz = fmax.max(0.1) * 1.0e9;
+            port_foster.f_max_hz = foster.f_max_hz;
+        } else if let Some(fmax) = fem.get("f_max_hz").and_then(Value::as_f64) {
+            foster.f_max_hz = fmax.max(1.0e6);
+            port_foster.f_max_hz = foster.f_max_hz;
+        }
+        if let Some(fdc) = fem.get("f_dc_cutoff_hz").and_then(Value::as_f64) {
+            foster.f_dc_cutoff_hz = fdc.max(0.0);
+            port_foster.f_dc_cutoff_hz = foster.f_dc_cutoff_hz;
+        }
+        if let Some(ord) = fem.get("vf_order").and_then(Value::as_u64) {
+            port_foster.vf_order = Some(ord.max(1) as usize);
+        }
+        let rom = if let Some(s) = fem.get("em_slot").and_then(Value::as_str) {
+            let res = self.resolve_fem_slot("em_slot", s)?;
+            if let Some(rom_data) = CircuitRom::of(res) {
+                Some(rom_data)
+            } else if let Some(port_data) = DrivenPortData::of(res) {
+                Some(synthesize_foster_from_port_data(&port_data, &port_foster)?.circuit_rom)
             } else {
-                None
-            };
+                return Err(Error::invalid(format!(
+                    "slot '{s}' does not contain a passive CircuitRom or DrivenPortData payload"
+                )));
+            }
+        } else {
+            None
+        };
         let junctions = match fem.get("junctions").filter(|v| !v.is_null()) {
             Some(v) => parse_junction_overlays(v)?,
             None => Vec::new(),
         };
-        let mut foster = FosterOptions::default();
-        if let Some(mm) = fem.get("max_modes").and_then(Value::as_u64) {
-            foster.max_modes = mm.max(1) as usize;
-        }
-        if let Some(fmin) = fem.get("f_min_ghz").and_then(Value::as_f64) {
-            foster.f_min_hz = fmin.max(0.0) * 1.0e9;
-        }
-        if let Some(fmax) = fem.get("f_max_ghz").and_then(Value::as_f64) {
-            foster.f_max_hz = fmax.max(0.1) * 1.0e9;
-        }
         let mut opts = FemBridgeOptions {
             name: args.get("name").and_then(Value::as_str).map(str::to_string),
             c_j_included_in_fem: fem.get("c_j_included_in_fem").and_then(Value::as_bool).unwrap_or(false),
@@ -1304,6 +1328,88 @@ mod tests {
             )
             .unwrap();
         assert!(kr_res["is_monotonic"].as_bool().unwrap());
+
+        // 8. Verify DrivenPortData (nyx-sms::piezo_driven BVD style) + from_fem.junctions synthesis
+        use nyx_physics::DrivenPortData;
+        let f_s_hz = 5.0e9_f64;
+        let c0_f = 60.0e-15_f64;
+        let cm_f = 5.0e-15_f64;
+        let l_m_h = 1.0 / ((2.0 * PI * f_s_hz).powi(2) * cm_f);
+        let r_m_ohm = 0.05_f64;
+        let r0_piezo = 50.0_f64;
+        let p_freqs: Vec<f64> = (0..121).map(|i| 2.0e9 + 6.0e9 * (i as f64) / 120.0).collect();
+        let mut p_z0 = Vec::with_capacity(p_freqs.len());
+        let mut p_s = Vec::with_capacity(p_freqs.len());
+        let mut p_z = Vec::with_capacity(p_freqs.len());
+        let mut p_y = Vec::with_capacity(p_freqs.len());
+        for &f in &p_freqs {
+            let w = 2.0 * PI * f;
+            // Y(w) = j*w*C0 + 1 / (R_m + j*(w*L_m - 1/(w*C_m))) in exp(+j*w*t) convention
+            let z_mot_re = r_m_ohm;
+            let z_mot_im = w * l_m_h - 1.0 / (w * cm_f);
+            let z_den = z_mot_re * z_mot_re + z_mot_im * z_mot_im;
+            let y_re = z_mot_re / z_den;
+            let y_im = w * c0_f - z_mot_im / z_den;
+            let y_n2 = y_re * y_re + y_im * y_im;
+            let z_re = y_re / y_n2;
+            let z_im = -y_im / y_n2;
+            let s_den = (z_re + r0_piezo).powi(2) + z_im * z_im;
+            let s_re = ((z_re - r0_piezo) * (z_re + r0_piezo) + z_im * z_im) / s_den;
+            let s_im = (2.0 * r0_piezo * z_im) / s_den;
+            p_z0.push(vec![[r0_piezo, 0.0]]);
+            p_s.push(vec![vec![[s_re, s_im]]]);
+            p_z.push(vec![vec![[z_re, z_im]]]);
+            p_y.push(vec![vec![[y_re, y_im]]]);
+        }
+        let piezo_drv = DrivenPortData {
+            freqs_hz: p_freqs.clone(),
+            ports: vec!["piezo_elec".into()],
+            z0_ohm: p_z0,
+            s_matrix: p_s,
+            z_matrix: p_z,
+            y_matrix: p_y,
+            hdm_solves: p_freqs.len(),
+            rom_dim: 3,
+            anchor_freqs_hz: vec![f_s_hz],
+            max_residual: 1.0e-12,
+        };
+        let piezo_res = Arc::new(SolveResult { scalars: vec![piezo_drv.scalar()], ..Default::default() });
+        e.saved_results.insert(
+            "piezo_s".into(),
+            (
+                Stored {
+                    result: piezo_res,
+                    key: String::new(),
+                    job: 0,
+                    at: std::time::Instant::now(),
+                    model: e.model.as_ref().unwrap().1.clone(),
+                    run: None,
+                },
+                None,
+            ),
+        );
+        let q_piezo = e
+            .call(
+                "circuit_quantize",
+                &json!({
+                    "from_fem": {
+                        "em_slot": "piezo_s",
+                        "junctions": [{ "name": "JJ_piezo", "node_a": "piezo_elec", "node_b": "gnd", "e_j_GHz": 16.0, "c_j_fF": 2.0 }],
+                        "f_min_ghz": 1.0,
+                        "f_max_ghz": 12.0,
+                        "max_modes": 8
+                    },
+                    "basis": { "n_charge_cut": 11, "n_ho_cut": 7, "n_evals": 6 }
+                }),
+            )
+            .unwrap();
+        let f01_arr = q_piezo["spectrum"]["f01_hz"].as_array().unwrap();
+        assert_eq!(f01_arr.len(), 2, "expected coupled piezo-transmon qubit + acoustic mode");
+        assert!(
+            f01_arr.iter().any(|v| (v.as_f64().unwrap() - f_s_hz).abs() < 0.35e9),
+            "expected hybridized acoustic mode near 5 GHz, got {:?}",
+            f01_arr
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

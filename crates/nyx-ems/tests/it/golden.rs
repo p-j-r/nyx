@@ -289,6 +289,8 @@ fn golden_driven_3d_prom_v1() {
             seed_freqs_hz: Vec::new(),
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );

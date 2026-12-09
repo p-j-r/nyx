@@ -226,6 +226,8 @@ fn r32_curved_meshes_are_refused_by_unsupported_non_cavity_kernels() {
             seed_freqs_hz: Vec::new(),
             solver: "direct".into(),
             blr_tol: 0.0,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         1,
     );

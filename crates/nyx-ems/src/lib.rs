@@ -124,7 +124,8 @@ pub use problem::{
     decode, symmetry_facet_flags, BlochBandsSpec, BlochKPoint, DiffractionPortBc, LumpedElementBc,
     LumpedElementTopology, LumpedJjBc, LumpedPortBc, LumpedPortSource, Problem, Sheet2dBc, Study, SurfaceImpedanceBc,
     Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc, BLOCH_BANDS_POL_CHOICES, CAVITY_SOLVER_CHOICES,
-    DRIVEN_SOLVER_CHOICES, IBC_MODE_CHOICES, SYMMETRY_CHOICES, TD_BACKEND_CHOICES, TD_PRECISION_CHOICES,
+    DRIVEN_SOLVER_CHOICES, DRIVEN_SWEEP_MODE_CHOICES, IBC_MODE_CHOICES, SYMMETRY_CHOICES, TD_BACKEND_CHOICES,
+    TD_PRECISION_CHOICES,
 };
 pub use qnm::{
     assemble_dispersive_qnm, solve_dispersive_qnm, solve_dispersive_qnm_modes, DispersiveQnmAssembly,
@@ -402,6 +403,21 @@ impl Physics for Ems {
                         "relative low-rank compression tolerance for the 'blr' multifrontal LU backend",
                     )
                     .range(Some(0.0), None),
+                    ParamDesc::choice(
+                        "sweep_mode",
+                        "Sweep acceleration mode",
+                        &["auto", "prom", "adaptive_aaa", "uniform"],
+                        "auto",
+                        "frequency sweep acceleration tier ('auto', 'prom', 'adaptive_aaa', or 'uniform' point-by-point HDM)",
+                    ),
+                    ParamDesc::number(
+                        "aaa_tol",
+                        "AAA sweep tolerance",
+                        "",
+                        1e-3,
+                        "relative S-matrix Frobenius convergence tolerance for Adaptive AAA/Loewner sweeps",
+                    )
+                    .range(Some(f64::MIN_POSITIVE), None),
                     sym_param(),
                 ],
             },

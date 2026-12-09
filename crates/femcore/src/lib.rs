@@ -45,6 +45,7 @@ pub mod meshing;
 pub mod optical;
 pub mod par;
 pub mod periodic;
+pub mod planar;
 pub mod pml;
 pub mod progress;
 pub mod props;

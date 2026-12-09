@@ -10,15 +10,15 @@ use femcore::material::{
 };
 use femcore::optical::C0;
 use nyx_analysis::{
-    analyze_saw_bloch_sweep, analyze_saw_modes, analyze_saw_pair, fit_pce, network_with_params,
+    analyze_saw_bloch_sweep, analyze_saw_modes, analyze_saw_pair, box_modes_with_params, fit_pce, network_with_params,
     optomechanics_scan_modes, optomechanics_scan_triple_resonances, optomechanics_with_stokes_meshes, saw_with_params,
     tls_participation_quasi_electrostatic, transmission_line_with_vacuum_and_params, uq_cqed_with_companion_and_params,
-    Analysis, BeamOverlapAnalysis, CapacitanceMatrixAnalysis, CavityMetricsAnalysis, DissipationAnalysis, EprAnalysis,
-    FarFieldAnalysis, HamiltonianAnalysis, InductanceMatrixAnalysis, JonesAnalysis, KineticInductanceAnalysis,
-    ModeAnalysis, ModeVolumeAnalysis, NetworkAnalysis, OptomechanicsAnalysis, OptomechanicsDomainMat,
-    OptomechanicsOptions, PceDistribution, PceOptions, PceParamSpec, PiezoResonatorAnalysis, PolarizationAnalysis,
-    SawAnalysis, SawBlochPointInput, SawOptions, ThermoOpticAnalysis, ThermoelasticQAnalysis, TlsParticipationAnalysis,
-    TransmissionLineAnalysis, TripleResonanceOptions, UqCqedAnalysis, WallLossAnalysis,
+    Analysis, BeamOverlapAnalysis, BoxModesAnalysis, CapacitanceMatrixAnalysis, CavityMetricsAnalysis,
+    DissipationAnalysis, EprAnalysis, FarFieldAnalysis, HamiltonianAnalysis, InductanceMatrixAnalysis, JonesAnalysis,
+    KineticInductanceAnalysis, ModeAnalysis, ModeVolumeAnalysis, NetworkAnalysis, OptomechanicsAnalysis,
+    OptomechanicsDomainMat, OptomechanicsOptions, PceDistribution, PceOptions, PceParamSpec, PiezoResonatorAnalysis,
+    PolarizationAnalysis, SawAnalysis, SawBlochPointInput, SawOptions, ThermoOpticAnalysis, ThermoelasticQAnalysis,
+    TlsParticipationAnalysis, TransmissionLineAnalysis, TripleResonanceOptions, UqCqedAnalysis, WallLossAnalysis,
 };
 use nyx_physics::{
     CapacitanceMatrixData, CircuitRom, Ctx, Error, LabelResolver, MaterialAssign, ProblemSpec, Registry, SolveResult,
@@ -549,6 +549,7 @@ pub fn analyses() -> Vec<Box<dyn Analysis>> {
         Box::new(DissipationAnalysis),
         Box::new(ThermoelasticQAnalysis),
         Box::new(OptomechanicsAnalysis),
+        Box::new(BoxModesAnalysis),
     ];
     #[cfg(feature = "ems")]
     {
@@ -938,6 +939,17 @@ impl Engine {
         }
         if analysis == "saw" {
             return self.run_saw_analysis(physics, params);
+        }
+        if analysis == "box_modes" {
+            let mut v = box_modes_with_params(params)?.to_json();
+            if let Some(o) = v.as_object_mut() {
+                o.insert("analysis".into(), json!(analysis));
+                o.insert("physics".into(), json!(physics));
+                o.insert("stale".into(), json!(false));
+                o.insert("age_s".into(), Value::Null);
+                o.insert("validated".into(), self.validated_json(physics));
+            }
+            return Ok(v);
         }
         if analysis == "network" && !self.results.contains_key(physics) && has_tabulated_network_inputs(params) {
             let placeholder = SolveResult::default();

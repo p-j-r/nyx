@@ -9,10 +9,10 @@
 //! element matrices, covariance matrices, integral operators and in the inverses of banded operators.
 //!
 //! # What is here
-//! * [`LowRank`]: `A ≈ U Vᴴ`; `aca_full` builds it from an explicit dense block (pivot =
-//!   largest remaining entry; the robust choice when the block exists anyway). Stopping rule: the newest
+//! * [`LowRank`]: `A ≈ U Vᴴ`; `aca_full` and `aca_partial` build it from dense or callback blocks (pivot =
+//!   largest remaining entry in `aca_full`, partial pivoting in `aca_partial`). Stopping rule: the newest
 //!   rank-1 term is below `tol` times the running estimate of `‖A‖_F`.
-//! * Under `extra-solvers`: `aca_partial`, `Hodlr` (balanced binary tree over the index range), and
+//! * Under `extra-solvers`: `Hodlr` (balanced binary tree over the index range), and
 //!   `HodlrLu` (recursive Woodbury solver of Ambikasaran & Darve 2013).
 //!
 //! # What is not here

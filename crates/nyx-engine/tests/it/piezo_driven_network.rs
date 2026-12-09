@@ -50,6 +50,8 @@ fn sms_driven_piezo_round_trips_through_network_analysis_and_engine_keys() {
             seed_freqs_hz: vec![],
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         1,
     );
@@ -133,6 +135,8 @@ fn sms_driven_baw_recovers_mbvd_and_analytical_kt2_via_piezo_resonator() {
             seed_freqs_hz: vec![],
             solver: "auto".into(),
             blr_tol: 1e-8,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );

@@ -33,7 +33,8 @@ decisions:
 
 ## Invariants
 - Explicit study selection (`modes`, `axisymmetric_modes`, `cavity`, `driven`); non-reciprocal gyrotropic/Hall problems dispatch automatically to general `LuColamd` + biorthogonal left eigenvectors.
-- Hermite Tangential Galerkin + isometric-QR `ImageProm` (`rom.rs`, `driven.rs`) reuses octave sub-band factorizations and retains up to 8 frequency field solutions.
+- Hermite Tangential Galerkin + isometric-QR `ImageProm` (`rom.rs`, `driven.rs`) reuses octave sub-band factorizations and retains up to 8 frequency field solutions; `Study::Driven` supports `sweep_mode` (`"auto"`, `"prom"`, `"adaptive_aaa"`, `"uniform"`) and `aaa_tol`, automatically dispatching large dispersive `sheet_2d` sweeps to `femcore::linalg::aaa`.
+- `surface_impedance` logs resolved `film_model` (`two_sided`/`kerr`/`thin_limit`) in `SolveResult::log` and emits `surface_impedance_two_sided_asymmetric` `Info` diagnostics when `"two_sided"` is applied to asymmetric media interfaces.
 - Native mixed Nédélec (`edge_mixed`) preserves `||K G||_inf < 1e-13`, `C_4v` doublet degeneracy, `exclude_static`, `symmetry` mirror BCs, and 2D/swept `curved` P2 geometry.
 - `cavity.rs` uses flattened `Ned3::cell_dofs`, two-phase bounded-partition static-pattern CSR assembly (`assemble_complex` / `assemble_complex_6`), and `&DomainTable` material evaluation.
 - `waveport` supports opt-in `tem: true` 2D Laplace TEM mode + `Z_0 = sqrt(L'/C')` extraction across disjoint port conductors, emits per-port `waveport_modes` JSON scalars, and reports detailed facet coplanarity diagnostics on non-planar port faces.
