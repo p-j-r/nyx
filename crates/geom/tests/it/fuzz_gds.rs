@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! Unified `bolero` fuzz and regression tests for `geom::gds` parser, flattened importer, path expansion, and `REC_BOX` / resource-cap limits.
 
@@ -184,102 +184,103 @@ fn fuzz_gds_raw_bytes_no_panic() {
     });
 }
 
+fn run_structured_gds_case(case: &FuzzGdsCase) {
+    // 1. Direct path polygon expansion edge cases (pathtype 4, negative/zero width, coincident pts).
+    let path_v2: Vec<V2> = case.pts.iter().map(|p| [f64::from(p[0]) * 1e-6, f64::from(p[1]) * 1e-6]).collect();
+    for pt in [case.pathtype, 0, 1, 2, 4] {
+        let w = if case.width == i32::MIN { -1e-6 } else { f64::from(case.width) * 1e-9 };
+        let rings =
+            expand_path_polygons(&path_v2, w, pt, f64::from(case.bgnextn) * 1e-9, f64::from(case.endextn) * 1e-9);
+        assert_rings_finite(&rings);
+    }
+
+    // 2. Structured GdsLibrary covering boundary, path (pathtype 4 & negative width), SREF, AREF, TEXT.
+    let mut ring: Vec<[i32; 2]> = case.pts[..4].iter().copied().map(scaled_pt).collect();
+    ring.push(ring[0]);
+    let leaf = GdsCell {
+        name: "LEAF".into(),
+        boundaries: vec![GdsBoundary { layer: case.layer.clamp(1, 2), datatype: 0, xy: ring }],
+        paths: vec![GdsPath {
+            layer: 1,
+            datatype: 0,
+            pathtype: if case.pathtype % 2 == 0 { 4 } else { case.pathtype },
+            width: case.width.clamp(-10_000, 10_000),
+            bgnextn: case.bgnextn.clamp(-2_000, 2_000),
+            endextn: case.endextn.clamp(-2_000, 2_000),
+            xy: case.pts.iter().copied().map(scaled_pt).collect(),
+        }],
+        srefs: Vec::new(),
+        arefs: Vec::new(),
+        texts: vec![GdsText {
+            layer: 10,
+            texttype: 0,
+            string: "pin_0".into(),
+            xy: scaled_pt(case.pts[0]),
+            strans: 0,
+            mag: 1.0,
+            angle_deg: 0.0,
+        }],
+    };
+    let top = GdsCell {
+        name: "TOP".into(),
+        boundaries: Vec::new(),
+        paths: Vec::new(),
+        srefs: vec![GdsSref { sname: "LEAF".into(), strans: 0, mag: 1.0, angle_deg: 0.0, xy: [0, 0] }],
+        arefs: vec![GdsAref {
+            sname: "LEAF".into(),
+            strans: 0,
+            mag: 1.0,
+            angle_deg: 0.0,
+            cols: case.cols.clamp(-4, 8),
+            rows: case.rows.clamp(-4, 8),
+            xy: [[0, 0], [100_000, 0], [0, 100_000]],
+        }],
+        texts: Vec::new(),
+    };
+    let lib = GdsLibrary { version: 600, name: "STRUCT".into(), user_unit: 1e-3, dbu_m: 1e-9, cells: vec![top, leaf] };
+    let opts = GdsImportOptions {
+        layers: vec![("m1".into(), (1, 0)), ("m2".into(), (2, 0))],
+        cell: Some("TOP".into()),
+        split_islands: case.split_islands,
+        pin_layer: Some((10, 0)),
+        simplify_tol: f64::from(case.simplify_scale) * 1e-8,
+        arc_tol: f64::from(case.arc_scale) * 1e-8,
+    };
+    let roi = case.with_roi.then_some([-5e-4, -5e-4, 5e-4, 5e-4]);
+    if let Ok(res) = import_gds_library_with_limits(&lib, &opts, &TEST_LIMITS, roi) {
+        assert_result_finite(&res);
+    }
+
+    // 3. Binary REC_BOX (0x2D00) / REC_PATH (0x0900) round-trip through parse + import.
+    let mut xy_flat = Vec::with_capacity(10);
+    for p in case.pts[..4].iter().copied().map(scaled_pt) {
+        xy_flat.push(p[0]);
+        xy_flat.push(p[1]);
+    }
+    xy_flat.push(xy_flat[0]);
+    xy_flat.push(xy_flat[1]);
+    let body = if case.use_box_record {
+        structured_cell_body(0x2D00, 0x2E02, 0, 0, 0, 0, &xy_flat)
+    } else {
+        structured_cell_body(
+            0x0900,
+            0x0E02,
+            case.width.clamp(-5_000, 5_000),
+            if case.pathtype % 2 == 0 { 4 } else { case.pathtype },
+            case.bgnextn.clamp(-1_000, 1_000),
+            case.endextn.clamp(-1_000, 1_000),
+            &xy_flat,
+        )
+    };
+    let stream = wrap_gds_stream(&body);
+    if let Ok(res) = import_gds_bytes_with_limits(&stream, &default_opts(), &TEST_LIMITS, None) {
+        assert_result_finite(&res);
+    }
+}
+
 #[test]
 fn fuzz_gds_structured_paths_rec_box_and_library_no_panic() {
-    bolero::check!().with_type::<FuzzGdsCase>().with_iterations(512).for_each(|case: &FuzzGdsCase| {
-        // 1. Direct path polygon expansion edge cases (pathtype 4, negative/zero width, coincident pts).
-        let path_v2: Vec<V2> = case.pts.iter().map(|p| [f64::from(p[0]) * 1e-6, f64::from(p[1]) * 1e-6]).collect();
-        for pt in [case.pathtype, 0, 1, 2, 4] {
-            let w = if case.width == i32::MIN { -1e-6 } else { f64::from(case.width) * 1e-9 };
-            let rings =
-                expand_path_polygons(&path_v2, w, pt, f64::from(case.bgnextn) * 1e-9, f64::from(case.endextn) * 1e-9);
-            assert_rings_finite(&rings);
-        }
-
-        // 2. Structured GdsLibrary covering boundary, path (pathtype 4 & negative width), SREF, AREF, TEXT.
-        let mut ring: Vec<[i32; 2]> = case.pts[..4].iter().copied().map(scaled_pt).collect();
-        ring.push(ring[0]);
-        let leaf = GdsCell {
-            name: "LEAF".into(),
-            boundaries: vec![GdsBoundary { layer: case.layer.clamp(1, 2), datatype: 0, xy: ring }],
-            paths: vec![GdsPath {
-                layer: 1,
-                datatype: 0,
-                pathtype: if case.pathtype % 2 == 0 { 4 } else { case.pathtype },
-                width: case.width.clamp(-10_000, 10_000),
-                bgnextn: case.bgnextn.clamp(-2_000, 2_000),
-                endextn: case.endextn.clamp(-2_000, 2_000),
-                xy: case.pts.iter().copied().map(scaled_pt).collect(),
-            }],
-            srefs: Vec::new(),
-            arefs: Vec::new(),
-            texts: vec![GdsText {
-                layer: 10,
-                texttype: 0,
-                string: "pin_0".into(),
-                xy: scaled_pt(case.pts[0]),
-                strans: 0,
-                mag: 1.0,
-                angle_deg: 0.0,
-            }],
-        };
-        let top = GdsCell {
-            name: "TOP".into(),
-            boundaries: Vec::new(),
-            paths: Vec::new(),
-            srefs: vec![GdsSref { sname: "LEAF".into(), strans: 0, mag: 1.0, angle_deg: 0.0, xy: [0, 0] }],
-            arefs: vec![GdsAref {
-                sname: "LEAF".into(),
-                strans: 0,
-                mag: 1.0,
-                angle_deg: 0.0,
-                cols: case.cols.clamp(-4, 8),
-                rows: case.rows.clamp(-4, 8),
-                xy: [[0, 0], [100_000, 0], [0, 100_000]],
-            }],
-            texts: Vec::new(),
-        };
-        let lib =
-            GdsLibrary { version: 600, name: "STRUCT".into(), user_unit: 1e-3, dbu_m: 1e-9, cells: vec![top, leaf] };
-        let opts = GdsImportOptions {
-            layers: vec![("m1".into(), (1, 0)), ("m2".into(), (2, 0))],
-            cell: Some("TOP".into()),
-            split_islands: case.split_islands,
-            pin_layer: Some((10, 0)),
-            simplify_tol: f64::from(case.simplify_scale) * 1e-8,
-            arc_tol: f64::from(case.arc_scale) * 1e-8,
-        };
-        let roi = case.with_roi.then_some([-5e-4, -5e-4, 5e-4, 5e-4]);
-        if let Ok(res) = import_gds_library_with_limits(&lib, &opts, &TEST_LIMITS, roi) {
-            assert_result_finite(&res);
-        }
-
-        // 3. Binary REC_BOX (0x2D00) / REC_PATH (0x0900) round-trip through parse + import.
-        let mut xy_flat = Vec::with_capacity(10);
-        for p in case.pts[..4].iter().copied().map(scaled_pt) {
-            xy_flat.push(p[0]);
-            xy_flat.push(p[1]);
-        }
-        xy_flat.push(xy_flat[0]);
-        xy_flat.push(xy_flat[1]);
-        let body = if case.use_box_record {
-            structured_cell_body(0x2D00, 0x2E02, 0, 0, 0, 0, &xy_flat)
-        } else {
-            structured_cell_body(
-                0x0900,
-                0x0E02,
-                case.width.clamp(-5_000, 5_000),
-                if case.pathtype % 2 == 0 { 4 } else { case.pathtype },
-                case.bgnextn.clamp(-1_000, 1_000),
-                case.endextn.clamp(-1_000, 1_000),
-                &xy_flat,
-            )
-        };
-        let stream = wrap_gds_stream(&body);
-        if let Ok(res) = import_gds_bytes_with_limits(&stream, &default_opts(), &TEST_LIMITS, None) {
-            assert_result_finite(&res);
-        }
-    });
+    bolero::check!().with_type::<FuzzGdsCase>().with_iterations(512).for_each(run_structured_gds_case);
 }
 
 #[test]
@@ -327,4 +328,30 @@ fn regression_rec_box_pathtype4_negative_width_and_limits() {
     let mut few_recs = TEST_LIMITS;
     few_recs.max_records = 3;
     assert!(parse_gds_with_limits(&box_bytes, &few_recs).is_err());
+}
+
+#[test]
+fn regression_bolero_fuzz_gds_crashes_no_panic() {
+    use bolero::generator::bolero_generator::driver::{ByteSliceDriver, Options};
+
+    // Crash payloads reported by Bolero LibFuzzer on CI (#242 and #244):
+    // #242: cgH/////////////+f////9QUFC7AQAQAAA7/zs=
+    // #244: AAAdAAAAAAAAAAABAuAA4AQw3z7/Af/5AIBtNVI=
+    let crash_inputs: [&[u8]; 2] = [
+        &[
+            0x72, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf9, 0xff, 0xff, 0xff, 0xff, 0x50,
+            0x50, 0x50, 0xbb, 0x01, 0x00, 0x10, 0x00, 0x00, 0x3b, 0xff, 0x3b,
+        ],
+        &[
+            0x00, 0x00, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0xe0, 0x00, 0xe0, 0x04, 0x30,
+            0xdf, 0x3e, 0xff, 0x01, 0xff, 0xf9, 0x00, 0x80, 0x6d, 0x35, 0x52,
+        ],
+    ];
+    let opts = Options::default();
+    for raw in crash_inputs {
+        let mut drv = ByteSliceDriver::new(raw, &opts);
+        if let Some(case) = FuzzGdsCase::generate(&mut drv) {
+            run_structured_gds_case(&case);
+        }
+    }
 }

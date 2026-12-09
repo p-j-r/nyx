@@ -230,12 +230,37 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(unix)]
+#[cfg_attr(miri, allow(dead_code))]
 fn current_euid() -> u32 {
     extern "C" {
         fn geteuid() -> u32;
     }
     // SAFETY: `geteuid` takes no arguments and returns the caller's effective UID.
     unsafe { geteuid() }
+}
+
+/// Returns true if a Unix path is owned by a foreign user (skipped under Miri because
+/// Miri's `geteuid()` shim always returns hardcoded UID 1000 regardless of `-Zmiri-disable-isolation`,
+/// whereas host temp directories carry the runner's actual UID, such as 1001 on GitHub Actions).
+#[cfg(unix)]
+fn is_foreign_unix_owner(meta: &std::fs::Metadata) -> bool {
+    #[cfg(miri)]
+    {
+        let _ = meta;
+        false
+    }
+    #[cfg(not(miri))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.uid() != current_euid()
+    }
+}
+
+/// Returns true if a Unix path is world-writable or owned by a foreign user.
+#[cfg(unix)]
+fn is_untrusted_unix_mode_or_owner(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    (meta.permissions().mode() & 0o002) != 0 || is_foreign_unix_owner(meta)
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -465,7 +490,7 @@ pub fn validate_workspace_dir_with(
             }
             #[cfg(unix)]
             {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                use std::os::unix::fs::PermissionsExt;
                 let mode = meta.permissions().mode();
                 if (mode & 0o002) != 0 {
                     return Err(format!(
@@ -473,8 +498,7 @@ pub fn validate_workspace_dir_with(
                         norm.display()
                     ));
                 }
-                let euid = current_euid();
-                if meta.uid() != euid {
+                if is_foreign_unix_owner(&meta) {
                     return Err(format!(
                         "refusing folder owned by another user as workspace: {}",
                         norm.display()
@@ -601,14 +625,11 @@ fn verify_config_location(parent: &Path, cfg_path: &Path) -> Result<(), String> 
             ));
         }
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if (pmeta.permissions().mode() & 0o002) != 0 || pmeta.uid() != current_euid() {
-                return Err(format!(
-                    "refusing untrusted permissions on config folder {}",
-                    parent.display()
-                ));
-            }
+        if is_untrusted_unix_mode_or_owner(&pmeta) {
+            return Err(format!(
+                "refusing untrusted permissions on config folder {}",
+                parent.display()
+            ));
         }
     }
     if let Ok(meta) = std::fs::symlink_metadata(cfg_path) {
@@ -634,11 +655,8 @@ pub(crate) fn read_user_config_raw(env: &WorkspaceConfigEnv) -> Option<UserConfi
             return None;
         }
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if (pmeta.permissions().mode() & 0o002) != 0 || pmeta.uid() != current_euid() {
-                return None;
-            }
+        if is_untrusted_unix_mode_or_owner(&pmeta) {
+            return None;
         }
     }
     let meta = std::fs::symlink_metadata(&cfg_path).ok()?;
@@ -646,11 +664,8 @@ pub(crate) fn read_user_config_raw(env: &WorkspaceConfigEnv) -> Option<UserConfi
         return None;
     }
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if (meta.permissions().mode() & 0o002) != 0 || meta.uid() != current_euid() {
-            return None;
-        }
+    if is_untrusted_unix_mode_or_owner(&meta) {
+        return None;
     }
     let text = std::fs::read_to_string(&cfg_path).ok()?;
     let cfg: UserConfig = serde_json::from_str(&text).ok()?;

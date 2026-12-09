@@ -2481,16 +2481,92 @@ fn island_metrics(outer: &[V2], holes: &[Vec<V2>]) -> (f64, V2, [f64; 4]) {
     (net_a.max(0.0), centroid, [xmin, ymin, xmax, ymax])
 }
 
-fn compare_area_centroid(a_area: f64, a_c: V2, b_area: f64, b_c: V2, extent: f64) -> std::cmp::Ordering {
-    let area_scale = a_area.max(b_area).max(1e-30);
-    if (a_area - b_area).abs() > 1e-12 * area_scale {
-        return b_area.total_cmp(&a_area); // descending area
+/// Deterministically orders rings or islands by descending area, breaking near-equal-area ties
+/// within relative `1e-12` tolerance by ascending centroid `(x, y)` using a strict total order.
+///
+/// Pre-assigning rank buckets from the sorted metrics avoids pairwise tolerance comparisons, which
+/// are non-transitive across close chains and panic under Rust's `sort_by` total-order check.
+fn sort_by_area_centroid<T>(items: &mut [T], extent: f64, mut metric: impl FnMut(&T) -> (f64, V2)) {
+    let n = items.len();
+    if n <= 1 {
+        return;
     }
+    let metrics: Vec<(f64, V2)> = items.iter().map(&mut metric).collect();
+    let area_close = |a: f64, b: f64| -> bool {
+        if a.is_finite() && b.is_finite() {
+            let scale = a.abs().max(b.abs()).max(1e-30);
+            (a - b).abs() <= 1e-12 * scale
+        } else {
+            false
+        }
+    };
     let pos_tol = 1e-12 * extent.max(1e-12);
-    if (a_c[0] - b_c[0]).abs() > pos_tol {
-        return a_c[0].total_cmp(&b_c[0]); // ascending x
+    let pos_close = |a: f64, b: f64| -> bool { a.is_finite() && b.is_finite() && (a - b).abs() <= pos_tol };
+
+    // 1. Cluster by descending area so exact/near-equal areas share `area_rank`.
+    let mut area_order: Vec<usize> = (0..n).collect();
+    area_order.sort_by(|&i, &j| metrics[j].0.total_cmp(&metrics[i].0).then(i.cmp(&j)));
+    let mut area_rank = vec![0usize; n];
+    let mut a_anchor = metrics[area_order[0]].0;
+    let mut a_rk = 0usize;
+    for &idx in &area_order {
+        let a = metrics[idx].0;
+        if a.total_cmp(&a_anchor) != std::cmp::Ordering::Equal && !area_close(a_anchor, a) {
+            a_rk += 1;
+            a_anchor = a;
+        }
+        area_rank[idx] = a_rk;
     }
-    a_c[1].total_cmp(&b_c[1]) // ascending y
+
+    // 2. Within each `area_rank`, cluster by ascending centroid `x` into `x_rank`.
+    let mut x_order: Vec<usize> = (0..n).collect();
+    x_order.sort_by(|&i, &j| {
+        area_rank[i].cmp(&area_rank[j]).then_with(|| metrics[i].1[0].total_cmp(&metrics[j].1[0])).then(i.cmp(&j))
+    });
+    let mut x_rank = vec![0usize; n];
+    let mut cur_a_rk = area_rank[x_order[0]];
+    let mut x_anchor = metrics[x_order[0]].1[0];
+    let mut x_rk = 0usize;
+    for &idx in &x_order {
+        let a_rk = area_rank[idx];
+        let x = metrics[idx].1[0];
+        if a_rk != cur_a_rk {
+            cur_a_rk = a_rk;
+            x_rk = 0;
+            x_anchor = x;
+        } else if x.total_cmp(&x_anchor) != std::cmp::Ordering::Equal && !pos_close(x_anchor, x) {
+            x_rk += 1;
+            x_anchor = x;
+        }
+        x_rank[idx] = x_rk;
+    }
+
+    // 3. Sort indices by pure transitive keys, then permute `items` in place along each cycle.
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| {
+        area_rank[i]
+            .cmp(&area_rank[j])
+            .then_with(|| x_rank[i].cmp(&x_rank[j]))
+            .then_with(|| metrics[i].1[1].total_cmp(&metrics[j].1[1]))
+            .then_with(|| metrics[j].0.total_cmp(&metrics[i].0))
+            .then_with(|| metrics[i].1[0].total_cmp(&metrics[j].1[0]))
+            .then_with(|| i.cmp(&j))
+    });
+    let mut placed = vec![false; n];
+    for i in 0..n {
+        if placed[i] || order[i] == i {
+            placed[i] = true;
+            continue;
+        }
+        let mut cur = i;
+        while !placed[order[cur]] {
+            let next = order[cur];
+            items.swap(cur, next);
+            placed[cur] = true;
+            cur = next;
+        }
+        placed[cur] = true;
+    }
 }
 
 /// Sanitizes a GDSII `TEXT` pin label into a valid `geom` feature name.
@@ -2741,17 +2817,12 @@ pub fn import_gds_library_with_limits(
         let extent = ext_bb.diagonal();
         // Sort holes inside each island deterministically (descending hole area, then centroid x, y).
         for (_, hs) in &mut islands {
-            hs.sort_by(|a, b| {
-                let (aa, ac) = ring_area_and_centroid(a);
-                let (ba, bc) = ring_area_and_centroid(b);
-                compare_area_centroid(aa, ac, ba, bc, extent)
-            });
+            sort_by_area_centroid(hs, extent, |ring| ring_area_and_centroid(ring));
         }
         // Sort islands deterministically (descending net area, then centroid x, y).
-        islands.sort_by(|(ao, ahs), (bo, bhs)| {
-            let (aa, ac, _) = island_metrics(ao, ahs);
-            let (ba, bc, _) = island_metrics(bo, bhs);
-            compare_area_centroid(aa, ac, ba, bc, extent)
+        sort_by_area_centroid(&mut islands, extent, |(o, hs)| {
+            let (a, c, _) = island_metrics(o, hs);
+            (a, c)
         });
         raw_layers.push(RawLayer { key: key.clone(), islands });
     }

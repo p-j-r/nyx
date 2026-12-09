@@ -481,8 +481,8 @@ jobs:
         if: matrix.mode == 'tree-rayon'
         env:
           NYX_THREADS: "2"
-          # Third-party crossbeam-epoch 0.9.21 requires Tree Borrows without strict-provenance; rayon global pool threads require -Zmiri-ignore-leaks.
-          MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-ignore-leaks -Zmiri-disable-isolation"
+          # Third-party crossbeam-epoch 0.9.21 requires Tree Borrows without strict-provenance; rayon global pool threads require -Zmiri-ignore-leaks; -Zmiri-deterministic-floats avoids ±1-ULP trig jitter in `nyx-physics::lumped` exact-equality checks while keeping all UB/race/TB checks active.
+          MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-ignore-leaks -Zmiri-disable-isolation -Zmiri-deterministic-floats"
         run: |
           cargo +nightly miri test -p femcore --lib linalg::par::
           cargo +nightly miri test -p femcore --lib linalg::csr::
@@ -553,7 +553,8 @@ jobs:
     # Decoupled from windows-latest Tier 2 so Windows test failures never skip Linux fuzzing.
     needs: tier1_pr_fast
     if: github.event_name == 'schedule' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.run_formal)
-    runs-on: ubuntu-latest
+    # Pin Ubuntu 24.04 because Ubuntu 26.04 (rolling out under `ubuntu-latest`) dropped `binutils-gold`, which `cargo-bolero 0.13.0` requires (`-Clink-arg=-fuse-ld=gold`).
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -592,6 +593,8 @@ jobs:
         env:
           PKG: ${{ matrix.pkg }}
           TARGETS: ${{ matrix.targets }}
+          # Override `cargo-bolero 0.13.0`'s forced `-Clink-dead-code` flag so `rustc +nightly` does not monomorphize unreachable SIMD lanes in `pulp v0.22.3` (`error[E0080]: CheckSameSize`).
+          RUSTFLAGS: "-Clink-dead-code=no"
         run: |
           set -euo pipefail
           for target in ${TARGETS}; do

@@ -507,11 +507,31 @@ pub fn project_rom_modes(rom: &CircuitRom, ports: &[RomPort]) -> Result<Vec<Mode
 
     let (_, c_damping_tot, has_damping) = assemble_rom_damping(rom, ports, None);
     let (evals, evecs) = dense_gen_eigh(&k_tot, &m_tot, r).map_err(Error::from_kernel)?;
+    let quad_form_flat = |mat: &[f64], x: &[f64]| -> f64 {
+        let mut s = 0.0;
+        for i in 0..r {
+            let mut row_s = 0.0;
+            for j in 0..r {
+                row_s += mat[i * r + j] * x[j];
+            }
+            s += x[i] * row_s;
+        }
+        s
+    };
 
-    // Candidate positive-frequency eigenpairs (f_k > 1e3 Hz)
+    // Candidate positive-frequency eigenpairs (f_k > 1e3 Hz), filtering DC/nullspace round-off ghosts.
+    let lam_max = evals.iter().copied().fold(0.0_f64, f64::max);
+    let lam_floor = 1.0e-14 * lam_max;
     let mut cands: Vec<(f64, f64, Vec<f64>)> = Vec::new();
     for (lam, vec) in evals.into_iter().zip(evecs) {
-        if lam > 0.0 {
+        if lam > 0.0 && lam > lam_floor {
+            if lam < 1.0e-10 * lam_max {
+                let q_k = quad_form_flat(&k_tot, &vec);
+                let q_m = quad_form_flat(&m_tot, &vec);
+                if !(q_m > 0.0 && q_k > 0.0 && ((q_k / (lam * q_m)) - 1.0).abs() <= 1.0e-3) {
+                    continue;
+                }
+            }
             let k0 = lam.sqrt();
             let freq_hz = k0 * (C0 / (2.0 * PI));
             if freq_hz > 1.0e3 {
@@ -581,17 +601,6 @@ pub fn project_rom_modes(rom: &CircuitRom, ports: &[RomPort]) -> Result<Vec<Mode
             let mut row_s = 0.0;
             for j in 0..r {
                 row_s += mat[i][j] * x[j];
-            }
-            s += x[i] * row_s;
-        }
-        s
-    };
-    let quad_form_flat = |mat: &[f64], x: &[f64]| -> f64 {
-        let mut s = 0.0;
-        for i in 0..r {
-            let mut row_s = 0.0;
-            for j in 0..r {
-                row_s += mat[i * r + j] * x[j];
             }
             s += x[i] * row_s;
         }
