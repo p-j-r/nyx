@@ -944,3 +944,460 @@ fn test_ac_loss_rotated_anisotropic_invariance() {
         }
     }
 }
+
+struct PlanarModelTestResolver {
+    pm: std::sync::Arc<femcore::planar::PlanarModel>,
+    extra_bnds: std::collections::BTreeMap<String, Vec<i32>>,
+}
+
+impl PlanarModelTestResolver {
+    fn from_model(pm: std::sync::Arc<femcore::planar::PlanarModel>) -> Self {
+        Self { pm, extra_bnds: std::collections::BTreeMap::new() }
+    }
+}
+
+impl LabelResolver for PlanarModelTestResolver {
+    fn domains(&self, name: &str) -> Result<Vec<i32>, nyx_physics::Error> {
+        let mut labs = Vec::new();
+        for (&d, n) in &self.pm.domain_names {
+            if n == name {
+                labs.push(d);
+            }
+        }
+        if labs.is_empty() {
+            for l in &self.pm.stack.layers {
+                if l.name == name {
+                    if let Some(d) = l.label {
+                        labs.push(d);
+                    }
+                }
+            }
+        }
+        if labs.is_empty() {
+            Err(nyx_physics::Error::invalid(format!("unknown domain '{name}'")))
+        } else {
+            Ok(labs)
+        }
+    }
+
+    fn boundaries(&self, name: &str) -> Result<Vec<i32>, nyx_physics::Error> {
+        if let Some(v) = self.extra_bnds.get(name) {
+            return Ok(v.clone());
+        }
+        let mut labs = Vec::new();
+        for (&b, n) in &self.pm.sheet_names {
+            if n == name {
+                labs.push(b);
+            }
+        }
+        if labs.is_empty() {
+            Err(nyx_physics::Error::invalid(format!("unknown boundary '{name}'")))
+        } else {
+            Ok(labs)
+        }
+    }
+}
+
+fn layer_props_from_labels(
+    labels: &geom::labels::LabelMap,
+    entries: &[(&str, f64, f64)],
+) -> std::collections::BTreeMap<i32, femcore::planar::LayerPropInput> {
+    let mut map = std::collections::BTreeMap::new();
+    for &(name, eps_r, tan_delta) in entries {
+        let dom = labels.domain(name).unwrap_or_else(|| panic!("missing domain '{name}'"));
+        map.insert(dom, femcore::planar::LayerPropInput { eps_r, mu_r: 1.0, tan_delta });
+    }
+    map
+}
+
+#[test]
+fn planar_bem_multilayer_5_layer_from_evaluated_and_dfs_0cell_validation() {
+    use femcore::mesh::cells::CellMesh;
+    use femcore::planar::{PlanarModel, PlanarModelOptions};
+    use nyx_physics::BcSpec;
+
+    let mut m = Model::new_3d();
+    let half = 360.0e-6;
+    let l0 = m.box_("si", (-half, -half, -150.0e-6), (half, half, -50.0e-6));
+    let l1 = m.box_("sio2", (-half, -half, -50.0e-6), (half, half, -15.0e-6));
+    let l2 = m.box_("al2o3", (-half, -half, -15.0e-6), (half, half, 0.0));
+    let l3 = m.box_("bcb", (-half, -half, 0.0), (half, half, 20.0e-6));
+    let l4 = m.box_("air", (-half, -half, 20.0e-6), (half, half, 150.0e-6));
+
+    let p1 = m.rect("pad_a_r", (-70.0e-6, -40.0e-6), (-10.0e-6, 40.0e-6));
+    let p2 = m.rect("pad_b_r", (10.0e-6, -40.0e-6), (70.0e-6, 40.0e-6));
+    m.sheet("pad_a", p1, 0.0);
+    m.sheet("pad_b", p2, 0.0);
+    m.overlay(&[("si", l0), ("sio2", l1), ("al2o3", l2), ("bcb", l3), ("air", l4)]);
+    for sel in ["pad_a:edge", "pad_b:edge"] {
+        m.size(&format!("sz_{}", sel.replace(':', "_")), Selector::parse(sel).unwrap(), Some(Expr::Num(4.0e-6)), None, None);
+    }
+    for sel in ["pad_a", "pad_b"] {
+        m.size(&format!("sz_{sel}"), Selector::Name(sel.into()), Some(Expr::Num(7.0e-6)), None, None);
+    }
+
+    let ev = evaluate(&m.list).unwrap();
+    let labels = ev.label_map().unwrap();
+    let plan = MeshPlan::simple(30.0e-6);
+    let layer_props = layer_props_from_labels(
+        &labels,
+        &[("si", 11.45, 0.0), ("sio2", 3.9, 1.0e-3), ("al2o3", 9.8, 5.0e-4), ("bcb", 2.65, 2.0e-4), ("air", 1.0, 0.0)],
+    );
+    let mut sheet_labels = BTreeSet::new();
+    sheet_labels.extend(labels.boundary("pad_a"));
+    sheet_labels.extend(labels.boundary("pad_b"));
+
+    let pm = std::sync::Arc::new(
+        PlanarModel::from_evaluated(
+            &ev,
+            &labels,
+            &plan,
+            None,
+            &layer_props,
+            &sheet_labels,
+            true,
+            true,
+            false,
+            &PlanarModelOptions::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(pm.stack.layers.len(), 5);
+
+    let empty_mesh = Mesh::D3(CellMesh::<3>::new());
+    let mut spec = ProblemSpec::new("dfs", 2, "electrostatic");
+    spec.study.params = json!({ "formulation": "planar_bem", "freq": 5.0e9, "richardson": true });
+    spec.materials.insert("si".into(), MaterialAssign::Props([("eps_r".into(), 11.45)].into()));
+    spec.materials
+        .insert("sio2".into(), MaterialAssign::Props([("eps_r".into(), 3.9), ("tan_delta".into(), 1.0e-3)].into()));
+    spec.bcs = vec![
+        BcSpec { on: "pad_a".into(), kind: "terminal".into(), params: json!({ "name": "pad_a" }) },
+        BcSpec { on: "pad_b".into(), kind: "terminal".into(), params: json!({ "name": "pad_b" }) },
+    ];
+    // 0-cell mesh must pass validate & validate_prepared for planar_bem
+    Dfs.validate(&spec, &empty_mesh).expect("0-cell mesh should validate for planar_bem");
+
+    // Verify Error::Unsupported checks on 0-cell planar_bem
+    let mut bad_adapt = spec.clone();
+    bad_adapt.study.params = json!({ "formulation": "planar_bem", "adapt_passes": 2 });
+    assert_eq!(Dfs.validate(&bad_adapt, &empty_mesh).unwrap_err().code(), "unsupported");
+
+    let mut bad_fb = spec.clone();
+    bad_fb.study.params = json!({ "formulation": "planar_bem", "flux_bounds": "report" });
+    assert_eq!(Dfs.validate(&bad_fb, &empty_mesh).unwrap_err().code(), "unsupported");
+
+    let mut bad_ie = spec.clone();
+    bad_ie.bcs.push(BcSpec {
+        on: "pad_a".into(),
+        kind: "infinite_element".into(),
+        params: json!({ "coord": "spherical", "kind": "rational", "pole": 1.0 }),
+    });
+    assert_eq!(Dfs.validate(&bad_ie, &empty_mesh).unwrap_err().code(), "unsupported");
+
+    // Solve cleanly via Dfs::solve with 0-cell mesh and ctx.planar_model
+    let resolver = PlanarModelTestResolver::from_model(pm.clone());
+    let mut ctx = Ctx::new(&resolver);
+    ctx.planar_model = Some(pm.clone());
+    let res = Dfs.solve(&empty_mesh, &spec, &mut ctx).unwrap();
+    let cap = CapacitanceMatrixData::of(&res).unwrap();
+    assert_eq!(cap.maxwell_matrix_f.len(), 2);
+    assert!(cap.maxwell_matrix_f[0][0] > 0.0 && cap.maxwell_matrix_f[1][1] > 0.0);
+    assert!(cap.maxwell_matrix_f[0][1] < 0.0);
+    assert!((cap.maxwell_matrix_f[0][1] - cap.maxwell_matrix_f[1][0]).abs() < 1e-12 * cap.maxwell_matrix_f[0][0]);
+    assert!(cap.maxwell_matrix_f[0][0] + cap.maxwell_matrix_f[0][1] > 0.0);
+    assert!(cap.conductance_matrix_s.as_ref().is_some_and(|g| g[0][0] > 0.0 && g[1][1] > 0.0));
+    let tls = TlsMeta::of(&res).expect("PlanarModel solve must emit TlsMeta");
+    assert_eq!(tls.domain_eps_r.len(), 5);
+
+    // Cross-check 5-layer PlanarModel C against full 3D conforming volumetric FEM
+    let g3 = mesh_model(&m.list, &MeshPlan::simple(12.0e-6)).unwrap();
+    let mut prob_fem = Problem::new(Study::Electrostatic, 2);
+    prob_fem.singular_edges = "quarter_point".into();
+    for (name, eps_r, _) in
+        [("si", 11.45, 0.0), ("sio2", 3.9, 1e-3), ("al2o3", 9.8, 5e-4), ("bcb", 2.65, 2e-4), ("air", 1.0, 0.0)]
+    {
+        prob_fem.materials.set(g3.domain(name).unwrap(), "eps_r", eps_r);
+    }
+    let pa_labs = g3.boundary("pad_a");
+    let pb_labs = g3.boundary("pad_b");
+    let top_bot_labs: Vec<i32> = {
+        let mut labs = Vec::new();
+        let ext = g3.mesh.exterior_facets();
+        for (f, &is_ext) in ext.iter().enumerate() {
+            if !is_ext {
+                continue;
+            }
+            let fv = g3.mesh.facet(f);
+            let zavg = (g3.mesh.point(fv[0] as usize)[2]
+                + g3.mesh.point(fv[1] as usize)[2]
+                + g3.mesh.point(fv[2] as usize)[2])
+                / 3.0;
+            if (zavg + 150.0e-6).abs() < 1e-8 || (zavg - 150.0e-6).abs() < 1e-8 {
+                let lab = g3.mesh.facet_labels[f];
+                if !labs.contains(&lab) {
+                    labs.push(lab);
+                }
+            }
+        }
+        labs
+    };
+    prob_fem.bcs = vec![
+        Bc { labels: pa_labs, kind: BcKind::Terminal("pad_a".into()) },
+        Bc { labels: pb_labs, kind: BcKind::Terminal("pad_b".into()) },
+        Bc { labels: top_bot_labs, kind: BcKind::Ground },
+    ];
+    let res_fem = solve_electrostatics(&g3.mesh, &prob_fem).unwrap();
+    let c_fem = CapacitanceMatrixData::of(&res_fem).unwrap().maxwell_matrix_f;
+    eprintln!("DIAG 5-layer: c_fem={c_fem:?}\n c_bem={:?}", cap.maxwell_matrix_f);
+    let rel_c00 = (cap.maxwell_matrix_f[0][0] - c_fem[0][0]).abs() / c_fem[0][0];
+    let rel_cm = (cap.maxwell_matrix_f[0][1].abs() - c_fem[0][1].abs()).abs() / c_fem[0][1].abs();
+    eprintln!(
+        "5-layer PlanarModel vs 3D FEM: C00 err = {:.2}%, |C01| err = {:.2}%",
+        rel_c00 * 100.0,
+        rel_cm * 100.0
+    );
+    assert!(rel_c00 < 0.03 && rel_cm < 0.03, "5-layer BEM vs 3D FEM exceeded 3%");
+}
+
+#[test]
+fn planar_bem_grounded_pec_box_walls_match_3d_fem_within_half_percent() {
+    use femcore::mesh::cells::CellMesh;
+    use femcore::planar::{PlanarModel, PlanarModelOptions};
+    use nyx_physics::BcSpec;
+
+    // Grounded PEC package cavity parity: PlanarModel (0 3D tets) vs converged 3D FEM-QP (< 0.5%)
+    let mut m = Model::new_3d();
+    let sub = m.box_("sub", (0.0, 0.0, -50.0e-6), (90.0e-6, 90.0e-6, 0.0));
+    let air = m.box_("air", (0.0, 0.0, 0.0), (90.0e-6, 90.0e-6, 50.0e-6));
+    let s1 = m.rect("s1_r", (20.0e-6, 25.0e-6), (40.0e-6, 65.0e-6));
+    let s2 = m.rect("s2_r", (50.0e-6, 25.0e-6), (70.0e-6, 65.0e-6));
+    m.sheet("strip_a", s1, 0.0);
+    m.sheet("strip_b", s2, 0.0);
+    m.overlay(&[("sub", sub), ("air", air)]);
+    for sel in ["strip_a:edge", "strip_b:edge"] {
+        m.size(
+            &format!("sz_{}", sel.replace(':', "_")),
+            Selector::parse(sel).unwrap(),
+            Some(Expr::Num(1.5e-6)),
+            None,
+            None,
+        );
+    }
+    for sel in ["strip_a", "strip_b"] {
+        m.size(&format!("sz_{sel}"), Selector::Name(sel.into()), Some(Expr::Num(2.5e-6)), None, None);
+    }
+
+    // 1. Converged 3D boxed volumetric FEM reference (order = 2, quarter_point edges, all 6 cavity faces grounded)
+    let g3 = mesh_model(&m.list, &MeshPlan::simple(4.5e-6)).unwrap();
+    let mut prob_fem = Problem::new(Study::Electrostatic, 2);
+    prob_fem.singular_edges = "quarter_point".into();
+    prob_fem.materials.set(g3.domain("sub").unwrap(), "eps_r", 11.45);
+    prob_fem.materials.set(g3.domain("air").unwrap(), "eps_r", 1.0);
+    let sa_labs = g3.boundary("strip_a");
+    let sb_labs = g3.boundary("strip_b");
+    let sheet_set: BTreeSet<i32> = sa_labs.iter().chain(&sb_labs).copied().collect();
+    let mut box_gnd_labs = Vec::new();
+    for (f, &is_ext) in g3.mesh.exterior_facets().iter().enumerate() {
+        let lab = g3.mesh.facet_labels[f];
+        if is_ext && !sheet_set.contains(&lab) && !box_gnd_labs.contains(&lab) {
+            box_gnd_labs.push(lab);
+        }
+    }
+    prob_fem.bcs = vec![
+        Bc { labels: sa_labs, kind: BcKind::Terminal("strip_a".into()) },
+        Bc { labels: sb_labs, kind: BcKind::Terminal("strip_b".into()) },
+        Bc { labels: box_gnd_labs, kind: BcKind::Ground },
+    ];
+    let res_fem = solve_electrostatics(&g3.mesh, &prob_fem).unwrap();
+    let c_fem_fine = CapacitanceMatrixData::of(&res_fem).unwrap().maxwell_matrix_f;
+
+    // 2. Mesh-free PlanarModel (0 3D tets) with bottom_pec=true, top_pec=true, side_walls_pec=true
+    let ev = evaluate(&m.list).unwrap();
+    let labels = ev.label_map().unwrap();
+    let layer_props = layer_props_from_labels(&labels, &[("sub", 11.45, 0.0), ("air", 1.0, 0.0)]);
+    let mut pm_sheets = BTreeSet::new();
+    pm_sheets.extend(labels.boundary("strip_a"));
+    pm_sheets.extend(labels.boundary("strip_b"));
+
+    let pm_fine = std::sync::Arc::new(
+        PlanarModel::from_evaluated(
+            &ev,
+            &labels,
+            &MeshPlan::simple(12.0e-6),
+            None,
+            &layer_props,
+            &pm_sheets,
+            true,
+            true,
+            true,
+            &PlanarModelOptions::default(),
+        )
+        .unwrap(),
+    );
+    let pm_open_sides = std::sync::Arc::new(
+        PlanarModel::from_evaluated(
+            &ev,
+            &labels,
+            &MeshPlan::simple(12.0e-6),
+            None,
+            &layer_props,
+            &pm_sheets,
+            true,
+            true,
+            false,
+            &PlanarModelOptions::default(),
+        )
+        .unwrap(),
+    );
+    assert!(!pm_fine.wall_panels.is_empty());
+
+    let empty_mesh = Mesh::D3(CellMesh::<3>::new());
+    let mut spec = ProblemSpec::new("dfs", 2, "electrostatic");
+    spec.study.params = json!({ "formulation": "planar_bem", "richardson": true });
+    spec.bcs = vec![
+        BcSpec { on: "strip_a".into(), kind: "terminal".into(), params: json!({ "name": "strip_a" }) },
+        BcSpec { on: "strip_b".into(), kind: "terminal".into(), params: json!({ "name": "strip_b" }) },
+    ];
+
+    let r_f = PlanarModelTestResolver::from_model(pm_fine.clone());
+    let mut ctx_f = Ctx::new(&r_f);
+    ctx_f.planar_model = Some(pm_fine.clone());
+    let c_boxed_fine = CapacitanceMatrixData::of(&Dfs.solve(&empty_mesh, &spec, &mut ctx_f).unwrap()).unwrap().maxwell_matrix_f;
+
+    let resolver_open = PlanarModelTestResolver::from_model(pm_open_sides.clone());
+    let mut ctx_open = Ctx::new(&resolver_open);
+    ctx_open.planar_model = Some(pm_open_sides.clone());
+    let res_open = Dfs.solve(&empty_mesh, &spec, &mut ctx_open).unwrap();
+    let c_open = CapacitanceMatrixData::of(&res_open).unwrap().maxwell_matrix_f;
+
+    let rel_self_0 = (c_boxed_fine[0][0] - c_fem_fine[0][0]).abs() / c_fem_fine[0][0];
+    let rel_self_1 = (c_boxed_fine[1][1] - c_fem_fine[1][1]).abs() / c_fem_fine[1][1];
+    let rel_mut = (c_boxed_fine[0][1].abs() - c_fem_fine[0][1].abs()).abs() / c_fem_fine[0][1].abs();
+    let open_err_0 = (c_open[0][0] - c_fem_fine[0][0]).abs() / c_fem_fine[0][0];
+    eprintln!(
+        "Grounded PEC box parity (sheet={}, wall={}, fem_dofs={}): C00 err={:.3}%, C11 err={:.3}%, |C01| err={:.3}% (vs open-sides {:.3}%)",
+        pm_fine.panels.len(),
+        pm_fine.wall_panels.len(),
+        res_fem.dofs,
+        rel_self_0 * 100.0,
+        rel_self_1 * 100.0,
+        rel_mut * 100.0,
+        open_err_0 * 100.0
+    );
+    assert!(rel_self_0 < open_err_0, "side-wall PEC panels must substantially improve boxed C00 parity");
+    assert!(rel_self_0 < 0.005, "boxed C00 parity {:.3}% >= 0.5%", rel_self_0 * 100.0);
+    assert!(rel_self_1 < 0.005, "boxed C11 parity {:.3}% >= 0.5%", rel_self_1 * 100.0);
+    assert!(rel_mut < 0.005, "boxed |C01| parity {:.3}% >= 0.5%", rel_mut * 100.0);
+}
+
+#[test]
+fn planar_bem_squadds_3terminal_qcap_from_planar_model_under_2s() {
+    use femcore::mesh::cells::CellMesh;
+    use femcore::planar::{PlanarModel, PlanarModelOptions};
+    use nyx_physics::BcSpec;
+    use std::time::Instant;
+
+    // SQuADDS S1.4 / Ref.0 style 3-terminal QCap capacitor (pad_a, pad_b, coplanar gnd pocket) on Si/Vac cavity
+    let mut m = Model::new_3d();
+    let box_xy = 350.0e-6;
+    let sub = m.box_("sub", (-box_xy, -box_xy, -280.0e-6), (box_xy, box_xy, 0.0));
+    let air = m.box_("air", (-box_xy, -box_xy, 0.0), (box_xy, box_xy, 300.0e-6));
+
+    // Pocket hole [-170..170] x [-110..110] inside outer ground frame [-350..350]^2
+    let gnd_poly = m.polygons(
+        "gnd_poly",
+        vec![vec![pt(-box_xy, -box_xy), pt(box_xy, -box_xy), pt(box_xy, box_xy), pt(-box_xy, box_xy)]],
+        vec![vec![pt(-170.0e-6, -110.0e-6), pt(170.0e-6, -110.0e-6), pt(170.0e-6, 110.0e-6), pt(-170.0e-6, 110.0e-6)]],
+    );
+    let pad_a_poly = m.polygons(
+        "pad_a_poly",
+        vec![vec![
+            pt(-135.0e-6, -65.0e-6),
+            pt(-45.0e-6, -65.0e-6),
+            pt(-45.0e-6, -32.0e-6),
+            pt(-10.0e-6, -32.0e-6),
+            pt(-10.0e-6, -18.0e-6),
+            pt(-45.0e-6, -18.0e-6),
+            pt(-45.0e-6, 18.0e-6),
+            pt(-10.0e-6, 18.0e-6),
+            pt(-10.0e-6, 32.0e-6),
+            pt(-45.0e-6, 32.0e-6),
+            pt(-45.0e-6, 65.0e-6),
+            pt(-135.0e-6, 65.0e-6),
+        ]],
+        vec![],
+    );
+    let pad_b_poly = m.polygons(
+        "pad_b_poly",
+        vec![vec![
+            pt(135.0e-6, 65.0e-6),
+            pt(45.0e-6, 65.0e-6),
+            pt(45.0e-6, 10.0e-6),
+            pt(-6.0e-6, 10.0e-6),
+            pt(-6.0e-6, -10.0e-6),
+            pt(45.0e-6, -10.0e-6),
+            pt(45.0e-6, -65.0e-6),
+            pt(135.0e-6, -65.0e-6),
+        ]],
+        vec![],
+    );
+    m.sheet("gnd", gnd_poly, 0.0);
+    m.sheet("pad_a", pad_a_poly, 0.0);
+    m.sheet("pad_b", pad_b_poly, 0.0);
+    m.overlay(&[("sub", sub), ("air", air)]);
+    for sel in ["pad_a", "pad_b"] {
+        m.size(&format!("sz_{sel}"), Selector::Name(sel.into()), Some(Expr::Num(16.0e-6)), None, None);
+    }
+    m.size("sz_gnd", Selector::Name("gnd".into()), Some(Expr::Num(60.0e-6)), None, None);
+
+    let ev = evaluate(&m.list).unwrap();
+    let labels = ev.label_map().unwrap();
+    let layer_props = layer_props_from_labels(&labels, &[("sub", 11.45, 1.0e-5), ("air", 1.0, 0.0)]);
+    let mut pm_sheets = BTreeSet::new();
+    for s in ["pad_a", "pad_b", "gnd"] {
+        pm_sheets.extend(labels.boundary(s));
+    }
+    let pm = std::sync::Arc::new(
+        PlanarModel::from_evaluated(
+            &ev,
+            &labels,
+            &MeshPlan::simple(80.0e-6),
+            None,
+            &layer_props,
+            &pm_sheets,
+            true,
+            true,
+            true,
+            &PlanarModelOptions::default(),
+        )
+        .unwrap(),
+    );
+
+    let empty_mesh = Mesh::D3(CellMesh::<3>::new());
+    let mut spec = ProblemSpec::new("dfs", 2, "electrostatic");
+    spec.study.params = json!({ "formulation": "planar_bem", "freq": 5.0e9 });
+    spec.bcs = vec![
+        BcSpec { on: "pad_a".into(), kind: "terminal".into(), params: json!({ "name": "pad_a" }) },
+        BcSpec { on: "pad_b".into(), kind: "terminal".into(), params: json!({ "name": "pad_b" }) },
+        BcSpec { on: "gnd".into(), kind: "terminal".into(), params: json!({ "name": "gnd" }) },
+    ];
+    let resolver = PlanarModelTestResolver::from_model(pm.clone());
+    let mut ctx = Ctx::new(&resolver);
+    ctx.planar_model = Some(pm.clone());
+
+    let t0 = Instant::now();
+    let res = Dfs.solve(&empty_mesh, &spec, &mut ctx).unwrap();
+    let dt = t0.elapsed().as_secs_f64();
+    let cap = CapacitanceMatrixData::of(&res).unwrap();
+    assert_maxwell_spd_sym_rowsum("SQuADDS 3-terminal QCap PlanarModel", &cap.maxwell_matrix_f);
+    let c_ab = -cap.maxwell_matrix_f[0][1];
+    eprintln!(
+        "SQuADDS 3-terminal QCap PlanarModel: sheet={}, wall={}, time={dt:.3} s, C_a_b={c_ab:.3e} F, C_aa={:.3e} F",
+        pm.panels.len(),
+        pm.wall_panels.len(),
+        cap.maxwell_matrix_f[0][0]
+    );
+    assert!(c_ab > 5.0e-15 && c_ab < 200.0e-15, "unphysical SQuADDS coupling C_a_b = {c_ab:.3e}");
+    assert!(dt < 2.0, "SQuADDS 3-terminal PlanarModel solve took {dt:.3} s (>= 2.0 s)");
+    assert!(TlsMeta::of(&res).is_some());
+}

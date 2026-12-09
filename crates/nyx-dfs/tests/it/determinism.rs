@@ -15,6 +15,7 @@ use geom::model::{Model, RegionKind};
 use nyx_dfs::planar_bem::{solve_planar_bem_with_stack, LayeredStack};
 use nyx_dfs::{solve_electrostatics, solve_heat, solve_magnetostatics, Bc, BcKind, Problem, Study};
 use nyx_physics::{Scalar, SolveResult};
+use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
 fn push_solve_bits(out: &mut Vec<u64>, r: &SolveResult) {
@@ -87,6 +88,73 @@ fn planar_bem_bits() -> Vec<u64> {
     let r = solve_planar_bem_with_stack(&g.mesh, &p, Some(stack)).unwrap();
     let mut out = Vec::new();
     push_solve_bits(&mut out, &r);
+
+    // Boxed PlanarModel with grounded lateral PEC wall_panels + top/bottom PEC
+    let core_stack = femcore::planar::LayeredStack {
+        layers: vec![
+            femcore::planar::DielectricLayer {
+                z0: -100e-6,
+                z1: 0.0,
+                eps_r: 11.45,
+                mu_r: 1.0,
+                tan_delta: 0.0,
+                label: Some(1),
+                name: "sub".into(),
+            },
+            femcore::planar::DielectricLayer {
+                z0: 0.0,
+                z1: 100e-6,
+                eps_r: 1.0,
+                mu_r: 1.0,
+                tan_delta: 0.0,
+                label: Some(2),
+                name: "air".into(),
+            },
+        ],
+        z_sheet: 0.0,
+        bottom_pec: true,
+        top_pec: true,
+        bot_eps_r: 1.0,
+        bot_tan_delta: 0.0,
+        top_eps_r: 1.0,
+        top_tan_delta: 0.0,
+        box_bounds: Some(([-250e-6, 250e-6], [-250e-6, 250e-6])),
+    };
+    let sheets: BTreeSet<i32> = g.mesh.cell_labels.iter().copied().collect();
+    let pm = femcore::planar::PlanarModel::from_mesh_2d(
+        &g.mesh,
+        &sheets,
+        core_stack,
+        true,
+        &femcore::planar::PlanarModelOptions { generate_box_walls: true, target_wall_panels: 96 },
+    )
+    .unwrap();
+    let sheet_labs: Vec<BTreeSet<i32>> = (0..2)
+        .map(|term_idx| {
+            let mut s = BTreeSet::new();
+            for &blab in &p.bcs[term_idx].labels {
+                for f in 0..g.mesh.n_facets() {
+                    if g.mesh.facet_labels[f] == blab {
+                        let fv = g.mesh.facet(f);
+                        for c in 0..g.mesh.n_cells() {
+                            let cv = g.mesh.cell(c);
+                            if cv.contains(&fv[0]) && cv.contains(&fv[1]) {
+                                s.insert(g.mesh.cell_labels[c]);
+                            }
+                        }
+                    }
+                }
+            }
+            s
+        })
+        .collect();
+    let mut p_pm = p.clone();
+    p_pm.bcs = vec![
+        Bc { labels: sheet_labs[0].iter().copied().collect(), kind: BcKind::Terminal("pad_1".into()) },
+        Bc { labels: sheet_labs[1].iter().copied().collect(), kind: BcKind::Terminal("pad_2".into()) },
+    ];
+    let r_pm = nyx_dfs::solve_planar_bem_with_planar_model(&pm, &p_pm).unwrap();
+    push_solve_bits(&mut out, &r_pm);
     out
 }
 
@@ -189,6 +257,20 @@ fn magneto_bits() -> Vec<u64> {
     ];
     let r_ps = solve_magnetostatics(&g_loop.mesh, &p_ps).unwrap();
     push_solve_bits(&mut out, &r_ps);
+
+    let pm_loop = femcore::planar::PlanarModel::from_mesh_2d(
+        &g_loop.mesh,
+        &BTreeSet::new(),
+        femcore::planar::LayeredStack::homogeneous(1.0),
+        false,
+        &femcore::planar::PlanarModelOptions::default(),
+    )
+    .unwrap();
+    let sheet_lab = pm_loop.panels[0].sheet_label.unwrap_or(1);
+    let mut p_pm_loop = Problem::new(Study::Magnetostatic { formulation: "planar_stream".into() }, 1);
+    p_pm_loop.bcs = vec![Bc { labels: vec![sheet_lab], kind: BcKind::FluxLoop { name: "loop".into(), flux_wb: 1.0 } }];
+    let r_ps_pm = nyx_dfs::solve_planar_stream_from_model(&pm_loop, &p_pm_loop).unwrap();
+    push_solve_bits(&mut out, &r_ps_pm);
 
     // 3. Direct multi-terminal 3D electrostatic check via solve_electrostatics too
     let m3 = SimplexMesh::new(

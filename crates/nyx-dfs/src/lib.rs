@@ -33,9 +33,11 @@ pub use electro::{
 };
 pub use heat::{assemble_heat, heat_fields, solve_heat, solve_heat_mixed, solve_heat_states, HeatStates, HeatSystem};
 pub use heat_harmonic::{solve_heat_harmonic, solve_heat_harmonic_mixed};
-pub use magneto::{solve_magnetostatics, solve_magnetostatics_mixed, MU0};
+pub use magneto::{solve_magnetostatics, solve_magnetostatics_mixed, solve_planar_stream_from_model, MU0};
 pub use magnetodynamic::{solve_magnetodynamic, solve_magnetodynamic_mixed};
-pub use planar_bem::{layered_greens_function, solve_planar_bem, LayeredStack};
+pub use planar_bem::{
+    layered_greens_function, solve_planar_bem, solve_planar_bem_with_planar_model, LayeredStack,
+};
 pub use problem::{decode, Bc, BcKind, IeCoordKind, IeProfile, InfiniteElementSpec, Problem, Study, SIGMA_SB};
 
 use femcore::progress::{self, Progress};
@@ -888,6 +890,10 @@ impl Physics for Dfs {
         if !(1..=2).contains(&spec.order) {
             return Err(Error::Unsupported(format!("dfs supports element order 1 and 2, not {}", spec.order)));
         }
+        if mesh.n_cells() == 0 && spec_is_mesh_free_planar(spec) {
+            validate_mesh_free_planar_spec(spec, mesh)?;
+            return Ok(());
+        }
         check_mesh(mesh)?;
         Ok(())
     }
@@ -895,6 +901,10 @@ impl Physics for Dfs {
     fn validate_prepared(&self, spec: &ProblemSpec, mesh: &PreparedMesh) -> Result<(), Error> {
         if !(1..=2).contains(&spec.order) {
             return Err(Error::Unsupported(format!("dfs supports element order 1 and 2, not {}", spec.order)));
+        }
+        if mesh.mesh().n_cells() == 0 && spec_is_mesh_free_planar(spec) {
+            validate_mesh_free_planar_spec(spec, mesh.mesh())?;
+            return Ok(());
         }
         mesh.check()?;
         Ok(())
@@ -906,17 +916,12 @@ impl Physics for Dfs {
     }
 
     fn solve(&self, mesh: &Mesh, spec: &ProblemSpec, ctx: &mut Ctx) -> Result<SolveResult, Error> {
-        validate_spec(self, spec)?;
-        let prepared = ctx.ensure_prepared(mesh);
-        self.validate_prepared(spec, &prepared)?;
-        if ctx.frequency.is_none() && matches!(spec.study.kind.as_str(), "electrostatic" | "axisymmetric_electrostatic")
-        {
-            ctx.frequency =
-                spec.study.params.get("freq").and_then(|v| v.as_f64()).filter(|&f| f > 0.0 && f.is_finite());
-        }
-        let mut problem = decode(spec, ctx)?;
-        apply_transferred_inputs_dfs(mesh, &mut problem, ctx)?;
-        run_prepared(&prepared, &problem, &ctx.progress)
+        self.solve_inner(mesh, None, spec, ctx)
+    }
+
+    fn solve_prepared(&self, mesh: &Arc<PreparedMesh>, spec: &ProblemSpec, ctx: &mut Ctx) -> Result<SolveResult, Error> {
+        ctx.prepared_mesh = Some(Arc::clone(mesh));
+        self.solve_inner(mesh.mesh(), Some(mesh), spec, ctx)
     }
 
     fn sensitivity(
@@ -927,6 +932,142 @@ impl Physics for Dfs {
         req: &SensitivityRequest,
     ) -> Result<SensitivityReport, Error> {
         crate::sensitivity::compute_sensitivity(self, mesh, spec, ctx, req)
+    }
+}
+
+fn spec_formulation(spec: &ProblemSpec) -> String {
+    spec.study
+        .params
+        .get("formulation")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn spec_has_volumetric_only_flags(spec: &ProblemSpec) -> bool {
+    let adapt_passes = spec.study.params.get("adapt_passes").and_then(|v| v.as_i64()).unwrap_or(1);
+    let flux_bounds = spec.study.params.get("flux_bounds").and_then(|v| v.as_str()).unwrap_or("none");
+    let has_vol_bc = spec
+        .bcs
+        .iter()
+        .any(|bc| matches!(bc.kind.as_str(), "open" | "far_field" | "infinite_element"));
+    adapt_passes > 1 || flux_bounds != "none" || has_vol_bc
+}
+
+fn spec_is_mesh_free_planar(spec: &ProblemSpec) -> bool {
+    let form = spec_formulation(spec);
+    (spec.study.kind == "electrostatic" && form == "planar_bem")
+        || (spec.study.kind == "magnetostatic" && form == "planar_stream")
+}
+
+fn validate_mesh_free_planar_spec(spec: &ProblemSpec, mesh: &Mesh) -> Result<(), Error> {
+    if let Some((i, k)) = mesh.first_non_finite() {
+        return Err(Error::NonFinite(format!(
+            "the mesh has a non-finite coordinate (point {i}, axis {k}): NaN or infinity in the geometry"
+        )));
+    }
+    let form_name = if spec.study.kind == "magnetostatic" { "planar_stream" } else { "planar_bem" };
+    if spec.study.params.get("adapt_passes").and_then(|v| v.as_i64()).unwrap_or(1) > 1 {
+        return Err(Error::Unsupported(format!(
+            "{form_name} does not support volumetric multi-pass AMR ('adapt_passes > 1')"
+        )));
+    }
+    if let Some(fb) = spec.study.params.get("flux_bounds").and_then(|v| v.as_str()) {
+        if fb != "none" {
+            return Err(Error::Unsupported(format!(
+                "{form_name} is a 2D boundary/stream formulation and does not support 3D volumetric 'flux_bounds'"
+            )));
+        }
+    }
+    if spec
+        .bcs
+        .iter()
+        .any(|bc| matches!(bc.kind.as_str(), "open" | "far_field" | "infinite_element"))
+    {
+        return Err(Error::Unsupported(format!(
+            "{form_name} uses a 2D planar kernel and does not support volumetric 'open', 'far_field', or 'infinite_element' conditions"
+        )));
+    }
+    Ok(())
+}
+
+impl Dfs {
+    fn solve_inner(
+        &self,
+        mesh: &Mesh,
+        prepared_opt: Option<&PreparedMesh>,
+        spec: &ProblemSpec,
+        ctx: &mut Ctx,
+    ) -> Result<SolveResult, Error> {
+        validate_spec(self, spec)?;
+        if ctx.frequency.is_none() && matches!(spec.study.kind.as_str(), "electrostatic" | "axisymmetric_electrostatic")
+        {
+            ctx.frequency =
+                spec.study.params.get("freq").and_then(|v| v.as_f64()).filter(|&f| f > 0.0 && f.is_finite());
+        }
+
+        if let Some(pm_arc) = ctx.planar_model.as_ref().map(Arc::clone) {
+            let form = spec_formulation(spec);
+            let use_planar_bem = spec.study.kind == "electrostatic"
+                && (form == "planar_bem"
+                    || (form == "auto" && (mesh.n_cells() == 0 || !spec_has_volumetric_only_flags(spec))));
+            let use_planar_stream = spec.study.kind == "magnetostatic"
+                && (form == "planar_stream"
+                    || ((form == "auto" || form.is_empty()) && mesh.n_cells() == 0));
+
+            if use_planar_bem || use_planar_stream {
+                if !(1..=2).contains(&spec.order) {
+                    return Err(Error::Unsupported(format!(
+                        "dfs supports element order 1 and 2, not {}",
+                        spec.order
+                    )));
+                }
+                validate_mesh_free_planar_spec(spec, mesh)?;
+                let problem = decode(spec, ctx)?;
+                problem.check_finite().map_err(Error::NonFinite)?;
+                if ctx.progress.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let _installed = progress::install(&ctx.progress);
+                let first_line = ctx.progress.log().len();
+                let mut result = {
+                    let _s = progress::stage(format!(
+                        "solving mesh-free {} via PlanarModel ({} sheet panels, {} wall panels)",
+                        if use_planar_bem { "planar_bem" } else { "planar_stream" },
+                        pm_arc.panels.len(),
+                        pm_arc.wall_panels.len(),
+                    ));
+                    if use_planar_bem {
+                        planar_bem::solve_planar_bem_with_planar_model(&pm_arc, &problem)
+                    } else {
+                        magneto::solve_planar_stream_from_model(&pm_arc, &problem)
+                    }
+                    .map_err(Error::from_kernel)?
+                };
+                check_result_finite(&result)?;
+                if !problem.compute_cell_fields {
+                    for sol in &mut result.solutions {
+                        sol.cell_fields.clear();
+                        sol.cell_fields.shrink_to_fit();
+                    }
+                }
+                result.log.extend(ctx.progress.log().into_iter().skip(first_line));
+                return Ok(result);
+            }
+        }
+
+        let owned_prepared;
+        let prepared = match prepared_opt {
+            Some(p) => p,
+            None => {
+                owned_prepared = ctx.ensure_prepared(mesh);
+                &owned_prepared
+            }
+        };
+        self.validate_prepared(spec, prepared)?;
+        let mut problem = decode(spec, ctx)?;
+        apply_transferred_inputs_dfs(mesh, &mut problem, ctx)?;
+        run_prepared(prepared, &problem, &ctx.progress)
     }
 }
 
