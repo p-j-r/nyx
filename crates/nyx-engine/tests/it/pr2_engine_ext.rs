@@ -1344,3 +1344,99 @@ fn box_modes_preflight_rpc_runs_under_10ms_with_zero_geometry_zero_mesh_and_omit
     let f_tm110_exact = 299_792_458.0 / 2.0 * ((1.0_f64 / 20.0e-3).powi(2) + (1.0_f64 / 12.0e-3).powi(2)).sqrt();
     assert!((hom_modes[0]["freq_hz"].as_f64().unwrap() - f_tm110_exact).abs() / f_tm110_exact < 1e-10);
 }
+
+#[test]
+fn phase0_end_to_end_box_modes_aaa_and_lumped_element_quantization_closure() {
+    let mut e = Engine::new();
+
+    // 1. Pre-flight box_modes check on a 2.8mm x 2.8mm Si (300 um) + Air (300 um) package
+    let box_rep = cmd(
+        &mut e,
+        "analyse",
+        json!({
+            "analysis": "box_modes",
+            "params": {
+                "a_m": 2.8e-3,
+                "b_m": 2.8e-3,
+                "layers": [
+                    { "thickness_m": 300.0e-6, "eps_r": 11.45 },
+                    { "thickness_m": 300.0e-6, "eps_r": 1.0 }
+                ],
+                "f_min_hz": 1.0e9,
+                "f_max_hz": 15.0e9,
+                "band_hz": [3.0e9, 10.0e9]
+            }
+        }),
+    );
+    assert_eq!(box_rep["band_clear"], json!(true), "small package box must be mode-free in 3..10 GHz: {box_rep}");
+
+    // 2. Build 3D resonator + feedline with a passive `lumped_element` shunt C (where ImageProm CircuitRom is None)
+    cmd(&mut e, "project_new", json!({ "title": "Phase 0 E2E Closure", "dim": 3, "h": 420.0e-6, "ephemeral": true }));
+    cmd(&mut e, "add_box", json!({ "name": "si_box", "min": [-1.4e-3, -1.4e-3, -300.0e-6], "max": [1.4e-3, 1.4e-3, 0.0] }));
+    cmd(&mut e, "add_box", json!({ "name": "air_box", "min": [-1.4e-3, -1.4e-3, 0.0], "max": [1.4e-3, 1.4e-3, 300.0e-6] }));
+    cmd(&mut e, "add_rect", json!({ "name": "p1_2d", "min": [-520.0e-6, -1.4e-3], "max": [-340.0e-6, -0.9e-3] }));
+    cmd(&mut e, "add_sheet", json!({ "name": "port1_sheet", "input": "p1_2d", "z": 0.0 }));
+    cmd(&mut e, "add_rect", json!({ "name": "feed_2d", "min": [-520.0e-6, -0.9e-3], "max": [-340.0e-6, 0.9e-3] }));
+    cmd(&mut e, "add_sheet", json!({ "name": "feed_trace", "input": "feed_2d", "z": 0.0 }));
+    cmd(&mut e, "add_rect", json!({ "name": "p2_2d", "min": [-520.0e-6, 0.9e-3], "max": [-340.0e-6, 1.4e-3] }));
+    cmd(&mut e, "add_sheet", json!({ "name": "port2_sheet", "input": "p2_2d", "z": 0.0 }));
+    cmd(&mut e, "add_rect", json!({ "name": "pad1_2d", "min": [-100.0e-6, -0.9e-3], "max": [500.0e-6, -100.0e-6] }));
+    cmd(&mut e, "add_sheet", json!({ "name": "res_pad1", "input": "pad1_2d", "z": 0.0 }));
+    cmd(&mut e, "add_rect", json!({ "name": "pad2_2d", "min": [-100.0e-6, 100.0e-6], "max": [500.0e-6, 0.9e-3] }));
+    cmd(&mut e, "add_sheet", json!({ "name": "res_pad2", "input": "pad2_2d", "z": 0.0 }));
+    cmd(&mut e, "add_rect", json!({ "name": "le_2d", "min": [80.0e-6, -100.0e-6], "max": [320.0e-6, 100.0e-6] }));
+    cmd(&mut e, "add_sheet", json!({ "name": "shunt_elem", "input": "le_2d", "z": 0.0 }));
+    cmd(&mut e, "add_overlay", json!({ "regions": [{ "name": "si", "input": "si_box" }, { "name": "air", "input": "air_box" }] }));
+
+    cmd(&mut e, "add_physics", json!({
+        "physics": "ems",
+        "study": "driven",
+        "order": 1,
+        "study_params": {
+            "f_min": 3.0e9,
+            "f_max": 10.0e9,
+            "n_points": 61,
+            "sweep_mode": "adaptive_aaa",
+            "aaa_tol": 1e-3,
+            "max_hdm_solves": 16
+        }
+    }));
+    cmd(&mut e, "set_material", json!({ "physics": "ems", "region": "si", "material": { "eps_r": 11.45 } }));
+    cmd(&mut e, "set_material", json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0 } }));
+    cmd(&mut e, "add_condition", json!({ "physics": "ems", "on": "feed_trace", "kind": "pec", "params": {} }));
+    cmd(&mut e, "add_condition", json!({ "physics": "ems", "on": "res_pad1", "kind": "pec", "params": {} }));
+    cmd(&mut e, "add_condition", json!({ "physics": "ems", "on": "res_pad2", "kind": "pec", "params": {} }));
+    cmd(&mut e, "add_condition", json!({ "physics": "ems", "on": "port1_sheet", "kind": "lumped_port", "params": { "name": "p1", "Z_0": 50.0, "direction": [0.0, 1.0, 0.0] } }));
+    cmd(&mut e, "add_condition", json!({ "physics": "ems", "on": "port2_sheet", "kind": "lumped_port", "params": { "name": "p2", "Z_0": 50.0, "direction": [0.0, 1.0, 0.0] } }));
+    cmd(&mut e, "add_condition", json!({ "physics": "ems", "on": "shunt_elem", "kind": "lumped_element", "params": { "name": "lc_shunt", "l_h": 15.0e-9, "c_f": 50.0e-15, "direction": [0.0, 1.0, 0.0] } }));
+
+    cmd(&mut e, "solve_run", json!({ "physics": "ems" }));
+    let res = &e.result("ems").unwrap().0;
+    assert!(nyx_physics::CircuitRom::of(res).is_none(), "lumped_element disables intrusive ImageProm CircuitRom");
+    let pd = nyx_physics::DrivenPortData::of(res).expect("DrivenPortData present");
+    assert_eq!(pd.freqs_hz.len(), 61);
+    assert!(pd.hdm_solves <= 16, "expected AAA <= 16 HDM solves on 61-pt grid, got {}", pd.hdm_solves);
+
+    // 3. Close the quantization loop via Phase 0A through epr, hamiltonian, and circuit_quantize
+    let epr_rep = cmd(&mut e, "analyse", json!({
+        "analysis": "epr",
+        "physics": "ems",
+        "params": { "ej_hz_override": { "p1": 15.0e9 }, "vf_order": 8 }
+    }));
+    assert!(epr_rep["equipartition_error"].as_f64().unwrap() < 1e-8, "{epr_rep}");
+
+    let ham_rep = cmd(&mut e, "analyse", json!({
+        "analysis": "hamiltonian",
+        "physics": "ems",
+        "params": { "basis": "normal_fock", "ej_hz_override": { "p1": 15.0e9 }, "vf_order": 8 }
+    }));
+    assert!(!ham_rep["f01_Hz"].as_array().unwrap().is_empty(), "{ham_rep}");
+
+    let cq_rep = cmd(&mut e, "circuit_quantize", json!({
+        "from_fem": {
+            "em_slot": "ems",
+            "junctions": [{ "name": "JJ1", "node_a": "p1", "e_j_GHz": 15.0, "c_j_fF": 2.0 }]
+        }
+    }));
+    assert!(!cq_rep["spectrum"]["f01_hz"].as_array().unwrap().is_empty(), "{cq_rep}");
+}

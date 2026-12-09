@@ -23,7 +23,7 @@ decisions:
 ## Invariants
 - Voigt order `(x, z, y)` via `femcore::section`; M-PML / adiabatic stabilization against backward-wave instability; honest signed `Q` without `f.im.abs()` masking; outer PML wall Dirichlet clamping by default.
 - Supports `damping` (`auto`, `perturbative`, `full`, `off`), `min_freq_hz`, `symmetry` mirror planes (`even`/`odd`), and `solver` (`auto`, `amg_lobpcg`, `mixed_fp32`).
-- Coupled piezoelectric saddle-point systems use symmetric Ruiz equilibration + `PiezoSchurPc`.
+- Coupled piezoelectric saddle-point systems use symmetric Ruiz equilibration + `PiezoSchurPc`; `Study::Driven` supports `sweep_mode` (`"auto"`, `"prom"`, `"adaptive_aaa"`, `"uniform"`) and `aaa_tol` (`femcore::linalg::aaa`).
 
 ## Known Limits
 - `solid.rs`, `pml.rs`, and `piezo_asm.rs` use parallel static-pattern CSR assembly and `DomainTable` (`waveguide.rs` static-pattern migration remains optional).

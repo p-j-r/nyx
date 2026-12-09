@@ -577,7 +577,9 @@ fn plane_has_nonzero_signal(planes: &[Vec<Vec<[f64; 2]>>]) -> bool {
         .any(|&[re, im]| re.abs() > 0.0 || im.abs() > 0.0)
 }
 
-fn extract_uniform_s_and_r0(ports: &DrivenPortData) -> Result<(Vec<String>, Vec<f64>, Vec<Dense<C64>>, Vec<f64>), Error> {
+type ExtractedPortData = (Vec<String>, Vec<f64>, Vec<Dense<C64>>, Vec<f64>);
+
+fn extract_uniform_s_and_r0(ports: &DrivenPortData) -> Result<ExtractedPortData, Error> {
     ports.validate_finite()?;
     let p = ports.ports.len();
     let nf = ports.freqs_hz.len();
@@ -803,6 +805,7 @@ fn fit_best_s_macromodel(
     best.ok_or_else(|| Error::invalid("Vector Fitting failed to produce a valid scattering macromodel"))
 }
 
+#[allow(clippy::needless_range_loop)]
 fn eval_ss_z_open(sys: &StateSpaceSystem, r0: &[f64], s: C64, omega_scale: f64) -> Option<Vec<Vec<C64>>> {
     let nx = sys.a.len();
     let p = r0.len();
@@ -857,6 +860,7 @@ fn eval_ss_z_open(sys: &StateSpaceSystem, r0: &[f64], s: C64, omega_scale: f64) 
     Some(z_out)
 }
 
+#[allow(clippy::needless_range_loop)]
 fn extract_z_open_poles(sys: &StateSpaceSystem, omega_scale: f64) -> Result<Vec<C64>, Error> {
     let nx = sys.a.len();
     let p = sys.d.len();
@@ -1488,8 +1492,8 @@ pub fn synthesize_foster_from_port_data(
     let mut row_idx = 0usize;
     for (_, r_vec) in dc_rows {
         m_r[row_idx][row_idx] = 1.0;
-        for q in 0..p {
-            b_r[row_idx][q] = sqrt_eps0 * r_vec[q];
+        for (dst, &src) in b_r[row_idx].iter_mut().zip(r_vec.iter().take(p)) {
+            *dst = sqrt_eps0 * src;
         }
         row_idx += 1;
     }
@@ -1499,16 +1503,16 @@ pub fn synthesize_foster_from_port_data(
         if has_genuine_loss && *gamma_k > 1.0e-7 * mode.omega_rad_s {
             c_r[row_idx][row_idx] = *gamma_k / C0;
         }
-        for q in 0..p {
-            b_r[row_idx][q] = sqrt_eps0 * mode.residue_vec[q];
+        for (dst, &src) in b_r[row_idx].iter_mut().zip(mode.residue_vec.iter().take(p)) {
+            *dst = sqrt_eps0 * src;
         }
         row_idx += 1;
     }
     for (w_hf, b_hf) in hf_rows {
         m_r[row_idx][row_idx] = 1.0;
         k_r[row_idx][row_idx] = MU0 * EPS0 * w_hf * w_hf;
-        for q in 0..p {
-            b_r[row_idx][q] = sqrt_eps0 * b_hf[q];
+        for (dst, &src) in b_r[row_idx].iter_mut().zip(b_hf.iter().take(p)) {
+            *dst = sqrt_eps0 * src;
         }
         row_idx += 1;
     }

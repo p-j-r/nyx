@@ -705,7 +705,9 @@ fn c_div(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
     [(a[0] * b[0] + a[1] * b[1]) / den, (a[1] * b[0] - a[0] * b[1]) / den]
 }
 
-fn c2_z_to_s_y(z: &[[[f64; 2]; 2]; 2], r0: f64) -> (Vec<Vec<[f64; 2]>>, Vec<Vec<[f64; 2]>>) {
+type CMat = Vec<Vec<[f64; 2]>>;
+
+fn c2_z_to_s_y(z: &[[[f64; 2]; 2]; 2], r0: f64) -> (CMat, CMat) {
     let inv_det = |m: &[[[f64; 2]; 2]; 2]| -> [[[f64; 2]; 2]; 2] {
         let ad = c_mul(m[0][0], m[1][1]);
         let bc = c_mul(m[0][1], m[1][0]);

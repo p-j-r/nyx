@@ -3387,7 +3387,7 @@ fn eval_driven_sweep_pass(
         }
 
         let mut min_s_metric = f64::INFINITY;
-        for (k, (&w, mut s_k)) in omegas.iter().zip(aaa_out.matrices.into_iter()).enumerate() {
+        for (k, (&w, mut s_k)) in omegas.iter().zip(aaa_out.matrices).enumerate() {
             zero_inactive_channels(asm, w, &mut s_k);
             let mut z_phys_k = Vec::with_capacity(p_ports);
             let mut z_circ_k = Vec::with_capacity(p_ports);

@@ -360,10 +360,12 @@ impl HMatrix2d {
         opts: HMatrix2dOptions,
         par: bool,
     ) -> Result<Self, String> {
-        assert!(
-            !<HMatScalar as Scalar>::IS_COMPLEX,
-            "HMatrix2d symmetric storage does not support complex non-Hermitian symmetric operators"
-        );
+        const {
+            assert!(
+                !<HMatScalar as Scalar>::IS_COMPLEX,
+                "HMatrix2d symmetric storage does not support complex non-Hermitian symmetric operators"
+            );
+        }
         crate::progress::check()?;
         let n = boxes.len();
         if n > opts.max_n {
@@ -617,10 +619,6 @@ impl LinearOperator<f64> for HMatrix2d {
                     const _: () = assert!(
                         !<HMatScalar as Scalar>::IS_COMPLEX,
                         "HMatrix2d LowRankOff lower-triangle dotc assumes real or Hermitian symmetry"
-                    );
-                    assert!(
-                        !<HMatScalar as Scalar>::IS_COMPLEX,
-                        "HMatrix2d LowRankOff lower-triangle matvec cannot be used on complex non-Hermitian symmetric operators"
                     );
                     let xc = &x_p[*c0..*c0 + lr.n];
                     let (yr_slice, yc_slice) = {
