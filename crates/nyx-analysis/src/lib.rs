@@ -65,7 +65,10 @@ pub use cavity_metrics::{
 pub use circuit::{
     compute_coherence, export_circuit,
     fem_bridge::{build_circuit_spec_from_fem, circuit_spec_from_rom, FemBridgeOptions, FemJunctionOverlay},
-    foster::{eval_foster_z_open, synthesize_foster_network, FosterMode, FosterNetwork, FosterOptions},
+    foster::{
+        eval_foster_z_open, synthesize_foster_from_port_data, synthesize_foster_network, FosterMode, FosterNetwork,
+        FosterOptions, PortFosterDiagnostic, PortFosterOptions, PortFosterResult,
+    },
     inspect_circuit, inspect_circuit_with_rom, quantize_circuit, sweep_circuit, CircuitHandleState,
     CircuitInspectQuery, CircuitQuantizeReport, CircuitSweepAxis, CircuitSweepPoint, CircuitSweepReport,
     CircuitSweepRequest, CoherenceReport, CoherenceRequest, InspectOperatorKind, NoiseChannelRate, PurcellPortInput,

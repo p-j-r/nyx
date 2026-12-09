@@ -324,7 +324,12 @@ fn append_circuit_rom_branches(
 
     // Determine active nonlinear ports (lumped_jj, or ports named by user junctions, else all ports)
     let j_names: BTreeSet<&str> = junctions.iter().map(|j| j.name.as_str()).collect();
-    let j_nodes: BTreeSet<&str> = junctions.iter().map(|j| j.node_a.as_str()).collect();
+    let mut j_nodes: BTreeSet<&str> = junctions.iter().map(|j| j.node_a.as_str()).collect();
+    for j in junctions {
+        if j.node_b != gnd_name {
+            j_nodes.insert(j.node_b.as_str());
+        }
+    }
     let mut act_indices: Vec<usize> = rom
         .ports
         .iter()
