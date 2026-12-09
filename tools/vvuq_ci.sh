@@ -197,8 +197,8 @@ run_tier3() {
           cargo +nightly miri test -p nyx-store --lib -- --skip archive::
         '
       done
-      # Third-party `crossbeam-epoch 0.9.21` inside `rayon` requires Tree Borrows (without strict-provenance) and `-Zmiri-ignore-leaks` for global pool threads.
-      run_step "Miri (Tree Borrows + rayon, NYX_THREADS=2)" env NYX_THREADS=2 MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-ignore-leaks -Zmiri-disable-isolation" bash -c '
+      # Third-party `crossbeam-epoch 0.9.21` inside `rayon` requires Tree Borrows (without strict-provenance) and `-Zmiri-ignore-leaks` for global pool threads; `-Zmiri-deterministic-floats` prevents ±1-ULP trig perturbation in `nyx-physics::lumped` exact-equality checks.
+      run_step "Miri (Tree Borrows + rayon, NYX_THREADS=2)" env NYX_THREADS=2 MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-ignore-leaks -Zmiri-disable-isolation -Zmiri-deterministic-floats" bash -c '
         set -euo pipefail
         cargo +nightly miri test -p femcore --lib linalg::par::
         cargo +nightly miri test -p femcore --lib linalg::csr::
@@ -241,7 +241,8 @@ run_tier3() {
     fi
 
     if command -v cargo-bolero >/dev/null 2>&1; then
-      run_step "Bolero time-boxed libFuzzer + ASan campaigns (900s/target)" bash -c '
+      # Override `cargo-bolero 0.13.0`'s forced `-Clink-dead-code` flag to prevent `pulp v0.22.3` `E0080` compile errors under nightly.
+      run_step "Bolero time-boxed libFuzzer + ASan campaigns (900s/target)" env RUSTFLAGS="-Clink-dead-code=no" bash -c '
         set -euo pipefail
         cargo +nightly bolero test -p geom --engine libfuzzer --sanitizer address -T 900s fuzz_gds::fuzz_gds_raw_bytes_no_panic
         cargo +nightly bolero test -p geom --engine libfuzzer --sanitizer address -T 900s fuzz_gds::fuzz_gds_structured_paths_rec_box_and_library_no_panic
