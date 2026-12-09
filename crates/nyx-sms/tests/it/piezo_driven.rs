@@ -183,6 +183,8 @@ fn mason_1d_baw_analytical_y_and_c0_match_in_3d_and_mixed_prom_vs_hdm() {
                 seed_freqs_hz: vec![],
                 solver: solver.into(),
                 blr_tol: 1e-8,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             2,
         );
@@ -292,6 +294,8 @@ fn two_port_reciprocity_passivity_and_conductor_terminal() {
             seed_freqs_hz: vec![],
             solver: "auto".into(),
             blr_tol: 1e-8,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         1,
     );
@@ -377,6 +381,8 @@ fn mixed_cell_pml_driven_sweep_absorbs_and_matches_hdm() {
                 seed_freqs_hz: vec![],
                 solver: "auto".into(),
                 blr_tol: 1e-8,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             2,
         );
@@ -481,6 +487,8 @@ fn driven_negative_validation_and_spec_decode() {
             seed_freqs_hz: vec![],
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         1,
     );
@@ -491,4 +499,79 @@ fn driven_negative_validation_and_spec_decode() {
         Bc { labels: vec![6], kind: BcKind::Terminal { name: "b".into(), z0_ohm: 50.0 } },
     ];
     assert!(nyx_sms::run(&mesh, &prob_overlap, &femcore::progress::Progress::new()).is_err());
+}
+
+#[test]
+fn piezo_driven_aaa_sweep_matches_uniform_hdm_across_101_points() {
+    let (lx, ly, d) = (0.4e-6, 0.4e-6, 2.0e-6);
+    let simplex = block(lx, ly, d, 1, 1, 16);
+    let mesh = Mesh::from_solver_mesh(&simplex).unwrap();
+    let mats = build_aln_materials(2.0e-4, 1.0e-3, [0.0, 0.0, 0.0]);
+    let freqs_hz: Vec<f64> = (0..101).map(|k| 2.45e9 + 0.60e9 * (k as f64) / 100.0).collect();
+
+    let make_prob = |sweep_mode: &str| {
+        let mut prob = Problem::new(
+            Study::Driven {
+                f_min: freqs_hz[0],
+                f_max: *freqs_hz.last().unwrap(),
+                n_points: freqs_hz.len(),
+                freqs_hz: Some(freqs_hz.clone()),
+                prom_tol: Some(1e-7),
+                max_hdm_solves: 16,
+                strict_prom_tol: false,
+                seed_freqs_hz: vec![],
+                solver: "auto".into(),
+                blr_tol: 1e-8,
+                sweep_mode: sweep_mode.into(),
+                aaa_tol: 1e-3,
+            },
+            2,
+        );
+        prob.materials = mats.clone();
+        prob.bcs.push(Bc { labels: vec![1, 6], kind: BcKind::Fixed { fixed: [true, false, false], values: [0.0; 3] } });
+        prob.bcs.push(Bc { labels: vec![2, 5], kind: BcKind::Fixed { fixed: [false, true, false], values: [0.0; 3] } });
+        prob.bcs.push(Bc { labels: vec![3], kind: BcKind::Ground });
+        prob.bcs.push(Bc { labels: vec![4], kind: BcKind::Terminal { name: "top".into(), z0_ohm: 50.0 } });
+        prob
+    };
+
+    let prog = femcore::progress::Progress::new();
+    let res_aaa = nyx_sms::run(&mesh, &make_prob("adaptive_aaa"), &prog).unwrap();
+    let res_unif = nyx_sms::run(&mesh, &make_prob("uniform"), &prog).unwrap();
+    let res_auto = nyx_sms::run(&mesh, &make_prob("auto"), &prog).unwrap();
+
+    let d_aaa = DrivenPortData::of(&res_aaa).unwrap();
+    let d_unif = DrivenPortData::of(&res_unif).unwrap();
+    let d_auto = DrivenPortData::of(&res_auto).unwrap();
+
+    assert_eq!(d_aaa.freqs_hz.len(), 101);
+    assert_eq!(d_unif.hdm_solves, 101);
+    assert!(d_aaa.hdm_solves <= 16, "expected AAA hdm_solves <= 16, got {}", d_aaa.hdm_solves);
+    assert_eq!(res_aaa.scalar("symbolic_count"), Some(1.0), "AAA must reuse single symbolic LU");
+    assert_eq!(res_unif.scalar("symbolic_count"), Some(1.0));
+    assert!(d_auto.hdm_solves < 16, "auto on affine piezo must keep ImageProm");
+
+    let dg_aaa = res_aaa.diagnostics.as_ref().unwrap();
+    assert!(
+        dg_aaa.warnings.iter().any(|w| w.code == "adaptive_aaa_sweep"),
+        "expected adaptive_aaa_sweep diagnostic, got {:?}",
+        dg_aaa.warnings
+    );
+    assert!(
+        res_auto.diagnostics.as_ref().unwrap().solver_kind.starts_with("prom_"),
+        "expected auto to retain ImageProm on affine piezo, got {:?}",
+        res_auto.diagnostics.as_ref().unwrap().solver_kind
+    );
+
+    let mut max_s_err = 0.0_f64;
+    for k in 0..101 {
+        let sa = c(d_aaa.s_matrix[k][0][0][0], d_aaa.s_matrix[k][0][0][1]);
+        let su = c(d_unif.s_matrix[k][0][0][0], d_unif.s_matrix[k][0][0][1]);
+        max_s_err = max_s_err.max((sa - su).norm());
+    }
+    assert!(
+        max_s_err < 1e-3,
+        "101-pt piezo AAA vs uniform HDM max |S11| discrepancy {max_s_err:.3e} >= 1e-3 (hdm_solves={})",
+        d_aaa.hdm_solves
+    );
 }

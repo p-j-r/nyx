@@ -167,6 +167,8 @@ fn sms_piezo_static_eigen_and_driven_populate_diagnostics_and_passivity() {
         seed_freqs_hz: vec![],
         solver: "auto".into(),
         blr_tol: 0.0,
+        sweep_mode: "auto".into(),
+        aaa_tol: 1e-3,
     };
     let r_hdm = run(&mesh, &p_hdm, &prog).unwrap();
     assert_diag(&r_hdm, "piezo_driven_hdm");
@@ -184,6 +186,8 @@ fn sms_piezo_static_eigen_and_driven_populate_diagnostics_and_passivity() {
         seed_freqs_hz: vec![],
         solver: "auto".into(),
         blr_tol: 0.0,
+        sweep_mode: "auto".into(),
+        aaa_tol: 1e-3,
     };
     let r_prom = run(&mesh, &p_prom, &prog).unwrap();
     assert_diag(&r_prom, "piezo_driven_prom");

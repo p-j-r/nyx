@@ -281,6 +281,8 @@ fn poynting_power_balance_driven_cavity() {
             seed_freqs_hz: Vec::new(),
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );
@@ -435,6 +437,8 @@ fn poynting_power_balance_1w_waveport_section() {
             seed_freqs_hz: Vec::new(),
             solver: "direct".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );
@@ -621,6 +625,8 @@ fn solve_nport_box(n_ports: usize, eps_im: f64) -> (SolveResult, DrivenPortData)
             seed_freqs_hz: Vec::new(),
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );
@@ -676,6 +682,8 @@ fn multiport_3_and_4_port_passivity_reciprocity_and_port_permutation() {
                 seed_freqs_hz: Vec::new(),
                 solver: "auto".into(),
                 blr_tol: 1e-6,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             2,
         );
@@ -779,6 +787,8 @@ fn rigid_euclidean_invariance_mesh_and_geometry_remesh() {
                 seed_freqs_hz: Vec::new(),
                 solver: "auto".into(),
                 blr_tol: 1e-6,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             2,
         );
@@ -972,6 +982,8 @@ fn vertex_cell_permutation_dimensional_scaling_and_floquet_symmetry() {
                 seed_freqs_hz: Vec::new(),
                 solver: "auto".into(),
                 blr_tol: 1e-6,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             2,
         );

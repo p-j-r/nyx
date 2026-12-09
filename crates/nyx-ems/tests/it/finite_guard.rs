@@ -176,6 +176,8 @@ fn nan_and_infinite_study_parameters_are_refused() {
                 seed_freqs_hz: vec![],
                 solver: "auto".into(),
                 blr_tol: 0.0,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             Study::Driven {
                 f_min: 5e9,
@@ -188,6 +190,8 @@ fn nan_and_infinite_study_parameters_are_refused() {
                 seed_freqs_hz: vec![],
                 solver: "auto".into(),
                 blr_tol: 0.0,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             Study::Driven {
                 f_min: 5e9,
@@ -200,6 +204,8 @@ fn nan_and_infinite_study_parameters_are_refused() {
                 seed_freqs_hz: vec![],
                 solver: "auto".into(),
                 blr_tol: 0.0,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             Study::Driven {
                 f_min: 5e9,
@@ -212,6 +218,8 @@ fn nan_and_infinite_study_parameters_are_refused() {
                 seed_freqs_hz: vec![],
                 solver: "auto".into(),
                 blr_tol: 0.0,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             Study::Driven {
                 f_min: 5e9,
@@ -224,6 +232,8 @@ fn nan_and_infinite_study_parameters_are_refused() {
                 seed_freqs_hz: vec![bad],
                 solver: "auto".into(),
                 blr_tol: 0.0,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             Study::Driven {
                 f_min: 5e9,
@@ -236,6 +246,22 @@ fn nan_and_infinite_study_parameters_are_refused() {
                 seed_freqs_hz: vec![],
                 solver: "auto".into(),
                 blr_tol: bad,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
+            },
+            Study::Driven {
+                f_min: 5e9,
+                f_max: 10e9,
+                n_points: 5,
+                freqs_hz: None,
+                prom_tol: None,
+                max_hdm_solves: 12,
+                strict_prom_tol: false,
+                seed_freqs_hz: vec![],
+                solver: "auto".into(),
+                blr_tol: 0.0,
+                sweep_mode: "auto".into(),
+                aaa_tol: bad,
             },
             Study::Eme {
                 freq: bad,

@@ -51,6 +51,10 @@ pub use effective::{
     CsmBlockSpec, CsmMultiBlockResult, DerivativeResult, EffectiveHamiltonian, InspectOperatorKind,
     InspectOperatorTarget, LinearDissipationSummary, MatrixElementResult, SpectralSummary,
 };
+pub use foster::{
+    eval_foster_z_open, eval_rom_z_open, synthesize_foster_from_port_data, synthesize_foster_network, FosterMode,
+    FosterNetwork, FosterOptions, PortFosterDiagnostic, PortFosterOptions, PortFosterResult,
+};
 pub use floquet::{
     build_dimensionless_drive_operator, build_sambe_floquet_matrix, compute_floquet_analysis,
     compute_floquet_sweep_from_matrix, magnus_ac_stark_coeffs, monodromy_quasienergies, FloquetBranchPoint,

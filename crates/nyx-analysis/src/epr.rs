@@ -19,10 +19,11 @@
 //!   (`squid_asymmetry`, `squid_flux_phi0`) parameters are supplied in `params`.
 #![allow(clippy::needless_range_loop)]
 
+use crate::circuit::foster::{synthesize_foster_from_port_data, PortFosterOptions};
 use crate::Analysis;
 use femcore::linalg::driver::{dense_eigh, dense_gen_eigh};
 use femcore::linalg::scalar::C64;
-use nyx_physics::{CircuitRom, Error, Mesh, ModeEnergyRow, RomPort, SolveResult};
+use nyx_physics::{CircuitRom, DrivenPortData, Error, Mesh, ModeEnergyRow, RomPort, SolveResult};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -240,9 +241,9 @@ impl EprReport {
     }
 }
 
-/// True when `result` carries a [`CircuitRom`] payload that [`EprAnalysis`] can process.
+/// True when `result` carries a [`CircuitRom`] or [`DrivenPortData`] payload that [`EprAnalysis`] can process.
 pub fn epr_applies(result: &SolveResult) -> bool {
-    CircuitRom::of(result).is_some()
+    CircuitRom::of(result).is_some() || DrivenPortData::of(result).is_some()
 }
 
 fn validate_asymmetry(d: f64, ctx: &str) -> Result<f64, Error> {
@@ -282,6 +283,36 @@ pub fn resolve_ports_with_overrides(ports: &[RomPort], params: &Value) -> Result
                 return Err(Error::invalid(format!("ej_hz_override['{k}'] must be a finite positive frequency in Hz")));
             }
             ej_map.insert(k.clone(), val);
+        }
+    }
+
+    let mut el_map: BTreeMap<String, f64> = BTreeMap::new();
+    if let Some(obj) = params.get("el_hz_override").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let val = v
+                .as_f64()
+                .ok_or_else(|| Error::invalid(format!("el_hz_override['{k}'] must be a non-negative number (Hz)")))?;
+            if !(val >= 0.0 && val.is_finite()) {
+                return Err(Error::invalid(format!(
+                    "el_hz_override['{k}'] must be a finite non-negative frequency in Hz"
+                )));
+            }
+            el_map.insert(k.clone(), val);
+        }
+    }
+
+    let mut cj_map: BTreeMap<String, f64> = BTreeMap::new();
+    if let Some(obj) = params.get("cj_f_override").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let val = v
+                .as_f64()
+                .ok_or_else(|| Error::invalid(format!("cj_f_override['{k}'] must be a non-negative number (F)")))?;
+            if !(val >= 0.0 && val.is_finite()) {
+                return Err(Error::invalid(format!(
+                    "cj_f_override['{k}'] must be a finite non-negative capacitance in F"
+                )));
+            }
+            cj_map.insert(k.clone(), val);
         }
     }
 
@@ -327,7 +358,14 @@ pub fn resolve_ports_with_overrides(ports: &[RomPort], params: &Value) -> Result
         _ => return Err(Error::invalid("squid_flux_phi0 must be a finite number or a port-keyed object")),
     }
 
-    for k in lj_map.keys().chain(ej_map.keys()).chain(asym_map.keys()).chain(sflux_map.keys()) {
+    for k in lj_map
+        .keys()
+        .chain(ej_map.keys())
+        .chain(el_map.keys())
+        .chain(cj_map.keys())
+        .chain(asym_map.keys())
+        .chain(sflux_map.keys())
+    {
         if !out.iter().any(|p| &p.name == k) {
             return Err(Error::invalid(format!(
                 "override port '{k}' does not match any port in CircuitRom ({:?})",
@@ -345,7 +383,12 @@ pub fn resolve_ports_with_overrides(ports: &[RomPort], params: &Value) -> Result
     };
 
     for (idx, port) in out.iter_mut().enumerate() {
-        if !is_nonlinear_port(port) && !lj_map.contains_key(&port.name) && !ej_map.contains_key(&port.name) {
+        if !is_nonlinear_port(port)
+            && !lj_map.contains_key(&port.name)
+            && !ej_map.contains_key(&port.name)
+            && !el_map.contains_key(&port.name)
+            && !cj_map.contains_key(&port.name)
+        {
             continue;
         }
         let (l0, e0) = resolve_jj_l_and_ej(port.l_j_h.unwrap_or(0.0), port.e_j_hz.unwrap_or(0.0));
@@ -365,6 +408,19 @@ pub fn resolve_ports_with_overrides(ports: &[RomPort], params: &Value) -> Result
             }
             port.e_j_hz = Some(ej_new);
             port.l_j_h = Some(scale / ej_new);
+        }
+        if let Some(&el_new) = el_map.get(&port.name) {
+            let el0 = port.e_l_hz.unwrap_or(0.0);
+            if (el_new - el0).abs() > 1e-15 * el0.max(1.0) {
+                has_override = true;
+            }
+            port.e_l_hz = (el_new > 0.0).then_some(el_new);
+        }
+        if let Some(&cj_new) = cj_map.get(&port.name) {
+            if (cj_new - port.c_j_f).abs() > 1e-15 * port.c_j_f.max(1e-30) {
+                has_override = true;
+            }
+            port.c_j_f = cj_new;
         }
 
         if let Some(&d_port) = asym_map.get(&port.name) {
@@ -597,27 +653,228 @@ pub fn project_rom_modes(rom: &CircuitRom, ports: &[RomPort]) -> Result<Vec<Mode
     Ok(rows)
 }
 
+/// Parses `PortFosterOptions` overrides from JSON analysis `params`.
+pub(crate) fn parse_port_foster_options(params: &Value) -> Result<PortFosterOptions, Error> {
+    let mut opts = PortFosterOptions::default();
+    if let Some(v) = params.get("vf_order") {
+        if !v.is_null() {
+            let ord = v.as_u64().ok_or_else(|| Error::invalid("vf_order must be a positive integer"))?;
+            if ord == 0 {
+                return Err(Error::invalid("vf_order must be >= 1"));
+            }
+            opts.vf_order = Some(ord as usize);
+        }
+    }
+    if let Some(mm) = params.get("max_modes").and_then(|v| v.as_u64()) {
+        opts.max_modes = mm.max(1) as usize;
+    }
+    if let Some(fmin) = params.get("f_min_hz").and_then(|v| v.as_f64()) {
+        opts.f_min_hz = fmin.max(0.0);
+    } else if let Some(fmin) = params.get("f_min_ghz").and_then(|v| v.as_f64()) {
+        opts.f_min_hz = fmin.max(0.0) * 1.0e9;
+    }
+    if let Some(fmax) = params.get("f_max_hz").and_then(|v| v.as_f64()) {
+        opts.f_max_hz = fmax.max(1.0e6);
+    } else if let Some(fmax) = params.get("f_max_ghz").and_then(|v| v.as_f64()) {
+        opts.f_max_hz = fmax.max(0.001) * 1.0e9;
+    }
+    if let Some(fdc) = params.get("f_dc_cutoff_hz").and_then(|v| v.as_f64()) {
+        opts.f_dc_cutoff_hz = fdc.max(0.0);
+    }
+    Ok(opts)
+}
+
+fn apply_nl_port_json_fields(port: &mut RomPort, obj: &serde_json::Map<String, Value>) -> Result<(), Error> {
+    port.kind = "lumped_jj".into();
+    port.z0_ohm = None;
+    let scale = jj_flux_scale();
+    if let Some(ej) = obj.get("e_j_hz").and_then(|v| v.as_f64()) {
+        if !(ej > 0.0 && ej.is_finite()) {
+            return Err(Error::invalid(format!("nl_ports['{}'].e_j_hz must be finite and positive", port.name)));
+        }
+        port.e_j_hz = Some(ej);
+        port.l_j_h = Some(scale / ej);
+    }
+    if let Some(lj) = obj.get("l_j_h").and_then(|v| v.as_f64()) {
+        if !(lj > 0.0 && lj.is_finite()) {
+            return Err(Error::invalid(format!("nl_ports['{}'].l_j_h must be finite and positive", port.name)));
+        }
+        port.l_j_h = Some(lj);
+        port.e_j_hz = Some(scale / lj);
+    }
+    if let Some(cj) = obj.get("c_j_f").and_then(|v| v.as_f64()) {
+        if !(cj >= 0.0 && cj.is_finite()) {
+            return Err(Error::invalid(format!("nl_ports['{}'].c_j_f must be finite and >= 0", port.name)));
+        }
+        port.c_j_f = cj;
+    }
+    if let Some(el) = obj.get("e_l_hz").and_then(|v| v.as_f64()) {
+        if !(el >= 0.0 && el.is_finite()) {
+            return Err(Error::invalid(format!("nl_ports['{}'].e_l_hz must be finite and >= 0", port.name)));
+        }
+        port.e_l_hz = (el > 0.0).then_some(el);
+    }
+    if let Some(phi) = obj.get("phi_ext_rad").and_then(|v| v.as_f64()) {
+        port.phi_ext_rad = phi;
+    } else if let Some(fl) = obj.get("flux_phi0").and_then(|v| v.as_f64()) {
+        port.phi_ext_rad = 2.0 * PI * fl;
+    }
+    if let Some(ng) = obj.get("n_g").and_then(|v| v.as_f64()) {
+        port.n_g = ng;
+    }
+    if let Some(asym) = obj.get("squid_asymmetry").and_then(|v| v.as_f64()) {
+        port.squid_asymmetry = Some(validate_asymmetry(asym, "nl_ports.squid_asymmetry")?);
+    }
+    if let Some(dcs) = obj.get("dc_shunted").and_then(|v| v.as_bool()) {
+        port.dc_shunted = Some(dcs);
+    }
+    Ok(())
+}
+
+/// Synthesizes a `CircuitRom` from broadband `DrivenPortData`, attaching any nonlinear JJ port definitions
+/// (`nl_ports`, `lj_override`, `ej_hz_override`, `el_hz_override`, `cj_f_override`) from `params`.
+pub(crate) fn synthesize_rom_from_port_data(
+    port_data: &DrivenPortData,
+    params: &Value,
+    require_nonlinear: bool,
+) -> Result<CircuitRom, Error> {
+    let opts = parse_port_foster_options(params)?;
+    let mut rom = synthesize_foster_from_port_data(port_data, &opts)?.circuit_rom;
+
+    let mut upgraded = false;
+    match params.get("nl_ports") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                match item {
+                    Value::String(name) => {
+                        let port = rom.ports.iter_mut().find(|p| &p.name == name).ok_or_else(|| {
+                            Error::invalid(format!("nl_ports entry '{name}' does not match any port in DrivenPortData"))
+                        })?;
+                        port.kind = "lumped_jj".into();
+                        port.z0_ohm = None;
+                        upgraded = true;
+                    }
+                    Value::Number(idx_val) => {
+                        let n_ports = rom.ports.len();
+                        let idx = idx_val
+                            .as_u64()
+                            .ok_or_else(|| Error::invalid("nl_ports index must be a non-negative integer"))?
+                            as usize;
+                        let port = rom.ports.get_mut(idx).ok_or_else(|| {
+                            Error::invalid(format!("nl_ports index {idx} out of bounds for {n_ports} ports"))
+                        })?;
+                        port.kind = "lumped_jj".into();
+                        port.z0_ohm = None;
+                        upgraded = true;
+                    }
+                    Value::Object(obj) => {
+                        let port = if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+                            rom.ports.iter_mut().find(|p| p.name == name).ok_or_else(|| {
+                                Error::invalid(format!(
+                                    "nl_ports entry '{name}' does not match any port in DrivenPortData"
+                                ))
+                            })?
+                        } else if let Some(idx) = obj.get("port_index").and_then(|v| v.as_u64()) {
+                            rom.ports.get_mut(idx as usize).ok_or_else(|| {
+                                Error::invalid(format!("nl_ports port_index {idx} out of bounds"))
+                            })?
+                        } else {
+                            return Err(Error::invalid(
+                                "nl_ports object entries must specify 'name' or 'port_index'",
+                            ));
+                        };
+                        apply_nl_port_json_fields(port, obj)?;
+                        upgraded = true;
+                    }
+                    _ => return Err(Error::invalid("nl_ports array elements must be port names, indices, or objects")),
+                }
+            }
+        }
+        Some(Value::Object(map)) => {
+            for (name, spec_val) in map {
+                let port = rom.ports.iter_mut().find(|p| &p.name == name).ok_or_else(|| {
+                    Error::invalid(format!("nl_ports entry '{name}' does not match any port in DrivenPortData"))
+                })?;
+                if let Some(obj) = spec_val.as_object() {
+                    apply_nl_port_json_fields(port, obj)?;
+                } else {
+                    port.kind = "lumped_jj".into();
+                    port.z0_ohm = None;
+                }
+                upgraded = true;
+            }
+        }
+        _ => return Err(Error::invalid("nl_ports must be an array or a port-keyed object")),
+    }
+
+    for key in ["lj_override", "ej_hz_override"] {
+        if let Some(obj) = params.get(key).and_then(|v| v.as_object()) {
+            for k in obj.keys() {
+                if let Some(port) = rom.ports.iter_mut().find(|p| &p.name == k) {
+                    port.kind = "lumped_jj".into();
+                    port.z0_ohm = None;
+                    upgraded = true;
+                }
+            }
+        }
+    }
+
+    let (resolved_ports, _) = resolve_ports_with_overrides(&rom.ports, params)?;
+    rom.ports = resolved_ports;
+    let has_nl = rom.ports.iter().any(is_nonlinear_port);
+    if require_nonlinear && !has_nl {
+        return Err(Error::invalid(
+            "quantizing DrivenPortData requires nonlinear JJ definitions via 'nl_ports', 'lj_override', or 'ej_hz_override'",
+        ));
+    }
+
+    if upgraded || has_nl {
+        rom.modes.clear();
+        if let Ok(all_rows) = project_rom_modes(&rom, &rom.ports) {
+            let max_keep = opts.f_max_hz * 1.5;
+            rom.modes = all_rows.into_iter().filter(|m| m.freq_hz <= max_keep).collect();
+        }
+    }
+    Ok(rom)
+}
+
+/// Resolves a [`CircuitRom`] directly from `result`, or synthesizes one cleanly from `DrivenPortData`.
+/// Returns `(rom, was_synthesized_from_port_data)`.
+pub(crate) fn resolve_rom_for_analysis(
+    result: &SolveResult,
+    params: &Value,
+    require_nonlinear: bool,
+) -> Result<(CircuitRom, bool), Error> {
+    if let Some(rom) = CircuitRom::of(result) {
+        return Ok((rom, false));
+    }
+    if let Some(port_data) = DrivenPortData::of(result) {
+        let rom = synthesize_rom_from_port_data(&port_data, params, require_nonlinear)?;
+        return Ok((rom, true));
+    }
+    Err(Error::invalid(
+        "the result carries neither CircuitRom nor DrivenPortData (run an ems cavity or driven study first)",
+    ))
+}
+
 /// Computes the [`EprReport`] of `result` with default parameters.
 pub fn epr(result: &SolveResult) -> Result<EprReport, Error> {
     epr_with_params(result, &Value::Null)
 }
 
 /// Computes the [`EprReport`] of `result` with optional JSON parameters (`lj_override`, `ej_hz_override`,
-/// `squid_asymmetry`, `squid_flux_phi0`).
+/// `el_hz_override`, `cj_f_override`, `squid_asymmetry`, `squid_flux_phi0`, `nl_ports`).
 pub fn epr_with_params(result: &SolveResult, params: &Value) -> Result<EprReport, Error> {
     let t0 = Instant::now();
-    let rom = CircuitRom::of(result).ok_or_else(|| {
-        Error::invalid(
-            "the result carries no CircuitRom (run a 3D cavity study of ems with lumped_jj or surface_impedance)",
-        )
-    })?;
+    let (rom, synthesized_from_ports) = resolve_rom_for_analysis(result, params, false)?;
 
     let (ports, has_override) = resolve_ports_with_overrides(&rom.ports, params)?;
     let (_, _, has_damping) = assemble_rom_damping(&rom, &ports, None);
-    let (mut rows, rom_reprojected) = if has_override || rom.modes.is_empty() {
+    let (mut rows, rom_reprojected) = if (!synthesized_from_ports && has_override) || rom.modes.is_empty() {
         (project_rom_modes(&rom, &ports)?, true)
     } else {
-        (rom.modes.clone(), false)
+        (rom.modes.clone(), synthesized_from_ports)
     };
 
     if !rom_reprojected && has_damping && rows.iter().any(|r| r.q_factor.is_none()) && !rom.k_r.is_empty() {

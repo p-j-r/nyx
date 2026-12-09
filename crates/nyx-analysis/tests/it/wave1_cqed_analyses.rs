@@ -23,7 +23,8 @@ use femcore::meshing::{mesh_model, MeshPlan};
 use geom::expr::Expr;
 use geom::model::{Model, RegionKind};
 use geom::select::Selector;
-use nyx_analysis::epr::{project_rom_modes, C0, EPS0, MU0};
+use nyx_analysis::circuit::foster::eval_rom_z_open;
+use nyx_analysis::epr::{epr_with_params, jj_flux_scale, project_rom_modes, C0, EPS0, MU0};
 use nyx_analysis::{
     capacitance_matrix_with_mesh_and_params, epr, hamiltonian_applies, hamiltonian_with_params, network_with_params,
     resolve_sweep_port, squid_effective_ej, tls_participation_with_params, Analysis, CapacitanceMatrixAnalysis,
@@ -693,4 +694,248 @@ fn fr23_tls_meta_interfaces_defaults_and_trench_depth_continuity() {
     assert!(rep_tr100.p_ms < rep_tr0.p_ms && rep_tr500.p_ms < rep_tr100.p_ms);
     assert!(rep_tr100.p_sa < rep_tr0.p_sa && rep_tr500.p_sa < rep_tr100.p_sa);
     assert!(rep_tr100.q_tls > rep_tr0.q_tls && rep_tr500.q_tls > rep_tr100.q_tls);
+}
+
+fn c_mul(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]]
+}
+
+fn c_div(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
+    let den = b[0] * b[0] + b[1] * b[1];
+    [(a[0] * b[0] + a[1] * b[1]) / den, (a[1] * b[0] - a[0] * b[1]) / den]
+}
+
+fn c2_z_to_s_y(z: &[[[f64; 2]; 2]; 2], r0: f64) -> (Vec<Vec<[f64; 2]>>, Vec<Vec<[f64; 2]>>) {
+    let inv_det = |m: &[[[f64; 2]; 2]; 2]| -> [[[f64; 2]; 2]; 2] {
+        let ad = c_mul(m[0][0], m[1][1]);
+        let bc = c_mul(m[0][1], m[1][0]);
+        let det = [ad[0] - bc[0], ad[1] - bc[1]];
+        [
+            [c_div(m[1][1], det), c_div([-m[0][1][0], -m[0][1][1]], det)],
+            [c_div([-m[1][0][0], -m[1][0][1]], det), c_div(m[0][0], det)],
+        ]
+    };
+    let y = inv_det(z);
+    let zp = [
+        [[z[0][0][0] + r0, z[0][0][1]], z[0][1]],
+        [z[1][0], [z[1][1][0] + r0, z[1][1][1]]],
+    ];
+    let zm = [
+        [[z[0][0][0] - r0, z[0][0][1]], z[0][1]],
+        [z[1][0], [z[1][1][0] - r0, z[1][1][1]]],
+    ];
+    let zp_inv = inv_det(&zp);
+    let mut s = vec![vec![[0.0, 0.0]; 2]; 2];
+    let mut y_out = vec![vec![[0.0, 0.0]; 2]; 2];
+    for i in 0..2 {
+        for j in 0..2 {
+            y_out[i][j] = y[i][j];
+            let mut acc = [0.0, 0.0];
+            for k in 0..2 {
+                let p = c_mul(zm[i][k], zp_inv[k][j]);
+                acc[0] += p[0];
+                acc[1] += p[1];
+            }
+            s[i][j] = acc;
+        }
+    }
+    (s, y_out)
+}
+
+#[test]
+fn phase0a_driven_port_applies_strict_replacement_parity_and_missing_jj_guard() {
+    let scale = jj_flux_scale();
+    let e_j_hz = 16.0e9_f64;
+    let c_j_f = 2.0e-15_f64;
+    let c_q = 74.0e-15_f64;
+    let c_ro = 110.0e-15_f64;
+    let c_q_ro = 0.25e-15_f64;
+    let c_r = 52.0e-15_f64;
+    let c_g_q = 2.2e-15_f64;
+    let c_g_ro = 3.0e-15_f64;
+    let w_r = 2.0 * PI * 6.8e9;
+    let k_r_diag = MU0 * w_r * w_r * (c_r + c_g_q + c_g_ro);
+
+    let m_r = vec![
+        vec![(c_q + c_g_q + c_q_ro) / EPS0, -c_q_ro / EPS0, -c_g_q / EPS0],
+        vec![-c_q_ro / EPS0, (c_ro + c_g_ro + c_q_ro) / EPS0, -c_g_ro / EPS0],
+        vec![-c_g_q / EPS0, -c_g_ro / EPS0, (c_r + c_g_q + c_g_ro) / EPS0],
+    ];
+    let k_r = vec![vec![0.0; 3], vec![0.0; 3], vec![0.0, 0.0, k_r_diag]];
+    let b_r = vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![0.0, 0.0]];
+
+    let ro_port = RomPort {
+        name: "RO".into(),
+        kind: "lumped_port".into(),
+        l_j_h: None,
+        e_j_hz: None,
+        c_j_f: 0.0,
+        e_l_hz: None,
+        phi_ext_rad: 0.0,
+        n_g: 0.0,
+        squid_asymmetry: None,
+        z0_ohm: Some(50.0),
+        direction: [0.0, 0.0, 1.0],
+        formulation: "rank1".into(),
+        dc_shunted: None,
+    };
+    let passive_jj_port = RomPort { name: "Q1_JJ".into(), ..ro_port.clone() };
+    let passive_rom = CircuitRom {
+        ports: vec![passive_jj_port, ro_port.clone()],
+        r_static: 2,
+        r_dyn: 1,
+        k_r: k_r.clone(),
+        c_r: Vec::new(),
+        m_r: m_r.clone(),
+        b_r: b_r.clone(),
+        c_port_f: Vec::new(),
+        modes: Vec::new(),
+    };
+
+    let active_jj_port = RomPort {
+        name: "Q1_JJ".into(),
+        kind: "lumped_jj".into(),
+        l_j_h: Some(scale / e_j_hz),
+        e_j_hz: Some(e_j_hz),
+        c_j_f,
+        e_l_hz: None,
+        phi_ext_rad: 0.0,
+        n_g: 0.0,
+        squid_asymmetry: None,
+        z0_ohm: None,
+        direction: [0.0, 1.0, 0.0],
+        formulation: "lumped".into(),
+        dc_shunted: Some(false),
+    };
+    let mut ref_rom = CircuitRom {
+        ports: vec![active_jj_port, ro_port],
+        r_static: 2,
+        r_dyn: 1,
+        k_r,
+        c_r: Vec::new(),
+        m_r,
+        b_r,
+        c_port_f: Vec::new(),
+        modes: Vec::new(),
+    };
+    ref_rom.modes = project_rom_modes(&ref_rom, &ref_rom.ports).unwrap();
+
+    // Generate DrivenPortData from the linear passive 2-port CircuitRom alone
+    let freqs_hz: Vec<f64> = (0..121).map(|i| 2.0e9 + 9.0e9 * (i as f64) / 120.0).collect();
+    let r0 = 50.0_f64;
+    let mut z0_ohm = Vec::with_capacity(freqs_hz.len());
+    let mut s_matrix = Vec::with_capacity(freqs_hz.len());
+    let mut z_matrix = Vec::with_capacity(freqs_hz.len());
+    let mut y_matrix = Vec::with_capacity(freqs_hz.len());
+    for &f in &freqs_hz {
+        let zc = eval_rom_z_open(&passive_rom, 2.0 * PI * f).unwrap();
+        let z_arr = [[[zc[0][0].re, zc[0][0].im], [zc[0][1].re, zc[0][1].im]], [[zc[1][0].re, zc[1][0].im], [zc[1][1].re, zc[1][1].im]]];
+        let (s_mat, y_mat) = c2_z_to_s_y(&z_arr, r0);
+        z0_ohm.push(vec![[r0, 0.0], [r0, 0.0]]);
+        s_matrix.push(s_mat);
+        z_matrix.push(vec![vec![z_arr[0][0], z_arr[0][1]], vec![z_arr[1][0], z_arr[1][1]]]);
+        y_matrix.push(y_mat);
+    }
+
+    let drv = DrivenPortData {
+        freqs_hz: freqs_hz.clone(),
+        ports: vec!["Q1_JJ".into(), "RO".into()],
+        z0_ohm: z0_ohm.clone(),
+        s_matrix,
+        z_matrix: z_matrix.clone(),
+        y_matrix: y_matrix.clone(),
+        hdm_solves: freqs_hz.len(),
+        rom_dim: 3,
+        anchor_freqs_hz: vec![6.8e9],
+        max_residual: 1.0e-12,
+    };
+    let drv_res = SolveResult { scalars: vec![drv.scalar()], ..Default::default() };
+    let ref_res = SolveResult { scalars: vec![ref_rom.scalar()], ..Default::default() };
+
+    assert!(EprAnalysis.applies_to(&drv_res));
+    assert!(hamiltonian_applies(&drv_res));
+    // Missing JJ info must yield clear error when quantizing DrivenPortData
+    assert!(hamiltonian_with_params(&drv_res, &json!({})).is_err());
+
+    let jj_overlay = json!([{
+        "name": "Q1_JJ",
+        "e_j_hz": e_j_hz,
+        "c_j_f": c_j_f,
+        "dc_shunted": false
+    }]);
+
+    // 1. EPR equipartition & mode parity
+    let epr_ref = epr(&ref_res).unwrap();
+    let epr_drv = epr_with_params(&drv_res, &json!({ "nl_ports": jj_overlay })).unwrap();
+    assert!(epr_drv.equipartition_error <= 1.0e-12, "equipartition_error = {:.3e}", epr_drv.equipartition_error);
+    assert_eq!(epr_drv.modes_hz.len(), epr_ref.modes_hz.len());
+
+    // 2. Normal-Fock strict replacement parity
+    let nf_ref = hamiltonian_with_params(&ref_res, &json!({ "basis": "normal_fock", "fock_trunc": [7, 7] })).unwrap();
+    let nf_drv = hamiltonian_with_params(
+        &drv_res,
+        &json!({ "basis": "normal_fock", "fock_trunc": [7, 7], "nl_ports": jj_overlay }),
+    )
+    .unwrap();
+    for (i, (&f_drv, &f_ref)) in nf_drv.f01_hz.iter().zip(&nf_ref.f01_hz).enumerate() {
+        let rel = (f_drv - f_ref).abs() / f_ref.abs();
+        eprintln!("[phase0a parity] normal_fock mode {i} |df01/f01| = {rel:.3e} (drv={f_drv:.3} Hz, ref={f_ref:.3} Hz)");
+        assert!(rel <= 1.0e-5, "normal_fock mode {i} |df01/f01| = {rel:.3e} (drv={f_drv:.6e}, ref={f_ref:.6e})");
+    }
+    let nf_a_rel = (nf_drv.alpha_hz[0] - nf_ref.alpha_hz[0]).abs() / nf_ref.alpha_hz[0].abs();
+    eprintln!("[phase0a parity] normal_fock |dalpha/alpha| = {nf_a_rel:.3e}");
+    assert!(nf_a_rel <= 1.0e-3, "normal_fock |dalpha/alpha| = {nf_a_rel:.3e}");
+    let nf_g_rel = (nf_drv.g_matrix_hz[0][0].abs() - nf_ref.g_matrix_hz[0][0].abs()).abs() / nf_ref.g_matrix_hz[0][0].abs();
+    eprintln!("[phase0a parity] normal_fock |d|g||/|g| = {nf_g_rel:.3e}");
+    assert!(nf_g_rel <= 1.0e-3, "normal_fock g_matrix_Hz rel_err = {nf_g_rel:.3e}");
+
+    // 3. Craig-Bampton strict replacement parity + g_matrix_Hz / f_cav / kappa / T1 agreement
+    let cb_ref = hamiltonian_with_params(
+        &ref_res,
+        &json!({ "basis": "craig_bampton", "port_trunc": 8, "fock_trunc": [7] }),
+    )
+    .unwrap();
+    let cb_drv = hamiltonian_with_params(
+        &drv_res,
+        &json!({ "basis": "craig_bampton", "port_trunc": 8, "fock_trunc": [7], "nl_ports": jj_overlay }),
+    )
+    .unwrap();
+    for (i, (&f_drv, &f_ref)) in cb_drv.f01_hz.iter().zip(&cb_ref.f01_hz).enumerate() {
+        let rel = (f_drv - f_ref).abs() / f_ref.abs();
+        eprintln!("[phase0a parity] craig_bampton mode {i} |df01/f01| = {rel:.3e} (drv={f_drv:.3} Hz, ref={f_ref:.3} Hz)");
+        assert!(rel <= 1.0e-5, "craig_bampton mode {i} |df01/f01| = {rel:.3e} (drv={f_drv:.6e}, ref={f_ref:.6e})");
+    }
+    let cb_a_rel = (cb_drv.alpha_hz[0] - cb_ref.alpha_hz[0]).abs() / cb_ref.alpha_hz[0].abs();
+    eprintln!("[phase0a parity] craig_bampton |dalpha/alpha| = {cb_a_rel:.3e}");
+    assert!(cb_a_rel <= 1.0e-3, "craig_bampton |dalpha/alpha| = {cb_a_rel:.3e}");
+    let g_rel = (cb_drv.g_matrix_hz[0][0].abs() - cb_ref.g_matrix_hz[0][0].abs()).abs() / cb_ref.g_matrix_hz[0][0].abs();
+    let fcav_rel = (cb_drv.f_cav_hz[0] - cb_ref.f_cav_hz[0]).abs() / cb_ref.f_cav_hz[0].abs();
+    let kap_rel = (cb_drv.kappa_cav_hz[0] - cb_ref.kappa_cav_hz[0]).abs() / cb_ref.kappa_cav_hz[0].abs();
+    let t1_rel = (cb_drv.t1_purcell_s[0] - cb_ref.t1_purcell_s[0]).abs() / cb_ref.t1_purcell_s[0].abs();
+    eprintln!("[phase0a parity] craig_bampton |d|g||/|g|={g_rel:.3e}, df_cav={fcav_rel:.3e}, dkappa={kap_rel:.3e}, dT1={t1_rel:.3e}");
+    assert!(g_rel <= 1.0e-3, "g_matrix_Hz rel_err = {g_rel:.3e}");
+    assert!(fcav_rel <= 1.0e-4, "f_cav_Hz rel_err = {fcav_rel:.3e}");
+    assert!(kap_rel <= 1.0e-2, "kappa_cav_Hz rel_err = {kap_rel:.3e}");
+    assert!(t1_rel <= 1.0e-2, "t1_purcell_s rel_err = {t1_rel:.3e}");
+
+    // 4. Verify z_matrix-only (zeroed s_matrix) + ej_hz_override / cj_f_override / el_hz_override fallback
+    let drv_z_only = DrivenPortData { s_matrix: vec![vec![vec![[0.0, 0.0]; 2]; 2]; freqs_hz.len()], ..drv };
+    let drv_z_res = SolveResult { scalars: vec![drv_z_only.scalar()], ..Default::default() };
+    let cb_z = hamiltonian_with_params(
+        &drv_z_res,
+        &json!({
+            "basis": "craig_bampton",
+            "port_trunc": 8,
+            "fock_trunc": [7],
+            "ej_hz_override": { "Q1_JJ": e_j_hz },
+            "cj_f_override": { "Q1_JJ": c_j_f },
+            "el_hz_override": { "Q1_JJ": 1.0e9 },
+            "vf_order": 10,
+            "f_min_ghz": 1.0,
+            "f_max_ghz": 15.0,
+            "max_modes": 8
+        }),
+    )
+    .unwrap();
+    assert!(cb_z.f01_hz[0] > cb_drv.f01_hz[0], "adding E_L = 1 GHz shunt must raise plasma/fluxonium frequency");
 }

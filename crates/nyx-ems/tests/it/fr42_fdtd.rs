@@ -471,6 +471,8 @@ fn fem_seeded_mode_source_and_monitor_waveguide_step_and_splitter_vs_driven() {
             seed_freqs_hz: vec![],
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );
@@ -635,6 +637,8 @@ fn fem_seeded_mode_source_and_monitor_waveguide_step_and_splitter_vs_driven() {
             seed_freqs_hz: vec![],
             solver: "auto".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );

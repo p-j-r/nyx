@@ -225,6 +225,8 @@ fn broadband_s_parameters_match_frequency_domain_driven_across_telecom_band() {
             seed_freqs_hz: Vec::new(),
             solver: "direct".into(),
             blr_tol: 1e-6,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );

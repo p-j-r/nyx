@@ -1269,3 +1269,78 @@ permeability = 1.0
     let z_a = &ind_a["impedance_matrix_Ohm"];
     assert!(z_a["r_ac"][0].as_f64().unwrap() > z_a["r_dc"][0].as_f64().unwrap());
 }
+
+#[test]
+fn box_modes_preflight_rpc_runs_under_10ms_with_zero_geometry_zero_mesh_and_omitted_physics() {
+    let mut e = Engine::new();
+
+    // `list_analyses` exposes `box_modes`.
+    let listed = cmd(&mut e, "list_analyses", json!({}));
+    let list_arr = listed.as_array().expect("list_analyses array");
+    assert!(
+        list_arr.iter().any(|item| item["analysis"] == json!("box_modes")),
+        "list_analyses missing box_modes: {listed}"
+    );
+
+    // 1. Multi-layer stack with omitted `physics` and zero geometry / zero mesh.
+    let t0 = std::time::Instant::now();
+    let rep = cmd(
+        &mut e,
+        "analyse",
+        json!({
+            "analysis": "box_modes",
+            "params": {
+                "a_m": 20.0e-3,
+                "b_m": 12.0e-3,
+                "layers": [
+                    { "thickness_m": 0.5e-3, "eps_r": 11.45, "tan_delta": 1.0e-5 },
+                    { "thickness_m": 3.0e-3, "eps_r": 1.0 }
+                ],
+                "f_min_hz": 0.0,
+                "f_max_hz": 20.0e9,
+                "band_hz": [5.0e9, 15.0e9],
+                "wall_r_s_ohm": 1.0e-3
+            }
+        }),
+    );
+    let wall_dt = t0.elapsed();
+    assert!(wall_dt.as_secs_f64() < 0.01, "box_modes RPC took {:.3} ms (expected < 10 ms)", wall_dt.as_secs_f64() * 1e3);
+    assert_eq!(rep["analysis"], json!("box_modes"));
+    assert_eq!(rep["physics"], json!("ems"));
+    assert_eq!(rep["stale"], json!(false));
+    assert!(rep["age_s"].is_null());
+    assert!((rep["d_box_m"].as_f64().unwrap() - 3.5e-3).abs() < 1e-15);
+    assert!(rep["cutoff_fundamental_hz"].as_f64().unwrap() > 0.0);
+    let modes = rep["modes"].as_array().expect("modes array");
+    assert!(!modes.is_empty(), "expected modes in 0..20 GHz");
+    assert_eq!(rep["band_clear"], json!(false), "expected 5-15 GHz collision for 20x12 mm box");
+    assert!(!rep["band_collisions"].as_array().unwrap().is_empty());
+    assert!(!rep["warnings"].as_array().unwrap().is_empty());
+
+    // 2. Homogeneous box via `box_size_m` + explicit `physics: "ems"` + `max_modes`.
+    let hom = cmd(
+        &mut e,
+        "analyse",
+        json!({
+            "analysis": "box_modes",
+            "physics": "ems",
+            "params": {
+                "box_size_m": [20.0e-3, 12.0e-3, 6.0e-3],
+                "f_max_hz": 35.0e9,
+                "band_hz": [4.0e9, 8.0e9],
+                "max_modes": 3
+            }
+        }),
+    );
+    assert_eq!(hom["band_clear"], json!(true));
+    assert!(hom["band_collisions"].as_array().unwrap().is_empty());
+    assert!(hom["warnings"].as_array().unwrap().is_empty());
+    let hom_modes = hom["modes"].as_array().unwrap();
+    assert_eq!(hom_modes.len(), 3);
+    assert_eq!(hom_modes[0]["kind"], json!("TM"));
+    assert_eq!(hom_modes[0]["m"], json!(1));
+    assert_eq!(hom_modes[0]["n"], json!(1));
+    assert_eq!(hom_modes[0]["p"], json!(0));
+    let f_tm110_exact = 299_792_458.0 / 2.0 * ((1.0_f64 / 20.0e-3).powi(2) + (1.0_f64 / 12.0e-3).powi(2)).sqrt();
+    assert!((hom_modes[0]["freq_hz"].as_f64().unwrap() - f_tm110_exact).abs() / f_tm110_exact < 1e-10);
+}

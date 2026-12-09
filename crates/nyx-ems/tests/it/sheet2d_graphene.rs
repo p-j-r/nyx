@@ -742,3 +742,103 @@ fn g_a3_1_resonant_graphene_disk_diffraction_energy_balance() {
         sol_f / 1e12
     );
 }
+
+#[test]
+fn dispersive_sheet2d_aaa_sweep_matches_uniform_hdm_across_101_points() {
+    let lib = load_repo_material_library();
+    // Single-mode TEM Kubo graphene sheet backed by a dielectric Fabry-Perot slab (eps_r = 9.0):
+    // w = 0.4 um puts first higher-order box mode cutoff at 125 THz (strictly single-mode on 5..35 THz)
+    // while 3 um slab in eps_r=9 creates multiple sharp Fabry-Perot resonances + dispersive sigma(f).
+    let w = 0.4e-6;
+    let l = 6.0e-6;
+    let g = build_3d_tem_fresnel_sheet_mesh(w, l, 0.25e-6);
+    let exchange = Mesh::from_solver_mesh(&g.mesh).unwrap();
+    let resolver = GeomResolver(&g);
+
+    let make_spec = |sweep_mode: &str| {
+        let mut sp = ProblemSpec::new("ems", 1, "driven");
+        sp.study.params = json!({
+            "f_min": 5.0e12,
+            "f_max": 35.0e12,
+            "n_points": 101,
+            "prom_tol": 1e-4,
+            "max_hdm_solves": 16,
+            "sweep_mode": sweep_mode,
+            "aaa_tol": 1e-3
+        });
+        sp.materials.insert("vac_in".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+        sp.materials.insert("vac_out".into(), MaterialAssign::Props([("eps_r".to_string(), 9.0)].into()));
+        sp.bcs.push(BcSpec { on: "extreme(-x)".into(), kind: "pec".into(), params: json!({}) });
+        sp.bcs.push(BcSpec { on: "extreme(+x)".into(), kind: "pec".into(), params: json!({}) });
+        sp.bcs.push(BcSpec { on: "extreme(-y)".into(), kind: "pmc".into(), params: json!({}) });
+        sp.bcs.push(BcSpec { on: "extreme(+y)".into(), kind: "pmc".into(), params: json!({}) });
+        sp.bcs.push(BcSpec {
+            on: "extreme(-z)".into(),
+            kind: "lumped_port".into(),
+            params: json!({ "name": "p1", "Z_0": ETA0, "direction": [1.0, 0.0, 0.0] }),
+        });
+        sp.bcs.push(BcSpec {
+            on: "extreme(+z)".into(),
+            kind: "lumped_port".into(),
+            params: json!({ "name": "p2", "Z_0": ETA0 / 3.0, "direction": [1.0, 0.0, 0.0] }),
+        });
+        sp.bcs.push(BcSpec {
+            on: "graphene_sheet".into(),
+            kind: "sheet_2d".into(),
+            params: json!({
+                "material": "graphene",
+                "mu_c_eV": 0.40,
+                "tau_s": 0.5e-12,
+                "temperature": 300.0,
+                "v_f": 1.0e6
+            }),
+        });
+        sp
+    };
+
+    let mut ctx_auto = Ctx::new(&resolver);
+    ctx_auto.library = Some(lib.clone());
+    let res_auto = Ems.solve(&exchange, &make_spec("auto"), &mut ctx_auto).unwrap();
+
+    let mut ctx_unif = Ctx::new(&resolver);
+    ctx_unif.library = Some(lib);
+    let res_unif = Ems.solve(&exchange, &make_spec("uniform"), &mut ctx_unif).unwrap();
+
+    let d_auto = DrivenPortData::of(&res_auto).unwrap();
+    let d_unif = DrivenPortData::of(&res_unif).unwrap();
+    assert_eq!(d_auto.freqs_hz.len(), 101);
+    assert_eq!(d_unif.freqs_hz.len(), 101);
+    assert_eq!(d_unif.hdm_solves, 101);
+    assert!(d_auto.hdm_solves <= 16, "expected AAA hdm_solves <= 16, got {}", d_auto.hdm_solves);
+    assert_eq!(res_auto.scalar("symbolic_count"), Some(1.0), "AAA must reuse single symbolic LU");
+    assert_eq!(res_unif.scalar("symbolic_count"), Some(1.0), "uniform HDM must reuse single symbolic LU");
+
+    let dg_auto = res_auto.diagnostics.as_ref().unwrap();
+    assert!(
+        dg_auto.warnings.iter().any(|w| w.code == "adaptive_aaa_sweep"),
+        "expected adaptive_aaa_sweep warning, got {:?}",
+        dg_auto.warnings
+    );
+    assert!(
+        !dg_auto.warnings.iter().any(|w| w.code == "sheet2d_dispersive_hdm_fallback"),
+        "n_points > 7 dispersive auto should upgrade to AAA rather than HDM fallback"
+    );
+
+    let mut max_s_fro_err = 0.0_f64;
+    for k in 0..101 {
+        let mut fro2 = 0.0_f64;
+        for p in 0..2 {
+            for q in 0..2 {
+                let sa = c(d_auto.s_matrix[k][p][q][0], d_auto.s_matrix[k][p][q][1]);
+                let su = c(d_unif.s_matrix[k][p][q][0], d_unif.s_matrix[k][p][q][1]);
+                fro2 += (sa - su).norm_sqr();
+            }
+        }
+        max_s_fro_err = max_s_fro_err.max(fro2.sqrt());
+    }
+    assert!(
+        max_s_fro_err < 1e-3,
+        "101-pt dispersive sheet2d AAA vs uniform HDM max Frobenius discrepancy {max_s_fro_err:.3e} >= 1e-3 (hdm_solves={})",
+        d_auto.hdm_solves
+    );
+}

@@ -2742,6 +2742,12 @@
               "params": {
                 "additionalProperties": false,
                 "properties": {
+                  "aaa_tol": {
+                    "default": 0.001,
+                    "description": "AAA sweep tolerance. relative S-matrix Frobenius convergence tolerance for Adaptive AAA/Loewner sweeps",
+                    "minimum": 2.2250738585072014e-308,
+                    "type": "number"
+                  },
                   "blr_tol": {
                     "default": 1e-6,
                     "description": "BLR compression tolerance. relative low-rank compression tolerance for the 'blr' multifrontal LU backend",
@@ -2810,6 +2816,17 @@
                     "default": false,
                     "description": "Strict PROM tolerance. return an error if max_prom_residual still exceeds prom_tol after max_hdm_solves",
                     "type": "boolean"
+                  },
+                  "sweep_mode": {
+                    "default": "auto",
+                    "description": "Sweep acceleration mode. frequency sweep acceleration tier ('auto', 'prom', 'adaptive_aaa', or 'uniform' point-by-point HDM)",
+                    "enum": [
+                      "auto",
+                      "prom",
+                      "adaptive_aaa",
+                      "uniform"
+                    ],
+                    "type": "string"
                   }
                 },
                 "required": [],
@@ -3295,6 +3312,36 @@
           },
           "label": "BLR compression tolerance",
           "name": "blr_tol",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "frequency sweep acceleration tier ('auto', 'prom', 'adaptive_aaa', or 'uniform' point-by-point HDM)",
+          "kind": {
+            "default": "auto",
+            "options": [
+              "auto",
+              "prom",
+              "adaptive_aaa",
+              "uniform"
+            ],
+            "type": "choice"
+          },
+          "label": "Sweep acceleration mode",
+          "name": "sweep_mode",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "relative S-matrix Frobenius convergence tolerance for Adaptive AAA/Loewner sweeps",
+          "kind": {
+            "default": 0.001,
+            "max": null,
+            "min": 2.2250738585072014e-308,
+            "type": "number"
+          },
+          "label": "AAA sweep tolerance",
+          "name": "aaa_tol",
           "required": false,
           "unit": ""
         }
