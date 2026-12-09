@@ -9,7 +9,7 @@
 //! its (r, z) half plane) or `Cavity` (3D eigenfrequencies). It is not guessed from the dimension of the mesh (ROUGH_SPOTS R10): a study
 //! on a mesh of the other dimension is refused by name.
 
-use crate::ibc::resolve_jj_l_and_ej;
+use crate::ibc::{jj_flux_scale, jj_inv_l_tot, resolve_jj_l_and_ej};
 use crate::Ems;
 use femcore::material::{
     bcs_surface_impedance, normal_metal_surface_impedance, FilmModel, RoughnessModel, Superconducting, TensorProp,
@@ -19,6 +19,7 @@ use femcore::props::{Materials, Periodic, Pml, PmlCoord, PmlDir, PmlProfile, Ten
 use nyx_physics::decode::{
     domain_names_by_label, materials_by_label, resolve_conditions, tls_interfaces_from_spec, Params,
 };
+use nyx_physics::lumped::{BranchModel, LumpedBranch, TouchstoneNetwork};
 use nyx_physics::{
     Ctx, Discretisation, Error, MaterialAssign, MixedDiscretisation, Physics, ProblemSpec, PropValue, TlsInterfaces,
 };
@@ -732,6 +733,24 @@ pub struct LumpedJjBc {
     pub formulation: String,
 }
 
+impl LumpedJjBc {
+    /// Converts this lumped Josephson junction to its unified [`BranchModel`] representation,
+    /// combining `L_j` / `E_j_Hz` and parallel `E_l_Hz` consistently with linear cavity/driven assembly.
+    pub fn to_branch_model(&self) -> BranchModel {
+        let (l_j_res, _) = resolve_jj_l_and_ej(self.l_j, self.e_j_hz);
+        let inv_l = jj_inv_l_tot(l_j_res, self.e_l_hz);
+        let l_j_h = if inv_l > 0.0 { 1.0 / inv_l } else { 0.0 };
+        let e_j_hz = if l_j_h > 0.0 { jj_flux_scale() / l_j_h } else { 0.0 };
+        BranchModel::JosephsonJunction {
+            l_j_h,
+            c_j_f: self.c_j.max(0.0),
+            r_j_ohm: 0.0,
+            e_j_hz,
+            squid_flux_phi0: 0.0,
+        }
+    }
+}
+
 /// Lumped sheet port boundary condition (`cavity` and `driven` studies).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LumpedPortBc {
@@ -741,6 +760,21 @@ pub struct LumpedPortBc {
     pub direction: [f64; 3],
     pub complex_damping: bool,
     pub mode: String,
+}
+
+impl LumpedPortBc {
+    /// Converts this lumped sheet port to its unified [`BranchModel`] representation.
+    pub fn to_branch_model(&self) -> BranchModel {
+        BranchModel::TheveninPort { z0_ohm: self.z0, source_v: [0.0, 0.0] }
+    }
+
+    /// Converts this lumped sheet port with an optional [`LumpedPortSource`] to [`BranchModel`].
+    pub fn to_branch_model_with_source(&self, source: Option<&LumpedPortSource>) -> BranchModel {
+        match source {
+            Some(s) => BranchModel::TheveninPort { z0_ohm: s.z_source.unwrap_or(self.z0), source_v: s.v_source },
+            None => self.to_branch_model(),
+        }
+    }
 }
 
 /// 2D boundary-mode waveguide port boundary condition (`driven` study).
@@ -754,15 +788,17 @@ pub struct WavePortBc {
     pub tem: bool,
 }
 
-/// Connection topology of a lumped passive RLC sheet element.
+/// Connection topology of a lumped passive sheet element.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LumpedElementTopology {
     #[default]
     Parallel,
     Series,
+    PiNetwork,
+    TabulatedSParam,
 }
 
-/// Passive lumped RLC sheet boundary condition (`cavity` and `driven` studies, `PCBD-7`).
+/// Passive lumped RLC, Pi-network, or tabulated S-parameter sheet boundary condition (`cavity` and `driven` studies).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LumpedElementBc {
     pub labels: Vec<i32>,
@@ -773,15 +809,145 @@ pub struct LumpedElementBc {
     pub l_h: f64,
     /// Capacitance in Farads (`0.0` means absent).
     pub c_f: f64,
+    /// Series resistance of a `PiNetwork` branch in Ohms.
+    pub r_series_ohm: f64,
+    /// Series inductance of a `PiNetwork` branch in Henries.
+    pub l_series_h: f64,
+    /// Series capacitance of a `PiNetwork` branch in Farads.
+    pub c_series_f: f64,
+    /// Start-terminal shunt conductance of a `PiNetwork` branch in Siemens.
+    pub g_shunt_start_s: f64,
+    /// Start-terminal shunt capacitance of a `PiNetwork` branch in Farads.
+    pub c_shunt_start_f: f64,
+    /// End-terminal shunt conductance of a `PiNetwork` branch in Siemens.
+    pub g_shunt_end_s: f64,
+    /// End-terminal shunt capacitance of a `PiNetwork` branch in Farads.
+    pub c_shunt_end_f: f64,
+    /// Parsed Touchstone S-parameter network (`TabulatedSParam` topology).
+    pub touchstone: Option<TouchstoneNetwork>,
+    /// Optional reference impedance override in Ohms (`0.0` keeps the Touchstone header impedance).
+    pub z0_ohm: f64,
     pub topology: LumpedElementTopology,
     pub direction: [f64; 3],
     pub mode: String,
 }
 
+impl Default for LumpedElementBc {
+    fn default() -> Self {
+        Self {
+            labels: Vec::new(),
+            name: String::new(),
+            r_ohm: 0.0,
+            l_h: 0.0,
+            c_f: 0.0,
+            r_series_ohm: 0.0,
+            l_series_h: 0.0,
+            c_series_f: 0.0,
+            g_shunt_start_s: 0.0,
+            c_shunt_start_f: 0.0,
+            g_shunt_end_s: 0.0,
+            c_shunt_end_f: 0.0,
+            touchstone: None,
+            z0_ohm: 0.0,
+            topology: LumpedElementTopology::Parallel,
+            direction: [1.0, 0.0, 0.0],
+            mode: "single".to_string(),
+        }
+    }
+}
+
+fn touchstone_is_lossy(net: &TouchstoneNetwork) -> bool {
+    const LOSS_TOL_SQ: f64 = 1.0e-9;
+    net.freqs_hz.iter().any(|&f| {
+        let s = net.s_matrix_at(f);
+        if net.n_ports == 1 {
+            (1.0 - s[0][0].norm_sqr()).abs() > LOSS_TOL_SQ
+        } else {
+            // ||I - S^H S||_F^2 > tol^2 catches any dissipation in a passive 2-port matrix.
+            let mut shs = [[0.0_f64; 4]; 2];
+            for r in 0..2 {
+                for c in 0..2 {
+                    let mut re = 0.0;
+                    let mut im = 0.0;
+                    for k in 0..2 {
+                        let a = s[k][r].conj();
+                        let b = s[k][c];
+                        let p = a * b;
+                        re += p.re;
+                        im += p.im;
+                    }
+                    shs[r][c * 2] = (if r == c { 1.0 } else { 0.0 }) - re;
+                    shs[r][c * 2 + 1] = -im;
+                }
+            }
+            let norm_sq: f64 = shs.iter().flatten().map(|v| v * v).sum();
+            norm_sq > LOSS_TOL_SQ * LOSS_TOL_SQ
+        }
+    })
+}
+
 impl LumpedElementBc {
-    /// True when the passive element has a finite dissipative resistance.
+    /// Converts this passive lumped element to its unified [`BranchModel`] representation.
+    pub fn to_branch_model(&self) -> BranchModel {
+        match self.topology {
+            LumpedElementTopology::Parallel => {
+                BranchModel::Rlc { r_ohm: self.r_ohm, l_h: self.l_h, c_f: self.c_f, series: false }
+            }
+            LumpedElementTopology::Series => {
+                BranchModel::Rlc { r_ohm: self.r_ohm, l_h: self.l_h, c_f: self.c_f, series: true }
+            }
+            LumpedElementTopology::PiNetwork => BranchModel::PiNetwork {
+                r_series_ohm: self.r_series_ohm,
+                l_series_h: self.l_series_h,
+                c_series_f: self.c_series_f,
+                g_shunt_start_s: self.g_shunt_start_s,
+                c_shunt_start_f: self.c_shunt_start_f,
+                g_shunt_end_s: self.g_shunt_end_s,
+                c_shunt_end_f: self.c_shunt_end_f,
+            },
+            LumpedElementTopology::TabulatedSParam => {
+                if let Some(ref net) = self.touchstone {
+                    let z0 = if self.z0_ohm > 0.0 { self.z0_ohm } else { net.z0_ohm };
+                    BranchModel::TabulatedSParam {
+                        name: net.name.clone(),
+                        z0_ohm: z0,
+                        n_ports: net.n_ports,
+                        freqs_hz: net.freqs_hz.clone(),
+                        s_params: net.s_params.clone(),
+                    }
+                } else {
+                    BranchModel::TabulatedSParam {
+                        name: self.name.clone(),
+                        z0_ohm: if self.z0_ohm > 0.0 { self.z0_ohm } else { 50.0 },
+                        n_ports: 1,
+                        freqs_hz: vec![1.0],
+                        s_params: vec![vec![[0.0, 0.0]]],
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the effective [`TouchstoneNetwork`] with `z0_ohm` override applied when `self.z0_ohm > 0.0`.
+    pub fn effective_touchstone(&self) -> Option<TouchstoneNetwork> {
+        self.touchstone.as_ref().map(|net| {
+            let mut out = net.clone();
+            if self.z0_ohm > 0.0 {
+                out.z0_ohm = self.z0_ohm;
+            }
+            out
+        })
+    }
+
+    /// True when the passive element contains resistive loss or non-unitary scattering dissipation.
     pub fn has_loss(&self) -> bool {
-        self.r_ohm > 0.0
+        match self.topology {
+            LumpedElementTopology::Parallel | LumpedElementTopology::Series => self.r_ohm > 0.0,
+            LumpedElementTopology::PiNetwork => {
+                self.r_series_ohm > 0.0 || self.g_shunt_start_s > 0.0 || self.g_shunt_end_s > 0.0
+            }
+            LumpedElementTopology::TabulatedSParam => self.touchstone.as_ref().is_some_and(touchstone_is_lossy),
+        }
     }
 }
 
@@ -2024,6 +2190,42 @@ impl Problem {
                 }
             }
         }
+        for le in &self.lumped_elements {
+            for (k, v) in [
+                ("r_ohm", le.r_ohm),
+                ("l_h", le.l_h),
+                ("c_f", le.c_f),
+                ("r_series_ohm", le.r_series_ohm),
+                ("l_series_h", le.l_series_h),
+                ("c_series_f", le.c_series_f),
+                ("g_shunt_start_s", le.g_shunt_start_s),
+                ("c_shunt_start_f", le.c_shunt_start_f),
+                ("g_shunt_end_s", le.g_shunt_end_s),
+                ("c_shunt_end_f", le.c_shunt_end_f),
+                ("z0_ohm", le.z0_ohm),
+                ("direction[0]", le.direction[0]),
+                ("direction[1]", le.direction[1]),
+                ("direction[2]", le.direction[2]),
+            ] {
+                if !v.is_finite() {
+                    return Err(format!(
+                        "lumped_element '{}' parameter '{k}' is {v}: it must be a finite number",
+                        le.name
+                    ));
+                }
+            }
+            if let Some(ref net) = le.touchstone {
+                if !net.z0_ohm.is_finite()
+                    || net.freqs_hz.iter().any(|v| !v.is_finite())
+                    || net.s_params.iter().flatten().flatten().any(|v| !v.is_finite())
+                {
+                    return Err(format!(
+                        "lumped_element '{}' tabulated Touchstone data contains NaN or infinity",
+                        le.name
+                    ));
+                }
+            }
+        }
         for wp in &self.waveports {
             if let Some(ng) = wp.n_eff_guess {
                 if !ng.is_finite() {
@@ -2389,6 +2591,227 @@ fn decode_gap_dir_and_mode(kind: &str, name: &str, p: &Params<'_>) -> Result<([f
         )));
     }
     Ok((direction, mode))
+}
+
+fn check_non_neg_param(kind: &str, name: &str, key: &str, val: f64) -> Result<(), Error> {
+    if !(val >= 0.0 && val.is_finite()) {
+        return Err(Error::invalid(format!("{kind} '{name}': {key} must be finite and >= 0 (got {val})")));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_passive_lumped_element(
+    kind: &str,
+    name: String,
+    labels: Vec<i32>,
+    study: &Study,
+    topology: LumpedElementTopology,
+    direction: [f64; 3],
+    mode: String,
+    p: &Params<'_>,
+) -> Result<LumpedElementBc, Error> {
+    let r_ohm = p.number("r_ohm")?;
+    let l_h = p.number("l_h")?;
+    let c_f = p.number("c_f")?;
+    let r_series_ohm = p.number("r_series_ohm")?;
+    let l_series_h = p.number("l_series_h")?;
+    let c_series_f = p.number("c_series_f")?;
+    let g_shunt_start_s = p.number("g_shunt_start_s")?;
+    let c_shunt_start_f = p.number("c_shunt_start_f")?;
+    let g_shunt_end_s = p.number("g_shunt_end_s")?;
+    let c_shunt_end_f = p.number("c_shunt_end_f")?;
+    let z0_ohm = p.number("z0_ohm")?;
+    for (k, v) in [
+        ("r_ohm", r_ohm),
+        ("l_h", l_h),
+        ("c_f", c_f),
+        ("r_series_ohm", r_series_ohm),
+        ("l_series_h", l_series_h),
+        ("c_series_f", c_series_f),
+        ("g_shunt_start_s", g_shunt_start_s),
+        ("c_shunt_start_f", c_shunt_start_f),
+        ("g_shunt_end_s", g_shunt_end_s),
+        ("c_shunt_end_f", c_shunt_end_f),
+        ("z0_ohm", z0_ohm),
+    ] {
+        check_non_neg_param(kind, &name, k, v)?;
+    }
+    let touchstone_text = p.text("touchstone")?;
+
+    let mut touchstone = None;
+    match topology {
+        LumpedElementTopology::Parallel | LumpedElementTopology::Series => {
+            if r_ohm == 0.0 && l_h == 0.0 && c_f == 0.0 {
+                return Err(Error::invalid(format!(
+                    "{kind} '{name}' requires at least one positive R, L, or C value"
+                )));
+            }
+        }
+        LumpedElementTopology::PiNetwork => {
+            let candidate = LumpedElementBc {
+                topology,
+                r_series_ohm,
+                l_series_h,
+                c_series_f,
+                g_shunt_start_s,
+                c_shunt_start_f,
+                g_shunt_end_s,
+                c_shunt_end_f,
+                ..Default::default()
+            };
+            candidate.to_branch_model().validate()?;
+        }
+        LumpedElementTopology::TabulatedSParam => {
+            if matches!(study, Study::Cavity { .. }) {
+                return Err(Error::Unsupported(
+                    "tabulated_sparam lumped_element requires study='driven', not 'cavity'".into(),
+                ));
+            }
+            if !matches!(study, Study::Driven { .. }) {
+                return Err(Error::Unsupported(format!(
+                    "tabulated_sparam lumped_element requires study='driven', not '{}'",
+                    study.kind()
+                )));
+            }
+            if touchstone_text.trim().is_empty() {
+                return Err(Error::invalid(format!(
+                    "{kind} '{name}': topology/model 'tabulated_sparam' requires non-empty 'touchstone' text"
+                )));
+            }
+            let mut net = TouchstoneNetwork::parse_str(&name, &touchstone_text)?;
+            if z0_ohm > 0.0 {
+                net.z0_ohm = z0_ohm;
+            }
+            if net.n_ports == 2 && mode != "cpw_even" {
+                return Err(Error::invalid(format!(
+                    "{kind} '{name}': 2-port tabulated_sparam requires mode='cpw_even', got mode='{mode}'"
+                )));
+            }
+            net.to_branch_model().validate()?;
+            touchstone = Some(net);
+        }
+    }
+
+    Ok(LumpedElementBc {
+        labels,
+        name,
+        r_ohm,
+        l_h,
+        c_f,
+        r_series_ohm,
+        l_series_h,
+        c_series_f,
+        g_shunt_start_s,
+        c_shunt_start_f,
+        g_shunt_end_s,
+        c_shunt_end_f,
+        touchstone,
+        z0_ohm,
+        topology,
+        direction,
+        mode,
+    })
+}
+
+fn decode_port_z0_and_source(
+    kind: &str,
+    name: &str,
+    p: &Params<'_>,
+) -> Result<(f64, Option<LumpedPortSource>), Error> {
+    let z0 = if p.has("Z_0") && p.has("z0_ohm") {
+        let a = p.number("Z_0")?;
+        let b = p.number("z0_ohm")?;
+        if a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite() {
+            if (a - b).abs() > 1e-12 * a.max(b) {
+                return Err(Error::invalid(format!("{kind} '{name}': Z_0 ({a}) and z0_ohm ({b}) disagree")));
+            }
+            a
+        } else if kind == "lumped_branch" && a > 0.0 && b == 0.0 && a.is_finite() {
+            a
+        } else if kind == "lumped_branch" && b > 0.0 && b.is_finite() {
+            b
+        } else {
+            return Err(Error::invalid(format!(
+                "{kind} '{name}': Z_0 / z0_ohm must be positive (got Z_0={a}, z0_ohm={b})"
+            )));
+        }
+    } else if p.has("z0_ohm") {
+        let v = p.number("z0_ohm")?;
+        if !(v > 0.0 && v.is_finite()) {
+            return Err(Error::invalid(format!("{kind} '{name}': z0_ohm must be positive (got {v})")));
+        }
+        v
+    } else {
+        let v = p.number("Z_0")?;
+        if !(v > 0.0 && v.is_finite()) {
+            return Err(Error::invalid(format!("{kind} '{name}': Z_0 must be positive (got {v})")));
+        }
+        v
+    };
+    let source = if p.has("v_source") || p.has("z_source") {
+        let v_amp = p.number("v_source")?;
+        let phase_deg = p.number("v_source_phase_deg")?;
+        if !v_amp.is_finite() || !phase_deg.is_finite() {
+            return Err(Error::invalid(format!(
+                "{kind} '{name}': v_source and v_source_phase_deg must be finite"
+            )));
+        }
+        let phase_rad = phase_deg.to_radians();
+        let z_source = if p.has("z_source") {
+            let zs = p.number("z_source")?;
+            if !(zs >= 0.0 && zs.is_finite()) {
+                return Err(Error::invalid(format!("{kind} '{name}': z_source must be finite and >= 0 (got {zs})")));
+            }
+            Some(zs)
+        } else {
+            None
+        };
+        Some(LumpedPortSource { v_source: [v_amp * phase_rad.cos(), v_amp * phase_rad.sin()], z_source })
+    } else {
+        None
+    };
+    Ok((z0, source))
+}
+
+fn decode_jj_bc(kind: &str, name: String, labels: Vec<i32>, direction: [f64; 3], p: &Params<'_>) -> Result<LumpedJjBc, Error> {
+    let l_j_in = p.number("L_j")?;
+    let e_j_in = p.number("E_j_Hz")?;
+    let c_j = p.number("C_j")?;
+    let e_l_hz = p.number("E_l_Hz")?;
+    let phi_ext_rad = p.number("phi_ext_rad")?;
+    let n_g = p.number("n_g")?;
+    let squid_asymmetry = if p.has("squid_asymmetry") { Some(p.number("squid_asymmetry")?) } else { None };
+    if let Some(d) = squid_asymmetry {
+        if !d.is_finite() || !(0.0..1.0).contains(&d) {
+            return Err(Error::invalid(format!(
+                "{kind} '{name}': squid_asymmetry must satisfy 0.0 <= d < 1.0 (got {d})"
+            )));
+        }
+    }
+    let (l_j, e_j_hz) = resolve_jj_l_and_ej(l_j_in, e_j_in);
+    if l_j <= 0.0 && e_l_hz <= 0.0 && c_j <= 0.0 {
+        return Err(Error::invalid(format!("{kind} '{name}' requires a positive L_j, E_j_Hz, E_l_Hz, or C_j")));
+    }
+    let formulation = p.text("formulation")?;
+    if formulation != "rank1" && formulation != "distributed_sheet" {
+        return Err(Error::invalid(format!(
+            "{kind} '{name}': unknown formulation '{formulation}' (expected 'rank1' or 'distributed_sheet')"
+        )));
+    }
+    Ok(LumpedJjBc {
+        labels,
+        name,
+        l_j,
+        e_j_hz,
+        c_j,
+        e_l_hz,
+        phi_ext_rad,
+        n_g,
+        squid_asymmetry,
+        direction,
+        formulation,
+    })
 }
 
 /// Reads the envelope. The structural checks against the descriptors (`validate_spec`) are the engine's job; this resolves names and
@@ -3662,26 +4085,6 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 {
                     return Err(Error::invalid(format!("duplicate port name '{name}'")));
                 }
-                let l_j_in = p.number("L_j")?;
-                let e_j_in = p.number("E_j_Hz")?;
-                let c_j = p.number("C_j")?;
-                let e_l_hz = p.number("E_l_Hz")?;
-                let phi_ext_rad = p.number("phi_ext_rad")?;
-                let n_g = p.number("n_g")?;
-                let squid_asymmetry = if p.has("squid_asymmetry") { Some(p.number("squid_asymmetry")?) } else { None };
-                if let Some(d) = squid_asymmetry {
-                    if !d.is_finite() || !(0.0..1.0).contains(&d) {
-                        return Err(Error::invalid(format!(
-                            "lumped_jj '{name}': squid_asymmetry must satisfy 0.0 <= d < 1.0 (got {d})"
-                        )));
-                    }
-                }
-                let (l_j, e_j_hz) = resolve_jj_l_and_ej(l_j_in, e_j_in);
-                if l_j <= 0.0 && e_l_hz <= 0.0 && c_j <= 0.0 {
-                    return Err(Error::invalid(format!(
-                        "lumped_jj '{name}' requires a positive L_j, E_j_Hz, E_l_Hz, or C_j"
-                    )));
-                }
                 let dir_vec = p.vector("direction")?;
                 if dir_vec.len() != 3 {
                     return Err(Error::invalid(format!("lumped_jj '{name}': direction must have 3 components")));
@@ -3691,25 +4094,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     return Err(Error::invalid(format!("lumped_jj '{name}': direction vector must be non-zero")));
                 }
                 let direction = [dir_vec[0] / dnorm, dir_vec[1] / dnorm, dir_vec[2] / dnorm];
-                let formulation = p.text("formulation")?;
-                if formulation != "rank1" && formulation != "distributed_sheet" {
-                    return Err(Error::invalid(format!(
-                        "lumped_jj '{name}': unknown formulation '{formulation}' (expected 'rank1' or 'distributed_sheet')"
-                    )));
-                }
-                lumped_jj.push(LumpedJjBc {
-                    labels: r.labels,
-                    name,
-                    l_j,
-                    e_j_hz,
-                    c_j,
-                    e_l_hz,
-                    phi_ext_rad,
-                    n_g,
-                    squid_asymmetry,
-                    direction,
-                    formulation,
-                });
+                lumped_jj.push(decode_jj_bc("lumped_jj", name, r.labels, direction, &p)?);
             }
             "lumped_port" => {
                 if !matches!(
@@ -3732,57 +4117,9 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 {
                     return Err(Error::invalid(format!("duplicate port name '{name}'")));
                 }
-                let z0 = if p.has("Z_0") && p.has("z0_ohm") {
-                    let a = p.number("Z_0")?;
-                    let b = p.number("z0_ohm")?;
-                    if !(a > 0.0 && a.is_finite() && b > 0.0 && b.is_finite()) {
-                        return Err(Error::invalid(format!(
-                            "lumped_port '{name}': Z_0 / z0_ohm must be positive (got Z_0={a}, z0_ohm={b})"
-                        )));
-                    }
-                    if (a - b).abs() > 1e-12 * a.max(b) {
-                        return Err(Error::invalid(format!(
-                            "lumped_port '{name}': Z_0 ({a}) and z0_ohm ({b}) disagree"
-                        )));
-                    }
-                    a
-                } else if p.has("z0_ohm") {
-                    let v = p.number("z0_ohm")?;
-                    if !(v > 0.0 && v.is_finite()) {
-                        return Err(Error::invalid(format!("lumped_port '{name}': z0_ohm must be positive (got {v})")));
-                    }
-                    v
-                } else {
-                    let v = p.number("Z_0")?;
-                    if !(v > 0.0 && v.is_finite()) {
-                        return Err(Error::invalid(format!("lumped_port '{name}': Z_0 must be positive (got {v})")));
-                    }
-                    v
-                };
-                if p.has("v_source") || p.has("z_source") {
-                    let v_amp = p.number("v_source")?;
-                    let phase_deg = p.number("v_source_phase_deg")?;
-                    if !v_amp.is_finite() || !phase_deg.is_finite() {
-                        return Err(Error::invalid(format!(
-                            "lumped_port '{name}': v_source and v_source_phase_deg must be finite"
-                        )));
-                    }
-                    let phase_rad = phase_deg.to_radians();
-                    let z_source = if p.has("z_source") {
-                        let zs = p.number("z_source")?;
-                        if !(zs >= 0.0 && zs.is_finite()) {
-                            return Err(Error::invalid(format!(
-                                "lumped_port '{name}': z_source must be finite and >= 0 (got {zs})"
-                            )));
-                        }
-                        Some(zs)
-                    } else {
-                        None
-                    };
-                    lumped_port_sources.insert(
-                        name.clone(),
-                        LumpedPortSource { v_source: [v_amp * phase_rad.cos(), v_amp * phase_rad.sin()], z_source },
-                    );
+                let (z0, source) = decode_port_z0_and_source("lumped_port", &name, &p)?;
+                if let Some(src) = source {
+                    lumped_port_sources.insert(name.clone(), src);
                 }
                 let (direction, mode) = decode_gap_dir_and_mode("lumped_port", &name, &p)?;
                 lumped_ports.push(LumpedPortBc {
@@ -3813,42 +4150,182 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 if lumped_elements.iter().any(|le| le.name == name) {
                     return Err(Error::invalid(format!("duplicate lumped_element name '{name}'")));
                 }
-                let r_ohm = p.number("r_ohm")?;
-                let l_h = p.number("l_h")?;
-                let c_f = p.number("c_f")?;
-                for (k, v) in [("r_ohm", r_ohm), ("l_h", l_h), ("c_f", c_f)] {
-                    if !(v >= 0.0 && v.is_finite()) {
-                        return Err(Error::invalid(format!(
-                            "lumped_element '{name}': {k} must be finite and >= 0 (got {v})"
-                        )));
-                    }
-                }
-                if r_ohm == 0.0 && l_h == 0.0 && c_f == 0.0 {
-                    return Err(Error::invalid(format!(
-                        "lumped_element '{name}' requires at least one positive R, L, or C value"
-                    )));
-                }
                 let topo_str = p.text("topology")?;
                 let topology = match topo_str.as_str() {
                     "parallel" | "" => LumpedElementTopology::Parallel,
                     "series" => LumpedElementTopology::Series,
+                    "pi_network" => LumpedElementTopology::PiNetwork,
+                    "tabulated_sparam" => LumpedElementTopology::TabulatedSParam,
                     other => {
                         return Err(Error::invalid(format!(
-                            "lumped_element '{name}': unknown topology '{other}' (expected 'parallel' or 'series')"
+                            "lumped_element '{name}': unknown topology '{other}' (expected 'parallel', 'series', 'pi_network', or 'tabulated_sparam')"
                         )));
                     }
                 };
                 let (direction, mode) = decode_gap_dir_and_mode("lumped_element", &name, &p)?;
-                lumped_elements.push(LumpedElementBc {
-                    labels: r.labels,
+                lumped_elements.push(decode_passive_lumped_element(
+                    "lumped_element",
                     name,
-                    r_ohm,
-                    l_h,
-                    c_f,
+                    r.labels,
+                    &study,
                     topology,
                     direction,
                     mode,
-                });
+                    &p,
+                )?);
+            }
+            "lumped_branch" => {
+                if !matches!(
+                    study,
+                    Study::Cavity { .. } | Study::Driven { .. } | Study::NonlinearDriven(_) | Study::Dgtd(_)
+                ) {
+                    return Err(Error::invalid(format!(
+                        "a lumped_branch condition belongs to the cavity or driven study, not to '{}'",
+                        study.kind()
+                    )));
+                }
+                let model_str = p.text("model")?;
+                let raw_name = p.text("name")?;
+                let width_m = p.number("width_m")?;
+                if !(width_m >= 0.0 && width_m.is_finite()) {
+                    return Err(Error::invalid(format!(
+                        "lumped_branch '{raw_name}': width_m must be finite and >= 0 (got {width_m})"
+                    )));
+                }
+                let start_vec = p.vector("start")?;
+                let end_vec = p.vector("end")?;
+                if start_vec.len() != 3 || end_vec.len() != 3 {
+                    return Err(Error::invalid(format!(
+                        "lumped_branch '{raw_name}': start and end must have 3 components"
+                    )));
+                }
+                for (k, v) in start_vec.iter().chain(end_vec.iter()).enumerate() {
+                    if !v.is_finite() {
+                        return Err(Error::invalid(format!(
+                            "lumped_branch '{raw_name}': terminal coordinate component {k} is non-finite ({v})"
+                        )));
+                    }
+                }
+                let start = [start_vec[0], start_vec[1], start_vec[2]];
+                let end = [end_vec[0], end_vec[1], end_vec[2]];
+                let delta = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+                let delta_norm = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+                let explicit_coords = (p.has("start") || p.has("end")) && !(start == [0.0; 3] && end == [0.0; 3]);
+                let (explicit_dir, mode) = decode_gap_dir_and_mode("lumped_branch", &raw_name, &p)?;
+                let direction = if !p.has("direction") && delta_norm > 1e-12 {
+                    [delta[0] / delta_norm, delta[1] / delta_norm, delta[2] / delta_norm]
+                } else {
+                    explicit_dir
+                };
+
+                let validate_branch_geom = |bname: &str, bm: BranchModel| -> Result<(), Error> {
+                    if explicit_coords || width_m > 0.0 {
+                        let s = if explicit_coords { start } else { [0.0, 0.0, 0.0] };
+                        let e = if explicit_coords { end } else { direction };
+                        let w = if width_m > 0.0 { width_m } else { 1.0 };
+                        LumpedBranch { name: bname.to_string(), start: s, end: e, width_m: w, model: bm }.validate()?;
+                    } else {
+                        bm.validate()?;
+                    }
+                    Ok(())
+                };
+
+                match model_str.as_str() {
+                    "rlc" | "pi_network" | "tabulated_sparam" => {
+                        let name = if raw_name.trim().is_empty() {
+                            format!("lumped_element_{}", lumped_elements.len() + 1)
+                        } else {
+                            raw_name
+                        };
+                        if lumped_elements.iter().any(|le| le.name == name) {
+                            return Err(Error::invalid(format!("duplicate lumped_element name '{name}'")));
+                        }
+                        let topology = match model_str.as_str() {
+                            "pi_network" => LumpedElementTopology::PiNetwork,
+                            "tabulated_sparam" => LumpedElementTopology::TabulatedSParam,
+                            _ => match p.text("topology")?.as_str() {
+                                "parallel" | "" => LumpedElementTopology::Parallel,
+                                "series" => LumpedElementTopology::Series,
+                                other => {
+                                    return Err(Error::invalid(format!(
+                                        "lumped_branch '{name}': unknown topology '{other}' for model='rlc' (expected 'parallel' or 'series')"
+                                    )));
+                                }
+                            },
+                        };
+                        let el = decode_passive_lumped_element(
+                            "lumped_branch",
+                            name.clone(),
+                            r.labels,
+                            &study,
+                            topology,
+                            direction,
+                            mode,
+                            &p,
+                        )?;
+                        validate_branch_geom(&name, el.to_branch_model())?;
+                        lumped_elements.push(el);
+                    }
+                    "thevenin_port" => {
+                        if raw_name.trim().is_empty() {
+                            return Err(Error::invalid("lumped_branch model='thevenin_port' requires a non-empty 'name'"));
+                        }
+                        if lumped_ports.iter().any(|lp| lp.name == raw_name)
+                            || waveports.iter().any(|wp| wp.name == raw_name)
+                            || lumped_jj.iter().any(|j| j.name == raw_name)
+                            || diffraction_ports.iter().any(|dp| dp.name == raw_name)
+                        {
+                            return Err(Error::invalid(format!("duplicate port name '{raw_name}'")));
+                        }
+                        let (z0, source) = decode_port_z0_and_source("lumped_branch", &raw_name, &p)?;
+                        let lp = LumpedPortBc {
+                            labels: r.labels,
+                            name: raw_name.clone(),
+                            z0,
+                            direction,
+                            complex_damping: p.boolean("complex_damping")?,
+                            mode,
+                        };
+                        validate_branch_geom(&raw_name, lp.to_branch_model())?;
+                        if let Some(src) = source {
+                            lumped_port_sources.insert(raw_name, src);
+                        }
+                        lumped_ports.push(lp);
+                    }
+                    "josephson_junction" => {
+                        if matches!(study, Study::NonlinearDriven(_)) {
+                            return Err(Error::invalid(format!(
+                                "lumped_branch model='josephson_junction' belongs to cavity, driven, or dgtd study, not '{}'",
+                                study.kind()
+                            )));
+                        }
+                        if raw_name.trim().is_empty() {
+                            return Err(Error::invalid(
+                                "lumped_branch model='josephson_junction' requires a non-empty 'name'",
+                            ));
+                        }
+                        if mode != "single" {
+                            return Err(Error::invalid(
+                                "lumped_branch model='josephson_junction' only supports mode='single'",
+                            ));
+                        }
+                        if lumped_jj.iter().any(|j| j.name == raw_name)
+                            || lumped_ports.iter().any(|lp| lp.name == raw_name)
+                            || waveports.iter().any(|wp| wp.name == raw_name)
+                            || diffraction_ports.iter().any(|dp| dp.name == raw_name)
+                        {
+                            return Err(Error::invalid(format!("duplicate port name '{raw_name}'")));
+                        }
+                        let jj = decode_jj_bc("lumped_branch", raw_name.clone(), r.labels, direction, &p)?;
+                        validate_branch_geom(&raw_name, jj.to_branch_model())?;
+                        lumped_jj.push(jj);
+                    }
+                    other => {
+                        return Err(Error::invalid(format!(
+                            "lumped_branch '{raw_name}': unknown model '{other}' (expected 'rlc', 'pi_network', 'tabulated_sparam', 'thevenin_port', or 'josephson_junction')"
+                        )));
+                    }
+                }
             }
             "radiation" => {
                 if !matches!(
@@ -4462,5 +4939,198 @@ mod tests {
         assert!(bc_sc.l_k_sq > 0.0 && bc_sc.r_s >= 10.0e-9);
         let fp = prob_bcs.fixed_point_ibc_freq(5.0e9, [5.15e9]);
         assert_eq!(fp, Some(5.15e9));
+    }
+
+    #[test]
+    fn to_branch_model_parity_for_ports_jj_and_elements() {
+        use nyx_physics::lumped::{BranchModel, TouchstoneNetwork};
+        let omega = 2.0 * std::f64::consts::PI * 6.0e9;
+
+        // 1. LumpedPortBc -> TheveninPort
+        let lp = LumpedPortBc {
+            labels: vec![1],
+            name: "p1".into(),
+            z0: 50.0,
+            direction: [1.0, 0.0, 0.0],
+            complex_damping: false,
+            mode: "single".into(),
+        };
+        let bm_lp = lp.to_branch_model();
+        assert_eq!(bm_lp, BranchModel::TheveninPort { z0_ohm: 50.0, source_v: [0.0, 0.0] });
+        let [g, b] = bm_lp.admittance_1port(omega).unwrap();
+        assert!((g - 0.02).abs() < 1e-14 && b.abs() < 1e-14);
+        let src = LumpedPortSource { v_source: [1.5, -0.5], z_source: Some(75.0) };
+        assert_eq!(
+            lp.to_branch_model_with_source(Some(&src)),
+            BranchModel::TheveninPort { z0_ohm: 75.0, source_v: [1.5, -0.5] }
+        );
+
+        // 2. LumpedJjBc -> JosephsonJunction matching ibc.rs linear L_tot + C_j
+        let (l_j, e_j_hz) = resolve_jj_l_and_ej(0.0, 18.0e9);
+        let jj = LumpedJjBc {
+            labels: vec![2],
+            name: "q1".into(),
+            l_j,
+            e_j_hz,
+            c_j: 45.0e-15,
+            e_l_hz: 2.5e9,
+            phi_ext_rad: 0.3,
+            n_g: 0.1,
+            squid_asymmetry: None,
+            direction: [0.0, 1.0, 0.0],
+            formulation: "rank1".into(),
+        };
+        let inv_l_expected = jj_inv_l_tot(l_j, jj.e_l_hz);
+        let [g_jj, b_jj] = jj.to_branch_model().admittance_1port(omega).unwrap();
+        assert_eq!(g_jj, 0.0);
+        assert!((b_jj - (omega * jj.c_j - inv_l_expected / omega)).abs() < 1e-14 * b_jj.abs().max(1.0));
+
+        // 3. LumpedElementBc (Parallel, Series, PiNetwork, TabulatedSParam)
+        let el_par = LumpedElementBc {
+            labels: vec![3],
+            name: "par".into(),
+            r_ohm: 100.0,
+            l_h: 5.0e-9,
+            c_f: 20.0e-15,
+            topology: LumpedElementTopology::Parallel,
+            ..Default::default()
+        };
+        assert!(el_par.has_loss());
+        let [g_p, b_p] = el_par.to_branch_model().admittance_1port(omega).unwrap();
+        assert!((g_p - 0.01).abs() < 1e-14);
+        assert!((b_p - (omega * 20.0e-15 - 1.0 / (omega * 5.0e-9))).abs() < 1e-14);
+
+        let el_ser = LumpedElementBc {
+            labels: vec![3],
+            name: "ser".into(),
+            r_ohm: 10.0,
+            l_h: 4.0e-9,
+            c_f: 1.0e-12,
+            topology: LumpedElementTopology::Series,
+            ..Default::default()
+        };
+        let z_re = 10.0;
+        let z_im = omega * 4.0e-9 - 1.0 / (omega * 1.0e-12);
+        let denom = z_re * z_re + z_im * z_im;
+        let [g_s, b_s] = el_ser.to_branch_model().admittance_1port(omega).unwrap();
+        assert!((g_s - z_re / denom).abs() < 1e-14);
+        assert!((b_s + z_im / denom).abs() < 1e-14);
+
+        let el_pi = LumpedElementBc {
+            labels: vec![4],
+            name: "ab".into(),
+            topology: LumpedElementTopology::PiNetwork,
+            r_series_ohm: 0.25,
+            l_series_h: 8.0e-12,
+            g_shunt_start_s: 1e-4,
+            c_shunt_start_f: 25.0e-15,
+            g_shunt_end_s: 1e-4,
+            c_shunt_end_f: 30.0e-15,
+            mode: "cpw_even".into(),
+            ..Default::default()
+        };
+        assert!(el_pi.has_loss());
+        let y2 = el_pi.to_branch_model().admittance_2port(omega).unwrap();
+        let ys1 = [1e-4, omega * 25.0e-15];
+        let ys2 = [1e-4, omega * 30.0e-15];
+        let sum00 = y2[0][0][0] + y2[0][1][0];
+        let sum01 = y2[0][0][1] + y2[0][1][1];
+        let sum10 = y2[1][1][0] + y2[1][0][0];
+        let sum11 = y2[1][1][1] + y2[1][0][1];
+        assert!((sum00 - ys1[0]).abs() < 1e-14 && (sum01 - ys1[1]).abs() < 1e-14);
+        assert!((sum10 - ys2[0]).abs() < 1e-14 && (sum11 - ys2[1]).abs() < 1e-14);
+
+        // Lossless unitary S11 (open circuit S11 = 1) vs lossy S11 = 0 (50 Ohm match) + z0 override
+        let net_lossless = TouchstoneNetwork::parse_str("open", "# Hz S RI R 50\n1e9 1.0 0.0\n").unwrap();
+        let el_ll = LumpedElementBc {
+            topology: LumpedElementTopology::TabulatedSParam,
+            touchstone: Some(net_lossless),
+            z0_ohm: 75.0,
+            ..Default::default()
+        };
+        assert!(!el_ll.has_loss());
+        assert!(matches!(
+            el_ll.to_branch_model(),
+            BranchModel::TabulatedSParam { z0_ohm, .. } if (z0_ohm - 75.0).abs() < 1e-12
+        ));
+
+        let net_lossy = TouchstoneNetwork::parse_str("match50", "# Hz S RI R 50\n1e9 0.0 0.0\n").unwrap();
+        let el_match = LumpedElementBc {
+            topology: LumpedElementTopology::TabulatedSParam,
+            touchstone: Some(net_lossy),
+            ..Default::default()
+        };
+        assert!(el_match.has_loss());
+        let [g_m, b_m] = el_match.to_branch_model().admittance_1port(omega).unwrap();
+        assert!((g_m - 0.02).abs() < 1e-14 && b_m.abs() < 1e-14);
+    }
+
+    #[test]
+    fn lumped_element_and_lumped_branch_decode_validation() {
+        let mut s_cav = ProblemSpec::new("ems", 2, "cavity");
+        s_cav.study.params = serde_json::json!({ "f_search": 5.0e9, "n_modes": 1 });
+        s_cav.materials.insert("vac".into(), MaterialAssign::Props([("eps_r".into(), 1.0)].into()));
+        s_cav.bcs.push(BcSpec {
+            on: "cond".into(),
+            kind: "lumped_element".into(),
+            params: serde_json::json!({
+                "name": "tab_bad",
+                "topology": "tabulated_sparam",
+                "touchstone": "# GHz S RI R 50\n5.0 0.0 0.0\n",
+                "direction": [1.0, 0.0, 0.0]
+            }),
+        });
+        let ctx = Ctx::new(&TestResolver);
+        let err = decode(&s_cav, &ctx).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(ref msg) if msg.contains("tabulated_sparam")), "got {err:?}");
+
+        // Valid pi_network + coordinates-derived direction on lumped_branch in driven study
+        let mut s_drv = ProblemSpec::new("ems", 2, "driven");
+        s_drv.study.params = serde_json::json!({ "freqs_hz": [5.0e9] });
+        s_drv.materials.insert("vac".into(), MaterialAssign::Props([("eps_r".into(), 1.0)].into()));
+        s_drv.bcs.push(BcSpec {
+            on: "cond".into(),
+            kind: "lumped_branch".into(),
+            params: serde_json::json!({
+                "name": "ab_branch",
+                "model": "pi_network",
+                "start": [0.0, 0.0, 0.0],
+                "end": [0.0, 1.0e-4, 0.0],
+                "width_m": 40.0e-6,
+                "l_series_h": 12.0e-12,
+                "c_shunt_start_f": 25.0e-15,
+                "c_shunt_end_f": 25.0e-15,
+                "mode": "cpw_even"
+            }),
+        });
+        s_drv.bcs.push(BcSpec {
+            on: "cond".into(),
+            kind: "lumped_branch".into(),
+            params: serde_json::json!({
+                "name": "p1",
+                "model": "thevenin_port",
+                "Z_0": 50.0,
+                "v_source": 1.0,
+                "v_source_phase_deg": 90.0
+            }),
+        });
+        let prob = decode(&s_drv, &ctx).unwrap();
+        assert_eq!(prob.lumped_elements.len(), 1);
+        assert_eq!(prob.lumped_elements[0].topology, LumpedElementTopology::PiNetwork);
+        assert!((prob.lumped_elements[0].direction[1] - 1.0).abs() < 1e-12);
+        assert_eq!(prob.lumped_ports.len(), 1);
+        assert!((prob.lumped_port_sources["p1"].v_source[1] - 1.0).abs() < 1e-12);
+
+        // Non-passive Touchstone must be rejected during decode
+        s_drv.bcs[0] = BcSpec {
+            on: "cond".into(),
+            kind: "lumped_element".into(),
+            params: serde_json::json!({
+                "name": "active",
+                "topology": "tabulated_sparam",
+                "touchstone": "# GHz S RI R 50\n5.0 1.05 0.0\n",
+            }),
+        };
+        assert!(decode(&s_drv, &ctx).is_err());
     }
 }

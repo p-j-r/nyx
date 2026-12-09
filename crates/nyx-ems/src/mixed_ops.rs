@@ -2294,6 +2294,8 @@ struct GapSheetMixed {
     p_tris: Vec<[u32; 3]>,
     cpw_slots: Option<(Vec<[u32; 3]>, Vec<[u32; 3]>)>,
     b_full: Vec<f64>,
+    b_1_full: Vec<f64>,
+    b_2_full: Vec<f64>,
 }
 
 fn assemble_gap_operator_3d_mixed(
@@ -2329,6 +2331,8 @@ fn assemble_gap_operator_3d_mixed(
         sheet_geometry_mixed(mesh, face_to_cell, ned, &p_facets, direction, kind, name)?;
 
     let mut b_full = vec![0.0; n];
+    let mut b_1_full = Vec::new();
+    let mut b_2_full = Vec::new();
     let cpw_slots = if mode == "cpw_even" {
         let comps = partition_facet_components(mesh, &p_facets);
         if comps.len() != 2 {
@@ -2356,18 +2360,28 @@ fn assemble_gap_operator_3d_mixed(
         let (_, _, _, _, _, _, width_r) =
             sheet_geometry_mixed(mesh, face_to_cell, ned, &right_fcs, direction, kind, name)?;
         width_m = 0.5 * (width_l + width_r);
-        for (sign, slot_fcs, slot_w) in [(-0.5_f64, &left_fcs, width_l), (0.5_f64, &right_fcs, width_r)] {
+        let mut b1 = vec![0.0_f64; n];
+        let mut b2 = vec![0.0_f64; n];
+        for (slot_idx, &(sign, slot_fcs, slot_w)) in
+            [(1.0_f64, &left_fcs, width_l), (-1.0_f64, &right_fcs, width_r)].iter().enumerate()
+        {
             let scale = sign / slot_w.max(1e-30);
+            let dst = if slot_idx == 0 { &mut b1 } else { &mut b2 };
             for &f in slot_fcs {
                 let (_, _, _, bnd_dofs, _, weights, psi_q) =
                     eval_facet_tangential_basis_3d_mixed(mesh, ned, face_to_cell, f)?;
                 for (q, &wq) in weights.iter().enumerate() {
                     for (a, &gd) in bnd_dofs.iter().enumerate() {
-                        b_full[gd] += wq * dot3(psi_q[q][a], d_hat) * scale;
+                        dst[gd] += wq * dot3(psi_q[q][a], d_hat) * scale;
                     }
                 }
             }
         }
+        for i in 0..n {
+            b_full[i] = -0.5 * b1[i] - 0.5 * b2[i];
+        }
+        b_1_full = b1;
+        b_2_full = b2;
         let tris_l: Vec<[u32; 3]> = left_fcs.iter().flat_map(|&f| facet_tri_decomposition(mesh.facet(f))).collect();
         let tris_r: Vec<[u32; 3]> = right_fcs.iter().flat_map(|&f| facet_tri_decomposition(mesh.facet(f))).collect();
         Some((tris_l, tris_r))
@@ -2385,7 +2399,21 @@ fn assemble_gap_operator_3d_mixed(
         None
     };
 
-    Ok(GapSheetMixed { d_hat, w_hat, n_hat, length_m, width_m, u_min, u_max, p_facets, p_tris, cpw_slots, b_full })
+    Ok(GapSheetMixed {
+        d_hat,
+        w_hat,
+        n_hat,
+        length_m,
+        width_m,
+        u_min,
+        u_max,
+        p_facets,
+        p_tris,
+        cpw_slots,
+        b_full,
+        b_1_full,
+        b_2_full,
+    })
 }
 
 /// Assembles `lumped_port` conditions on a 3D `MixedDiscretisation`.
@@ -2455,6 +2483,20 @@ pub fn assemble_lumped_elements_3d_mixed(
     let mut out = Vec::with_capacity(element_bcs.len());
     let mut facets_by_elem = Vec::with_capacity(element_bcs.len());
     for bc in element_bcs {
+        if bc.topology == crate::problem::LumpedElementTopology::TabulatedSParam {
+            let net = bc.effective_touchstone().ok_or_else(|| {
+                format!("lumped_element '{}' with topology='tabulated_sparam' has no Touchstone network", bc.name)
+            })?;
+            bc.to_branch_model().validate().map_err(|e| e.to_string())?;
+            if net.n_ports == 2 && bc.mode != "cpw_even" {
+                return Err(format!(
+                    "lumped_element '{}' with 2-port tabulated_sparam requires mode='cpw_even', got '{}'",
+                    bc.name, bc.mode
+                ));
+            }
+        } else {
+            bc.to_branch_model().validate().map_err(|e| e.to_string())?;
+        }
         let gap = assemble_gap_operator_3d_mixed(
             mesh,
             ned,
@@ -2474,9 +2516,13 @@ pub fn assemble_lumped_elements_3d_mixed(
             n_hat: gap.n_hat,
             length_m: gap.length_m,
             width_m: gap.width_m,
-            triangles: Vec::new(),
+            triangles: gap.p_tris,
             b_full: gap.b_full,
+            b_1_full: gap.b_1_full,
+            b_2_full: gap.b_2_full,
             b_red: Vec::new(),
+            b_1_red: Vec::new(),
+            b_2_red: Vec::new(),
         });
     }
     Ok((out, facets_by_elem))

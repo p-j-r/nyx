@@ -1912,6 +1912,13 @@ fn assemble_emw_eigen_at(
     let Study::Cavity { n_modes, f_search } = problem.study.clone() else {
         return Err("EM waves on a 3D mesh use the cavity study".into());
     };
+    if problem
+        .lumped_elements
+        .iter()
+        .any(|le| le.topology == crate::problem::LumpedElementTopology::TabulatedSParam)
+    {
+        return Err("tabulated_sparam lumped_element requires study='driven', not 'cavity'".into());
+    }
     validate_port_contacts_3d(mesh, problem)?;
     let order = if problem.order == 1 { 1 } else { 2 };
     let mats = MixedCellMaterials::from_simplex_3d(mesh, problem)?;
@@ -2180,14 +2187,33 @@ fn assemble_emw_eigen_at(
             );
         }
         for le in &lumped_elements {
-            register_rank1_port(
-                &le.triangles,
-                &le.b_full,
-                gt_r,
-                &mut cond_vertices,
-                &mut cond_dsu_edges,
-                &mut pec_edge,
-            );
+            if le.b_1_full.is_empty() {
+                register_rank1_port(
+                    &le.triangles,
+                    &le.b_full,
+                    gt_r,
+                    &mut cond_vertices,
+                    &mut cond_dsu_edges,
+                    &mut pec_edge,
+                );
+            } else {
+                register_rank1_port(
+                    &le.triangles,
+                    &le.b_1_full,
+                    gt_r,
+                    &mut cond_vertices,
+                    &mut cond_dsu_edges,
+                    &mut pec_edge,
+                );
+                register_rank1_port(
+                    &le.triangles,
+                    &le.b_2_full,
+                    gt_r,
+                    &mut cond_vertices,
+                    &mut cond_dsu_edges,
+                    &mut pec_edge,
+                );
+            }
         }
     }
 
@@ -2235,7 +2261,7 @@ fn assemble_emw_eigen_at(
 
     let k0_f0 = 2.0 * PI * f0 / C0;
     let omega_f0 = 2.0 * PI * f0;
-    let (k_le_full, c_le_full, m_le_full) = assemble_lumped_elements_cavity_kcm(n, omega_f0, &lumped_elements);
+    let (k_le_full, c_le_full, m_le_full) = assemble_lumped_elements_cavity_kcm(n, omega_f0, &lumped_elements)?;
     if c_le_full.nnz() > 0 {
         c_port_active_full = c_port_active_full.add_scaled(&c_le_full, 1.0);
     }
@@ -3856,6 +3882,13 @@ fn assemble_emw_eigen_mixed_at(
     let Study::Cavity { n_modes, f_search } = problem.study.clone() else {
         return Err("EM waves on a 3D mesh use the cavity study".into());
     };
+    if problem
+        .lumped_elements
+        .iter()
+        .any(|le| le.topology == crate::problem::LumpedElementTopology::TabulatedSParam)
+    {
+        return Err("tabulated_sparam lumped_element requires study='driven', not 'cavity'".into());
+    }
     validate_port_contacts_3d_mixed(mesh, problem)?;
     let order = if problem.order == 1 { 1 } else { 2 };
     let mats = MixedCellMaterials::from_problem(mesh, problem)?;
@@ -4155,15 +4188,36 @@ fn assemble_emw_eigen_mixed_at(
             );
         }
         for (le, le_fcs) in lumped_elements.iter().zip(&le_facets) {
-            register_rank1_port_mixed(
-                le_fcs,
-                &le.b_full,
-                gt_r,
-                &mut cond_vertices,
-                &mut cond_dsu_edges,
-                &mut pec_edge,
-                &mut pec_quad_face,
-            );
+            if le.b_1_full.is_empty() {
+                register_rank1_port_mixed(
+                    le_fcs,
+                    &le.b_full,
+                    gt_r,
+                    &mut cond_vertices,
+                    &mut cond_dsu_edges,
+                    &mut pec_edge,
+                    &mut pec_quad_face,
+                );
+            } else {
+                register_rank1_port_mixed(
+                    le_fcs,
+                    &le.b_1_full,
+                    gt_r,
+                    &mut cond_vertices,
+                    &mut cond_dsu_edges,
+                    &mut pec_edge,
+                    &mut pec_quad_face,
+                );
+                register_rank1_port_mixed(
+                    le_fcs,
+                    &le.b_2_full,
+                    gt_r,
+                    &mut cond_vertices,
+                    &mut cond_dsu_edges,
+                    &mut pec_edge,
+                    &mut pec_quad_face,
+                );
+            }
         }
     }
 
@@ -4215,7 +4269,7 @@ fn assemble_emw_eigen_mixed_at(
 
     let k0_f0 = 2.0 * PI * f0 / C0;
     let omega_f0 = 2.0 * PI * f0;
-    let (k_le_full, c_le_full, m_le_full) = assemble_lumped_elements_cavity_kcm(n, omega_f0, &lumped_elements);
+    let (k_le_full, c_le_full, m_le_full) = assemble_lumped_elements_cavity_kcm(n, omega_f0, &lumped_elements)?;
     if c_le_full.nnz() > 0 {
         c_port_active_full = c_port_active_full.add_scaled(&c_le_full, 1.0);
     }
