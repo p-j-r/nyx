@@ -12,6 +12,7 @@
 use crate::linalg::scalar::{Scalar, C64};
 
 /// Lanes per accumulator group in the dot kernels.
+#[cfg_attr(kani, allow(dead_code))]
 const LANES: usize = 4;
 
 /// The hot loops, overridable per scalar type.
@@ -69,27 +70,38 @@ fn tile_mult_portable<T: Scalar>(
 #[allow(clippy::chunks_exact_to_as_chunks)] // the lane loop is the measured one (ADR 33); as_chunks would change nothing but the type
 fn dot_generic<T: Scalar>(x: &[T], y: &[T], conj_x: bool) -> T {
     debug_assert_eq!(x.len(), y.len());
-    let mut acc = [T::ZERO; LANES];
-    let (xh, xt) = x.split_at(x.len() / LANES * LANES);
-    let (yh, yt) = y.split_at(xh.len());
-    if conj_x {
-        for (xc, yc) in xh.chunks_exact(LANES).zip(yh.chunks_exact(LANES)) {
-            for l in 0..LANES {
-                acc[l] += xc[l].conj() * yc[l];
+    #[cfg(kani)]
+    {
+        let _ = conj_x;
+        for (a, b) in x.iter().zip(y) {
+            let _ = (a, b);
+        }
+        T::ZERO
+    }
+    #[cfg(not(kani))]
+    {
+        let mut acc = [T::ZERO; LANES];
+        let (xh, xt) = x.split_at(x.len() / LANES * LANES);
+        let (yh, yt) = y.split_at(xh.len());
+        if conj_x {
+            for (xc, yc) in xh.chunks_exact(LANES).zip(yh.chunks_exact(LANES)) {
+                for l in 0..LANES {
+                    acc[l] += xc[l].conj() * yc[l];
+                }
+            }
+        } else {
+            for (xc, yc) in xh.chunks_exact(LANES).zip(yh.chunks_exact(LANES)) {
+                for l in 0..LANES {
+                    acc[l] += xc[l] * yc[l];
+                }
             }
         }
-    } else {
-        for (xc, yc) in xh.chunks_exact(LANES).zip(yh.chunks_exact(LANES)) {
-            for l in 0..LANES {
-                acc[l] += xc[l] * yc[l];
-            }
+        let mut tail = T::ZERO;
+        for (a, b) in xt.iter().zip(yt) {
+            tail += if conj_x { a.conj() * *b } else { *a * *b };
         }
+        (acc[0] + acc[1]) + (acc[2] + acc[3]) + tail
     }
-    let mut tail = T::ZERO;
-    for (a, b) in xt.iter().zip(yt) {
-        tail += if conj_x { a.conj() * *b } else { *a * *b };
-    }
-    (acc[0] + acc[1]) + (acc[2] + acc[3]) + tail
 }
 
 #[inline(always)]

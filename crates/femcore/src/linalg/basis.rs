@@ -10,9 +10,17 @@ use crate::linalg::par::{self, RawCols};
 use crate::linalg::scalar::Scalar;
 
 /// Rows per block in the multi-vector kernels (also the reduction chunk).
+#[cfg(not(miri))]
 pub const BCHUNK: usize = 2048;
+/// Reduced chunk height under Miri so multi-chunk reductions and `RawCols` paths run quickly.
+#[cfg(miri)]
+pub const BCHUNK: usize = 16;
 /// Rows per scratch tile in [`Basis::mult_in_place`].
+#[cfg(not(miri))]
 const TILE_ROWS: usize = 512;
+/// Reduced tile height under Miri so multi-tile `mult_in_place` checks run quickly.
+#[cfg(miri)]
+const TILE_ROWS: usize = 8;
 
 /// `cap` columns of length `n`, stored contiguously column after column.
 #[derive(Debug, Clone)]
@@ -348,7 +356,7 @@ mod tests {
         let mut w1 = w.clone();
         v.view().sub_block(k, &h, &mut w1, nb);
         for c in 0..nb {
-            for i in (0..n).step_by(997) {
+            for i in (0..n).step_by(if cfg!(miri) { 19 } else { 997 }) {
                 let comb = (0..k).fold(T::ZERO, |a, j| a + v.col(j)[i] * h[c * k + j]);
                 assert!((w1[c * n + i] - (w[c * n + i] - comb)).modulus() < 1e-12);
             }
@@ -365,7 +373,7 @@ mod tests {
         // add_combination undoes sub_combination for one column.
         let mut y = w1[..n].to_vec();
         v.view().add_combination(k, &h[..k], &mut y);
-        for i in (0..n).step_by(991) {
+        for i in (0..n).step_by(if cfg!(miri) { 19 } else { 991 }) {
             assert!((y[i] - w[i]).modulus() < 1e-12);
         }
     }
@@ -380,7 +388,7 @@ mod tests {
     }
 
     fn mult_check<T: Scalar>() {
-        let (n, k) = (3000, 6);
+        let (n, k) = (if cfg!(miri) { 5 * TILE_ROWS + 3 } else { 3000 }, 6);
         let mut b = filled::<T>(n, 8);
         let orig = b.clone();
         // Q is 6 x 4 (ldq = 7), applied to columns 1..7 giving columns 1..5.
@@ -388,7 +396,7 @@ mod tests {
         let q = random_vector::<T>(ldq * 4, 5);
         b.mult_in_place(1, k, 4, &q, ldq);
         for jc in 0..4 {
-            for i in (0..n).step_by(131) {
+            for i in (0..n).step_by(if cfg!(miri) { 7 } else { 131 }) {
                 let r = (0..k).fold(T::ZERO, |a, jr| a + orig.col(1 + jr)[i] * q[jc * ldq + jr]);
                 assert!((r - b.col(1 + jc)[i]).modulus() < 1e-12);
             }

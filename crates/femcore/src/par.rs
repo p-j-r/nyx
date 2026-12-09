@@ -15,6 +15,7 @@
 //! order, so a run gives the same numbers every time (different thread counts can differ in the last bits of sums).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg_attr(kani, allow(unused_imports))]
 use std::sync::{Mutex, OnceLock};
 
 /// Largest number of threads ever used.
@@ -223,7 +224,7 @@ fn read_linux_cgroup_limits() -> (Option<usize>, Option<usize>) {
     (v2_min, v1_min)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(kani)))]
 fn set_worker_qos() {
     extern "C" {
         fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
@@ -235,6 +236,7 @@ fn set_worker_qos() {
     }
 }
 
+#[cfg(not(kani))]
 fn configure_pool_builder(mut b: rayon::ThreadPoolBuilder) -> rayon::ThreadPoolBuilder {
     b = b.stack_size(16 * 1024 * 1024);
     #[cfg(target_os = "macos")]
@@ -287,18 +289,25 @@ pub fn effective_threads() -> usize {
 
 /// Number of worker threads of the shared pool (and the number of pieces large loops are split into).
 pub fn threads() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
-        let n = effective_threads();
-        // the global pool can only be built once; if something else built it first, rayon's own size applies
-        let b = configure_pool_builder(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(n)
-                .thread_name(|i| format!("nyx-pool-{i}")),
-        );
-        let _ = b.build_global();
-        n
-    })
+    #[cfg(kani)]
+    {
+        1
+    }
+    #[cfg(not(kani))]
+    {
+        static N: OnceLock<usize> = OnceLock::new();
+        *N.get_or_init(|| {
+            let n = effective_threads();
+            // the global pool can only be built once; if something else built it first, rayon's own size applies
+            let b = configure_pool_builder(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .thread_name(|i| format!("nyx-pool-{i}")),
+            );
+            let _ = b.build_global();
+            n
+        })
+    }
 }
 
 /// `threads()` capped at `cap` (some kernels stop scaling earlier).
@@ -326,54 +335,68 @@ pub fn factor_threads() -> usize {
 
 /// Runs `f` (a sparse factorisation) on the factorisation pool: faer takes the number of threads of the pool it is called in.
 pub fn on_factor_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    let n = factor_threads();
-    if n >= threads() {
-        return f();
+    #[cfg(kani)]
+    {
+        f()
     }
-    match POOL.get_or_init(|| {
-        configure_pool_builder(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(n)
-                .thread_name(|i| format!("nyx-factor-{i}")),
-        )
-        .build()
-        .ok()
-    }) {
-        Some(pool) => pool.install(f),
-        None => f(),
+    #[cfg(not(kani))]
+    {
+        static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+        let n = factor_threads();
+        if n >= threads() {
+            return f();
+        }
+        match POOL.get_or_init(|| {
+            configure_pool_builder(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(n)
+                    .thread_name(|i| format!("nyx-factor-{i}")),
+            )
+            .build()
+            .ok()
+        }) {
+            Some(pool) => pool.install(f),
+            None => f(),
+        }
     }
 }
 
 /// Runs `f` honoring the current elastic active thread budget when throttled below `threads()`.
 pub fn on_active_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    use std::sync::Arc;
-    let b = active_budget();
-    if b >= threads() || rayon::current_thread_index().is_some() {
-        return f();
+    #[cfg(kani)]
+    {
+        f()
     }
-    static THROTTLED: Mutex<Option<(usize, Arc<rayon::ThreadPool>)>> = Mutex::new(None);
-    let pool = {
-        let mut guard = THROTTLED.lock().unwrap_or_else(|e| e.into_inner());
-        let needs_rebuild = guard.as_ref().is_none_or(|(n, _)| *n != b);
-        if needs_rebuild {
-            if let Ok(new_pool) = configure_pool_builder(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(b)
-                    .thread_name(|i| format!("nyx-slot-{i}")),
-            )
-            .build()
-            {
-                *guard = Some((b, Arc::new(new_pool)));
-            }
+    #[cfg(not(kani))]
+    {
+        use std::sync::Arc;
+        let b = active_budget();
+        if b >= threads() || rayon::current_thread_index().is_some() {
+            return f();
         }
-        guard
-            .as_ref()
-            .and_then(|(n, p)| (*n == b).then(|| Arc::clone(p)))
-    };
-    match pool {
-        Some(p) => p.install(f),
-        None => f(),
+        static THROTTLED: Mutex<Option<(usize, Arc<rayon::ThreadPool>)>> = Mutex::new(None);
+        let pool = {
+            let mut guard = THROTTLED.lock().unwrap_or_else(|e| e.into_inner());
+            let needs_rebuild = guard.as_ref().is_none_or(|(n, _)| *n != b);
+            if needs_rebuild {
+                if let Ok(new_pool) = configure_pool_builder(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(b)
+                        .thread_name(|i| format!("nyx-slot-{i}")),
+                )
+                .build()
+                {
+                    *guard = Some((b, Arc::new(new_pool)));
+                }
+            }
+            guard
+                .as_ref()
+                .and_then(|(n, p)| (*n == b).then(|| Arc::clone(p)))
+        };
+        match pool {
+            Some(p) => p.install(f),
+            None => f(),
+        }
     }
 }
 
@@ -383,7 +406,12 @@ pub const CHUNK: usize = 512;
 ///
 /// `f` must only touch its own chunk. With `nthreads == 1`, or fewer than two chunks, everything
 /// runs on the calling thread with the same chunking.
-pub fn fold_chunks_mut<T: Send, F>(data: &mut [T], chunk: usize, nthreads: usize, f: F) -> f64
+pub fn fold_chunks_mut<T: Send, F>(
+    data: &mut [T],
+    chunk: usize,
+    #[cfg_attr(kani, allow(unused_variables))] nthreads: usize,
+    f: F,
+) -> f64
 where
     F: Fn(usize, &mut [T]) -> f64 + Sync,
 {
@@ -391,6 +419,7 @@ where
     let n = data.len();
     let nchunks = n.div_ceil(chunk);
     let mut partial = vec![0.0f64; nchunks];
+    #[cfg(not(kani))]
     if nthreads > 1 && nchunks >= 2 && threads() > 1 && rayon::current_thread_index().is_none() {
         on_active_pool(|| {
             use rayon::prelude::*;
@@ -400,16 +429,21 @@ where
                 .enumerate()
                 .for_each(|(ci, (d, p))| *p = f(ci * chunk, d));
         });
-    } else {
-        for (ci, (d, p)) in data.chunks_mut(chunk).zip(partial.iter_mut()).enumerate() {
-            *p = f(ci * chunk, d);
-        }
+        return partial.iter().sum();
+    }
+    for (ci, (d, p)) in data.chunks_mut(chunk).zip(partial.iter_mut()).enumerate() {
+        *p = f(ci * chunk, d);
     }
     partial.iter().sum()
 }
 
 /// Sum of `f(i)` over `0..n`, evaluated in fixed chunks and combined in chunk order.
-pub fn sum_range<F>(n: usize, chunk: usize, nthreads: usize, f: F) -> f64
+pub fn sum_range<F>(
+    n: usize,
+    chunk: usize,
+    #[cfg_attr(kani, allow(unused_variables))] nthreads: usize,
+    f: F,
+) -> f64
 where
     F: Fn(usize) -> f64 + Sync,
 {
@@ -427,16 +461,15 @@ where
         }
         s
     };
-    let partial: Vec<f64> =
-        if nthreads > 1 && nchunks >= 2 && threads() > 1 && rayon::current_thread_index().is_none()
-        {
-            on_active_pool(|| {
-                use rayon::prelude::*;
-                (0..nchunks).into_par_iter().map(eval_chunk).collect()
-            })
-        } else {
-            (0..nchunks).map(eval_chunk).collect()
-        };
+    #[cfg(not(kani))]
+    if nthreads > 1 && nchunks >= 2 && threads() > 1 && rayon::current_thread_index().is_none() {
+        let partial: Vec<f64> = on_active_pool(|| {
+            use rayon::prelude::*;
+            (0..nchunks).into_par_iter().map(eval_chunk).collect()
+        });
+        return partial.iter().sum();
+    }
+    let partial: Vec<f64> = (0..nchunks).map(eval_chunk).collect();
     partial.iter().sum()
 }
 

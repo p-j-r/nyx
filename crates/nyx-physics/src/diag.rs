@@ -239,12 +239,23 @@ impl DiagBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use femcore::linalg::csr::RCsr;
-    use femcore::linalg::direct::FactorDiagnostics;
-    use femcore::linalg::driver::DirectSolver;
+    use femcore::linalg::direct::{FactorBackend, FactorDiagnostics, FactorStats, Used};
 
     fn dummy_check(algebraic_residual: f64, rcond_estimate: Option<f64>) -> DirectSolveCheck {
-        let stats = DirectSolver::new(&RCsr::from_triplets(1, 1, &[(0, 0, 1.0)]).unwrap(), true).unwrap().stats();
+        let stats = FactorStats {
+            analyse_secs: 0.0,
+            symbolic_count: 1,
+            numeric_secs_total: 0.0,
+            numeric_secs_last: 0.0,
+            numeric_count: 1,
+            assemble_secs_last: 0.0,
+            used: Used::Cholesky,
+            backend: FactorBackend::CholeskyAmd,
+            cholesky_fallbacks: 0,
+            solves: 1,
+            factor_nnz: 1,
+            solve_secs_total: 0.0,
+        };
         DirectSolveCheck {
             algebraic_residual,
             rcond_estimate,

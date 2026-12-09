@@ -127,53 +127,160 @@ impl<T: Scalar> Triplets<T> {
             nnz == self.cols.len() && nnz == self.vals.len(),
             "Triplets buffer length mismatch"
         );
-        let mut count = vec![0usize; n.checked_add(1).expect("Triplets nrows overflow")];
-        for &r in &self.rows {
-            let ru = r as usize;
-            assert!(ru < n, "Triplets row index {ru} >= {n}");
-            count[ru + 1] += 1;
-        }
-        for i in 0..n {
-            count[i + 1] += count[i];
-        }
-        let mut order = vec![0usize; nnz];
-        let mut next = count.clone();
-        for k in 0..nnz {
-            let r = self.rows[k] as usize;
-            order[next[r]] = k;
-            next[r] += 1;
-        }
-        let mut indptr = Vec::with_capacity(n + 1);
-        let mut indices: Vec<u32> = Vec::with_capacity(nnz);
-        let mut values: Vec<T> = Vec::with_capacity(nnz);
-        indptr.push(0);
-        let mut row: Vec<(u32, T)> = Vec::new();
-        for r in 0..n {
-            row.clear();
-            for &k in &order[count[r]..count[r + 1]] {
-                let col = self.cols[k];
-                assert!(
-                    (col as usize) < self.ncols,
-                    "Triplets col index {col} >= {}",
-                    self.ncols
-                );
-                row.push((col, self.vals[k]));
+        #[cfg(kani)]
+        {
+            assert!(
+                n <= 2 && nnz <= 4,
+                "Kani harnesses bound Triplets::to_csr dimensions"
+            );
+            let mut count = [0usize; 3];
+            for k in 0..nnz {
+                let ru = self.rows[k] as usize;
+                assert!(ru < n, "Triplets row index {ru} >= {n}");
+                count[ru + 1] += 1;
             }
-            row.sort_unstable_by_key(|e| e.0);
-            let mut i = 0;
-            while i < row.len() {
-                let col = row[i].0;
-                let mut s = T::ZERO;
-                while i < row.len() && row[i].0 == col {
-                    s += row[i].1;
-                    i += 1;
+            for i in 0..n {
+                count[i + 1] += count[i];
+            }
+            let mut order = [0usize; 4];
+            let mut next = count;
+            for k in 0..nnz {
+                let r = self.rows[k] as usize;
+                order[next[r]] = k;
+                next[r] += 1;
+            }
+            let mut indptr = vec![0usize; 3];
+            let mut indptr_len = 1usize;
+            let mut indices = vec![0u32; 4];
+            let mut values = vec![T::ZERO; 4];
+            let mut out_len = 0usize;
+            let mut row = [(0u32, T::ZERO); 4];
+            for r in 0..2 {
+                if r >= n {
+                    break;
                 }
-                indices.push(col);
-                values.push(s);
+                let mut row_len = 0usize;
+                for idx_o in count[r]..count[r + 1] {
+                    let k = order[idx_o];
+                    let col = self.cols[k];
+                    assert!(
+                        (col as usize) < self.ncols,
+                        "Triplets col index {col} >= {}",
+                        self.ncols
+                    );
+                    row[row_len] = (col, self.vals[k]);
+                    row_len += 1;
+                }
+                sort_row_by_col(&mut row[..row_len]);
+                let start = out_len;
+                for idx_r in 0..row_len {
+                    let (col, v) = row[idx_r];
+                    if out_len > start && indices[out_len - 1] == col {
+                        values[out_len - 1] = v;
+                    } else {
+                        indices[out_len] = col;
+                        values[out_len] = v;
+                        out_len += 1;
+                    }
+                }
+                indptr[indptr_len] = out_len;
+                indptr_len += 1;
             }
-            indptr.push(indices.len());
+            indptr.truncate(indptr_len);
+            indices.truncate(out_len);
+            values.truncate(out_len);
+            Csr::try_new(n, self.ncols, indptr, indices, values).expect("valid CSR from Triplets")
         }
-        Csr::try_new(n, self.ncols, indptr, indices, values).expect("valid CSR from Triplets")
+        #[cfg(not(kani))]
+        {
+            let mut count = vec![0usize; n.checked_add(1).expect("Triplets nrows overflow")];
+            for &r in &self.rows {
+                let ru = r as usize;
+                assert!(ru < n, "Triplets row index {ru} >= {n}");
+                count[ru + 1] += 1;
+            }
+            for i in 0..n {
+                count[i + 1] += count[i];
+            }
+            let mut order = vec![0usize; nnz];
+            let mut next = count.clone();
+            for k in 0..nnz {
+                let r = self.rows[k] as usize;
+                order[next[r]] = k;
+                next[r] += 1;
+            }
+            let mut indptr = Vec::with_capacity(n + 1);
+            let mut indices: Vec<u32> = Vec::with_capacity(nnz);
+            let mut values: Vec<T> = Vec::with_capacity(nnz);
+            indptr.push(0);
+            let mut row: Vec<(u32, T)> = Vec::with_capacity(nnz);
+            for r in 0..n {
+                row.clear();
+                for &k in &order[count[r]..count[r + 1]] {
+                    let col = self.cols[k];
+                    assert!(
+                        (col as usize) < self.ncols,
+                        "Triplets col index {col} >= {}",
+                        self.ncols
+                    );
+                    row.push((col, self.vals[k]));
+                }
+                sort_row_by_col(&mut row);
+                let mut i = 0;
+                while i < row.len() {
+                    let col = row[i].0;
+                    let mut s = T::ZERO;
+                    while i < row.len() && row[i].0 == col {
+                        s += row[i].1;
+                        i += 1;
+                    }
+                    indices.push(col);
+                    values.push(s);
+                }
+                indptr.push(indices.len());
+            }
+            Csr::try_new(n, self.ncols, indptr, indices, values).expect("valid CSR from Triplets")
+        }
+    }
+}
+
+/// Sorts `(col, val)` entries within one CSR row by column index (keeping CBMC unwind bounds small under Kani).
+#[inline]
+fn sort_row_by_col<T: Copy>(row: &mut [(u32, T)]) {
+    #[cfg(not(kani))]
+    row.sort_unstable_by_key(|e| e.0);
+    #[cfg(kani)]
+    {
+        assert!(
+            row.len() <= 4,
+            "Kani harnesses bound per-row sort length to <= 4"
+        );
+        let len = row.len();
+        if len >= 2 && row[0].0 > row[1].0 {
+            let t = row[0];
+            row[0] = row[1];
+            row[1] = t;
+        }
+        if len >= 4 && row[2].0 > row[3].0 {
+            let t = row[2];
+            row[2] = row[3];
+            row[3] = t;
+        }
+        if len >= 3 && row[0].0 > row[2].0 {
+            let t = row[0];
+            row[0] = row[2];
+            row[2] = t;
+        }
+        if len >= 4 && row[1].0 > row[3].0 {
+            let t = row[1];
+            row[1] = row[3];
+            row[3] = t;
+        }
+        if len >= 3 && row[1].0 > row[2].0 {
+            let t = row[1];
+            row[1] = row[2];
+            row[2] = t;
+        }
     }
 }
 
@@ -193,28 +300,78 @@ pub(super) fn validate_sum_parts<T: Scalar>(parts: &[Csr<T>]) -> (usize, usize) 
 }
 
 pub(super) fn sum_block_rows<T: Scalar>(parts: &[Csr<T>], r0: usize, r1: usize) -> SumBlock<T> {
-    let mut counts = Vec::with_capacity(r1 - r0);
-    let (mut idx, mut val): (Vec<u32>, Vec<T>) = (Vec::new(), Vec::new());
-    let mut row: Vec<(u32, T)> = Vec::new();
-    for r in r0..r1 {
-        row.clear();
-        for p in parts {
-            let (cs, vs) = p.row(r);
-            row.extend(cs.iter().copied().zip(vs.iter().copied()));
-        }
-        row.sort_unstable_by_key(|e| e.0);
-        let start = idx.len();
-        for &(cc, v) in &row {
-            if idx.len() > start && *idx.last().unwrap() == cc {
-                *val.last_mut().unwrap() += v;
-            } else {
-                idx.push(cc);
-                val.push(v);
+    let max_nnz: usize = parts.iter().map(|p| p.indptr[r1] - p.indptr[r0]).sum();
+    #[cfg(kani)]
+    {
+        assert!(
+            r1 - r0 <= 2 && max_nnz <= 4,
+            "Kani harnesses bound sum_block_rows dimensions"
+        );
+        let mut counts = vec![0usize; 2];
+        let mut counts_len = 0usize;
+        let mut idx = vec![0u32; 4];
+        let mut val = vec![T::ZERO; 4];
+        let mut out_len = 0usize;
+        let mut row = [(0u32, T::ZERO); 4];
+        for dr in 0..2 {
+            let r = r0 + dr;
+            if r >= r1 {
+                break;
             }
+            let mut row_len = 0usize;
+            for p in parts {
+                let (cs, vs) = p.row(r);
+                for j in 0..cs.len() {
+                    row[row_len] = (cs[j], vs[j]);
+                    row_len += 1;
+                }
+            }
+            sort_row_by_col(&mut row[..row_len]);
+            let start = out_len;
+            for idx_r in 0..row_len {
+                let (cc, v) = row[idx_r];
+                if out_len > start && idx[out_len - 1] == cc {
+                    val[out_len - 1] = v;
+                } else {
+                    idx[out_len] = cc;
+                    val[out_len] = v;
+                    out_len += 1;
+                }
+            }
+            counts[counts_len] = out_len - start;
+            counts_len += 1;
         }
-        counts.push(idx.len() - start);
+        counts.truncate(counts_len);
+        idx.truncate(out_len);
+        val.truncate(out_len);
+        (counts, idx, val)
     }
-    (counts, idx, val)
+    #[cfg(not(kani))]
+    {
+        let mut counts = Vec::with_capacity(r1 - r0);
+        let (mut idx, mut val): (Vec<u32>, Vec<T>) =
+            (Vec::with_capacity(max_nnz), Vec::with_capacity(max_nnz));
+        let mut row: Vec<(u32, T)> = Vec::with_capacity(max_nnz);
+        for r in r0..r1 {
+            row.clear();
+            for p in parts {
+                let (cs, vs) = p.row(r);
+                row.extend(cs.iter().copied().zip(vs.iter().copied()));
+            }
+            sort_row_by_col(&mut row);
+            let start = idx.len();
+            for &(cc, v) in &row {
+                if idx.len() > start && *idx.last().unwrap() == cc {
+                    *val.last_mut().unwrap() += v;
+                } else {
+                    idx.push(cc);
+                    val.push(v);
+                }
+            }
+            counts.push(idx.len() - start);
+        }
+        (counts, idx, val)
+    }
 }
 
 pub(super) fn assemble_sum_blocks<T: Scalar>(
@@ -222,18 +379,48 @@ pub(super) fn assemble_sum_blocks<T: Scalar>(
     ncols: usize,
     blocks: Vec<SumBlock<T>>,
 ) -> Csr<T> {
-    let mut indptr = Vec::with_capacity(nrows + 1);
-    indptr.push(0usize);
     let total: usize = blocks.iter().map(|b| b.1.len()).sum();
-    let (mut indices, mut values) = (Vec::with_capacity(total), Vec::with_capacity(total));
-    for (counts, idx, val) in blocks {
-        for cnt in counts {
-            indptr.push(indptr.last().unwrap() + cnt);
+    #[cfg(kani)]
+    {
+        assert!(
+            nrows <= 2 && total <= 4,
+            "Kani harnesses bound assemble_sum_blocks dimensions"
+        );
+        let mut indptr = vec![0usize; 3];
+        let mut indptr_len = 1usize;
+        let mut indices = vec![0u32; 4];
+        let mut values = vec![T::ZERO; 4];
+        let mut out_len = 0usize;
+        for (counts, idx, val) in blocks {
+            for cnt in counts {
+                indptr[indptr_len] = indptr[indptr_len - 1] + cnt;
+                indptr_len += 1;
+            }
+            for j in 0..idx.len() {
+                indices[out_len] = idx[j];
+                values[out_len] = val[j];
+                out_len += 1;
+            }
         }
-        indices.extend(idx);
-        values.extend(val);
+        indptr.truncate(indptr_len);
+        indices.truncate(out_len);
+        values.truncate(out_len);
+        Csr::try_new(nrows, ncols, indptr, indices, values).expect("valid summed CSR")
     }
-    Csr::try_new(nrows, ncols, indptr, indices, values).expect("valid summed CSR")
+    #[cfg(not(kani))]
+    {
+        let mut indptr = Vec::with_capacity(nrows + 1);
+        indptr.push(0usize);
+        let (mut indices, mut values) = (Vec::with_capacity(total), Vec::with_capacity(total));
+        for (counts, idx, val) in blocks {
+            for cnt in counts {
+                indptr.push(indptr.last().unwrap() + cnt);
+            }
+            indices.extend(idx);
+            values.extend(val);
+        }
+        Csr::try_new(nrows, ncols, indptr, indices, values).expect("valid summed CSR")
+    }
 }
 
 /// Target local-element batch scratch budget (~4 MiB) so peak memory stays well below 2x

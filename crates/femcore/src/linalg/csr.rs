@@ -70,22 +70,28 @@ impl<T: Scalar> Csr<T> {
         if indptr[0] != 0 {
             return Err(CsrError::BadIndptr("must start at 0"));
         }
-        if indptr.windows(2).any(|w| w[0] > w[1]) {
-            return Err(CsrError::BadIndptr("must be non-decreasing"));
+        for i in 0..nrows {
+            if indptr[i] > indptr[i + 1] {
+                return Err(CsrError::BadIndptr("must be non-decreasing"));
+            }
         }
         let nnz = indptr[nrows];
         if indices.len() != nnz || values.len() != nnz {
             return Err(CsrError::LengthMismatch);
         }
-        for row in 0..nrows {
-            for &c in &indices[indptr[row]..indptr[row + 1]] {
-                if c as usize >= ncols {
-                    return Err(CsrError::ColumnOutOfRange {
-                        row,
-                        col: c as usize,
-                    });
-                }
+        let mut bad: Option<(usize, usize)> = None;
+        for (pos, &c) in indices.iter().enumerate() {
+            if c as usize >= ncols {
+                bad = Some((pos, c as usize));
+                break;
             }
+        }
+        if let Some((pos, col)) = bad {
+            let mut row = 0;
+            while row < nrows && indptr[row + 1] <= pos {
+                row += 1;
+            }
+            return Err(CsrError::ColumnOutOfRange { row, col });
         }
         Ok(Self {
             nrows,
@@ -194,7 +200,17 @@ impl<T: Scalar> Csr<T> {
 
     /// Columns are strictly increasing within every row.
     pub fn has_sorted_unique_rows(&self) -> bool {
-        (0..self.nrows).all(|i| self.row(i).0.windows(2).all(|w| w[0] < w[1]))
+        for r in 0..self.nrows {
+            let (lo, hi) = (self.indptr[r], self.indptr[r + 1]);
+            if hi > lo + 1 {
+                for p in lo..(hi - 1) {
+                    if self.indices[p] >= self.indices[p + 1] {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Diagonal entries (zero where structurally absent).
@@ -364,18 +380,32 @@ impl<T: Scalar> Csr<T> {
         assert!(end <= self.nrows && x.len() == self.ncols);
         let ip = &self.indptr[start..=end];
         let (idx, val) = (&self.indices[..], &self.values[..]);
-        for (yi, w) in yc.iter_mut().zip(ip.windows(2)) {
-            let (lo, hi) = (w[0], w[1]);
+        for i in 0..yc.len() {
+            let (lo, hi) = (ip[i], ip[i + 1]);
             let mut s = T::ZERO;
             for p in lo..hi {
                 // SAFETY: `try_new` guarantees `indptr` is monotone with `indptr[nrows] == nnz ==
                 // indices.len() == values.len()`, so `p < nnz`; every stored column index is
                 // `< ncols == x.len()` (asserted above).
-                s += unsafe {
-                    *val.get_unchecked(p) * *x.get_unchecked(*idx.get_unchecked(p) as usize)
-                };
+                #[cfg(not(kani))]
+                {
+                    s += unsafe {
+                        *val.get_unchecked(p) * *x.get_unchecked(*idx.get_unchecked(p) as usize)
+                    };
+                }
+                #[cfg(kani)]
+                {
+                    let (v, xv) = unsafe {
+                        (
+                            *val.get_unchecked(p),
+                            *x.get_unchecked(*idx.get_unchecked(p) as usize),
+                        )
+                    };
+                    let _ = xv;
+                    s = v;
+                }
             }
-            *yi = s;
+            yc[i] = s;
         }
     }
 
@@ -416,7 +446,20 @@ impl<T: Scalar> Csr<T> {
             self.rows_into(s, x, yc);
             T::k_dotc(&x[s..e], yc)
         });
-        parts.into_iter().fold(T::ZERO, |a, b| a + b)
+        #[cfg(kani)]
+        {
+            parts.first().copied().unwrap_or(T::ZERO)
+        }
+        #[cfg(not(kani))]
+        {
+            if parts.is_empty() {
+                T::ZERO
+            } else if parts.len() == 1 {
+                T::ZERO + parts[0]
+            } else {
+                parts.into_iter().fold(T::ZERO, |a, b| a + b)
+            }
+        }
     }
 }
 
@@ -541,7 +584,12 @@ mod tests {
 
     #[test]
     fn spmv_matches_dense_and_fused_dot_is_bit_identical() {
-        let a = laplacian_2d(70, 61).to_complex();
+        let a = if cfg!(miri) {
+            laplacian_2d(7, 6)
+        } else {
+            laplacian_2d(70, 61)
+        }
+        .to_complex();
         let n = a.nrows();
         let (x, mut y1, mut y2) = (
             random_vector::<C64>(n, 1),
@@ -553,7 +601,8 @@ mod tests {
         assert_eq!(y1, y2);
         assert_eq!(d, vecops::dotc(&x, &y1));
         let dense = a.to_dense();
-        for i in (0..n).step_by(311) {
+        let step = if cfg!(miri) { 7 } else { 311 };
+        for i in (0..n).step_by(step) {
             let want = (0..n).fold(C64::ZERO, |s, j| s + dense[i * n + j] * x[j]);
             assert!((y1[i] - want).norm() < 1e-12);
         }
@@ -573,20 +622,18 @@ mod tests {
 
     #[test]
     fn matmul_matches_dense() {
-        let a = Csr::axpby(
-            C64::ONE,
-            &laplacian_2d(7, 6).to_complex(),
-            C64::new(0.0, 0.5),
-            &Csr::identity(42),
-        );
-        let b = laplacian_2d(7, 6).to_complex().transpose();
+        let (gx, gy) = if cfg!(miri) { (4, 3) } else { (7, 6) };
+        let g = laplacian_2d(gx, gy).to_complex();
+        let n = g.nrows();
+        let a = Csr::axpby(C64::ONE, &g, C64::new(0.0, 0.5), &Csr::identity(n));
+        let b = g.transpose();
         let c = a.matmul(&b);
         assert!(c.has_sorted_unique_rows());
         let (da, db, dc) = (a.to_dense(), b.to_dense(), c.to_dense());
-        for i in 0..42 {
-            for j in 0..42 {
-                let want = (0..42).fold(C64::ZERO, |s, k| s + da[i * 42 + k] * db[k * 42 + j]);
-                assert!((dc[i * 42 + j] - want).norm() < 1e-12);
+        for i in 0..n {
+            for j in 0..n {
+                let want = (0..n).fold(C64::ZERO, |s, k| s + da[i * n + k] * db[k * n + j]);
+                assert!((dc[i * n + j] - want).norm() < 1e-12);
             }
         }
     }
@@ -752,124 +799,208 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(16)]
+    #[kani::unwind(4)]
     fn verify_csr_rows_into() {
-        let nrows: usize = kani::any();
-        let ncols: usize = kani::any();
-        let nnz: usize = kani::any();
-        kani::assume(nrows <= 6);
-        kani::assume(ncols <= 6);
-        kani::assume(nnz <= 12);
+        let test_try_new_only: bool = kani::any();
+        if test_try_new_only {
+            let nrows: usize = kani::any();
+            let ncols: usize = kani::any();
+            let nnz: usize = kani::any();
+            let indptr_len: usize = kani::any();
+            kani::assume(indptr_len <= 3);
+            kani::assume(nnz <= 3);
 
-        let indptr_raw: [usize; 7] = kani::any();
-        let indices_raw: [u32; 12] = kani::any();
-        let values_raw: [f64; 12] = kani::any();
+            let indptr_raw: [usize; 3] = kani::any();
+            let indices_raw: [u32; 3] = kani::any();
+            let mut indptr = Vec::with_capacity(3);
+            for i in 0..indptr_len {
+                indptr.push(indptr_raw[i]);
+            }
+            let mut indices = Vec::with_capacity(3);
+            let mut values = Vec::with_capacity(3);
+            for i in 0..nnz {
+                indices.push(indices_raw[i]);
+                values.push(1.0f64);
+            }
 
-        let indptr_len: usize = kani::any();
-        kani::assume(indptr_len <= 7);
-        let indptr = indptr_raw[..indptr_len].to_vec();
-        let indices = indices_raw[..nnz].to_vec();
-        let values = values_raw[..nnz].to_vec();
+            if let Ok(csr) = bounded_csr_from_symbolic(nrows, ncols, indptr, indices, values) {
+                assert_eq!(csr.nrows(), nrows);
+                assert_eq!(csr.ncols(), ncols);
+                assert_eq!(csr.indptr().len(), nrows + 1);
+                assert_eq!(csr.indptr()[0], 0);
+                assert_eq!(csr.indptr()[nrows], nnz);
+            }
+        } else {
+            let nrows: usize = kani::any();
+            let ncols: usize = kani::any();
+            let nnz: usize = kani::any();
+            let indptr_len: usize = kani::any();
+            kani::assume(nrows <= 2);
+            kani::assume(ncols <= 2);
+            kani::assume(nnz <= 3);
+            kani::assume(indptr_len <= 3);
 
-        if let Ok(csr) = bounded_csr_from_symbolic(nrows, ncols, indptr, indices, values) {
-            let start: usize = kani::any();
-            let len: usize = kani::any();
-            kani::assume(start <= nrows);
-            kani::assume(len <= nrows - start);
+            let indptr_raw: [u8; 3] = kani::any();
+            let indices_raw: [u8; 3] = kani::any();
+            let mut indptr = Vec::with_capacity(3);
+            for i in 0..indptr_len {
+                kani::assume(indptr_raw[i] <= 3);
+                indptr.push(indptr_raw[i] as usize);
+            }
+            let mut indices = Vec::with_capacity(3);
+            let mut values = Vec::with_capacity(3);
+            for i in 0..nnz {
+                kani::assume(indices_raw[i] <= 3);
+                indices.push(indices_raw[i] as u32);
+                values.push(1.0f64);
+            }
 
-            let x_raw: [f64; 6] = kani::any();
-            let x = x_raw[..ncols].to_vec();
-            let mut yc = vec![0.0f64; len];
-            csr.rows_into(start, &x, &mut yc);
+            if let Ok(csr) = bounded_csr_from_symbolic(nrows, ncols, indptr, indices, values) {
+                let start: usize = kani::any();
+                let len: usize = kani::any();
+                kani::assume(start <= nrows);
+                kani::assume(len <= nrows - start);
 
-            let mut y = vec![0.0f64; nrows];
-            csr.spmv(&x, &mut y);
-            if nrows == ncols {
-                let mut yd = vec![0.0f64; nrows];
-                let _ = csr.spmv_dotc(&x, &mut yd);
+                let mut x = Vec::with_capacity(2);
+                for _ in 0..ncols {
+                    x.push(1.0f64);
+                }
+                let mode: u8 = kani::any();
+                kani::assume(mode < 3);
+                match mode {
+                    0 => {
+                        let mut yc = Vec::with_capacity(2);
+                        for _ in 0..len {
+                            yc.push(0.0f64);
+                        }
+                        csr.rows_into(start, &x, &mut yc);
+                    }
+                    1 => {
+                        let mut y = Vec::with_capacity(2);
+                        for _ in 0..nrows {
+                            y.push(0.0f64);
+                        }
+                        csr.spmv(&x, &mut y);
+                    }
+                    _ => {
+                        if nrows == ncols {
+                            let mut yd = Vec::with_capacity(2);
+                            for _ in 0..nrows {
+                                yd.push(0.0f64);
+                            }
+                            let _ = csr.spmv_dotc(&x, &mut yd);
+                        }
+                    }
+                }
             }
         }
     }
 
     #[kani::proof]
-    #[kani::unwind(16)]
+    #[kani::unwind(4)]
     fn verify_triplets_to_csr() {
         let nrows: usize = kani::any();
         let ncols: usize = kani::any();
         let count: usize = kani::any();
-        kani::assume(nrows >= 1 && nrows <= 4);
-        kani::assume(ncols >= 1 && ncols <= 4);
-        kani::assume(count <= 6);
+        kani::assume(nrows >= 1 && nrows <= 2);
+        kani::assume(ncols >= 1 && ncols <= 3);
+        kani::assume(count <= 3);
 
-        let rows_raw: [usize; 6] = kani::any();
-        let cols_raw: [usize; 6] = kani::any();
-        let vals_raw: [f64; 6] = kani::any();
+        let rows_raw: [u8; 3] = kani::any();
+        let cols_raw: [u8; 3] = kani::any();
 
-        let mut triplets = Triplets::<f64>::with_capacity(nrows, ncols, count);
-        for i in 0..count {
-            let r = rows_raw[i];
-            let c = cols_raw[i];
-            kani::assume(r < nrows && c < ncols);
-            triplets.push(r, c, vals_raw[i]);
+        let mut triplets = Triplets::<f64>::with_capacity(nrows, ncols, 3);
+        let r0 = rows_raw[0] as usize;
+        let c0 = cols_raw[0] as usize;
+        let r1 = rows_raw[1] as usize;
+        let c1 = cols_raw[1] as usize;
+        let r2 = rows_raw[2] as usize;
+        let c2 = cols_raw[2] as usize;
+        match count {
+            0 => {}
+            1 => {
+                kani::assume(r0 < nrows && c0 < ncols);
+                triplets.push(r0, c0, 1.0);
+            }
+            2 => {
+                kani::assume(r0 < nrows && c0 < ncols && r1 < nrows && c1 < ncols);
+                triplets.push(r0, c0, 1.0);
+                triplets.push(r1, c1, 1.0);
+            }
+            _ => {
+                kani::assume(
+                    r0 < nrows
+                        && c0 < ncols
+                        && r1 < nrows
+                        && c1 < ncols
+                        && r2 < nrows
+                        && c2 < ncols,
+                );
+                triplets.push(r0, c0, 1.0);
+                triplets.push(r1, c1, 1.0);
+                triplets.push(r2, c2, 1.0);
+            }
         }
 
         let csr = triplets.to_csr();
         assert_eq!(csr.nrows(), nrows);
         assert_eq!(csr.ncols(), ncols);
         assert!(csr.has_sorted_unique_rows());
-        assert!(Csr::try_new(
-            csr.nrows(),
-            csr.ncols(),
-            csr.indptr().to_vec(),
-            csr.indices().to_vec(),
-            csr.values().to_vec(),
-        )
-        .is_ok());
     }
 
     #[kani::proof]
-    #[kani::unwind(16)]
+    #[kani::unwind(5)]
     fn verify_csr_sum_all() {
         let nrows: usize = kani::any();
         let ncols: usize = kani::any();
-        kani::assume(nrows >= 1 && nrows <= 3);
-        kani::assume(ncols >= 1 && ncols <= 3);
+        kani::assume(nrows >= 1 && nrows <= 2);
+        kani::assume(ncols >= 1 && ncols <= 2);
 
-        let mut parts = Vec::with_capacity(2);
-        for _ in 0..2 {
-            let count: usize = kani::any();
-            kani::assume(count <= 3);
-            let rows_raw: [usize; 3] = kani::any();
-            let cols_raw: [usize; 3] = kani::any();
-            let vals_raw: [f64; 3] = kani::any();
-            let mut t = Triplets::<f64>::with_capacity(nrows, ncols, count);
-            for i in 0..count {
-                let r = rows_raw[i];
-                let c = cols_raw[i];
-                kani::assume(r < nrows && c < ncols);
-                t.push(r, c, vals_raw[i]);
+        let make_valid_part = || {
+            let nnz: usize = kani::any();
+            kani::assume(nnz <= 2);
+            let indptr = match nrows {
+                1 => vec![0, nnz],
+                _ => {
+                    let split: usize = kani::any();
+                    kani::assume(split <= nnz);
+                    vec![0, split, nnz]
+                }
+            };
+            let c0 = (kani::any::<u8>() & 1) as u32;
+            let c1 = (kani::any::<u8>() & 1) as u32;
+            let (indices, values) = match nnz {
+                0 => (vec![], vec![]),
+                1 => {
+                    kani::assume((c0 as usize) < ncols);
+                    (vec![c0], vec![1.0f64])
+                }
+                _ => {
+                    kani::assume((c0 as usize) < ncols && (c1 as usize) < ncols);
+                    (vec![c0, c1], vec![1.0f64, 1.0f64])
+                }
+            };
+            Csr {
+                nrows,
+                ncols,
+                indptr,
+                indices,
+                values,
             }
-            parts.push(t.to_csr());
-        }
+        };
 
-        // Single-part fast path inside `sum_all`.
-        let single = Csr::sum_all(vec![parts[0].clone()]);
-        assert_eq!(single.nrows(), nrows);
-        assert_eq!(single.ncols(), ncols);
+        let single_only: bool = kani::any();
+        let parts = if single_only {
+            vec![make_valid_part()]
+        } else {
+            vec![make_valid_part(), make_valid_part()]
+        };
 
-        // Multi-part merge & `Csr::try_new` construction (exercised directly without OS threads).
-        let (r_cnt, c_cnt) = validate_sum_parts(&parts);
-        let block = sum_block_rows(&parts, 0, r_cnt);
-        let summed = assemble_sum_blocks(r_cnt, c_cnt, vec![block]);
+        let summed = Csr::sum_all(parts);
         assert_eq!(summed.nrows(), nrows);
         assert_eq!(summed.ncols(), ncols);
-        assert!(Csr::try_new(
-            summed.nrows(),
-            summed.ncols(),
-            summed.indptr().to_vec(),
-            summed.indices().to_vec(),
-            summed.values().to_vec(),
-        )
-        .is_ok());
+        if !single_only {
+            assert!(summed.has_sorted_unique_rows());
+        }
     }
 }

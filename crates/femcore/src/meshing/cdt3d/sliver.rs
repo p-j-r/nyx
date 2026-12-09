@@ -163,7 +163,7 @@ fn tet_mean_ratio_pts(p: [[f64; 3]; 4]) -> f64 {
 #[inline]
 fn accepts_flip_improvement(old: DihedralScore, new: DihedralScore) -> bool {
     // Protect tet_mean_ratio on low-quality cells so angle nudges never create needle slivers.
-    if old.min_q < 0.02 && new.min_q < old.min_q * 0.995 {
+    if old.min_q < 0.02 && new.min_q < old.min_q {
         return false;
     }
     if old.min_q >= 0.01 && new.min_q < 0.01 {
@@ -175,6 +175,10 @@ fn accepts_flip_improvement(old: DihedralScore, new: DihedralScore) -> bool {
             && new.min_q > old.min_q * 1.02
             && new.min_sin >= old.min_sin * 0.98
             && new.min_ang >= old.min_ang * 0.98)
+        || (old.min_q < 0.01
+            && new.min_q > old.min_q * 1.02
+            && new.min_sin >= old.min_sin * 0.85
+            && new.min_ang >= old.min_ang * 0.85)
 }
 
 fn mark_dirty_around_vertices(
@@ -1892,7 +1896,7 @@ pub(super) fn eliminate_slivers(
     let (lo, inv_span) = world_bounds(&dt.pts);
     let mut mis_ws = MortonMisWorkspace::new();
 
-    for _sliver_pass in 0..5 {
+    for _sliver_pass in 0..8 {
         crate::progress::check()?;
         dirty_tets.resize(dt.tets.len(), true);
         dirty_verts.resize(dt.pts.len(), true);
@@ -2371,7 +2375,7 @@ pub(super) fn eliminate_slivers(
                         }
                     }
                 }
-                if !broke && (q0 < 0.005 || ms0 < 0.015) {
+                if !broke && (q0 < 0.01 || ms0 < 0.02) {
                     if let Some(touched) = try_split_interior_sliver_edge(
                         dt,
                         tet_tag,

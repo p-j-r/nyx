@@ -1637,7 +1637,17 @@ pub fn run_queue(workspace: &Path, o: &RunnerOptions) -> Result<(), String> {
             plan = nyx_store::compute::resolve_live_compute_plan().1;
         }
         let max_slots = o.max_concurrent_solves.unwrap_or(plan.max_concurrent_solves).max(1);
-        let thread_budget = plan.single_job_threads.max(1);
+        let thread_budget = if o.max_concurrent_solves.is_some() {
+            plan.single_job_threads.max(max_slots)
+        } else {
+            plan.single_job_threads.max(1)
+        };
+        let slot_threads = if o.max_concurrent_solves.is_some() {
+            (thread_budget / max_slots).max(1)
+        } else {
+            plan.slot_threads.min(thread_budget).max(1)
+        };
+        let slot_factor_threads = plan.slot_factor_threads.min(slot_threads).max(1);
 
         let items = q.items();
         for i in items.iter().filter(|i| i.state.is_none() && i.cancel_requested && !in_flight.contains(&i.request.id))
@@ -1794,19 +1804,19 @@ pub fn run_queue(workspace: &Path, o: &RunnerOptions) -> Result<(), String> {
                 let is_solo =
                     active_slots.is_empty() && (waiting.len().saturating_sub(launched_ids.len()) <= 1 || is_heavy);
                 let (want_t, want_f) = if is_fast_lane {
-                    let t = plan.slot_threads.clamp(2, 4).min(thread_budget);
-                    (t, plan.slot_factor_threads.min(t).max(1))
+                    let t = slot_threads.clamp(2, 4).min(thread_budget);
+                    (t, slot_factor_threads.min(t).max(1))
                 } else if is_solo {
                     (plan.single_job_threads, plan.single_job_factor_threads)
                 } else {
                     if !active_slots.is_empty() {
                         let active_t: usize = active_slots.iter().map(|s| s.threads).sum();
-                        if active_t.saturating_add(plan.slot_threads) > thread_budget {
+                        if active_t.saturating_add(slot_threads) > thread_budget {
                             for s in active_slots.iter_mut() {
-                                if s.threads > plan.slot_threads {
-                                    let _ = s.budget_tx.send(plan.slot_threads);
+                                if s.threads > slot_threads {
+                                    let _ = s.budget_tx.send(slot_threads);
                                     s.throttled = true;
-                                    s.threads = plan.slot_threads;
+                                    s.threads = slot_threads;
                                 }
                             }
                         }
@@ -1817,11 +1827,11 @@ pub fn run_queue(workspace: &Path, o: &RunnerOptions) -> Result<(), String> {
                         break;
                     }
                     let t = if active_slots.is_empty() {
-                        plan.slot_threads.min(thread_budget).max(1)
+                        slot_threads.min(thread_budget).max(1)
                     } else {
-                        plan.slot_threads.min(rem_t).max(1)
+                        slot_threads.min(rem_t).max(1)
                     };
-                    (t, plan.slot_factor_threads.min(t).max(1))
+                    (t, slot_factor_threads.min(t).max(1))
                 };
 
                 if is_fast_lane {
@@ -1832,10 +1842,10 @@ pub fn run_queue(workspace: &Path, o: &RunnerOptions) -> Result<(), String> {
                                 crate::process::demote_child_priority(cpid);
                                 s.demoted = true;
                             }
-                            if s.threads > plan.slot_threads && !s.throttled {
-                                let _ = s.budget_tx.send(plan.slot_threads);
+                            if s.threads > slot_threads && !s.throttled {
+                                let _ = s.budget_tx.send(slot_threads);
                                 s.throttled = true;
-                                s.threads = plan.slot_threads;
+                                s.threads = slot_threads;
                             }
                         }
                     }

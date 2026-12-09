@@ -614,6 +614,7 @@ pub fn is_lock_info_stale(
 pub struct WorkflowLock {
     path: PathBuf,
     pub info: LockInfo,
+    released: bool,
 }
 
 impl WorkflowLock {
@@ -648,6 +649,7 @@ impl WorkflowLock {
         Ok(WorkflowLock {
             path: path.to_path_buf(),
             info,
+            released: false,
         })
     }
 
@@ -666,6 +668,7 @@ impl WorkflowLock {
         Ok(WorkflowLock {
             path: path.to_path_buf(),
             info,
+            released: false,
         })
     }
 
@@ -675,13 +678,13 @@ impl WorkflowLock {
         let path = root.join("workflow.lock");
         for _ in 0..4 {
             match Self::try_create(&path) {
-                Ok(lock) => {
+                Ok(mut lock) => {
                     let on_disk = read_lock_info(&path)?;
                     if on_disk.token == lock.info.token {
                         register_in_process_lock(&lock.info.token);
                         return Ok(Ok(lock));
                     }
-                    std::mem::forget(lock);
+                    lock.released = true;
                     return Ok(Err(on_disk));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -764,16 +767,18 @@ impl WorkflowLock {
     }
 
     /// Releases the lock if its token still matches the file on disk.
-    pub fn release(self) -> Result<(), String> {
+    pub fn release(mut self) -> Result<(), String> {
         let res = self.remove_if_owned();
-        std::mem::forget(self);
+        self.released = true;
         res
     }
 }
 
 impl Drop for WorkflowLock {
     fn drop(&mut self) {
-        let _ = self.remove_if_owned();
+        if !self.released {
+            let _ = self.remove_if_owned();
+        }
     }
 }
 
@@ -1931,14 +1936,15 @@ pub(crate) mod tests {
         assert_ne!(second.wf.id, "fixedid01");
         assert_ne!(first.root, second.root);
 
-        // 2. 500 rapid parallel + tight-loop creates in the same workspace never collide
+        // 2. Rapid parallel + tight-loop creates in the same workspace never collide
+        let per_thread: usize = if cfg!(miri) { 4 } else { 125 };
         let mut handles = Vec::new();
         for _ in 0..4 {
             let ws_cl = ws.clone();
             let spec_cl = spec.clone();
             handles.push(std::thread::spawn(move || {
-                let mut ids = Vec::with_capacity(125);
-                for _ in 0..125 {
+                let mut ids = Vec::with_capacity(per_thread);
+                for _ in 0..per_thread {
                     let d = WorkflowDir::create(&ws_cl, "Sweep", "cli", &spec_cl)
                         .expect("rapid create");
                     ids.push(d.wf.id);
@@ -1946,18 +1952,19 @@ pub(crate) mod tests {
                 ids
             }));
         }
-        let mut all_ids = std::collections::HashSet::with_capacity(502);
+        let expected_total = 4 * per_thread + 2;
+        let mut all_ids = std::collections::HashSet::with_capacity(expected_total);
         all_ids.insert(first.wf.id);
         all_ids.insert(second.wf.id);
         for h in handles {
             for id in h.join().unwrap() {
                 assert!(
                     all_ids.insert(id),
-                    "duplicate workflow id generated during 500 rapid creates"
+                    "duplicate workflow id generated during rapid creates"
                 );
             }
         }
-        assert_eq!(all_ids.len(), 502);
+        assert_eq!(all_ids.len(), expected_total);
         let _ = std::fs::remove_dir_all(&ws);
     }
 

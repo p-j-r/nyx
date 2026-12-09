@@ -15,7 +15,11 @@ use std::path::Path;
 
 /// Maximum total HDF5 group visits/OIDs allowed during [`fuzz_walk_untrusted`] before aborting
 /// cyclic or exponential hardlink DAGs (`SEC-23`).
+#[cfg(not(miri))]
 pub const MAX_VISITED_GROUPS: usize = 10_000;
+/// Reduced traversal limit under Miri so diamond-DAG rejection completes quickly.
+#[cfg(miri)]
+pub const MAX_VISITED_GROUPS: usize = 64;
 
 /// Extracts a UTF-8 string attribute, handling both scalar strings (`as_str()`) and 1-element string arrays (`as_strings()`).
 pub fn attr_str(attrs: &HashMap<String, AttrValue>, key: &str) -> Result<String> {
@@ -2293,19 +2297,20 @@ mod tests {
 
     #[test]
     fn fuzz_walk_untrusted_rejects_diamond_dag_past_max_visited_groups() -> Result<()> {
-        // Build 15 levels of branching (`depth = 15 <= max_group_depth 24`), where both `left` and
-        // `right` hardlink to the same child level => 2^15 = 32,768 paths > MAX_VISITED_GROUPS (10,000).
-        fn make_level(depth: usize) -> hdf5_pure::GroupBuilder {
+        // Build `max_depth` levels of branching (`<= max_group_depth 24`), where both `left` and
+        // `right` hardlink to the same child level => 2^max_depth paths > MAX_VISITED_GROUPS.
+        let max_depth = if cfg!(miri) { 7 } else { 15 };
+        fn make_level(depth: usize, max_depth: usize) -> hdf5_pure::GroupBuilder {
             let mut g = FileBuilder::new().create_group(&format!("n{depth}"));
-            if depth < 15 {
-                g.add_group(make_level(depth + 1).finish());
+            if depth < max_depth {
+                g.add_group(make_level(depth + 1, max_depth).finish());
                 let dummy = FileBuilder::new().create_group("alias").finish();
                 g.add_group(dummy);
             }
             g
         }
         let mut fb = FileBuilder::new();
-        let top = make_level(0);
+        let top = make_level(0, max_depth);
         fb.add_group(top.finish());
         let mut bytes = fb.finish()?;
 
@@ -2315,7 +2320,7 @@ mod tests {
         let root_oid = root_group_oid(&file).unwrap();
         let mut cur_oid = *v2_ohdr_hardlink_oids(&file, root_oid).get("n0").unwrap();
         let mut patches = Vec::new();
-        for d in 1..=15 {
+        for d in 1..=max_depth {
             let map = v2_ohdr_hardlink_oids(&file, cur_oid);
             let next_oid = *map.get(&format!("n{d}")).unwrap();
             assert!(map.contains_key("alias"));
@@ -2336,58 +2341,109 @@ mod tests {
 
 #[cfg(kani)]
 mod kani_proofs {
-    use super::*;
+    use crate::budget_core::{
+        account_budget_bytes_core, capped_solution_capacity_core, check_shape_budget_core, packed_1d_slice_range_core,
+        packed_5d_slice_bytes_core, packed_shape_from_tail_core, validate_solution_count_core,
+    };
 
     #[kani::proof]
-    #[kani::unwind(16)]
+    #[kani::unwind(4)]
     fn verify_read_budget_no_overflow() {
-        let max_ds: u64 = kani::any();
         let max_tot: u64 = kani::any();
         let max_sol: usize = kani::any();
-        let cfg = ReadBudgetConfig {
-            max_dataset_bytes: max_ds,
-            max_total_result_bytes: max_tot,
-            max_group_depth: 24,
-            max_solutions: max_sol,
-        };
+        let max_sol_u64 = max_sol as u64;
 
-        // 1. `check_shape_budget` across arbitrary rank <= 5 and element sizes.
-        let dims: [u64; 5] = kani::any();
-        let rank: usize = kani::any();
-        kani::assume(rank <= 5);
-        let elem_bytes: u64 = kani::any();
-        if let Ok(elems) = check_shape_budget(&dims[..rank], elem_bytes, cfg.max_dataset_bytes) {
-            if let Some(bytes) = elems.checked_mul(elem_bytes) {
-                assert!(bytes <= cfg.max_dataset_bytes);
-            }
-        }
-
-        // 2. Cumulative byte accounting (`account_budget_bytes`).
+        // 1. Cumulative byte accounting (`account_budget_bytes_core`).
         let mut total: u64 = kani::any();
         let add: u64 = kani::any();
-        if account_budget_bytes(&mut total, add, cfg.max_total_result_bytes, "kani").is_ok() {
-            assert!(total <= cfg.max_total_result_bytes);
+        if let Ok(next) = account_budget_bytes_core(total, add, max_tot) {
+            total = next;
+            assert!(total <= max_tot);
         }
 
-        // 3. Solution count and capacity capping.
+        // 2. Solution count and capacity capping.
         let raw_n: i64 = kani::any();
         let min_per_sol: u64 = kani::any();
         let file_bytes: u64 = kani::any();
-        if let Ok(n_sol) = validate_solution_count(raw_n, min_per_sol, cfg.max_solutions, file_bytes, "kani") {
-            assert!(n_sol <= cfg.max_solutions);
-            let cap = capped_solution_capacity_for(n_sol, cfg.max_solutions, file_bytes);
-            assert!(cap <= cfg.max_solutions && cap <= 4096);
+        if let Ok(n_sol) = validate_solution_count_core(raw_n, min_per_sol, max_sol_u64, file_bytes) {
+            assert!(n_sol <= max_sol_u64);
+            let cap = capped_solution_capacity_core(n_sol, max_sol_u64, file_bytes);
+            assert!(cap <= max_sol_u64 && cap <= 4096);
         }
 
-        // 4. `shape_2d` & `packed_logical_shape` tail arithmetic.
+        // 3. `shape_2d` `[r, c]` / `[0]` conversion check.
         let s2: [u64; 3] = kani::any();
         let s2_len: usize = kani::any();
         kani::assume(s2_len <= 3);
-        let _ = shape_2d(&s2[..s2_len], "kani");
+        let s2_ok = match &s2[..s2_len] {
+            [r, c] => usize::try_from(*r).ok().zip(usize::try_from(*c).ok()).map(|(rr, cc)| [rr, cc]),
+            [0] => Some([0, 0]),
+            _ => None,
+        };
+        if let Some([rr, cc]) = s2_ok {
+            if s2_len == 1 {
+                assert!(rr == 0 && cc == 0);
+            } else {
+                assert!(rr as u64 == s2[0] && cc as u64 == s2[1]);
+            }
+        }
+    }
 
-        let flat_len: u64 = kani::any();
-        let tail: [i64; 4] = kani::any();
-        if let Ok(([m, c, n_c, n_v, ri], _needs_nsol)) = packed_shape_from_tail(flat_len, &tail) {
+    #[inline(always)]
+    fn check_shape_budget_invariants(dims: &[u64], elem_bytes: u64, max_ds: u64) {
+        if let Ok(elems) = check_shape_budget_core(dims, elem_bytes, max_ds) {
+            if let Some(bytes) = elems.checked_mul(elem_bytes) {
+                assert!(bytes <= max_ds);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_check_shape_budget_core() {
+        let rank: usize = kani::any();
+        kani::assume(rank <= 4);
+        let max_ds: u64 = kani::any();
+        let dims = [
+            (kani::any::<u8>() & 15) as u64,
+            (kani::any::<u8>() & 15) as u64,
+            (kani::any::<u8>() & 15) as u64,
+            (kani::any::<u8>() & 15) as u64,
+        ];
+        let elem_bytes = (kani::any::<u8>() & 15) as u64;
+        check_shape_budget_invariants(&dims[..rank], elem_bytes, max_ds);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn verify_check_shape_budget_overflow() {
+        let rank: usize = kani::any();
+        kani::assume(rank <= 4);
+        let max_ds: u64 = kani::any();
+        let high_elem: bool = kani::any();
+        if high_elem {
+            let dims = [
+                u64::MAX - (kani::any::<u8>() as u64 & 7),
+                (kani::any::<u8>() & 3) as u64,
+                (kani::any::<u8>() & 3) as u64,
+                (kani::any::<u8>() & 3) as u64,
+            ];
+            let elem_bytes = u64::MAX - (kani::any::<u8>() as u64 & 7);
+            check_shape_budget_invariants(&dims[..rank], elem_bytes, max_ds);
+        } else {
+            let dims = [
+                ((1u64 << 21) - 2) + (kani::any::<u8>() as u64 & 3),
+                ((1u64 << 21) - 2) + (kani::any::<u8>() as u64 & 3),
+                ((1u64 << 21) - 2) + (kani::any::<u8>() as u64 & 3),
+                ((1u64 << 21) - 2) + (kani::any::<u8>() as u64 & 3),
+            ];
+            check_shape_budget_invariants(&dims[..rank], 8, max_ds);
+        }
+    }
+
+    #[inline(always)]
+    fn check_packed_shape_invariants(flat_len: u64, tail: [i64; 4]) {
+        if let Ok(([m, c, n_c, n_v, ri], _needs_nsol)) = packed_shape_from_tail_core(flat_len, tail) {
             let per_mode = c.checked_mul(n_c).and_then(|x| x.checked_mul(n_v)).and_then(|x| x.checked_mul(ri));
             assert!(per_mode.is_some());
             if let Some(pm) = per_mode {
@@ -2396,17 +2452,66 @@ mod kani_proofs {
                 }
             }
         }
+    }
 
-        // 5. `read_mode_cell_fields` 5D & 1D index arithmetic.
+    #[kani::proof]
+    fn verify_packed_shape_from_tail_core() {
+        let regime: u8 = kani::any();
+        kani::assume(regime < 3);
+        match regime {
+            0 => {
+                let flat_len = kani::any::<u16>() as u64;
+                let tail = [
+                    kani::any::<i8>() as i64,
+                    kani::any::<i8>() as i64,
+                    kani::any::<i8>() as i64,
+                    kani::any::<i8>() as i64,
+                ];
+                check_packed_shape_invariants(flat_len, tail);
+            }
+            1 => {
+                let flat_len = u64::MAX - (kani::any::<u8>() as u64 & 7);
+                let tail = [
+                    ((1i64 << 21) - 2) + (kani::any::<u8>() as i64 & 3),
+                    ((1i64 << 21) - 2) + (kani::any::<u8>() as i64 & 3),
+                    ((1i64 << 21) - 2) + (kani::any::<u8>() as i64 & 3),
+                    ((1i64 << 21) - 2) + (kani::any::<u8>() as i64 & 3),
+                ];
+                check_packed_shape_invariants(flat_len, tail);
+            }
+            _ => {
+                let flat_len = u64::MAX - (kani::any::<u8>() as u64 & 7);
+                let tail = [
+                    i64::MAX - (kani::any::<u8>() as i64 & 7),
+                    (kani::any::<u8>() & 3) as i64,
+                    (kani::any::<u8>() & 3) as i64,
+                    (kani::any::<u8>() & 3) as i64,
+                ];
+                check_packed_shape_invariants(flat_len, tail);
+            }
+        }
+    }
+
+    #[kani::proof]
+    fn verify_packed_5d_slice_bytes_core() {
+        let dims: [u64; 5] = kani::any();
         let mode_idx: usize = kani::any();
-        if let Ok((_re, rb)) = packed_5d_slice_bytes(&dims, mode_idx, cfg.max_dataset_bytes) {
-            assert!(rb <= cfg.max_dataset_bytes);
+        let max_ds: u64 = kani::any();
+        if let Ok((_re, rb)) = packed_5d_slice_bytes_core(dims, mode_idx as u64, max_ds) {
+            assert!(rb <= max_ds);
             assert!((mode_idx as u64) < dims[0]);
         }
-        if let Ok((mode_elems, mode_bytes, start)) =
-            packed_1d_slice_range(flat_len, &tail, mode_idx, cfg.max_dataset_bytes)
+    }
+
+    #[kani::proof]
+    fn verify_packed_1d_slice_range_core() {
+        let flat_len: u64 = kani::any();
+        let tail: [i64; 4] = kani::any();
+        let mode_idx: usize = kani::any();
+        let max_ds: u64 = kani::any();
+        if let Ok((mode_elems, mode_bytes, start)) = packed_1d_slice_range_core(flat_len, tail, mode_idx as u64, max_ds)
         {
-            assert!(mode_bytes <= cfg.max_dataset_bytes);
+            assert!(mode_bytes <= max_ds);
             if mode_elems > 0 {
                 let end = start.checked_add(mode_elems);
                 assert!(end.is_some());

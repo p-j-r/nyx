@@ -12,11 +12,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum tracked eigenmodes accepted in a sweep checkpoint (`SEC-23`).
+#[cfg(not(miri))]
 pub const MAX_SWEEP_MODES: usize = 4096;
+/// Reduced mode limit under Miri so sweep checkpoint boundary tests run quickly.
+#[cfg(miri)]
+pub const MAX_SWEEP_MODES: usize = 32;
 /// Maximum parameter columns accepted in a sweep checkpoint (`SEC-23`).
+#[cfg(not(miri))]
 pub const MAX_SWEEP_PARAMS: usize = 256;
+/// Reduced parameter column limit under Miri.
+#[cfg(miri)]
+pub const MAX_SWEEP_PARAMS: usize = 16;
 /// Maximum byte length of `@param_names_json` in a sweep checkpoint (`SEC-23`, 4 MiB).
+#[cfg(not(miri))]
 pub const MAX_SWEEP_PARAM_NAMES_JSON_BYTES: usize = 4 * 1024 * 1024;
+/// Reduced JSON size limit under Miri (`1 KiB` instead of `4 MiB`).
+#[cfg(miri)]
+pub const MAX_SWEEP_PARAM_NAMES_JSON_BYTES: usize = 1024;
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
