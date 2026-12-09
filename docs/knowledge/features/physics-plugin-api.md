@@ -22,6 +22,7 @@ decisions:
 
 ## Invariants
 - Object-safe `Physics` trait, `ProblemSpec` (`format = 1`), `SolveResult` (`solve_result.v2.json`), and JSON Schema generation (`schema.rs`).
+- `Ctx::planar_model: Option<Arc<femcore::planar::PlanarModel>>` delivers pre-extracted 2D conformal sheet panels, $M$-layer `LayeredStack` metadata, and PEC enclosure wall panels from `nyx-engine` to planar solvers without requiring a 3D volumetric mesh.
 - `check_result_finite` allows lossless `Q = f64::INFINITY` while rejecting `NaN` across fields, cell fields, and cQED metadata.
 - `FieldFrame` records coordinate handedness and absorbing domains cleanly for downstream analyses.
 

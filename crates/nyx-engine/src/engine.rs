@@ -1219,7 +1219,8 @@ impl Engine {
         // a point of a sweep has its own geometry and mesh settings: it never takes the mesh this engine holds;
         // an AMR solve (`adapt_passes > 1`) also starts from the unadapted initial mesh rather than a prior adapted one
         let cached = if matches!(purpose, Purpose::Current) && !crate::amr::project_uses_amr(&project, &targets) {
-            s.model().filter(|m| !m.is_amr_adapted()).cloned()
+            let chain_mesh_free = crate::solve::targets_all_mesh_free_planar(&project, &targets);
+            s.model().filter(|m| !m.is_amr_adapted() && (m.mesh().n_cells() > 0 || chain_mesh_free)).cloned()
         } else {
             None
         };
@@ -1259,7 +1260,8 @@ impl Engine {
         let job_root = self.job_root();
         let (seed_done, seed_models, upstream_used, seed_warnings) = s.collect_upstream_seeds(&project, &targets);
         let seed_bundle = if !seed_done.is_empty() {
-            let primary_m = cached.clone().or_else(|| seed_models.values().next().cloned()).map(|m| m.mixed_mesh());
+            let primary_m =
+                cached.clone().or_else(|| seed_models.values().next().cloned()).and_then(|m| m.try_mixed_mesh().ok());
             primary_m.map(|primary_mesh| {
                 let mut own_meshes = BTreeMap::new();
                 for (code, res) in &seed_done {
@@ -1369,9 +1371,12 @@ impl Engine {
             let project = project.clone();
             self.jobs.submit(submit, move |progress| {
                 // the mesh: the one the engine held when the request was made, else one an earlier request built, else built here
-                let mut model =
-                    resolve_solve_mesh(cached, &stages, &mesh_key, None, &mesher, &project, &sizing, &progress)?;
-                stages.put_mesh(&mesh_key, &model);
+                let mut model = resolve_solve_mesh(
+                    cached, &stages, &mesh_key, None, &mesher, &project, &sizing, &chain, &progress,
+                )?;
+                if model.mesh().n_cells() > 0 {
+                    stages.put_mesh(&mesh_key, &model);
+                }
                 // what this solve is expected to cost, from the solves this machine has run; else an analytical cold-start guard
                 let chain_key = crate::estimate::chain_key_for_project(&project, &chain);
                 let est = history.estimate(&chain_key, model.mesh().dim() as u8, model.mesh().n_cells() as u64);
@@ -1929,9 +1934,11 @@ impl Engine {
                     crate::solve::append_mesh_warnings(r, m);
                 }
                 let (cells, dim) = (model.mesh().n_cells() as u64, model.mesh().dim() as u8);
-                let mesh = {
+                let mesh = if cells > 0 {
                     let refs: Vec<(String, &SolveResult)> = results.iter().map(|r| (r.physics.clone(), r)).collect();
-                    crate::meshing::snapshot_mixed_mesh(&model, &refs, &models).0
+                    Some(crate::meshing::snapshot_mixed_mesh(&model, &refs, &models).0)
+                } else {
+                    None
                 };
                 let solved_on = model.clone();
                 self.install_model(key, model);
@@ -1970,7 +1977,7 @@ impl Engine {
                         RunOutcome::Failed(&e),
                         seconds,
                         &log,
-                        Some(mesh),
+                        mesh,
                         fields_saved,
                         &[],
                     );
@@ -1983,7 +1990,7 @@ impl Engine {
                     RunOutcome::Solved(&results),
                     seconds,
                     &log,
-                    Some(mesh),
+                    mesh,
                     fields_saved,
                     &post_analyses,
                     staged_h5.as_deref().filter(|s| s.fields_saved() == fields_saved).map(|s| s.path()),
@@ -2142,7 +2149,8 @@ impl Engine {
                             None => self.ensure_physics_model(&target)?,
                         };
                         let key = self.problem_key(&target).unwrap_or_default();
-                        let final_rec_mesh = model_for_res.result_mixed_mesh(&res);
+                        let final_rec_mesh =
+                            (model_for_res.mesh().n_cells() > 0).then(|| model_for_res.result_mixed_mesh(&res));
                         let results_vec = vec![res];
                         let log_lines = vec![format!(
                             "optimize_run ({algorithm}) finished in {total_iters} iterations: J = {init_obj:.6e} -> {final_obj:.6e}"
@@ -2152,7 +2160,7 @@ impl Engine {
                             RunOutcome::Solved(&results_vec),
                             seconds,
                             &log_lines,
-                            Some(final_rec_mesh),
+                            final_rec_mesh,
                             true,
                             &[],
                         );
@@ -2207,7 +2215,7 @@ impl Engine {
                 // newer one, or cancelled in the queue) never ran, so it leaves no record
                 let never_ran = matches!(e, Error::Cancelled) && log.is_empty() && seconds == 0.0;
                 if !never_ran {
-                    let mesh = self.model.as_ref().map(|(_, m)| m.mixed_mesh());
+                    let mesh = self.model.as_ref().and_then(|(_, m)| m.try_mixed_mesh().ok());
                     let _ = self.record(&project, RunOutcome::Failed(&e), seconds, &log, mesh);
                 }
                 Err(e)
@@ -2334,8 +2342,11 @@ impl Engine {
         let targets = vec![target.to_string()];
         let (seed_done, seed_models, _, _) = self.collect_upstream_seeds(&self.project, &targets);
         let seed = if !seed_done.is_empty() {
-            let primary_m =
-                self.model().cloned().or_else(|| seed_models.values().next().cloned()).map(|m| m.mixed_mesh());
+            let primary_m = self
+                .model()
+                .cloned()
+                .or_else(|| seed_models.values().next().cloned())
+                .and_then(|m| m.try_mixed_mesh().ok());
             primary_m.map(|primary_mesh| {
                 let mut own_meshes = BTreeMap::new();
                 for (code, res) in &seed_done {
@@ -2511,6 +2522,7 @@ fn resolve_solve_mesh(
     mesher: &Arc<dyn Mesher>,
     project: &Project,
     sizing: &Option<Sizing>,
+    targets: &[String],
     progress: &Arc<femcore::progress::Progress>,
 ) -> Result<Arc<MeshedModel>, Error> {
     if let Some(m) = cached {
@@ -2524,6 +2536,10 @@ fn resolve_solve_mesh(
     let _gate = gate.map(|g| g.lock().expect("mesh gate"));
     if let Some(m) = stages.mesh(mesh_key) {
         return Ok(m);
+    }
+    if crate::solve::targets_all_mesh_free_planar(project, targets) {
+        let _s = femcore::progress::stage("planar: evaluating geometry for mesh-free 2D/planar study");
+        return crate::solve::build_planar_placeholder(project).map(Arc::new);
     }
     let m = Arc::new(crate::meshing::mesh_project(mesher.as_ref(), project, &project.mesh, sizing.as_ref())?);
     stages.put_mesh(mesh_key, &m);
@@ -2558,8 +2574,7 @@ fn apply_remote_done(
     }
     let mut own_models: BTreeMap<String, Arc<MeshedModel>> = BTreeMap::new();
     if done.fields_saved {
-        if let Some(m) = &done.mesh {
-            let made = model.mixed_mesh();
+        if let (Some(m), Ok(made)) = (&done.mesh, model.try_mixed_mesh()) {
             let matches_native = crate::worker::same_mixed_mesh(m, &made);
             if !matches_native {
                 if crate::amr::project_uses_amr(project, chain) && m.dim == made.dim {
@@ -2747,12 +2762,15 @@ impl SharedSolve {
                         &self.mesher,
                         &self.project,
                         &self.sizing,
+                        &self.chain,
                         progress,
                     ) {
                         Ok(m) => m,
                         Err(e) => return PollStep::done(Err(e)),
                     };
-                    self.stages.put_mesh(&self.mesh_key, &model);
+                    if model.mesh().n_cells() > 0 {
+                        self.stages.put_mesh(&self.mesh_key, &model);
+                    }
                     // the queue worker has appended rows since this engine read the file
                     self.history.reload();
                     let chain_key = crate::estimate::chain_key_for_project(&self.project, &self.chain);

@@ -68,6 +68,9 @@ fn fit(points: &[(f64, f64)]) -> Option<(f64, f64)> {
 
 /// The estimate for a solve of `chain` in `dim` dimensions on `cells` cells from `rows`, or `None` when the rows do not support one.
 pub fn estimate(rows: &[Row], chain: &str, dim: u8, cells: u64) -> Option<Estimate> {
+    if cells == 0 {
+        return None;
+    }
     let same: Vec<&Row> =
         rows.iter().filter(|r| r.chain == chain && r.dim == dim && r.cells > 0 && r.peak_working_set > 0).collect();
     let mem: Vec<(f64, f64)> = same.iter().map(|r| (r.cells as f64, r.peak_working_set as f64)).collect();
@@ -473,7 +476,7 @@ pub fn analytical_cold_start_estimate(
     targets: &[String],
     mesh: &nyx_physics::Mesh,
 ) -> Option<ColdStartEstimate> {
-    if targets.is_empty() {
+    if targets.is_empty() || mesh.n_cells() == 0 {
         return None;
     }
     let dim = mesh.dim().max(1);

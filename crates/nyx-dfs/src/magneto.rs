@@ -21,7 +21,7 @@ use crate::common::{
     quad_seg_high, resolve_ie_domains_mixed, sample_mixed_gradients_at_nodes, ResolvedIeDomain,
 };
 use crate::diag::DfsDiag;
-use crate::problem::{BcKind, Problem, Study};
+use crate::problem::{Bc, BcKind, Problem, Study};
 use femcore::edge_mixed::{build_ams_p1_from_masks, eval_cell_basis_3d, NedEvalScratch, NedMixed};
 use femcore::fem::*;
 use femcore::fem_mixed::{
@@ -36,7 +36,8 @@ use femcore::linalg::hmat2d::{dense_cholesky_solve_many, DiagPreconditioner, HMa
 use femcore::linalg::ksp::{Cg, CgNorm, CgOptions, ConvergedReason, Tolerances};
 use femcore::linalg::linop::LinearOperator;
 use femcore::mesh::mixed::MixedDiscretisation;
-use femcore::planar::wilton::triangle_layer_potential_at;
+use femcore::planar::wilton::triangle_potentials_at;
+use femcore::planar::PlanarModel;
 use femcore::props::LinearSolver;
 use femcore::vvuq::{SourceField, UniformSource};
 use nyx_physics::{
@@ -505,6 +506,332 @@ fn solve_planar_stream(mesh: &Discretisation, spec: &Problem) -> Result<SolveRes
     solve_planar_stream_with_threshold(mesh, spec, PLANAR_STREAM_HMAT_THRESHOLD)
 }
 
+/// Solves a mesh-free 2D Brandt-Clem sheet stream-function magnetostatic problem directly from a
+/// [`PlanarModel`] (using `pm.vertices` and `pm.panels` with 0 3D tetrahedra).
+pub fn solve_planar_stream_from_model(pm: &PlanarModel, spec: &Problem) -> Result<SolveResult, String> {
+    if !matches!(spec.study, Study::Magnetostatic { .. }) {
+        return Err(format!("planar_stream requires Study::Magnetostatic, got {:?}", spec.study));
+    }
+    if !(1..=2).contains(&spec.order) {
+        return Err(format!("planar_stream supports element order 1 and 2, not {}", spec.order));
+    }
+    if spec.adapt_passes > 1 {
+        return Err("unsupported: planar_stream does not support adaptive mesh refinement ('adapt_passes > 1')".into());
+    }
+    if spec.flux_bounds != "none" {
+        return Err(
+            "unsupported: planar_stream is a 2D sheet stream-function solver and does not support 3D volumetric 'flux_bounds'"
+                .into(),
+        );
+    }
+    if spec.sheet_thickness_m.values().any(|&t| t > 0.0) || spec.sheet_etch_depth_m.values().any(|&t| t > 0.0) {
+        return Err(
+            "unsupported: planar_stream requires zero-thickness planar conductor sheets on a flat interface without sheet thickness > 0 or etch_depth > 0".into(),
+        );
+    }
+    if spec
+        .bcs
+        .iter()
+        .any(|b| matches!(b.kind, BcKind::Open { .. } | BcKind::FarField { .. } | BcKind::InfiniteElement(_)))
+    {
+        return Err(
+            "unsupported: planar_stream uses the 2D Biot-Savart kernel and does not support volumetric 'open', 'far_field', or 'infinite_element' conditions".into(),
+        );
+    }
+    pm.verify_topology().map_err(|e| format!("invalid PlanarModel topology for planar_stream: {e}"))?;
+    if pm.panels.is_empty() {
+        return Err("planar_stream PlanarModel contains zero sheet panels".into());
+    }
+
+    let z_sheet = pm.z_sheet();
+    let (mut lo2, mut hi2) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    let (mut z_lo, mut z_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &p in &pm.vertices[..pm.n_sheet_vertices] {
+        lo2[0] = lo2[0].min(p[0]);
+        lo2[1] = lo2[1].min(p[1]);
+        hi2[0] = hi2[0].max(p[0]);
+        hi2[1] = hi2[1].max(p[1]);
+        z_lo = z_lo.min(p[2]);
+        z_hi = z_hi.max(p[2]);
+    }
+    let xy_span = (hi2[0] - lo2[0]).hypot(hi2[1] - lo2[1]).max(1.0e-30);
+    if (z_hi - z_sheet).abs().max((z_lo - z_sheet).abs()) > 1.0e-5 * xy_span {
+        return Err("unsupported: planar_stream requires coplanar sheet panels on a single flat plane".into());
+    }
+
+    let mut excitations = collect_excitations(spec)?;
+    let mut distinct_sheet_labs = BTreeSet::new();
+    for tri in &pm.panels {
+        if let Some(lab) = tri.sheet_label {
+            distinct_sheet_labs.insert(lab);
+        }
+    }
+    // Resolve empty excitation labels via pm.sheet_names or single-sheet fallback.
+    for ex in &mut excitations {
+        if ex.labels.is_empty() {
+            for (&lab, sname) in &pm.sheet_names {
+                if sname == &ex.name {
+                    ex.labels.push(lab);
+                }
+            }
+            if ex.labels.is_empty() && distinct_sheet_labs.len() == 1 {
+                ex.labels.extend(distinct_sheet_labs.iter().copied());
+            }
+        }
+    }
+
+    let mut label_to_exc: BTreeMap<i32, usize> = BTreeMap::new();
+    for (idx, ex) in excitations.iter().enumerate() {
+        for &l in &ex.labels {
+            if let Some(prev) = label_to_exc.insert(l, idx) {
+                if prev != idx {
+                    return Err(format!(
+                        "planar_stream sheet label {l} assigned to multiple excitations ('{}' and '{}')",
+                        excitations[prev].name, ex.name
+                    ));
+                }
+            }
+        }
+    }
+    let mut ground_sheet_labs = BTreeSet::new();
+    for bc in &spec.bcs {
+        if matches!(bc.kind, BcKind::Ground) {
+            for &l in &bc.labels {
+                if !label_to_exc.contains_key(&l) && distinct_sheet_labs.contains(&l) {
+                    ground_sheet_labs.insert(l);
+                }
+            }
+        }
+    }
+
+    // Compact vertices referenced by pm.panels in sorted original index order so every vertex is active.
+    let mut used_v = BTreeSet::new();
+    for tri in &pm.panels {
+        used_v.insert(tri.verts[0]);
+        used_v.insert(tri.verts[1]);
+        used_v.insert(tri.verts[2]);
+    }
+    let mut old_to_new: BTreeMap<usize, u32> = BTreeMap::new();
+    let mut pts_2d = Vec::with_capacity(used_v.len() * 2);
+    for (new_idx, &old_idx) in used_v.iter().enumerate() {
+        old_to_new.insert(old_idx, new_idx as u32);
+        let p = pm.vertices[old_idx];
+        pts_2d.push(p[0]);
+        pts_2d.push(p[1]);
+    }
+    let pt2 = |v: u32| -> [f64; 2] { [pts_2d[2 * v as usize], pts_2d[2 * v as usize + 1]] };
+
+    // Build CCW 2D triangles and map undirected edge incidence within each sheet label.
+    #[derive(Clone, Copy)]
+    struct OrientedTri {
+        v: [u32; 3],
+        sheet_label: i32,
+        exc_idx: Option<usize>,
+        is_ground_sheet: bool,
+    }
+    let mut tris = Vec::with_capacity(pm.panels.len());
+    let mut cells = Vec::with_capacity(pm.panels.len() * 3);
+    let mut cell_labels = Vec::with_capacity(pm.panels.len());
+    let mut max_lab = 0_i32;
+
+    for pan in &pm.panels {
+        let a = old_to_new[&pan.verts[0]];
+        let mut b = old_to_new[&pan.verts[1]];
+        let mut c = old_to_new[&pan.verts[2]];
+        let pa = pt2(a);
+        let pb = pt2(b);
+        let pc = pt2(c);
+        let area2 = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
+        if area2.abs() <= 1.0e-36 {
+            continue;
+        }
+        if area2 < 0.0 {
+            std::mem::swap(&mut b, &mut c);
+        }
+        let lab = pan.sheet_label.unwrap_or(1);
+        max_lab = max_lab.max(lab);
+        let exc_idx = pan.sheet_label.and_then(|l| label_to_exc.get(&l).copied());
+        let is_ground_sheet = pan.sheet_label.is_some_and(|l| ground_sheet_labs.contains(&l));
+        tris.push(OrientedTri { v: [a, b, c], sheet_label: lab, exc_idx, is_ground_sheet });
+        cells.extend_from_slice(&[a, b, c]);
+        cell_labels.push(lab);
+    }
+
+    // Partition edges inside each (sheet_label) group so touching strips never erase each other's rim.
+    #[derive(Clone, Copy)]
+    struct RimEdge {
+        u: u32,
+        v: u32,
+        n_out: [f64; 2],
+        exc_idx: Option<usize>,
+        is_ground_sheet: bool,
+    }
+    type EdgeOwner = (u32, u32, Option<usize>, bool);
+    let mut edge_owners: BTreeMap<(i32, u32, u32), Vec<EdgeOwner>> = BTreeMap::new();
+    for t in &tris {
+        for &(u, v) in &[(t.v[0], t.v[1]), (t.v[1], t.v[2]), (t.v[2], t.v[0])] {
+            let key = (t.sheet_label, u.min(v), u.max(v));
+            edge_owners.entry(key).or_default().push((u, v, t.exc_idx, t.is_ground_sheet));
+        }
+    }
+    let mut rim_edges = Vec::new();
+    for owners in edge_owners.values() {
+        if owners.len() == 1 {
+            let (u, v, exc_idx, is_gnd) = owners[0];
+            let pu = pt2(u);
+            let pv = pt2(v);
+            let dx = pv[0] - pu[0];
+            let dy = pv[1] - pu[1];
+            let len = dx.hypot(dy).max(1.0e-30);
+            // For a CCW triangle, outward right-hand normal of directed edge u->v is (dy, -dx) / len.
+            let n_out = [dy / len, -dx / len];
+            rim_edges.push(RimEdge { u, v, n_out, exc_idx, is_ground_sheet: is_gnd });
+        }
+    }
+
+    let syn_base = max_lab.saturating_add(1000).max(1_000_000);
+    let syn_gnd_lab = syn_base;
+    let syn_port_lab = syn_base + 1;
+    let syn_term_base = syn_base + 2;
+
+    let mut edge_labels = vec![syn_port_lab; rim_edges.len()];
+    let mut exc_term_counts = vec![0usize; excitations.len()];
+    let mut gnd_count = 0usize;
+
+    // Classify ground sheet islands first.
+    for (ei, re) in rim_edges.iter().enumerate() {
+        if re.exc_idx.is_none() && re.is_ground_sheet {
+            edge_labels[ei] = syn_gnd_lab;
+            gnd_count += 1;
+        }
+    }
+
+    // Classify each excitation's rim edges.
+    for (p, ex) in excitations.iter().enumerate() {
+        let term_lab = syn_term_base + (p as i32);
+        let ex_edge_idxs: Vec<usize> =
+            rim_edges.iter().enumerate().filter_map(|(ei, re)| (re.exc_idx == Some(p)).then_some(ei)).collect();
+        if ex_edge_idxs.is_empty() {
+            return Err(format!(
+                "planar_stream PlanarModel found no sheet panels matching excitation '{}' (labels {:?})",
+                ex.name, ex.labels
+            ));
+        }
+        if ex.is_flux_loop {
+            // Trace closed directed cycles u -> v along the boundary of this excitation's sheet.
+            let mut out_adj: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+            for &ei in &ex_edge_idxs {
+                out_adj.entry(rim_edges[ei].u).or_default().push(ei);
+            }
+            let mut visited = BTreeSet::new();
+            let mut cycles: Vec<(f64, Vec<usize>)> = Vec::new();
+            for &start_ei in &ex_edge_idxs {
+                if !visited.insert(start_ei) {
+                    continue;
+                }
+                let start_u = rim_edges[start_ei].u;
+                let mut cur_v = rim_edges[start_ei].v;
+                let mut cyc = vec![start_ei];
+                let mut area2 = {
+                    let a = pt2(rim_edges[start_ei].u);
+                    let b = pt2(rim_edges[start_ei].v);
+                    a[0] * b[1] - b[0] * a[1]
+                };
+                while cur_v != start_u {
+                    let Some(next_list) = out_adj.get(&cur_v) else { break };
+                    let Some(&next_ei) = next_list.iter().find(|&&e| !visited.contains(&e)) else { break };
+                    visited.insert(next_ei);
+                    cyc.push(next_ei);
+                    let a = pt2(rim_edges[next_ei].u);
+                    let b = pt2(rim_edges[next_ei].v);
+                    area2 += a[0] * b[1] - b[0] * a[1];
+                    cur_v = rim_edges[next_ei].v;
+                }
+                cycles.push((0.5 * area2, cyc));
+            }
+            if cycles.len() < 2 {
+                return Err(format!(
+                    "planar_stream FluxLoop '{}' on PlanarModel requires a closed loop with an inner hole (found {} boundary loop(s))",
+                    ex.name,
+                    cycles.len()
+                ));
+            }
+            // Outer boundary has maximum |area| (and positive CCW shoelace area); holes have smaller |area|.
+            let outer_idx = cycles
+                .iter()
+                .enumerate()
+                .max_by(|(_, (a, _)), (_, (b, _))| a.abs().total_cmp(&b.abs()))
+                .map_or(0, |(idx, _)| idx);
+            for (c_idx, (_, cyc)) in cycles.into_iter().enumerate() {
+                if c_idx == outer_idx {
+                    for ei in cyc {
+                        edge_labels[ei] = syn_gnd_lab;
+                        gnd_count += 1;
+                    }
+                } else {
+                    for ei in cyc {
+                        edge_labels[ei] = term_lab;
+                        exc_term_counts[p] += 1;
+                    }
+                }
+            }
+        } else {
+            let dx = ex.direction[0];
+            let dy = ex.direction[1];
+            let dlen = dx.hypot(dy);
+            let d_hat = if dlen > 1.0e-12 { [dx / dlen, dy / dlen] } else { [1.0, 0.0] };
+            let t_hat = [-d_hat[1], d_hat[0]];
+            for &ei in &ex_edge_idxs {
+                let proj = rim_edges[ei].n_out[0] * t_hat[0] + rim_edges[ei].n_out[1] * t_hat[1];
+                if proj > 0.35 {
+                    edge_labels[ei] = term_lab;
+                    exc_term_counts[p] += 1;
+                } else if proj < -0.35 {
+                    edge_labels[ei] = syn_gnd_lab;
+                    gnd_count += 1;
+                } else {
+                    edge_labels[ei] = syn_port_lab;
+                }
+            }
+        }
+        if exc_term_counts[p] == 0 {
+            return Err(format!(
+                "planar_stream PlanarModel could not classify lateral current boundary edges for '{}'",
+                ex.name
+            ));
+        }
+    }
+
+    let mut facets = Vec::with_capacity(rim_edges.len() * 2);
+    for re in &rim_edges {
+        facets.push(re.u);
+        facets.push(re.v);
+    }
+    let mesh_2d = Discretisation::new(2, pts_2d, cells, cell_labels, facets, edge_labels);
+
+    let mut mapped_spec = spec.clone();
+    mapped_spec.bcs.clear();
+    if gnd_count > 0 {
+        mapped_spec.bcs.push(Bc { labels: vec![syn_gnd_lab], kind: BcKind::Ground });
+    }
+    for (p, ex) in excitations.iter().enumerate() {
+        let term_lab = syn_term_base + (p as i32);
+        let kind = if ex.is_flux_loop {
+            BcKind::FluxLoop { name: ex.name.clone(), flux_wb: ex.amplitude }
+        } else {
+            BcKind::CurrentTerminal { name: ex.name.clone(), current: ex.amplitude, direction: ex.direction }
+        };
+        mapped_spec.bcs.push(Bc { labels: vec![term_lab], kind });
+    }
+    for bc in &spec.bcs {
+        if let BcKind::LondonSheet { l_k_sq } = bc.kind {
+            mapped_spec.bcs.push(Bc { labels: Vec::new(), kind: BcKind::LondonSheet { l_k_sq } });
+        }
+    }
+
+    solve_planar_stream_with_threshold(&mesh_2d, &mapped_spec, PLANAR_STREAM_HMAT_THRESHOLD)
+}
+
 fn solve_planar_stream_with_threshold(
     mesh: &Discretisation,
     spec: &Problem,
@@ -615,7 +942,7 @@ fn solve_planar_stream_with_threshold(
     for c in 0..nc {
         let mut pot_self = 0.0;
         for q in 0..nq {
-            pot_self += q_w[c * nq + q] * triangle_layer_potential_at(q_pts[c * nq + q], cell_tris[c], 0.0);
+            pot_self += q_w[c * nq + q] * triangle_potentials_at(q_pts[c * nq + q], cell_tris[c], 0.0).0;
         }
         let area_c = geo.vol[c].max(1e-30);
         kernel_avg.push(bs_pref * (pot_self / (area_c * area_c)));
@@ -2945,5 +3272,160 @@ mod tests {
         cm.push_facet(&[0, 3, 2, 1], 1);
         let err_m = solve_mixed_3d_mixed(&Mesh::D3(cm), &spec).unwrap_err();
         assert!(err_m.contains("order = 1"), "unexpected error: {err_m}");
+    }
+
+    #[test]
+    fn planar_stream_from_model_matches_2d_strip_and_annulus_within_0_1_pct() {
+        use femcore::planar::{LayeredStack as CoreStack, PlanarModelOptions};
+        use nyx_physics::{BcSpec, Ctx, Error, LabelResolver, Mesh, Physics, ProblemSpec};
+        use std::sync::Arc;
+
+        // 1. Strip with CurrentTerminal along +x (bottom y=0 is Ground, top y=W is CurrentTerminal, left/right open ports)
+        let rect = femcore::testkit::rect(40.0e-6, 12.0e-6, 10, 4);
+        let mut gnd_labs = Vec::new();
+        let mut top_labs = Vec::new();
+        for f in 0..rect.n_facets() {
+            let fv = rect.facet(f);
+            let y_mid = 0.5 * (rect.point(fv[0] as usize)[1] + rect.point(fv[1] as usize)[1]);
+            let lab = rect.facet_labels[f];
+            if y_mid < 1.0e-12 && !gnd_labs.contains(&lab) {
+                gnd_labs.push(lab);
+            } else if (y_mid - 12.0e-6).abs() < 1.0e-12 && !top_labs.contains(&lab) {
+                top_labs.push(lab);
+            }
+        }
+        let mut p_2d = Problem::new(Study::Magnetostatic { formulation: "planar_stream".into() }, 2);
+        p_2d.bcs = vec![
+            Bc { labels: gnd_labs, kind: BcKind::Ground },
+            Bc {
+                labels: top_labs,
+                kind: BcKind::CurrentTerminal { name: "strip".into(), current: 1.0, direction: [1.0, 0.0, 0.0] },
+            },
+            Bc { labels: Vec::new(), kind: BcKind::LondonSheet { l_k_sq: 1.5e-12 } },
+        ];
+        let res_2d = solve_planar_stream(&rect, &p_2d).unwrap();
+        let l_2d = InductanceMatrixData::of(&res_2d).unwrap().inductance_matrix_h[0][0];
+
+        let pm_strip = PlanarModel::from_mesh_2d(
+            &rect,
+            &BTreeSet::new(),
+            CoreStack::homogeneous(1.0),
+            false,
+            &PlanarModelOptions::default(),
+        )
+        .unwrap();
+        let mut p_pm = Problem::new(Study::Magnetostatic { formulation: "planar_stream".into() }, 2);
+        p_pm.bcs = vec![
+            Bc {
+                labels: vec![1],
+                kind: BcKind::CurrentTerminal { name: "strip".into(), current: 1.0, direction: [1.0, 0.0, 0.0] },
+            },
+            Bc { labels: Vec::new(), kind: BcKind::LondonSheet { l_k_sq: 1.5e-12 } },
+        ];
+        let res_pm = solve_planar_stream_from_model(&pm_strip, &p_pm).unwrap();
+        let l_pm = InductanceMatrixData::of(&res_pm).unwrap().inductance_matrix_h[0][0];
+        let rel_strip = (l_pm - l_2d).abs() / l_2d.abs().max(1e-30);
+        assert!(rel_strip < 1.0e-6, "strip PlanarModel vs 2D planar_stream rel err = {rel_strip:.3e}");
+
+        // 2. Annular ring washer with FluxLoop + Ground
+        let (r_in, r_out, n_r, n_th) = (80.0e-6, 100.0e-6, 4, 24);
+        let mut pts = Vec::new();
+        for ir in 0..=n_r {
+            let r = r_in + (r_out - r_in) * (ir as f64 / n_r as f64);
+            for ith in 0..n_th {
+                let th = 2.0 * PI * (ith as f64 / n_th as f64);
+                pts.push(r * th.cos());
+                pts.push(r * th.sin());
+            }
+        }
+        let mut cells = Vec::new();
+        for ir in 0..n_r {
+            for ith in 0..n_th {
+                let nxt = (ith + 1) % n_th;
+                let a = (ir * n_th + ith) as u32;
+                let b = (ir * n_th + nxt) as u32;
+                let c = ((ir + 1) * n_th + ith) as u32;
+                let d = ((ir + 1) * n_th + nxt) as u32;
+                cells.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+        let mut facets = Vec::new();
+        let mut flabs = Vec::new();
+        for ith in 0..n_th {
+            let nxt = (ith + 1) % n_th;
+            // inner rim = label 1, outer rim = label 2
+            facets.extend_from_slice(&[nxt as u32, ith as u32]);
+            flabs.push(1);
+            facets.extend_from_slice(&[(n_r * n_th + ith) as u32, (n_r * n_th + nxt) as u32]);
+            flabs.push(2);
+        }
+        let clabs = vec![10_i32; cells.len() / 3];
+        let ring_2d = Discretisation::new(2, pts, cells, clabs, facets, flabs);
+        let mut p_ring_2d = Problem::new(Study::Magnetostatic { formulation: "planar_stream".into() }, 1);
+        p_ring_2d.bcs = vec![
+            Bc { labels: vec![2], kind: BcKind::Ground },
+            Bc { labels: vec![1], kind: BcKind::FluxLoop { name: "coil".into(), flux_wb: 1.0 } },
+        ];
+        let res_ring_2d = solve_planar_stream(&ring_2d, &p_ring_2d).unwrap();
+        let l_ring_2d = InductanceMatrixData::of(&res_ring_2d).unwrap().inductance_matrix_h[0][0];
+
+        let pm_ring = PlanarModel::from_mesh_2d(
+            &ring_2d,
+            &BTreeSet::new(),
+            CoreStack::homogeneous(1.0),
+            false,
+            &PlanarModelOptions::default(),
+        )
+        .unwrap();
+        let mut p_ring_pm = Problem::new(Study::Magnetostatic { formulation: "planar_stream".into() }, 1);
+        p_ring_pm.bcs = vec![Bc { labels: vec![10], kind: BcKind::FluxLoop { name: "coil".into(), flux_wb: 1.0 } }];
+        let res_ring_pm = solve_planar_stream_from_model(&pm_ring, &p_ring_pm).unwrap();
+        let l_ring_pm = InductanceMatrixData::of(&res_ring_pm).unwrap().inductance_matrix_h[0][0];
+        let rel_ring = (l_ring_pm - l_ring_2d).abs() / l_ring_2d.abs().max(1e-30);
+        assert!(rel_ring < 1.0e-6, "ring PlanarModel vs 2D planar_stream rel err = {rel_ring:.3e}");
+
+        // 3. Dfs::validate & Dfs::solve with 0-cell Mesh::D2 placeholder + ctx.planar_model + Unsupported guards
+        struct DummyRes;
+        impl LabelResolver for DummyRes {
+            fn domains(&self, _: &str) -> Result<Vec<i32>, Error> {
+                Ok(vec![1])
+            }
+            fn boundaries(&self, name: &str) -> Result<Vec<i32>, Error> {
+                match name {
+                    "strip" => Ok(vec![1]),
+                    _ => Ok(vec![1]),
+                }
+            }
+        }
+        let empty_2d = Mesh::D2(CellMesh::<2>::new());
+        let mut spec = ProblemSpec::new("dfs", 2, "magnetostatic");
+        spec.study.params = serde_json::json!({ "formulation": "planar_stream" });
+        spec.bcs = vec![
+            BcSpec {
+                on: "strip".into(),
+                kind: "current_terminal".into(),
+                params: serde_json::json!({ "name": "strip", "current": 1.0, "direction": [1.0, 0.0, 0.0] }),
+            },
+            BcSpec {
+                on: "strip".into(),
+                kind: "london_sheet".into(),
+                params: serde_json::json!({ "L_k_sq": 1.5e-12 }),
+            },
+        ];
+        crate::Dfs.validate(&spec, &empty_2d).expect("0-cell mesh must pass Dfs::validate for planar_stream");
+
+        let mut ctx = Ctx::new(&DummyRes);
+        ctx.planar_model = Some(Arc::new(pm_strip));
+        let res_dfs = crate::Dfs.solve(&empty_2d, &spec, &mut ctx).unwrap();
+        let l_dfs = InductanceMatrixData::of(&res_dfs).unwrap().inductance_matrix_h[0][0];
+        assert!((l_dfs - l_2d).abs() / l_2d < 1.0e-6);
+
+        let mut spec_ff = spec.clone();
+        spec_ff.bcs.push(BcSpec {
+            on: "strip".into(),
+            kind: "far_field".into(),
+            params: serde_json::json!({ "order": 1, "decay_power": 1.0 }),
+        });
+        assert_eq!(crate::Dfs.validate(&spec_ff, &empty_2d).unwrap_err().code(), "unsupported");
     }
 }

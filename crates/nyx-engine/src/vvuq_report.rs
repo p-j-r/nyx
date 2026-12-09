@@ -1024,8 +1024,12 @@ impl Engine {
     pub fn vvuq_report(&self, results_h5: Option<&Path>) -> Result<VvuqReportV1, Error> {
         let project_blake3 = canonical_project_blake3(&self.project);
         let (mesh_blake3, mesh_check) = if let Some(model) = self.model() {
-            let mesh = model.mixed_mesh();
-            (Some(model.canonical_blake3().to_string()), Some(MeshCheckSummary::from_mixed(&mesh)))
+            if model.mesh().n_cells() > 0 {
+                let mesh = model.mixed_mesh();
+                (Some(model.canonical_blake3().to_string()), Some(MeshCheckSummary::from_mixed(&mesh)))
+            } else {
+                (None, None)
+            }
         } else {
             (None, None)
         };

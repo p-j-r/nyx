@@ -13,14 +13,16 @@
 
 use crate::meshing::{FemcoreMesher, MeshedModel, Mesher};
 use crate::physics_for;
-use crate::project::{CoupledLoopConfig, Project};
+use crate::project::{CoupledLoopConfig, MeshSettings, Project};
 use femcore::fem_mixed::LagrangeSpace;
 use femcore::linalg::snes::{anderson, FixedPointOptions};
+use femcore::planar::{LayerPropInput, PlanarBuildError, PlanarModel, PlanarModelOptions};
 use femcore::progress::Progress;
 use femcore::transfer::{
     project_scalar_conservative_weighted, same_mixed_mesh, MassKind, SourceField, SourceMesh, TransferIndex,
     TransferOptions,
 };
+use geom::complex::FaceGeom;
 use nyx_analysis::{
     compute_brillouin_phonon_heating, track_mode_index, BrillouinHeatingField, BrillouinHeatingParams,
     OptomechanicsOptions, ScatteringDirection,
@@ -29,6 +31,7 @@ use nyx_physics::{
     validate_spec, Ctx, DiagnosticSeverity, DiagnosticWarning, Error, Field, ProblemSpec, Registry, Scalar, Sizing,
     SolveResult, SolverDiagnostics, TransferredField,
 };
+use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -161,6 +164,12 @@ pub(crate) fn model_for_physics(
     }
     let settings = project.mesh_for(physics);
     let sizing = own_sizing(registry, project, physics, library);
+    if project.geometry.dim == 3
+        && settings.sweep.is_none()
+        && project.spec(physics).is_some_and(is_mesh_free_planar_study)
+    {
+        return build_planar_placeholder(project).map(Arc::new);
+    }
     let key = physics_mesh_key(project, physics, sizing.as_ref());
     if let Some(m) = local.get(&key) {
         return Ok(m.clone());
@@ -259,7 +268,10 @@ fn solve_spec_with_inputs_opts(
     }
     let spec = &resolved_spec;
     validate_spec(p, spec)?;
-    let _pin_mixed = if !matches!(spec.study.kind.as_str(), "fdtd" | "dgtd" | "eme") {
+    let _pin_mixed = if !matches!(spec.study.kind.as_str(), "fdtd" | "dgtd" | "eme")
+        && !is_mesh_free_planar_study(spec)
+        && model.mesh().n_cells() > 0
+    {
         Some(model.prepared().check_and_mixed()?)
     } else {
         None
@@ -2004,6 +2016,11 @@ pub(crate) fn build_solve_ctx_with_project<'a>(
             ctx.geom_feature_list = Some(proj.geometry.clone());
         }
     }
+    if is_mesh_free_planar_study(spec) && model.evaluated().list.dim == 3 {
+        if let Some(pm) = try_build_planar_model_for_ctx(model, p, spec, &ctx, library, project)? {
+            ctx.planar_model = Some(Arc::new(pm));
+        }
+    }
     for imp in p.study_imports(&spec.study.kind) {
         let matches: Vec<_> = done
             .iter()
@@ -2202,4 +2219,429 @@ pub(crate) fn solve_one_single_opts(
         &[],
         compute_cell_fields,
     )
+}
+
+/// True when `spec` uses a 2D/planar formulation that constructs its discretisation from evaluated CAD
+/// geometry and conformal 2D overlays without requiring a 3D tetrahedral mesh.
+pub(crate) fn is_mesh_free_planar_study(spec: &ProblemSpec) -> bool {
+    let formulation = spec.study.params.get("formulation").and_then(Value::as_str);
+    match (spec.physics.as_str(), spec.study.kind.as_str()) {
+        ("dfs", "electrostatic") => formulation == Some("planar_bem"),
+        ("dfs", "magnetostatic") => formulation == Some("planar_stream"),
+        _ => false,
+    }
+}
+
+/// True when `targets` on the project's shared 3D geometry can be served by a zero-tet planar placeholder.
+pub(crate) fn targets_all_mesh_free_planar(project: &Project, targets: &[String]) -> bool {
+    !targets.is_empty()
+        && project.geometry.dim == 3
+        && project.mesh.sweep.is_none()
+        && targets
+            .iter()
+            .filter(|id| !project.has_own_mesh(id))
+            .all(|id| project.spec(id).is_some_and(is_mesh_free_planar_study))
+        && targets.iter().any(|id| !project.has_own_mesh(id) || project.spec(id).is_some_and(is_mesh_free_planar_study))
+}
+
+/// Evaluates `project.geometry` to `Tier::Complex` and builds a zero-cell placeholder [`MeshedModel`].
+pub(crate) fn build_planar_placeholder(project: &Project) -> Result<MeshedModel, Error> {
+    let ev =
+        femcore::meshing::geomdrive::evaluate_with_assets(&project.geometry, &project.plc_assets).map_err(|msg| {
+            if msg == femcore::progress::CANCELLED {
+                Error::Cancelled
+            } else {
+                Error::Invalid(format!("geometry: {msg}"))
+            }
+        })?;
+    let labels = ev.label_map().map_err(|e| Error::Invalid(format!("geometry: {e}")))?;
+    MeshedModel::from_planar_placeholder(Arc::new(ev), labels)
+}
+
+fn extract_planar_layer_props(
+    spec: &ProblemSpec,
+    ctx: &Ctx,
+    p: &dyn nyx_physics::Physics,
+    labels: &geom::labels::LabelMap,
+) -> Result<BTreeMap<i32, LayerPropInput>, Error> {
+    let props = p.properties();
+    let mats = nyx_physics::decode::materials_by_label_checked(spec, ctx, &props)?.0;
+    let mut layer_props = BTreeMap::new();
+    for dom in &labels.domains {
+        let d = dom.id;
+        let eps_r = if let Some(t) = mats.aniso.get(&d).and_then(|a| a.permittivity.as_ref()) {
+            let m = femcore::material::tensor_global(t, mats.aniso[&d].euler_deg);
+            (m[0][0] + m[1][1] + m[2][2]) / 3.0
+        } else {
+            mats.get(d, "eps_r").unwrap_or(1.0)
+        };
+        let mu_r = mats.get(d, "mu_r").unwrap_or(1.0);
+        let tan_delta = if let Some(t_im) = mats.aniso.get(&d).and_then(|a| a.permittivity_im.as_ref()) {
+            let m_im = femcore::material::tensor_global(t_im, mats.aniso[&d].euler_deg);
+            let eps_im = (m_im[0][0] + m_im[1][1] + m_im[2][2]) / 3.0;
+            if eps_r.abs() > 0.0 {
+                eps_im / eps_r
+            } else {
+                0.0
+            }
+        } else if let Some(eim) = mats.get(d, "eps_r_im") {
+            if eps_r.abs() > 0.0 {
+                eim / eps_r
+            } else {
+                0.0
+            }
+        } else {
+            mats.get(d, "tan_delta").unwrap_or(0.0)
+        };
+        layer_props.insert(d, LayerPropInput { eps_r, mu_r, tan_delta });
+    }
+    Ok(layer_props)
+}
+
+fn classify_planar_bcs(
+    spec: &ProblemSpec,
+    ctx: &Ctx,
+    ev: &geom::eval::Evaluated,
+    labels: &geom::labels::LabelMap,
+) -> Result<(BTreeSet<i32>, bool, bool, bool), Error> {
+    let cx = ev.complex();
+    let bb = ev.bounds();
+    let z_min = bb.lo[2];
+    let z_max = bb.hi[2];
+    let z_tol = 1.0e-7 * bb.diagonal().max(1.0e-30);
+
+    let mut label_to_faces: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
+    for b in &labels.boundaries {
+        label_to_faces.entry(b.id).or_default().extend(b.entities.iter().map(|&e| e as usize));
+    }
+
+    let mut sheet_labels = BTreeSet::new();
+    let mut bottom_pec = false;
+    let mut top_pec = false;
+    let mut side_walls_pec = false;
+
+    for bc in &spec.bcs {
+        let resolved = ctx.resolver.boundaries(&bc.on)?;
+        let always_sheet = matches!(bc.kind.as_str(), "terminal" | "current_terminal" | "london_sheet" | "flux_loop");
+        let zero_pot = bc.kind == "ground"
+            || (matches!(bc.kind.as_str(), "potential" | "voltage")
+                && bc.params.get("value").and_then(Value::as_f64) == Some(0.0));
+
+        for lab in resolved {
+            if always_sheet {
+                sheet_labels.insert(lab);
+                continue;
+            }
+            let Some(face_ids) = label_to_faces.get(&lab) else { continue };
+            let mut has_sheet_face = false;
+            for &fi in face_ids {
+                let Some(face) = cx.faces.get(fi) else { continue };
+                if face.is_sheet() {
+                    has_sheet_face = true;
+                } else if zero_pot {
+                    match face.geom {
+                        FaceGeom::Cap { z, .. } if (z - z_min).abs() <= z_tol => bottom_pec = true,
+                        FaceGeom::Cap { z, .. } if (z - z_max).abs() <= z_tol => top_pec = true,
+                        FaceGeom::Lateral { .. } => side_walls_pec = true,
+                        _ => {}
+                    }
+                }
+            }
+            if has_sheet_face {
+                sheet_labels.insert(lab);
+            }
+        }
+    }
+
+    Ok((sheet_labels, bottom_pec, top_pec, side_walls_pec))
+}
+
+fn try_build_planar_model_for_ctx(
+    model: &MeshedModel,
+    p: &dyn nyx_physics::Physics,
+    spec: &ProblemSpec,
+    ctx: &Ctx,
+    library: &Arc<femcore::material::Library>,
+    project: Option<&Project>,
+) -> Result<Option<PlanarModel>, Error> {
+    if spec.bcs.iter().any(|bc| matches!(bc.kind.as_str(), "far_field" | "infinite_element" | "open")) {
+        return Ok(None);
+    }
+    if spec.study.params.get("adapt_passes").and_then(Value::as_u64).is_some_and(|n| n > 1) {
+        return Ok(None);
+    }
+    if spec.study.params.get("flux_bounds").and_then(Value::as_str).is_some_and(|s| s != "none") {
+        return Ok(None);
+    }
+
+    let ev = model.evaluated();
+    let labels = model.labels();
+    let layer_props = extract_planar_layer_props(spec, ctx, p, labels)?;
+    let (sheet_labels, bottom_pec, top_pec, side_walls_pec) = classify_planar_bcs(spec, ctx, ev, labels)?;
+
+    let default_settings = MeshSettings::default();
+    let settings = project.map(|pr| pr.mesh_for(&spec.physics)).unwrap_or(&default_settings);
+    let sizing_opt = settings.physics_sizing.then(|| p.sizing(spec, Some(library)));
+    let req = crate::meshing::build_mesh_request(settings, sizing_opt.as_ref())?;
+    let plan = req.plan();
+    let expanded_waves = req.waves.as_ref().map(|wr| {
+        let names: Vec<&str> = labels.domains.iter().map(|d| d.name.as_str()).collect();
+        let ps = femcore::meshing::physics_size::PhysicsSizing {
+            points_per_wavelength: wr.points_per_wavelength,
+            pml_relax: wr.pml_relax,
+            eigen_headroom: wr.eigen_headroom,
+        };
+        (wr.sizing.expand_wildcards(&names), ps)
+    });
+    let waves = expanded_waves.as_ref().map(|(sz, ps)| (sz, ps));
+
+    let pm = PlanarModel::from_evaluated(
+        ev.as_ref(),
+        labels,
+        &plan,
+        waves,
+        &layer_props,
+        &sheet_labels,
+        bottom_pec,
+        top_pec,
+        side_walls_pec,
+        &PlanarModelOptions::default(),
+    )
+    .map_err(|e| match e {
+        PlanarBuildError::Unsupported(msg) => Error::Unsupported(msg),
+        PlanarBuildError::Invalid(msg) => Error::Invalid(msg),
+    })?;
+    Ok(Some(pm))
+}
+
+#[cfg(test)]
+mod planar_v3_tests {
+    use super::*;
+    use crate::Engine;
+    use nyx_physics::LabelResolver;
+    use serde_json::json;
+
+    #[test]
+    fn placeholder_and_planar_ctx_4_layer_pec_box_and_unsupported_audit() {
+        let mut e = Engine::new();
+        e.call("project_new", &json!({ "title": "Unit Planar Ctx", "dim": 3 })).unwrap();
+        for (name, z0, z1) in
+            [("b1", -120.0e-6, -60.0e-6), ("b2", -60.0e-6, 0.0), ("b3", 0.0, 60.0e-6), ("b4", 60.0e-6, 120.0e-6)]
+        {
+            e.call(
+                "add_box",
+                &json!({ "name": name, "min": [-150.0e-6, -150.0e-6, z0], "max": [150.0e-6, 150.0e-6, z1] }),
+            )
+            .unwrap();
+        }
+        e.call("add_rect", &json!({ "name": "pad_2d", "min": [-35.0e-6, -35.0e-6], "max": [35.0e-6, 35.0e-6] }))
+            .unwrap();
+        e.call("add_sheet", &json!({ "name": "pad", "input": "pad_2d", "z": 0.0 })).unwrap();
+        e.call(
+            "add_overlay",
+            &json!({
+                "regions": [
+                    { "name": "VacBot", "input": "b1" },
+                    { "name": "Si", "input": "b2" },
+                    { "name": "SiO2", "input": "b3" },
+                    { "name": "Sapphire", "input": "b4" }
+                ]
+            }),
+        )
+        .unwrap();
+        e.call("set_mesh", &json!({ "h": 15.0e-6 })).unwrap();
+        e.call(
+            "add_physics",
+            &json!({
+                "physics": "dfs",
+                "study": "electrostatic",
+                "order": 1,
+                "study_params": { "formulation": "planar_bem" }
+            }),
+        )
+        .unwrap();
+        e.call("set_material", &json!({ "physics": "dfs", "region": "VacBot", "material": { "eps_r": 1.0 } })).unwrap();
+        e.call(
+            "set_material",
+            &json!({ "physics": "dfs", "region": "Si", "material": { "eps_r": 11.45, "tan_delta": 1.0e-4 } }),
+        )
+        .unwrap();
+        e.call("set_material", &json!({ "physics": "dfs", "region": "SiO2", "material": { "eps_r": 3.9 } })).unwrap();
+        e.call("set_material", &json!({ "physics": "dfs", "region": "Sapphire", "material": { "eps_r": 9.8 } }))
+            .unwrap();
+        e.call("add_condition", &json!({ "physics": "dfs", "on": "outer", "kind": "ground" })).unwrap();
+        e.call(
+            "add_condition",
+            &json!({ "physics": "dfs", "on": "pad", "kind": "terminal", "params": { "name": "p" } }),
+        )
+        .unwrap();
+
+        let proj = e.project().clone();
+        assert!(targets_all_mesh_free_planar(&proj, &["dfs".to_string()]));
+        let placeholder = build_planar_placeholder(&proj).expect("zero-cell planar placeholder");
+        assert_eq!(placeholder.mesh().n_cells(), 0);
+        assert_eq!(placeholder.mesh().dim(), 3);
+        assert!(placeholder.domains("Si").is_ok());
+        assert!(placeholder.boundaries("pad").is_ok());
+        assert!(crate::estimate::estimate(&[], "dfs:electrostatic", 3, 0).is_none());
+        assert!(
+            crate::estimate::analytical_cold_start_estimate(&proj, &["dfs".to_string()], placeholder.mesh()).is_none()
+        );
+
+        let reg = crate::registry();
+        let p = physics_for(&reg, "dfs").unwrap();
+        let spec = proj.spec("dfs").unwrap();
+        let lib = e.library().unwrap();
+        let progress = Arc::new(Progress::new());
+        let empty_models = BTreeMap::new();
+        let ctx =
+            build_solve_ctx_with_project(&reg, &placeholder, p, spec, &lib, &progress, &[], &empty_models, Some(&proj))
+                .expect("build_solve_ctx_with_project should construct PlanarModel");
+        let pm = ctx.planar_model.expect("Ctx::planar_model attached");
+        assert!(pm.stack.bottom_pec && pm.stack.top_pec);
+        assert_eq!(pm.stack.layers.len(), 4);
+        assert!((pm.stack.layers[1].eps_r - 11.45).abs() < 1e-12);
+        assert!((pm.stack.layers[1].tan_delta - 1.0e-4).abs() < 1e-12);
+        assert!(!pm.wall_panels.is_empty());
+
+        // `flux_bounds != "none"` skips PlanarModel so Dfs handles rejection cleanly
+        let mut fb_spec = spec.clone();
+        fb_spec.study.params = json!({ "formulation": "planar_bem", "flux_bounds": "report" });
+        let fb_ctx = build_solve_ctx_with_project(
+            &reg,
+            &placeholder,
+            p,
+            &fb_spec,
+            &lib,
+            &progress,
+            &[],
+            &empty_models,
+            Some(&proj),
+        )
+        .expect("flux_bounds bypasses PlanarModel cleanly");
+        assert!(fb_ctx.planar_model.is_none());
+
+        // `thickness > 0` rejects with `Error::Unsupported`
+        let mut e_thick = Engine::new();
+        e_thick.call("project_new", &json!({ "title": "Thick Audit", "dim": 3 })).unwrap();
+        e_thick
+            .call("add_rect", &json!({ "name": "pad_2d", "min": [-20.0e-6, -20.0e-6], "max": [20.0e-6, 20.0e-6] }))
+            .unwrap();
+        e_thick
+            .call("add_sheet", &json!({ "name": "pad", "input": "pad_2d", "z": 0.0, "thickness": 200.0e-9 }))
+            .unwrap();
+        e_thick
+            .call(
+                "add_chip_stack",
+                &json!({ "lateral_pad": 40.0e-6, "t_sub": 50.0e-6, "h_vac_top": 50.0e-6, "h_vac_bot": 0.0 }),
+            )
+            .unwrap();
+        e_thick
+            .call(
+                "add_physics",
+                &json!({
+                    "physics": "dfs",
+                    "study": "electrostatic",
+                    "order": 1,
+                    "study_params": { "formulation": "planar_bem" }
+                }),
+            )
+            .unwrap();
+        e_thick
+            .call("set_material", &json!({ "physics": "dfs", "region": "Si", "material": { "eps_r": 11.45 } }))
+            .unwrap();
+        e_thick
+            .call("set_material", &json!({ "physics": "dfs", "region": "VacTop", "material": { "eps_r": 1.0 } }))
+            .unwrap();
+        e_thick.call("add_condition", &json!({ "physics": "dfs", "on": "outer", "kind": "ground" })).unwrap();
+        e_thick
+            .call(
+                "add_condition",
+                &json!({ "physics": "dfs", "on": "pad", "kind": "terminal", "params": { "name": "p" } }),
+            )
+            .unwrap();
+        let tp = e_thick.project().clone();
+        let th_placeholder = build_planar_placeholder(&tp).unwrap();
+        let err = build_solve_ctx_with_project(
+            &reg,
+            &th_placeholder,
+            p,
+            tp.spec("dfs").unwrap(),
+            &e_thick.library().unwrap(),
+            &progress,
+            &[],
+            &empty_models,
+            Some(&tp),
+        )
+        .err()
+        .expect("thickness > 0 must reject with Error::Unsupported");
+        assert_eq!(err.code(), "unsupported", "expected Error::Unsupported, got {err:?}");
+
+        // `planar_stream` on 3D superconducting strip attaches `Ctx::planar_model` cleanly
+        let mut e_ps = Engine::new();
+        e_ps.call("project_new", &json!({ "title": "Unit Planar Stream", "dim": 3 })).unwrap();
+        e_ps.call(
+            "add_box",
+            &json!({ "name": "sub_box", "min": [-120.0e-6, -80.0e-6, -80.0e-6], "max": [120.0e-6, 80.0e-6, 0.0] }),
+        )
+        .unwrap();
+        e_ps.call(
+            "add_box",
+            &json!({ "name": "vac_box", "min": [-120.0e-6, -80.0e-6, 0.0], "max": [120.0e-6, 80.0e-6, 80.0e-6] }),
+        )
+        .unwrap();
+        e_ps.call("add_rect", &json!({ "name": "strip_poly", "min": [-60.0e-6, -15.0e-6], "max": [60.0e-6, 15.0e-6] }))
+            .unwrap();
+        e_ps.call("add_sheet", &json!({ "name": "strip", "input": "strip_poly", "z": 0.0 })).unwrap();
+        e_ps.call(
+            "add_overlay",
+            &json!({ "regions": [{ "name": "sub", "input": "sub_box" }, { "name": "vac", "input": "vac_box" }] }),
+        )
+        .unwrap();
+        e_ps.call("set_mesh", &json!({ "h": 15.0e-6 })).unwrap();
+        e_ps.call(
+            "add_physics",
+            &json!({
+                "physics": "dfs",
+                "study": "magnetostatic",
+                "order": 1,
+                "study_params": { "formulation": "planar_stream" }
+            }),
+        )
+        .unwrap();
+        e_ps.call("set_material", &json!({ "physics": "dfs", "region": "sub", "material": { "mu_r": 1.0 } })).unwrap();
+        e_ps.call("set_material", &json!({ "physics": "dfs", "region": "vac", "material": { "mu_r": 1.0 } })).unwrap();
+        e_ps.call(
+            "add_condition",
+            &json!({ "physics": "dfs", "on": "strip", "kind": "london_sheet", "params": { "L_k_sq": 2.0e-12 } }),
+        )
+        .unwrap();
+        e_ps.call(
+            "add_condition",
+            &json!({
+                "physics": "dfs",
+                "on": "strip",
+                "kind": "current_terminal",
+                "params": { "name": "strip_port", "current": 1.0, "direction": [1.0, 0.0, 0.0] }
+            }),
+        )
+        .unwrap();
+        let ps_proj = e_ps.project().clone();
+        assert!(targets_all_mesh_free_planar(&ps_proj, &["dfs".to_string()]));
+        let ps_ph = build_planar_placeholder(&ps_proj).unwrap();
+        let ps_ctx = build_solve_ctx_with_project(
+            &reg,
+            &ps_ph,
+            p,
+            ps_proj.spec("dfs").unwrap(),
+            &e_ps.library().unwrap(),
+            &progress,
+            &[],
+            &empty_models,
+            Some(&ps_proj),
+        )
+        .expect("planar_stream Ctx::planar_model");
+        let ps_pm = ps_ctx.planar_model.expect("planar_stream PlanarModel attached");
+        assert!(!ps_pm.panels.is_empty() && !ps_pm.edges.is_empty());
+    }
 }
