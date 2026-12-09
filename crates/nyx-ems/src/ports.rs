@@ -13,18 +13,21 @@
 //!   the sparse 3D waveport boundary matrix `W_p` and modal vector `b_p`.
 
 use crate::cavity::{basis3_keyed, safe_curved_jacobian, Ned3};
-use crate::ibc::{build_face_to_cell_3d, sorted3, MU0};
+use crate::ibc::{build_face_to_cell_3d, reduce_real_vec, sorted3, MU0};
 use crate::modes::{assemble_modes_with_bcs, solve_mode_pairs, EpsCell};
-use crate::problem::{symmetry_facet_flags, LumpedElementBc, LumpedPortBc, Problem, SurfaceImpedanceBc, WavePortBc};
+use crate::problem::{
+    symmetry_facet_flags, LumpedElementBc, LumpedElementTopology, LumpedPortBc, Problem, SurfaceImpedanceBc, WavePortBc,
+};
 use femcore::edge::{cell_data, edge_basis, tri_g};
 use femcore::fem::{
     assemble_laplace, assemble_laplace_tensor, dirichlet_constraints, geometry, quad_rule, shape, solve_dirichlet,
     CurvedTet, Geometry,
 };
-use femcore::linalg::csr::{Coo, RCsr};
+use femcore::linalg::csr::{c, Coo, RCsr, C};
 use femcore::mesh::SimplexMesh;
 use femcore::optical::{C0, EPS0};
 use femcore::props::CellRef;
+use nyx_physics::lumped::BranchModel;
 use nyx_physics::Discretisation;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::f64::consts::PI;
@@ -127,7 +130,7 @@ pub struct AssembledLumpedPort {
     pub c_port_full: RCsr,
 }
 
-/// Assembled gap voltage functional and geometric metadata for a passive 3D `lumped_element` RLC sheet (`PCBD-7`).
+/// Assembled gap voltage functional and geometric metadata for a passive 3D `lumped_element` sheet.
 #[derive(Clone, Debug)]
 pub struct AssembledLumpedElement {
     pub bc: LumpedElementBc,
@@ -138,7 +141,42 @@ pub struct AssembledLumpedElement {
     pub width_m: f64,
     pub triangles: Vec<[u32; 3]>,
     pub b_full: Vec<f64>,
+    /// Unit-slot gap vector across left CPW slot (`V_1 = V_gnd_L - V_sig`), empty in `single` mode.
+    pub b_1_full: Vec<f64>,
+    /// Unit-slot gap vector across right CPW slot (`V_2 = V_gnd_R - V_sig`), empty in `single` mode.
+    pub b_2_full: Vec<f64>,
     pub b_red: Vec<f64>,
+    pub b_1_red: Vec<f64>,
+    pub b_2_red: Vec<f64>,
+}
+
+impl AssembledLumpedElement {
+    /// Applies a DOF-reduction closure to `b_full` and, when present, both 2-slot vectors.
+    pub(crate) fn set_reduced<F: FnMut(&[f64]) -> Vec<f64>>(&mut self, mut restrict: F) {
+        self.b_red = restrict(&self.b_full);
+        if !self.b_1_full.is_empty() {
+            self.b_1_red = restrict(&self.b_1_full);
+            self.b_2_red = restrict(&self.b_2_full);
+        }
+    }
+
+    /// Slot-to-slot differential vector `b_1 - b_2` (`V_gnd_L - V_gnd_R`) on full DOFs (`cpw_even` only).
+    pub(crate) fn b_diff_full(&self) -> Vec<f64> {
+        if self.b_1_full.is_empty() {
+            Vec::new()
+        } else {
+            self.b_1_full.iter().zip(&self.b_2_full).map(|(&a, &b)| a - b).collect()
+        }
+    }
+
+    /// Slot-to-slot differential vector `b_1 - b_2` (`V_gnd_L - V_gnd_R`) on reduced DOFs (`cpw_even` only).
+    pub(crate) fn b_diff_red(&self) -> Vec<f64> {
+        if self.b_1_red.is_empty() {
+            Vec::new()
+        } else {
+            self.b_1_red.iter().zip(&self.b_2_red).map(|(&a, &b)| a - b).collect()
+        }
+    }
 }
 
 /// Assembled operators, 2D modal dispersion, and geometric metadata for one `waveport`.
@@ -648,6 +686,8 @@ struct GapSheetOperator {
     triangles: Vec<[u32; 3]>,
     cpw_slots: Option<(Vec<[u32; 3]>, Vec<[u32; 3]>)>,
     b_full: Vec<f64>,
+    b_1_full: Vec<f64>,
+    b_2_full: Vec<f64>,
 }
 
 fn assemble_gap_operator_3d(
@@ -701,6 +741,8 @@ fn assemble_gap_operator_3d(
     let length_m = (u_max - u_min).max(1e-15);
     let mut width_m = (v_max - v_min).max(1e-15);
     let mut b_full = vec![0.0; n];
+    let mut b_1_full = Vec::new();
+    let mut b_2_full = Vec::new();
     let mut cpw_slots = None;
 
     if mode == "cpw_even" {
@@ -738,19 +780,32 @@ fn assemble_gap_operator_3d(
         };
         width_m = 0.5 * (width_l + width_r);
 
-        for (sign, comp_tris, w_slot) in [(-0.5_f64, &comp_left, width_l), (0.5_f64, &comp_right, width_r)] {
+        // b_1 integrates +E.d_hat/w_L on left slot (gnd_L -> sig: V_1 = V_gnd_L - V_sig);
+        // b_2 integrates -E.d_hat/w_R on right slot (gnd_R -> sig: V_2 = V_gnd_R - V_sig).
+        // Combined even-mode functional b_full = -0.5 * b_1 - 0.5 * b_2 = V_sig - 0.5*(V_gnd_L + V_gnd_R).
+        let mut b1 = vec![0.0_f64; n];
+        let mut b2 = vec![0.0_f64; n];
+        for (slot_idx, &(sign, comp_tris, w_slot)) in
+            [(1.0_f64, &comp_left, width_l), (-1.0_f64, &comp_right, width_r)].iter().enumerate()
+        {
             let scale = sign / w_slot;
+            let dst = if slot_idx == 0 { &mut b1 } else { &mut b2 };
             for &tri in comp_tris {
                 let (_, _, _, bnd_dofs, weights, psi_q) =
                     eval_triangle_tangential_basis_ordered(mesh, ned, geo, face_to_cell, tri)?;
                 for (q, &wq) in weights.iter().enumerate() {
                     let pq = &psi_q[q];
                     for (a, &dof) in bnd_dofs.iter().enumerate() {
-                        b_full[dof] += (wq * scale) * dot3(pq[a], d_hat);
+                        dst[dof] += (wq * scale) * dot3(pq[a], d_hat);
                     }
                 }
             }
         }
+        for i in 0..n {
+            b_full[i] = -0.5 * b1[i] - 0.5 * b2[i];
+        }
+        b_1_full = b1;
+        b_2_full = b2;
         cpw_slots = Some((comp_left, comp_right));
     } else {
         for &tri in &port_tris {
@@ -776,6 +831,8 @@ fn assemble_gap_operator_3d(
         triangles: port_tris,
         cpw_slots,
         b_full,
+        b_1_full,
+        b_2_full,
     })
 }
 
@@ -864,6 +921,20 @@ pub fn assemble_lumped_elements_3d(
     }
     let mut elems = Vec::with_capacity(element_bcs.len());
     for bc in element_bcs {
+        if bc.topology == LumpedElementTopology::TabulatedSParam {
+            let net = bc.effective_touchstone().ok_or_else(|| {
+                format!("lumped_element '{}' with topology='tabulated_sparam' has no Touchstone network", bc.name)
+            })?;
+            bc.to_branch_model().validate().map_err(|e| e.to_string())?;
+            if net.n_ports == 2 && bc.mode != "cpw_even" {
+                return Err(format!(
+                    "lumped_element '{}' with 2-port tabulated_sparam requires mode='cpw_even', got '{}'",
+                    bc.name, bc.mode
+                ));
+            }
+        } else {
+            bc.to_branch_model().validate().map_err(|e| e.to_string())?;
+        }
         let gap = assemble_gap_operator_3d(
             mesh,
             ned,
@@ -885,57 +956,204 @@ pub fn assemble_lumped_elements_3d(
             width_m: gap.width_m,
             triangles: gap.triangles,
             b_full: gap.b_full,
+            b_1_full: gap.b_1_full,
+            b_2_full: gap.b_2_full,
             b_red: Vec::new(),
+            b_1_red: Vec::new(),
+            b_2_red: Vec::new(),
         });
     }
     Ok(elems)
 }
 
-/// Returns effective `(alpha_k, alpha_c, alpha_m)` scalars for a `lumped_element` when representable without an
-/// auxiliary frequency-rational DOF (parallel RLC, single-component series RLC, or `omega_ref` evaluation in `cavity`).
-pub(crate) fn lumped_element_kcm_scalars(bc: &LumpedElementBc, omega_ref: Option<f64>) -> (f64, f64, f64) {
-    use crate::problem::LumpedElementTopology;
-    let n_active = (bc.r_ohm > 0.0) as usize + (bc.l_h > 0.0) as usize + (bc.c_f > 0.0) as usize;
-    if bc.topology == LumpedElementTopology::Parallel || n_active <= 1 {
-        let ak = if bc.l_h > 0.0 { MU0 / bc.l_h } else { 0.0 };
-        let ac = if bc.r_ohm > 0.0 { MU0 * C0 / bc.r_ohm } else { 0.0 };
-        let am = if bc.c_f > 0.0 { bc.c_f / EPS0 } else { 0.0 };
-        return (ak, ac, am);
-    }
-    // Multi-component series RLC evaluated at fixed reference frequency `omega_ref` (used for cavity eigensolves):
-    // Y(omega_0) = 1 / (R + i * (omega_0 L - 1/(omega_0 C))) = G_eff + i B_eff
-    let omega = omega_ref.unwrap_or(2.0 * PI * 1e9).max(1e-30);
-    let x_react =
-        (if bc.l_h > 0.0 { omega * bc.l_h } else { 0.0 }) - (if bc.c_f > 0.0 { 1.0 / (omega * bc.c_f) } else { 0.0 });
-    let denom = bc.r_ohm * bc.r_ohm + x_react * x_react;
-    if denom <= 0.0 {
-        return (0.0, 0.0, 0.0);
-    }
-    let g_eff = bc.r_ohm / denom;
-    let b_eff = -x_react / denom;
-    let ak = if b_eff < 0.0 { -b_eff * omega * MU0 } else { 0.0 };
-    let ac = MU0 * C0 * g_eff;
-    let am = if b_eff > 0.0 { (b_eff / omega) / EPS0 } else { 0.0 };
+/// Converts a scalar complex admittance `Y(omega_ref) = G + i B` (in Siemens) at angular frequency
+/// `omega_ref > 0` under `exp(+i omega t)` to `(alpha_k, alpha_c, alpha_m)` for `K + i k_0 C - k_0^2 M`.
+#[inline]
+pub(crate) fn admittance_to_kcm_scalars(g: f64, b: f64, omega_ref: f64) -> (f64, f64, f64) {
+    let ak = if b < 0.0 { -b * omega_ref * MU0 } else { 0.0 };
+    let ac = MU0 * C0 * g;
+    let am = if b > 0.0 { (b / omega_ref) / EPS0 } else { 0.0 };
     (ak, ac, am)
 }
 
-/// True when `bc` requires a dynamic 1-DOF bordered series RLC representation (multi-component series RLC in `driven`).
+/// Returns `(r_series, l_series, c_series)` for `Series` or `PiNetwork` elements, else `(0, 0, 0)`.
+#[inline]
+pub(crate) fn lumped_element_series_params(bc: &LumpedElementBc) -> (f64, f64, f64) {
+    match bc.topology {
+        LumpedElementTopology::Series => (bc.r_ohm, bc.l_h, bc.c_f),
+        LumpedElementTopology::PiNetwork => (bc.r_series_ohm, bc.l_series_h, bc.c_series_f),
+        LumpedElementTopology::Parallel | LumpedElementTopology::TabulatedSParam => (0.0, 0.0, 0.0),
+    }
+}
+
+/// Returns effective `(alpha_k, alpha_c, alpha_m)` scalars for a `lumped_element` when representable without an
+/// auxiliary frequency-rational DOF (parallel RLC, single-component series RLC, or `omega_ref` evaluation in `cavity`).
+pub(crate) fn lumped_element_kcm_scalars(bc: &LumpedElementBc, omega_ref: Option<f64>) -> (f64, f64, f64) {
+    if bc.topology == LumpedElementTopology::Parallel || bc.topology == LumpedElementTopology::Series {
+        let n_active = (bc.r_ohm > 0.0) as usize + (bc.l_h > 0.0) as usize + (bc.c_f > 0.0) as usize;
+        if bc.topology == LumpedElementTopology::Parallel || n_active <= 1 {
+            let ak = if bc.l_h > 0.0 { MU0 / bc.l_h } else { 0.0 };
+            let ac = if bc.r_ohm > 0.0 { MU0 * C0 / bc.r_ohm } else { 0.0 };
+            let am = if bc.c_f > 0.0 { bc.c_f / EPS0 } else { 0.0 };
+            return (ak, ac, am);
+        }
+    }
+    let omega = omega_ref.unwrap_or(2.0 * PI * 1e9).max(1e-30);
+    match bc.to_branch_model().admittance_1port(omega) {
+        Ok([g_eff, b_eff]) => admittance_to_kcm_scalars(g_eff, b_eff, omega),
+        Err(_) => (0.0, 0.0, 0.0),
+    }
+}
+
+/// True when `bc` requires a dynamic 1-DOF bordered series branch in `driven` (multi-component series RLC or Pi arch).
 #[inline]
 pub(crate) fn lumped_element_needs_series_border(bc: &LumpedElementBc) -> bool {
-    let n_active = (bc.r_ohm > 0.0) as usize + (bc.l_h > 0.0) as usize + (bc.c_f > 0.0) as usize;
-    bc.topology == crate::problem::LumpedElementTopology::Series && n_active >= 2
+    let (r, l, c) = lumped_element_series_params(bc);
+    let n_active = (r > 0.0) as usize + (l > 0.0) as usize + (c > 0.0) as usize;
+    matches!(bc.topology, LumpedElementTopology::Series | LumpedElementTopology::PiNetwork) && n_active >= 2
+}
+
+/// Returns the reduced voltage functional coupled to the 1-DOF bordered series branch (`b_1 - b_2` for
+/// `cpw_even` `PiNetwork`, else `b_red`).
+pub(crate) fn lumped_element_series_border_vec_red(el: &AssembledLumpedElement) -> Vec<f64> {
+    if el.bc.topology == LumpedElementTopology::PiNetwork && !el.b_1_red.is_empty() {
+        el.b_diff_red()
+    } else {
+        el.b_red.clone()
+    }
+}
+
+/// Checks if the floating shunt network `(Y_s1 * Y_s2) / (Y_s1 + Y_s2)` on a `single`-mode `PiNetwork`
+/// reduces exactly to frequency-independent `(0, alpha_c, alpha_m)` scalars, or `None` if mixed-pole dispersive.
+pub(crate) fn lumped_element_single_pi_shunt_static(bc: &LumpedElementBc) -> Option<(f64, f64, f64)> {
+    let (g1, c1) = (bc.g_shunt_start_s, bc.c_shunt_start_f);
+    let (g2, c2) = (bc.g_shunt_end_s, bc.c_shunt_end_f);
+    if (g1 == 0.0 && c1 == 0.0) || (g2 == 0.0 && c2 == 0.0) {
+        return Some((0.0, 0.0, 0.0));
+    }
+    if c1 == 0.0 && c2 == 0.0 {
+        let g_eq = (g1 * g2) / (g1 + g2);
+        return Some((0.0, MU0 * C0 * g_eq, 0.0));
+    }
+    if g1 == 0.0 && g2 == 0.0 {
+        let c_eq = (c1 * c2) / (c1 + c2);
+        return Some((0.0, 0.0, c_eq / EPS0));
+    }
+    if (g1 * c2 - g2 * c1).abs() <= 1e-12 * (g1 * c2 + g2 * c1).max(1e-30) {
+        let g_eq = (g1 * g2) / (g1 + g2);
+        let c_eq = (c1 * c2) / (c1 + c2);
+        return Some((0.0, MU0 * C0 * g_eq, c_eq / EPS0));
+    }
+    None
+}
+
+/// Evaluates the floating common-node shunt admittance `(Y_s1 * Y_s2) / (Y_s1 + Y_s2)`
+/// for a `single`-mode `PiNetwork` element under `exp(+i omega t)`.
+pub(crate) fn single_pi_floating_shunt_y(bc: &LumpedElementBc, omega: f64) -> C {
+    let y1 = c(bc.g_shunt_start_s, omega * bc.c_shunt_start_f);
+    let y2 = c(bc.g_shunt_end_s, omega * bc.c_shunt_end_f);
+    let sum = y1 + y2;
+    if sum.norm() <= 1e-300 {
+        c(0.0, 0.0)
+    } else {
+        (y1 * y2) / sum
+    }
+}
+
+/// Reduces voltage functionals on all `lumped_elements` and returns static `(K_le, C_le, M_le)` CSR matrices.
+pub(crate) fn assemble_lumped_elements_driven_kcm(
+    n: usize,
+    red: &femcore::periodic::Reduction,
+    elements: &mut [AssembledLumpedElement],
+) -> (RCsr, RCsr, RCsr) {
+    if elements.is_empty() {
+        return (RCsr::zeros(0, 0), RCsr::zeros(0, 0), RCsr::zeros(0, 0));
+    }
+    let mut k_coo = Coo::new(n, n);
+    let mut c_coo = Coo::new(n, n);
+    let mut m_coo = Coo::new(n, n);
+    for el in elements {
+        el.set_reduced(|v| reduce_real_vec(red, v));
+        add_lumped_element_driven_static_kcm(el, &mut k_coo, &mut c_coo, &mut m_coo);
+    }
+    (k_coo.to_csr(), c_coo.to_csr(), m_coo.to_csr())
+}
+
+/// Sparse outer-product matrix `alpha * u * v^T` from full-DOF vectors `u` and `v`.
+pub(crate) fn add_outer_product_to_coo(coo: &mut Coo, u: &[f64], v: &[f64], alpha: f64) {
+    if alpha == 0.0 {
+        return;
+    }
+    let nz_u: Vec<(usize, f64)> = u.iter().copied().enumerate().filter(|&(_, val)| val.abs() > 0.0).collect();
+    let nz_v: Vec<(usize, f64)> = v.iter().copied().enumerate().filter(|&(_, val)| val.abs() > 0.0).collect();
+    for &(r, ur) in &nz_u {
+        for &(c_idx, vc) in &nz_v {
+            coo.push(r, c_idx, alpha * ur * vc);
+        }
+    }
 }
 
 /// Outer-product sparse matrix `alpha * b * b^T` from a full-DOF vector `b`.
 pub(crate) fn add_rank1_b_to_coo(coo: &mut Coo, b: &[f64], alpha: f64) {
-    if alpha == 0.0 {
-        return;
-    }
-    let nz: Vec<(usize, f64)> = b.iter().copied().enumerate().filter(|&(_, v)| v.abs() > 0.0).collect();
-    for &(r, br) in &nz {
-        for &(c_idx, bc_val) in &nz {
-            coo.push(r, c_idx, alpha * br * bc_val);
+    add_outer_product_to_coo(coo, b, b, alpha);
+}
+
+/// Stamps frequency-independent `K, C, M` contributions of one `AssembledLumpedElement` in `Study::Driven`
+/// (parallel/single-series RLC, `PiNetwork` shunts and single-component arch). Multi-component series branches
+/// and frequency-dependent terms (`TabulatedSParam`, mixed floating-RC `single`-mode shunts) are handled separately.
+pub(crate) fn add_lumped_element_driven_static_kcm(
+    el: &AssembledLumpedElement,
+    k_coo: &mut Coo,
+    c_coo: &mut Coo,
+    m_coo: &mut Coo,
+) {
+    let stamp_kcm = |k: &mut Coo, c: &mut Coo, m: &mut Coo, b: &[f64], (ak, ac, am): (f64, f64, f64)| {
+        add_rank1_b_to_coo(k, b, ak);
+        add_rank1_b_to_coo(c, b, ac);
+        add_rank1_b_to_coo(m, b, am);
+    };
+    match el.bc.topology {
+        LumpedElementTopology::Parallel | LumpedElementTopology::Series => {
+            if !lumped_element_needs_series_border(&el.bc) {
+                stamp_kcm(k_coo, c_coo, m_coo, &el.b_full, lumped_element_kcm_scalars(&el.bc, None));
+            }
         }
+        LumpedElementTopology::PiNetwork => {
+            let (r_s, l_s, c_s) = (el.bc.r_series_ohm, el.bc.l_series_h, el.bc.c_series_f);
+            let ser_static = if !lumped_element_needs_series_border(&el.bc) {
+                (
+                    if l_s > 0.0 { MU0 / l_s } else { 0.0 },
+                    if r_s > 0.0 { MU0 * C0 / r_s } else { 0.0 },
+                    if c_s > 0.0 { c_s / EPS0 } else { 0.0 },
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            if !el.b_1_full.is_empty() {
+                stamp_kcm(
+                    k_coo,
+                    c_coo,
+                    m_coo,
+                    &el.b_1_full,
+                    (0.0, MU0 * C0 * el.bc.g_shunt_start_s, el.bc.c_shunt_start_f / EPS0),
+                );
+                stamp_kcm(
+                    k_coo,
+                    c_coo,
+                    m_coo,
+                    &el.b_2_full,
+                    (0.0, MU0 * C0 * el.bc.g_shunt_end_s, el.bc.c_shunt_end_f / EPS0),
+                );
+                let b_diff = el.b_diff_full();
+                stamp_kcm(k_coo, c_coo, m_coo, &b_diff, ser_static);
+            } else {
+                stamp_kcm(k_coo, c_coo, m_coo, &el.b_full, ser_static);
+                if let Some(shunt_kcm) = lumped_element_single_pi_shunt_static(&el.bc) {
+                    stamp_kcm(k_coo, c_coo, m_coo, &el.b_full, shunt_kcm);
+                }
+            }
+        }
+        LumpedElementTopology::TabulatedSParam => {}
     }
 }
 
@@ -1007,20 +1225,60 @@ pub(crate) fn assemble_lumped_elements_cavity_kcm(
     n: usize,
     omega_ref: f64,
     elements: &[AssembledLumpedElement],
-) -> (RCsr, RCsr, RCsr) {
+) -> Result<(RCsr, RCsr, RCsr), String> {
     if elements.is_empty() {
-        return (RCsr::zeros(0, 0), RCsr::zeros(0, 0), RCsr::zeros(0, 0));
+        return Ok((RCsr::zeros(0, 0), RCsr::zeros(0, 0), RCsr::zeros(0, 0)));
     }
     let mut k_coo = Coo::new(n, n);
     let mut c_coo = Coo::new(n, n);
     let mut m_coo = Coo::new(n, n);
     for el in elements {
-        let (ak, ac, am) = lumped_element_kcm_scalars(&el.bc, Some(omega_ref));
-        add_rank1_b_to_coo(&mut k_coo, &el.b_full, ak);
-        add_rank1_b_to_coo(&mut c_coo, &el.b_full, ac);
-        add_rank1_b_to_coo(&mut m_coo, &el.b_full, am);
+        match el.bc.topology {
+            LumpedElementTopology::TabulatedSParam => {
+                return Err("tabulated_sparam lumped_element requires study='driven', not 'cavity'".to_string());
+            }
+            LumpedElementTopology::Parallel | LumpedElementTopology::Series => {
+                let (ak, ac, am) = lumped_element_kcm_scalars(&el.bc, Some(omega_ref));
+                add_rank1_b_to_coo(&mut k_coo, &el.b_full, ak);
+                add_rank1_b_to_coo(&mut c_coo, &el.b_full, ac);
+                add_rank1_b_to_coo(&mut m_coo, &el.b_full, am);
+            }
+            LumpedElementTopology::PiNetwork => {
+                if !el.b_1_full.is_empty() {
+                    add_rank1_b_to_coo(&mut c_coo, &el.b_1_full, MU0 * C0 * el.bc.g_shunt_start_s);
+                    add_rank1_b_to_coo(&mut m_coo, &el.b_1_full, el.bc.c_shunt_start_f / EPS0);
+                    add_rank1_b_to_coo(&mut c_coo, &el.b_2_full, MU0 * C0 * el.bc.g_shunt_end_s);
+                    add_rank1_b_to_coo(&mut m_coo, &el.b_2_full, el.bc.c_shunt_end_f / EPS0);
+                    if el.bc.r_series_ohm > 0.0 || el.bc.l_series_h > 0.0 || el.bc.c_series_f > 0.0 {
+                        let [g_ser, b_ser] = BranchModel::PiNetwork {
+                            r_series_ohm: el.bc.r_series_ohm,
+                            l_series_h: el.bc.l_series_h,
+                            c_series_f: el.bc.c_series_f,
+                            g_shunt_start_s: 0.0,
+                            c_shunt_start_f: 0.0,
+                            g_shunt_end_s: 0.0,
+                            c_shunt_end_f: 0.0,
+                        }
+                        .admittance_1port(omega_ref)
+                        .map_err(|e| e.to_string())?;
+                        let (ak, ac, am) = admittance_to_kcm_scalars(g_ser, b_ser, omega_ref);
+                        let b_diff = el.b_diff_full();
+                        add_rank1_b_to_coo(&mut k_coo, &b_diff, ak);
+                        add_rank1_b_to_coo(&mut c_coo, &b_diff, ac);
+                        add_rank1_b_to_coo(&mut m_coo, &b_diff, am);
+                    }
+                } else {
+                    let [g_eff, b_eff] =
+                        el.bc.to_branch_model().admittance_1port(omega_ref).map_err(|e| e.to_string())?;
+                    let (ak, ac, am) = admittance_to_kcm_scalars(g_eff, b_eff, omega_ref);
+                    add_rank1_b_to_coo(&mut k_coo, &el.b_full, ak);
+                    add_rank1_b_to_coo(&mut c_coo, &el.b_full, ac);
+                    add_rank1_b_to_coo(&mut m_coo, &el.b_full, am);
+                }
+            }
+        }
     }
-    (k_coo.to_csr(), c_coo.to_csr(), m_coo.to_csr())
+    Ok((k_coo.to_csr(), c_coo.to_csr(), m_coo.to_csr()))
 }
 
 /// Builds a canonical in-plane orthonormal frame `(u_hat, v_hat)` for a plane with unit normal `n_out`.

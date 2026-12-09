@@ -37,11 +37,15 @@ use crate::mixed_ops::{
 };
 use crate::modes::C0;
 use crate::ports::{
-    add_rank1_b_to_coo, assemble_lumped_elements_3d, assemble_lumped_ports_3d, assemble_radiation_abc_3d_ref,
-    assemble_waveports_3d_ref, lumped_element_kcm_scalars, lumped_element_needs_series_border,
-    validate_port_contacts_3d, AssembledLumpedElement, AssembledLumpedPort, AssembledWavePort,
+    assemble_lumped_elements_3d, assemble_lumped_elements_driven_kcm, assemble_lumped_ports_3d,
+    assemble_radiation_abc_3d_ref, assemble_waveports_3d_ref, lumped_element_needs_series_border,
+    lumped_element_series_border_vec_red, lumped_element_series_params, lumped_element_single_pi_shunt_static,
+    single_pi_floating_shunt_y, validate_port_contacts_3d, AssembledLumpedElement, AssembledLumpedPort,
+    AssembledWavePort,
 };
-use crate::problem::{symmetry_facet_flags, LumpedPortSource, Problem, Study, SurfaceImpedanceBc};
+use crate::problem::{
+    symmetry_facet_flags, LumpedElementBc, LumpedElementTopology, LumpedPortSource, Problem, Study, SurfaceImpedanceBc,
+};
 use crate::qnm::DomainDispersion;
 use crate::rom::{build_tls_meta, build_tls_meta_mixed};
 use femcore::edge_mixed::{
@@ -402,13 +406,14 @@ fn equilibrate_driven_system(
         let sqrt_mu0 = MU0.sqrt();
         for (k_ser, &el_idx) in series_aux_indices.iter().enumerate() {
             let el = &lumped_elements[el_idx];
-            let be_hat = scale_b(&el.b_red);
+            let be_hat = scale_b(&lumped_element_series_border_vec_red(el));
             let b_norm = be_hat.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-12);
             let s_a = 1.0 / (k0_mid * sqrt_mu0 * b_norm).sqrt().max(1e-12);
             let a = nred + waveports.len() + k_ser;
-            let vk = if el.bc.c_f > 0.0 { -1.0 / (el.bc.c_f * C0 * C0) } else { 0.0 };
-            let vc = -el.bc.r_ohm / C0;
-            let vm = -el.bc.l_h;
+            let (r_ser, l_ser, c_ser) = lumped_element_series_params(&el.bc);
+            let vk = if c_ser > 0.0 { -1.0 / (c_ser * C0 * C0) } else { 0.0 };
+            let vc = -r_ser / C0;
+            let vm = -l_ser;
             if vk != 0.0 {
                 k_coo.push(a, a, c(s_a * s_a * vk, 0.0));
             }
@@ -643,6 +648,101 @@ fn append_dispersive_domain_terms(
     out
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FreqDepLumpedKind {
+    OnePort,
+    /// Reciprocal 2-port decomposition onto symmetric rank-1 stencils `(b_1, b_2, b_1 - b_2)`.
+    TwoPortRecip(usize),
+    /// General 2-port outer product `b_{r+1} b_{c+1}^T` for non-reciprocal Touchstone `.s2p`.
+    TwoPortNonRecip(usize, usize),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FreqDepLumpedTerm {
+    pub elem_idx: usize,
+    pub kind: FreqDepLumpedKind,
+}
+
+fn push_scaled_outer_term(nred: usize, d_ruiz: &[f64], u_red: &[f64], v_red: &[f64], terms_hat: &mut Vec<CCsr>) {
+    let n_sys = d_ruiz.len();
+    let d_sub = &d_ruiz[..nred];
+    let u_hat = scale_vec(u_red, d_sub);
+    let v_hat = scale_vec(v_red, d_sub);
+    let nz_u: Vec<(usize, f64)> = u_hat.into_iter().enumerate().filter(|&(_, val)| val.abs() > 0.0).collect();
+    let nz_v: Vec<(usize, f64)> = v_hat.into_iter().enumerate().filter(|&(_, val)| val.abs() > 0.0).collect();
+    let mut coo = femcore::linalg::csr::CCoo::new(n_sys, n_sys);
+    for &(r, ur) in &nz_u {
+        for &(col, vc) in &nz_v {
+            coo.push(r, col, c(ur * vc, 0.0));
+        }
+    }
+    terms_hat.push(coo.to_csr());
+}
+
+fn problem_has_non_recip_sparam(elements: &[LumpedElementBc]) -> bool {
+    elements.iter().any(|bc| {
+        bc.topology == LumpedElementTopology::TabulatedSParam
+            && bc
+                .effective_touchstone()
+                .is_some_and(|net| net.n_ports == 2 && net.freqs_hz.iter().any(|&f| !net.is_reciprocal_at(f, 1e-6)))
+    })
+}
+
+fn append_freq_dep_lumped_terms(
+    nred: usize,
+    d_ruiz: &[f64],
+    lumped_elements: &[AssembledLumpedElement],
+    terms_hat: &mut Vec<CCsr>,
+) -> (Vec<FreqDepLumpedTerm>, bool) {
+    let mut out = Vec::new();
+    let mut has_tabulated = false;
+    for (el_idx, el) in lumped_elements.iter().enumerate() {
+        match el.bc.topology {
+            LumpedElementTopology::TabulatedSParam => {
+                has_tabulated = true;
+                let Some(net) = el.bc.effective_touchstone() else {
+                    continue;
+                };
+                if net.n_ports == 1 {
+                    push_scaled_outer_term(nred, d_ruiz, &el.b_red, &el.b_red, terms_hat);
+                    out.push(FreqDepLumpedTerm { elem_idx: el_idx, kind: FreqDepLumpedKind::OnePort });
+                } else {
+                    let reciprocal = net.freqs_hz.iter().all(|&f| net.is_reciprocal_at(f, 1e-6));
+                    if reciprocal {
+                        let b_diff = el.b_diff_red();
+                        push_scaled_outer_term(nred, d_ruiz, &el.b_1_red, &el.b_1_red, terms_hat);
+                        out.push(FreqDepLumpedTerm { elem_idx: el_idx, kind: FreqDepLumpedKind::TwoPortRecip(0) });
+                        push_scaled_outer_term(nred, d_ruiz, &el.b_2_red, &el.b_2_red, terms_hat);
+                        out.push(FreqDepLumpedTerm { elem_idx: el_idx, kind: FreqDepLumpedKind::TwoPortRecip(1) });
+                        push_scaled_outer_term(nred, d_ruiz, &b_diff, &b_diff, terms_hat);
+                        out.push(FreqDepLumpedTerm { elem_idx: el_idx, kind: FreqDepLumpedKind::TwoPortRecip(2) });
+                    } else {
+                        for r in 0..2 {
+                            let ur = if r == 0 { &el.b_1_red } else { &el.b_2_red };
+                            for col in 0..2 {
+                                let vr = if col == 0 { &el.b_1_red } else { &el.b_2_red };
+                                push_scaled_outer_term(nred, d_ruiz, ur, vr, terms_hat);
+                                out.push(FreqDepLumpedTerm {
+                                    elem_idx: el_idx,
+                                    kind: FreqDepLumpedKind::TwoPortNonRecip(r, col),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            LumpedElementTopology::PiNetwork => {
+                if el.b_1_red.is_empty() && lumped_element_single_pi_shunt_static(&el.bc).is_none() {
+                    push_scaled_outer_term(nred, d_ruiz, &el.b_red, &el.b_red, terms_hat);
+                    out.push(FreqDepLumpedTerm { elem_idx: el_idx, kind: FreqDepLumpedKind::OnePort });
+                }
+            }
+            LumpedElementTopology::Parallel | LumpedElementTopology::Series => {}
+        }
+    }
+    (out, has_tabulated)
+}
+
 /// Stage 1 of the 3D driven frequency-domain solver: Nedelec numbering, PEC/periodic reduction,
 /// Ruiz-equilibrated affine system matrices $(\hat{\mathbf{K}}_{\text{tot}}, \hat{\mathbf{C}}_{\text{tot}}, \hat{\mathbf{M}}_{\text{tot}}, \hat{\mathbf{W}}_w)$,
 /// and assembled lumped/waveguide ports.
@@ -807,6 +907,12 @@ pub struct DrivenAssembly {
     /// Dispersive dielectric domain models and raw cell-subset terms corresponding to extra mass terms in `terms_hat`.
     pub domain_dispersions: BTreeMap<i32, DomainDispersion>,
     pub(crate) dispersive_domain_terms: Vec<DispersiveDomainTerm>,
+    /// Frequency-dependent passive lumped terms (`TabulatedSParam` and mixed floating-RC `PiNetwork`) in `terms_hat`.
+    pub(crate) freq_dep_lumped_terms: Vec<FreqDepLumpedTerm>,
+    /// True when at least one `TabulatedSParam` `lumped_element` is present (disables Hermite PROM & CircuitRom).
+    pub(crate) has_tabulated_sparam: bool,
+    /// True when at least one non-polynomial frequency-dependent lumped term is present (disables static CircuitRom).
+    pub(crate) has_freq_dep_lumped: bool,
 }
 
 impl DrivenAssembly {
@@ -843,15 +949,17 @@ impl DrivenAssembly {
         Ok(Some(c_tot_hat))
     }
 
-    /// Evaluates the complex scalar coefficients $(\alpha_m(\omega), \alpha_m'(\omega), \alpha_m''(\omega))$ for each term $\hat{\mathbf{A}}_m$.
-    pub fn term_coeffs(&self, omega: f64) -> Vec<(C, C, C)> {
+    /// Evaluates the complex scalar coefficients $(\alpha_m(\omega), \alpha_m'(\omega), \alpha_m''(\omega))$
+    /// for each term $\hat{\mathbf{A}}_m$, returning an error if a tabulated S-parameter conversion is singular.
+    pub fn term_coeffs_checked(&self, omega: f64) -> Result<Vec<(C, C, C)>, String> {
         let k0 = omega / C0;
         let dk0 = 1.0 / C0;
         let mut out = Vec::with_capacity(
             3 + self.waveports.len()
                 + self.floquet_terms.len()
                 + self.dispersive_ibc_terms.len()
-                + self.dispersive_domain_terms.len(),
+                + self.dispersive_domain_terms.len()
+                + self.freq_dep_lumped_terms.len(),
         );
         // Term 0: K_tot * 1
         out.push((c(1.0, 0.0), c(0.0, 0.0), c(0.0, 0.0)));
@@ -883,7 +991,57 @@ impl DrivenAssembly {
             let d2 = delta.scale(-2.0 * dk0 * dk0) + d1_eps.scale(-4.0 * k0 * dk0) + d2_eps.scale(-k0 * k0);
             out.push((alpha, d1, d2));
         }
-        out
+        // Frequency-dependent passive lumped terms: +i * omega * MU0 * Y(omega)
+        for term in &self.freq_dep_lumped_terms {
+            let el = &self.lumped_elements[term.elem_idx];
+            let eval_alpha = |omega_val: f64| -> Result<C, String> {
+                let y = match el.bc.topology {
+                    LumpedElementTopology::PiNetwork => single_pi_floating_shunt_y(&el.bc, omega_val),
+                    LumpedElementTopology::TabulatedSParam => {
+                        let net = el
+                            .bc
+                            .effective_touchstone()
+                            .ok_or_else(|| format!("lumped_element '{}' has no Touchstone network", el.bc.name))?;
+                        let f_hz = omega_val / (2.0 * PI);
+                        match term.kind {
+                            FreqDepLumpedKind::OnePort => net.y11_at(f_hz).map_err(|e| e.to_string())?,
+                            FreqDepLumpedKind::TwoPortRecip(idx) => {
+                                let y = net.y_matrix_at(f_hz).map_err(|e| e.to_string())?;
+                                let y01 = (y[0][1] + y[1][0]).scale(0.5);
+                                match idx {
+                                    0 => y[0][0] + y01,
+                                    1 => y[1][1] + y01,
+                                    _ => -y01,
+                                }
+                            }
+                            FreqDepLumpedKind::TwoPortNonRecip(r, col) => {
+                                let y = net.y_matrix_at(f_hz).map_err(|e| e.to_string())?;
+                                y[r][col]
+                            }
+                        }
+                    }
+                    LumpedElementTopology::Parallel | LumpedElementTopology::Series => c(0.0, 0.0),
+                };
+                Ok(c(0.0, omega_val * MU0) * y)
+            };
+            let a0 = eval_alpha(omega)?;
+            if el.bc.topology == LumpedElementTopology::PiNetwork {
+                let h = 1e-4 * omega.abs().max(1.0);
+                let ap = eval_alpha(omega + h)?;
+                let am = eval_alpha((omega - h).max(1e-12))?;
+                let d1 = (ap - am) / (2.0 * h);
+                let d2 = (ap - a0 * 2.0 + am) / (h * h);
+                out.push((a0, d1, d2));
+            } else {
+                out.push((a0, c(0.0, 0.0), c(0.0, 0.0)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Evaluates the complex scalar coefficients $(\alpha_m(\omega), \alpha_m'(\omega), \alpha_m''(\omega))$ for each term $\hat{\mathbf{A}}_m$.
+    pub fn term_coeffs(&self, omega: f64) -> Vec<(C, C, C)> {
+        self.term_coeffs_checked(omega).unwrap_or_default()
     }
 
     pub(crate) fn effective_eps_im_at(&self, cell_labels: &[i32], freq_hz: f64) -> Option<CellProp<[[f64; 3]; 3]>> {
@@ -917,6 +1075,22 @@ impl DrivenAssembly {
     /// `DirectSolver::update_matrix` can reuse its symbolic LU factorization across every anchor frequency).
     pub fn assemble_matrix_at(&self, omega: f64) -> CCsr {
         self.assemble_matrix_at_with_c(omega, None)
+    }
+
+    pub(crate) fn assemble_matrix_at_with_c_checked(
+        &self,
+        omega: f64,
+        c_override: Option<&CCsr>,
+    ) -> Result<CCsr, String> {
+        let coeffs = self.term_coeffs_checked(omega)?;
+        let mut mat = self.terms_hat[0].scaled(coeffs[0].0);
+        for (m, &(alpha, _, _)) in coeffs.iter().enumerate().skip(1) {
+            let term = if m == 1 { c_override.unwrap_or(&self.terms_hat[1]) } else { &self.terms_hat[m] };
+            if term.nnz() > 0 {
+                mat = mat.add_scaled(term, alpha);
+            }
+        }
+        Ok(mat)
     }
 
     pub(crate) fn assemble_matrix_at_with_c(&self, omega: f64, c_override: Option<&CCsr>) -> CCsr {
@@ -1056,6 +1230,7 @@ pub(crate) fn should_auto_select_ams_fgmres(
         && problem.periodic.is_empty()
         && problem.diffraction_ports.is_empty()
         && !problem.lumped_elements.iter().any(lumped_element_needs_series_border)
+        && !problem.lumped_elements.iter().any(|e| e.topology == LumpedElementTopology::TabulatedSParam)
         && !is_non_symmetric
         && !mur_phys.any(|&m| !m.is_finite() || m <= 0.0)
         && !eps_cells.any(|t| !is_c3_real_part_spd(t))
@@ -1137,7 +1312,8 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         (-d.eval_scalar(c(2.0 * PI * f_min, 0.0)).im) > 1e-15 || (-d.eval_scalar(c(2.0 * PI * f_max, 0.0)).im) > 1e-15
     });
     let has_loss = problem.has_loss() || mats.has_lossy_permittivity() || has_disp_loss;
-    let mut is_non_symmetric = mats.is_non_symmetric;
+    let has_non_recip_sparam = problem_has_non_recip_sparam(&problem.lumped_elements);
+    let mut is_non_symmetric = mats.is_non_symmetric || has_non_recip_sparam;
     if solver == "ams_fgmres" && problem.lumped_elements.iter().any(lumped_element_needs_series_border) {
         return Err(
             "driven solver 'ams_fgmres' cannot be used with multi-component series lumped_element RLC branches; use 'auto', 'direct', 'lblt', or 'blr'"
@@ -1146,7 +1322,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     }
     if is_non_symmetric && solver == "lblt" {
         return Err(
-            "driven solver 'lblt' cannot be used with non-symmetric or gyrotropic material tensors (A != A^T); use 'auto', 'direct', 'blr', or 'ams_fgmres'"
+            "driven solver 'lblt' cannot be used with non-symmetric or gyrotropic material tensors or non-reciprocal networks (A != A^T); use 'auto', 'direct', 'blr', or 'ams_fgmres'"
                 .into(),
         );
     }
@@ -1409,21 +1585,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     }
     collect_weak_contact_warnings(&lumped_ports, &mut init_warnings);
     if !lumped_elements.is_empty() {
-        let mut k_le = Coo::new(n, n);
-        let mut c_le = Coo::new(n, n);
-        let mut m_le = Coo::new(n, n);
-        for el in &mut lumped_elements {
-            el.b_red = reduce_real_vec(&red, &el.b_full);
-            if !lumped_element_needs_series_border(&el.bc) {
-                let (ak, ac, am) = lumped_element_kcm_scalars(&el.bc, None);
-                add_rank1_b_to_coo(&mut k_le, &el.b_full, ak);
-                add_rank1_b_to_coo(&mut c_le, &el.b_full, ac);
-                add_rank1_b_to_coo(&mut m_le, &el.b_full, am);
-            }
-        }
-        let kr = k_le.to_csr();
-        let cr = c_le.to_csr();
-        let mr = m_le.to_csr();
+        let (kr, cr, mr) = assemble_lumped_elements_driven_kcm(n, &red, &mut lumped_elements);
         if kr.nnz() > 0 {
             k_tot_full = k_tot_full.add_scaled(&kr.to_complex(), c(1.0, 0.0));
         }
@@ -1481,6 +1643,9 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         )
     };
     let dispersive_domain_terms = append_dispersive_domain_terms(&d_ruiz, &disp_dom_raw, &mut terms_hat);
+    let (freq_dep_lumped_terms, has_tabulated_sparam) =
+        append_freq_dep_lumped_terms(nred, &d_ruiz, &lumped_elements, &mut terms_hat);
+    let has_freq_dep_lumped = !freq_dep_lumped_terms.is_empty();
     let symmetry_factor = problem.symmetry.power_factor();
     let has_radiation = !problem.radiation.is_empty();
     let lumped_port_sources = problem.lumped_port_sources.clone();
@@ -1653,6 +1818,8 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         let disp_ibc_eq =
             append_dispersive_ibc_terms(&pmat, &d_ruiz, &dispersive_ibc_grams, &problem.surface_impedance, &mut t_eq);
         let disp_dom_eq = append_dispersive_domain_terms(&d_ruiz, &disp_dom_raw, &mut t_eq);
+        let (fd_lumped_eq, has_tab_eq) = append_freq_dep_lumped_terms(nred, &d_ruiz, &lumped_elements, &mut t_eq);
+        let has_fd_lumped_eq = !fd_lumped_eq.is_empty();
         init_warnings.push(DiagnosticWarning {
             code: "ams_fgmres_fallback".into(),
             severity: DiagnosticSeverity::Warning,
@@ -1728,6 +1895,9 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
             dispersive_ibc_terms: disp_ibc_eq,
             domain_dispersions: problem.domain_dispersions.clone(),
             dispersive_domain_terms: disp_dom_eq,
+            freq_dep_lumped_terms: fd_lumped_eq,
+            has_tabulated_sparam: has_tab_eq,
+            has_freq_dep_lumped: has_fd_lumped_eq,
         });
     }
 
@@ -1804,6 +1974,9 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         dispersive_ibc_terms,
         domain_dispersions: problem.domain_dispersions.clone(),
         dispersive_domain_terms,
+        freq_dep_lumped_terms,
+        has_tabulated_sparam,
+        has_freq_dep_lumped,
     })
 }
 
@@ -1925,7 +2098,7 @@ impl DrivenLinearSolver {
                     );
                 };
                 let k0 = omega / C0;
-                let coeffs = asm.term_coeffs(omega);
+                let coeffs = asm.term_coeffs_checked(omega)?;
                 let unit_ruiz = asm.d_ruiz.iter().all(|&d| d == 1.0);
                 let has_extra_terms = coeffs.iter().enumerate().skip(3).any(|(m_idx, &(alpha, _, _))| {
                     asm.terms_hat[m_idx].nnz() > 0 && (alpha.re != 0.0 || alpha.im != 0.0)
@@ -2557,7 +2730,10 @@ fn extract_driven_circuit_rom(asm: &DrivenAssembly, prom: &ImageProm<'_, DrivenA
     if r == 0
         || asm.n_aux > 0
         || asm.has_radiation
-        || !asm.lumped_elements.is_empty()
+        || asm.has_tabulated_sparam
+        || asm.has_freq_dep_lumped
+        || !asm.dispersive_ibc_terms.is_empty()
+        || !asm.dispersive_domain_terms.is_empty()
         || asm.is_non_symmetric
         || asm.has_non_symmetric_sheets
         || !asm.waveports.is_empty()
@@ -2868,7 +3044,7 @@ fn solve_lumped_thevenin_field(asm: &DrivenAssembly, omega: f64) -> Result<(Vec<
     let f_hz = omega / (2.0 * PI);
     let n_sys = asm.n_sys();
     let c_ovr = asm.c_tot_hat_at(f_hz)?;
-    let a_base = asm.assemble_matrix_at_with_c(omega, c_ovr.as_ref());
+    let a_base = asm.assemble_matrix_at_with_c_checked(omega, c_ovr.as_ref())?;
 
     #[derive(Clone, Copy)]
     enum PortSolveMode {
@@ -3031,7 +3207,10 @@ fn eval_driven_sweep_pass(
         AdaptiveAaa(f64),
         UniformHdm,
     }
-    let is_dispersive_multi = asm.is_sheet2d_dispersive_multi(freqs_hz);
+    let is_sheet2d_disp = asm.is_sheet2d_dispersive_multi(freqs_hz);
+    let is_dispersive_multi = is_sheet2d_disp
+        || asm.has_tabulated_sparam
+        || (asm.has_freq_dep_lumped && freqs_hz.windows(2).any(|w| (w[1] - w[0]).abs() > 1e-12 * w[0].abs().max(1.0)));
     let tier = match asm.sweep_mode.as_str() {
         "uniform" => DrivenSweepTier::UniformHdm,
         "prom" => {
@@ -3070,7 +3249,7 @@ fn eval_driven_sweep_pass(
     };
     let mut diag = crate::diag::EmsDiag::new(init_solver_kind);
     diag.warnings.extend(asm.init_warnings.iter().cloned());
-    if matches!(tier, DrivenSweepTier::UniformHdm) && is_dispersive_multi && asm.prom_tol.is_some() {
+    if matches!(tier, DrivenSweepTier::UniformHdm) && is_sheet2d_disp && asm.prom_tol.is_some() {
         diag.warnings.push(DiagnosticWarning {
             code: "sheet2d_dispersive_hdm_fallback".into(),
             severity: DiagnosticSeverity::Info,
@@ -3286,7 +3465,7 @@ fn eval_driven_sweep_pass(
             let monotonic = omegas.windows(2).all(|w| w[1] >= w[0]) || omegas.windows(2).all(|w| w[1] <= w[0]);
             for (k, &w) in omegas.iter().enumerate() {
                 femcore::progress::check()?;
-                let a_mat = asm.assemble_matrix_at(w);
+                let a_mat = asm.assemble_matrix_at_with_c_checked(w, None)?;
                 DrivenLinearSolver::build_or_update_with_fallback(
                     &mut slot,
                     asm,
@@ -3325,7 +3504,7 @@ fn eval_driven_sweep_pass(
             femcore::progress::check()?;
             let omega = 2.0 * PI * f_hz;
             let c_override = asm.c_tot_hat_at(f_hz)?;
-            let a_mat = asm.assemble_matrix_at_with_c(omega, c_override.as_ref());
+            let a_mat = asm.assemble_matrix_at_with_c_checked(omega, c_override.as_ref())?;
             DrivenLinearSolver::build_or_update_with_fallback(
                 &mut solver,
                 asm,
@@ -3430,7 +3609,7 @@ fn eval_driven_sweep_pass(
             }
             let w = 2.0 * PI * f_hz;
             let c_override = asm.c_tot_hat_at(f_hz)?;
-            let a_mat = asm.assemble_matrix_at_with_c(w, c_override.as_ref());
+            let a_mat = asm.assemble_matrix_at_with_c_checked(w, c_override.as_ref())?;
             DrivenLinearSolver::build_or_update_with_fallback(
                 &mut solver,
                 asm,
@@ -3474,7 +3653,7 @@ fn eval_driven_sweep_pass(
             for (k, &w) in omegas.iter().enumerate() {
                 femcore::progress::check()?;
                 let c_override = asm.c_tot_hat_at(freqs_hz[k])?;
-                let a_mat = asm.assemble_matrix_at_with_c(w, c_override.as_ref());
+                let a_mat = asm.assemble_matrix_at_with_c_checked(w, c_override.as_ref())?;
                 DrivenLinearSolver::build_or_update_with_fallback(
                     &mut solver,
                     asm,
@@ -3529,7 +3708,7 @@ fn eval_driven_sweep_pass(
         for (k, &w) in omegas.iter().enumerate() {
             femcore::progress::check()?;
             let c_override = asm.c_tot_hat_at(freqs_hz[k])?;
-            let a_mat = asm.assemble_matrix_at_with_c(w, c_override.as_ref());
+            let a_mat = asm.assemble_matrix_at_with_c_checked(w, c_override.as_ref())?;
             DrivenLinearSolver::build_or_update_with_fallback(
                 &mut solver,
                 asm,
@@ -4594,10 +4773,11 @@ pub fn assemble_emw_driven_mixed(
     } else {
         None
     };
-    let is_non_symmetric_mixed = mats.is_non_symmetric || has_non_symmetric_sheets;
+    let has_non_recip_sparam = problem_has_non_recip_sparam(&problem.lumped_elements);
+    let is_non_symmetric_mixed = mats.is_non_symmetric || has_non_symmetric_sheets || has_non_recip_sparam;
     if is_non_symmetric_mixed && solver == "lblt" {
         return Err(
-            "driven solver 'lblt' cannot be used with non-symmetric or gyrotropic material tensors, Hall sheets, or Floquet diffraction ports (A != A^T); use 'auto', 'direct', 'blr', 'mixed', or 'ams_fgmres'"
+            "driven solver 'lblt' cannot be used with non-symmetric or gyrotropic material tensors, Hall sheets, non-reciprocal networks, or Floquet diffraction ports (A != A^T); use 'auto', 'direct', 'blr', 'mixed', or 'ams_fgmres'"
                 .into(),
         );
     }
@@ -4782,21 +4962,7 @@ pub fn assemble_emw_driven_mixed(
     }
     collect_weak_contact_warnings(&lumped_ports, &mut init_warnings);
     if !lumped_elements.is_empty() {
-        let mut k_le = Coo::new(n, n);
-        let mut c_le = Coo::new(n, n);
-        let mut m_le = Coo::new(n, n);
-        for el in &mut lumped_elements {
-            el.b_red = reduce_real_vec(&red, &el.b_full);
-            if !lumped_element_needs_series_border(&el.bc) {
-                let (ak, ac, am) = lumped_element_kcm_scalars(&el.bc, None);
-                add_rank1_b_to_coo(&mut k_le, &el.b_full, ak);
-                add_rank1_b_to_coo(&mut c_le, &el.b_full, ac);
-                add_rank1_b_to_coo(&mut m_le, &el.b_full, am);
-            }
-        }
-        let kr = k_le.to_csr();
-        let cr = c_le.to_csr();
-        let mr = m_le.to_csr();
+        let (kr, cr, mr) = assemble_lumped_elements_driven_kcm(n, &red, &mut lumped_elements);
         if kr.nnz() > 0 {
             k_tot_full = k_tot_full.add_scaled(&kr.to_complex(), c(1.0, 0.0));
         }
@@ -4865,6 +5031,8 @@ pub fn assemble_emw_driven_mixed(
         )
     };
     let mut dispersive_domain_terms = append_dispersive_domain_terms(&d_ruiz, &disp_dom_raw, &mut terms_hat);
+    let (mut freq_dep_lumped_terms, mut has_tabulated_sparam) =
+        append_freq_dep_lumped_terms(nred, &d_ruiz, &lumped_elements, &mut terms_hat);
 
     let ams_data = if solver == "ams_fgmres" && problem.periodic.is_empty() {
         if !fixed_verts.iter().any(|&v| v) && nv > 0 {
@@ -4910,6 +5078,9 @@ pub fn assemble_emw_driven_mixed(
         dispersive_ibc_terms =
             append_dispersive_ibc_terms(&pmat, &d_eq, &dispersive_ibc_grams, &problem.surface_impedance, &mut t_eq);
         dispersive_domain_terms = append_dispersive_domain_terms(&d_eq, &disp_dom_raw, &mut t_eq);
+        let (fd_eq, tab_eq) = append_freq_dep_lumped_terms(nred, &d_eq, &lumped_elements, &mut t_eq);
+        freq_dep_lumped_terms = fd_eq;
+        has_tabulated_sparam = tab_eq;
         d_ruiz = d_eq;
         terms_hat = t_eq;
         ports = p_eq;
@@ -4989,6 +5160,9 @@ pub fn assemble_emw_driven_mixed(
             dispersive_ibc_terms,
             domain_dispersions: problem.domain_dispersions.clone(),
             dispersive_domain_terms,
+            has_freq_dep_lumped: !freq_dep_lumped_terms.is_empty(),
+            freq_dep_lumped_terms,
+            has_tabulated_sparam,
         },
         ned,
     ))

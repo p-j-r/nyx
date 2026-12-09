@@ -18,10 +18,11 @@ decisions:
 # Physics Trait, Problem Envelope & Result Model (`nyx-physics`)
 
 ## Entry Points
-- `crates/nyx-physics/src/{physics,spec,desc,schema,decode,result,validate,registry,cqed,circuit,sensitivity,frame}.rs`
+- `crates/nyx-physics/src/{physics,spec,desc,schema,decode,result,validate,registry,cqed,circuit,lumped,sensitivity,frame}.rs`
 
 ## Invariants
 - Object-safe `Physics` trait, `ProblemSpec` (`format = 1`), `SolveResult` (`solve_result.v2.json`), and JSON Schema generation (`schema.rs`).
+- `nyx_physics::lumped` defines `BranchModel`, `LumpedBranch`, `TouchstoneNetwork` (Touchstone v1 `.s1p`/`.s2p` parser + complex-symmetric passivity checks), and `AirbridgeCalibrationParams` / `calibrate_airbridge_pi_network` for stepped-airbridge `PiNetwork` equivalents under $\exp(+i\omega t)$.
 - `Ctx::planar_model: Option<Arc<femcore::planar::PlanarModel>>` delivers pre-extracted 2D conformal sheet panels, $M$-layer `LayeredStack` metadata, and PEC enclosure wall panels from `nyx-engine` to planar solvers without requiring a 3D volumetric mesh.
 - `check_result_finite` allows lossless `Q = f64::INFINITY` while rejecting `NaN` across fields, cell fields, and cQED metadata.
 - `FieldFrame` records coordinate handedness and absorbing domains cleanly for downstream analyses.

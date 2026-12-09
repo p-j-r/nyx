@@ -36,6 +36,7 @@ mod golden;
 mod group_index_and_scalars;
 mod gyrotropic;
 mod kicq_cpw_bcs;
+mod lumped_branch_pi_sparam;
 mod maxwell_estimator;
 mod meshing;
 mod mms_maxwell;

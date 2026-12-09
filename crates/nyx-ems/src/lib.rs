@@ -1111,16 +1111,66 @@ impl Physics for Ems {
             },
             BcDesc {
                 kind: "lumped_element".into(),
-                name: "Passive lumped RLC element".into(),
-                doc: "Passive lumped resistor/inductor/capacitor sheet across two conductors in a 3D cavity or driven study (parallel or series R-L-C branch).".into(),
+                name: "Passive lumped RLC / Pi / Touchstone element".into(),
+                doc: "Passive lumped resistor/inductor/capacitor, Pi-network airbridge, or tabulated Touchstone S-parameter sheet across two conductors in a 3D cavity or driven study.".into(),
                 applies: Applies::Boundary,
                 params: vec![
                     ParamDesc::text("name", "Element name", "", "optional passive element identifier"),
                     ParamDesc::number("r_ohm", "Resistance", "Ohm", 0.0, "lumped resistance R in Ohms (0 leaves resistive branch unconnected)").range(Some(0.0), None),
                     ParamDesc::number("l_h", "Inductance", "H", 0.0, "lumped inductance L in Henries (0 omits inductive branch)").range(Some(0.0), None),
                     ParamDesc::number("c_f", "Capacitance", "F", 0.0, "lumped capacitance C in Farads (0 omits capacitive branch)").range(Some(0.0), None),
-                    ParamDesc::choice("topology", "Branch topology", &["parallel", "series"], "parallel", "connection topology of the active R, L, and C components"),
+                    ParamDesc::number("r_series_ohm", "Pi series resistance", "Ohm", 0.0, "series resistance of a pi_network branch in Ohms").range(Some(0.0), None),
+                    ParamDesc::number("l_series_h", "Pi series inductance", "H", 0.0, "series inductance of a pi_network branch in Henries").range(Some(0.0), None),
+                    ParamDesc::number("c_series_f", "Pi series capacitance", "F", 0.0, "series capacitance of a pi_network branch in Farads").range(Some(0.0), None),
+                    ParamDesc::number("g_shunt_start_s", "Pi start shunt conductance", "S", 0.0, "start-terminal shunt conductance of a pi_network branch in Siemens").range(Some(0.0), None),
+                    ParamDesc::number("c_shunt_start_f", "Pi start shunt capacitance", "F", 0.0, "start-terminal shunt capacitance of a pi_network branch in Farads").range(Some(0.0), None),
+                    ParamDesc::number("g_shunt_end_s", "Pi end shunt conductance", "S", 0.0, "end-terminal shunt conductance of a pi_network branch in Siemens").range(Some(0.0), None),
+                    ParamDesc::number("c_shunt_end_f", "Pi end shunt capacitance", "F", 0.0, "end-terminal shunt capacitance of a pi_network branch in Farads").range(Some(0.0), None),
+                    ParamDesc::text("touchstone", "Touchstone S-parameter text", "", "Touchstone .s1p or .s2p file contents for tabulated_sparam topology"),
+                    ParamDesc::number("z0_ohm", "Reference impedance", "Ohm", 0.0, "optional Touchstone reference impedance override in Ohms (0 uses Touchstone header R)").range(Some(0.0), None),
+                    ParamDesc::choice("topology", "Branch topology", &["parallel", "series", "pi_network", "tabulated_sparam"], "parallel", "connection topology of the passive lumped element"),
                     ParamDesc::vector("direction", "Direction", "", 3, "unit vector along element current flow").default_vector(vec![1.0, 0.0, 0.0]),
+                    ParamDesc::choice("mode", "Gap mode", &["single", "cpw_even"], "single", "single-gap sheet ('single') or balanced two-slot CPW even mode ('cpw_even')"),
+                ],
+            },
+            BcDesc {
+                kind: "lumped_branch".into(),
+                name: "Unified lumped circuit branch".into(),
+                doc: "Unified lumped circuit branch (RLC, Pi-network, tabulated S-parameter, Thevenin port, or Josephson junction) across a 3D gap sheet or CPW bridge.".into(),
+                applies: Applies::Boundary,
+                params: vec![
+                    ParamDesc::text("name", "Branch name", "", "unique lumped branch identifier"),
+                    ParamDesc::choice("model", "Branch model", &["rlc", "pi_network", "tabulated_sparam", "thevenin_port", "josephson_junction"], "rlc", "lumped branch physical model"),
+                    ParamDesc::vector("start", "Start coordinate", "m", 3, "start terminal position [x, y, z] in meters").default_vector(vec![0.0, 0.0, 0.0]),
+                    ParamDesc::vector("end", "End coordinate", "m", 3, "end terminal position [x, y, z] in meters").default_vector(vec![0.0, 0.0, 0.0]),
+                    ParamDesc::number("width_m", "Sheet width", "m", 0.0, "transverse sheet width in meters (0 infers from sheet geometry)").range(Some(0.0), None),
+                    ParamDesc::choice("topology", "RLC topology", &["parallel", "series"], "parallel", "connection topology when model='rlc'"),
+                    ParamDesc::number("r_ohm", "Resistance", "Ohm", 0.0, "lumped resistance R in Ohms").range(Some(0.0), None),
+                    ParamDesc::number("l_h", "Inductance", "H", 0.0, "lumped inductance L in Henries").range(Some(0.0), None),
+                    ParamDesc::number("c_f", "Capacitance", "F", 0.0, "lumped capacitance C in Farads").range(Some(0.0), None),
+                    ParamDesc::number("r_series_ohm", "Pi series resistance", "Ohm", 0.0, "series resistance of a pi_network branch in Ohms").range(Some(0.0), None),
+                    ParamDesc::number("l_series_h", "Pi series inductance", "H", 0.0, "series inductance of a pi_network branch in Henries").range(Some(0.0), None),
+                    ParamDesc::number("c_series_f", "Pi series capacitance", "F", 0.0, "series capacitance of a pi_network branch in Farads").range(Some(0.0), None),
+                    ParamDesc::number("g_shunt_start_s", "Pi start shunt conductance", "S", 0.0, "start-terminal shunt conductance of a pi_network branch in Siemens").range(Some(0.0), None),
+                    ParamDesc::number("c_shunt_start_f", "Pi start shunt capacitance", "F", 0.0, "start-terminal shunt capacitance of a pi_network branch in Farads").range(Some(0.0), None),
+                    ParamDesc::number("g_shunt_end_s", "Pi end shunt conductance", "S", 0.0, "end-terminal shunt conductance of a pi_network branch in Siemens").range(Some(0.0), None),
+                    ParamDesc::number("c_shunt_end_f", "Pi end shunt capacitance", "F", 0.0, "end-terminal shunt capacitance of a pi_network branch in Farads").range(Some(0.0), None),
+                    ParamDesc::text("touchstone", "Touchstone S-parameter text", "", "Touchstone .s1p or .s2p text when model='tabulated_sparam'"),
+                    ParamDesc::number("z0_ohm", "Reference impedance", "Ohm", 0.0, "optional impedance in Ohms (0 uses Touchstone header R or Z_0)").range(Some(0.0), None),
+                    ParamDesc::number("Z_0", "Port impedance", "Ohm", 50.0, "reference impedance when model='thevenin_port'").range(Some(f64::MIN_POSITIVE), None),
+                    ParamDesc::number("v_source", "Open-circuit source voltage", "V", 0.0, "Thevenin open-circuit voltage amplitude V_s when model='thevenin_port'"),
+                    ParamDesc::number("v_source_phase_deg", "Source voltage phase", "deg", 0.0, "phase of Thevenin source voltage in degrees"),
+                    ParamDesc::number("z_source", "Source internal impedance", "Ohm", 0.0, "internal source impedance in Ohms when model='thevenin_port'").range(Some(0.0), None),
+                    ParamDesc::boolean("complex_damping", "Complex port damping", false, "include resistive port damping in 3D cavity eigensolve when model='thevenin_port'"),
+                    ParamDesc::number("L_j", "Josephson inductance", "H", 0.0, "linearized Josephson inductance when model='josephson_junction'").range(Some(0.0), None),
+                    ParamDesc::number("E_j_Hz", "Josephson energy E_J / h", "Hz", 0.0, "Josephson energy in Hz when model='josephson_junction'").range(Some(0.0), None),
+                    ParamDesc::number("C_j", "Junction capacitance", "F", 0.0, "junction capacitance when model='josephson_junction'").range(Some(0.0), None),
+                    ParamDesc::number("E_l_Hz", "Parallel inductive energy E_L / h", "Hz", 0.0, "parallel superinductance energy in Hz when model='josephson_junction'").range(Some(0.0), None),
+                    ParamDesc::number("phi_ext_rad", "External flux bias", "rad", 0.0, "external reduced flux bias when model='josephson_junction'"),
+                    ParamDesc::number("n_g", "Offset charge", "2e", 0.0, "gate offset charge when model='josephson_junction'"),
+                    ParamDesc::number("squid_asymmetry", "SQUID junction asymmetry", "", 0.0, "DC-SQUID junction asymmetry in [0, 1) when model='josephson_junction'").range(Some(0.0), Some(1.0)),
+                    ParamDesc::choice("formulation", "JJ formulation", &["rank1", "distributed_sheet"], "rank1", "lumped JJ terminal formulation when model='josephson_junction'"),
+                    ParamDesc::vector("direction", "Direction", "", 3, "unit vector along branch current flow").default_vector(vec![1.0, 0.0, 0.0]),
                     ParamDesc::choice("mode", "Gap mode", &["single", "cpw_even"], "single", "single-gap sheet ('single') or balanced two-slot CPW even mode ('cpw_even')"),
                 ],
             },
@@ -1855,6 +1905,11 @@ pub fn run_prepared(
     }
     let mesh = prepared.mesh();
     problem.check_finite().map_err(Error::NonFinite)?;
+    if matches!(problem.study, Study::Cavity { .. })
+        && problem.lumped_elements.iter().any(|le| le.topology == LumpedElementTopology::TabulatedSParam)
+    {
+        return Err(Error::Unsupported("tabulated_sparam lumped_element requires study='driven', not 'cavity'".into()));
+    }
     // a layer along y has no meaning in the plane of a cross-section (x-z)
     if mesh.dim() == 2 {
         if let Some((dom, _)) = problem.materials.pml.iter().find(|(_, p)| p.y != femcore::props::PmlDir::Off) {

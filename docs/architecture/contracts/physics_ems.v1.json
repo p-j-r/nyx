@@ -1045,9 +1045,9 @@
     },
     {
       "applies": "boundary",
-      "doc": "Passive lumped resistor/inductor/capacitor sheet across two conductors in a 3D cavity or driven study (parallel or series R-L-C branch).",
+      "doc": "Passive lumped resistor/inductor/capacitor, Pi-network airbridge, or tabulated Touchstone S-parameter sheet across two conductors in a 3D cavity or driven study.",
       "kind": "lumped_element",
-      "name": "Passive lumped RLC element",
+      "name": "Passive lumped RLC / Pi / Touchstone element",
       "params": [
         {
           "doc": "optional passive element identifier",
@@ -1100,12 +1100,129 @@
           "unit": "F"
         },
         {
-          "doc": "connection topology of the active R, L, and C components",
+          "doc": "series resistance of a pi_network branch in Ohms",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Pi series resistance",
+          "name": "r_series_ohm",
+          "required": false,
+          "unit": "Ohm"
+        },
+        {
+          "doc": "series inductance of a pi_network branch in Henries",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Pi series inductance",
+          "name": "l_series_h",
+          "required": false,
+          "unit": "H"
+        },
+        {
+          "doc": "series capacitance of a pi_network branch in Farads",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Pi series capacitance",
+          "name": "c_series_f",
+          "required": false,
+          "unit": "F"
+        },
+        {
+          "doc": "start-terminal shunt conductance of a pi_network branch in Siemens",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Pi start shunt conductance",
+          "name": "g_shunt_start_s",
+          "required": false,
+          "unit": "S"
+        },
+        {
+          "doc": "start-terminal shunt capacitance of a pi_network branch in Farads",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Pi start shunt capacitance",
+          "name": "c_shunt_start_f",
+          "required": false,
+          "unit": "F"
+        },
+        {
+          "doc": "end-terminal shunt conductance of a pi_network branch in Siemens",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Pi end shunt conductance",
+          "name": "g_shunt_end_s",
+          "required": false,
+          "unit": "S"
+        },
+        {
+          "doc": "end-terminal shunt capacitance of a pi_network branch in Farads",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Pi end shunt capacitance",
+          "name": "c_shunt_end_f",
+          "required": false,
+          "unit": "F"
+        },
+        {
+          "doc": "Touchstone .s1p or .s2p file contents for tabulated_sparam topology",
+          "kind": {
+            "default": "",
+            "type": "text"
+          },
+          "label": "Touchstone S-parameter text",
+          "name": "touchstone",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "optional Touchstone reference impedance override in Ohms (0 uses Touchstone header R)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Reference impedance",
+          "name": "z0_ohm",
+          "required": false,
+          "unit": "Ohm"
+        },
+        {
+          "doc": "connection topology of the passive lumped element",
           "kind": {
             "default": "parallel",
             "options": [
               "parallel",
-              "series"
+              "series",
+              "pi_network",
+              "tabulated_sparam"
             ],
             "type": "choice"
           },
@@ -1116,6 +1233,457 @@
         },
         {
           "doc": "unit vector along element current flow",
+          "kind": {
+            "default": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "len": 3,
+            "type": "vector"
+          },
+          "label": "Direction",
+          "name": "direction",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "single-gap sheet ('single') or balanced two-slot CPW even mode ('cpw_even')",
+          "kind": {
+            "default": "single",
+            "options": [
+              "single",
+              "cpw_even"
+            ],
+            "type": "choice"
+          },
+          "label": "Gap mode",
+          "name": "mode",
+          "required": false,
+          "unit": ""
+        }
+      ]
+    },
+    {
+      "applies": "boundary",
+      "doc": "Unified lumped circuit branch (RLC, Pi-network, tabulated S-parameter, Thevenin port, or Josephson junction) across a 3D gap sheet or CPW bridge.",
+      "kind": "lumped_branch",
+      "name": "Unified lumped circuit branch",
+      "params": [
+        {
+          "doc": "unique lumped branch identifier",
+          "kind": {
+            "default": "",
+            "type": "text"
+          },
+          "label": "Branch name",
+          "name": "name",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "lumped branch physical model",
+          "kind": {
+            "default": "rlc",
+            "options": [
+              "rlc",
+              "pi_network",
+              "tabulated_sparam",
+              "thevenin_port",
+              "josephson_junction"
+            ],
+            "type": "choice"
+          },
+          "label": "Branch model",
+          "name": "model",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "start terminal position [x, y, z] in meters",
+          "kind": {
+            "default": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "len": 3,
+            "type": "vector"
+          },
+          "label": "Start coordinate",
+          "name": "start",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "end terminal position [x, y, z] in meters",
+          "kind": {
+            "default": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "len": 3,
+            "type": "vector"
+          },
+          "label": "End coordinate",
+          "name": "end",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "transverse sheet width in meters (0 infers from sheet geometry)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Sheet width",
+          "name": "width_m",
+          "required": false,
+          "unit": "m"
+        },
+        {
+          "doc": "connection topology when model='rlc'",
+          "kind": {
+            "default": "parallel",
+            "options": [
+              "parallel",
+              "series"
+            ],
+            "type": "choice"
+          },
+          "label": "RLC topology",
+          "name": "topology",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "lumped resistance R in Ohms",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Resistance",
+          "name": "r_ohm",
+          "required": false,
+          "unit": "Ohm"
+        },
+        {
+          "doc": "lumped inductance L in Henries",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Inductance",
+          "name": "l_h",
+          "required": false,
+          "unit": "H"
+        },
+        {
+          "doc": "lumped capacitance C in Farads",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Capacitance",
+          "name": "c_f",
+          "required": false,
+          "unit": "F"
+        },
+        {
+          "doc": "series resistance of a pi_network branch in Ohms",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Pi series resistance",
+          "name": "r_series_ohm",
+          "required": false,
+          "unit": "Ohm"
+        },
+        {
+          "doc": "series inductance of a pi_network branch in Henries",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Pi series inductance",
+          "name": "l_series_h",
+          "required": false,
+          "unit": "H"
+        },
+        {
+          "doc": "series capacitance of a pi_network branch in Farads",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Pi series capacitance",
+          "name": "c_series_f",
+          "required": false,
+          "unit": "F"
+        },
+        {
+          "doc": "start-terminal shunt conductance of a pi_network branch in Siemens",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Pi start shunt conductance",
+          "name": "g_shunt_start_s",
+          "required": false,
+          "unit": "S"
+        },
+        {
+          "doc": "start-terminal shunt capacitance of a pi_network branch in Farads",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Pi start shunt capacitance",
+          "name": "c_shunt_start_f",
+          "required": false,
+          "unit": "F"
+        },
+        {
+          "doc": "end-terminal shunt conductance of a pi_network branch in Siemens",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Pi end shunt conductance",
+          "name": "g_shunt_end_s",
+          "required": false,
+          "unit": "S"
+        },
+        {
+          "doc": "end-terminal shunt capacitance of a pi_network branch in Farads",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Pi end shunt capacitance",
+          "name": "c_shunt_end_f",
+          "required": false,
+          "unit": "F"
+        },
+        {
+          "doc": "Touchstone .s1p or .s2p text when model='tabulated_sparam'",
+          "kind": {
+            "default": "",
+            "type": "text"
+          },
+          "label": "Touchstone S-parameter text",
+          "name": "touchstone",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "optional impedance in Ohms (0 uses Touchstone header R or Z_0)",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Reference impedance",
+          "name": "z0_ohm",
+          "required": false,
+          "unit": "Ohm"
+        },
+        {
+          "doc": "reference impedance when model='thevenin_port'",
+          "kind": {
+            "default": 50.0,
+            "max": null,
+            "min": 2.2250738585072014e-308,
+            "type": "number"
+          },
+          "label": "Port impedance",
+          "name": "Z_0",
+          "required": false,
+          "unit": "Ohm"
+        },
+        {
+          "doc": "Thevenin open-circuit voltage amplitude V_s when model='thevenin_port'",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Open-circuit source voltage",
+          "name": "v_source",
+          "required": false,
+          "unit": "V"
+        },
+        {
+          "doc": "phase of Thevenin source voltage in degrees",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Source voltage phase",
+          "name": "v_source_phase_deg",
+          "required": false,
+          "unit": "deg"
+        },
+        {
+          "doc": "internal source impedance in Ohms when model='thevenin_port'",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Source internal impedance",
+          "name": "z_source",
+          "required": false,
+          "unit": "Ohm"
+        },
+        {
+          "doc": "include resistive port damping in 3D cavity eigensolve when model='thevenin_port'",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Complex port damping",
+          "name": "complex_damping",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "linearized Josephson inductance when model='josephson_junction'",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Josephson inductance",
+          "name": "L_j",
+          "required": false,
+          "unit": "H"
+        },
+        {
+          "doc": "Josephson energy in Hz when model='josephson_junction'",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Josephson energy E_J / h",
+          "name": "E_j_Hz",
+          "required": false,
+          "unit": "Hz"
+        },
+        {
+          "doc": "junction capacitance when model='josephson_junction'",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Junction capacitance",
+          "name": "C_j",
+          "required": false,
+          "unit": "F"
+        },
+        {
+          "doc": "parallel superinductance energy in Hz when model='josephson_junction'",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "Parallel inductive energy E_L / h",
+          "name": "E_l_Hz",
+          "required": false,
+          "unit": "Hz"
+        },
+        {
+          "doc": "external reduced flux bias when model='josephson_junction'",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "External flux bias",
+          "name": "phi_ext_rad",
+          "required": false,
+          "unit": "rad"
+        },
+        {
+          "doc": "gate offset charge when model='josephson_junction'",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Offset charge",
+          "name": "n_g",
+          "required": false,
+          "unit": "2e"
+        },
+        {
+          "doc": "DC-SQUID junction asymmetry in [0, 1) when model='josephson_junction'",
+          "kind": {
+            "default": 0.0,
+            "max": 1.0,
+            "min": 0.0,
+            "type": "number"
+          },
+          "label": "SQUID junction asymmetry",
+          "name": "squid_asymmetry",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "lumped JJ terminal formulation when model='josephson_junction'",
+          "kind": {
+            "default": "rank1",
+            "options": [
+              "rank1",
+              "distributed_sheet"
+            ],
+            "type": "choice"
+          },
+          "label": "JJ formulation",
+          "name": "formulation",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "unit vector along branch current flow",
           "kind": {
             "default": [
               1.0,
@@ -4265,7 +4833,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Passive lumped resistor/inductor/capacitor sheet across two conductors in a 3D cavity or driven study (parallel or series R-L-C branch).",
+              "description": "Passive lumped resistor/inductor/capacitor, Pi-network airbridge, or tabulated Touchstone S-parameter sheet across two conductors in a 3D cavity or driven study.",
               "properties": {
                 "kind": {
                   "const": "lumped_element"
@@ -4283,6 +4851,24 @@
                       "minimum": 0.0,
                       "type": "number"
                     },
+                    "c_series_f": {
+                      "default": 0.0,
+                      "description": "Pi series capacitance [F]. series capacitance of a pi_network branch in Farads",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "c_shunt_end_f": {
+                      "default": 0.0,
+                      "description": "Pi end shunt capacitance [F]. end-terminal shunt capacitance of a pi_network branch in Farads",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "c_shunt_start_f": {
+                      "default": 0.0,
+                      "description": "Pi start shunt capacitance [F]. start-terminal shunt capacitance of a pi_network branch in Farads",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
                     "direction": {
                       "default": [
                         1.0,
@@ -4297,9 +4883,27 @@
                       "minItems": 3,
                       "type": "array"
                     },
+                    "g_shunt_end_s": {
+                      "default": 0.0,
+                      "description": "Pi end shunt conductance [S]. end-terminal shunt conductance of a pi_network branch in Siemens",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "g_shunt_start_s": {
+                      "default": 0.0,
+                      "description": "Pi start shunt conductance [S]. start-terminal shunt conductance of a pi_network branch in Siemens",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
                     "l_h": {
                       "default": 0.0,
                       "description": "Inductance [H]. lumped inductance L in Henries (0 omits inductive branch)",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "l_series_h": {
+                      "default": 0.0,
+                      "description": "Pi series inductance [H]. series inductance of a pi_network branch in Henries",
                       "minimum": 0.0,
                       "type": "number"
                     },
@@ -4323,14 +4927,289 @@
                       "minimum": 0.0,
                       "type": "number"
                     },
+                    "r_series_ohm": {
+                      "default": 0.0,
+                      "description": "Pi series resistance [Ohm]. series resistance of a pi_network branch in Ohms",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
                     "topology": {
                       "default": "parallel",
-                      "description": "Branch topology. connection topology of the active R, L, and C components",
+                      "description": "Branch topology. connection topology of the passive lumped element",
+                      "enum": [
+                        "parallel",
+                        "series",
+                        "pi_network",
+                        "tabulated_sparam"
+                      ],
+                      "type": "string"
+                    },
+                    "touchstone": {
+                      "default": "",
+                      "description": "Touchstone S-parameter text. Touchstone .s1p or .s2p file contents for tabulated_sparam topology",
+                      "type": "string"
+                    },
+                    "z0_ohm": {
+                      "default": 0.0,
+                      "description": "Reference impedance [Ohm]. optional Touchstone reference impedance override in Ohms (0 uses Touchstone header R)",
+                      "minimum": 0.0,
+                      "type": "number"
+                    }
+                  },
+                  "required": [],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "on",
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Unified lumped circuit branch (RLC, Pi-network, tabulated S-parameter, Thevenin port, or Josephson junction) across a 3D gap sheet or CPW bridge.",
+              "properties": {
+                "kind": {
+                  "const": "lumped_branch"
+                },
+                "on": {
+                  "description": "a region name or a boundary selector",
+                  "type": "string"
+                },
+                "params": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "C_j": {
+                      "default": 0.0,
+                      "description": "Junction capacitance [F]. junction capacitance when model='josephson_junction'",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "E_j_Hz": {
+                      "default": 0.0,
+                      "description": "Josephson energy E_J / h [Hz]. Josephson energy in Hz when model='josephson_junction'",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "E_l_Hz": {
+                      "default": 0.0,
+                      "description": "Parallel inductive energy E_L / h [Hz]. parallel superinductance energy in Hz when model='josephson_junction'",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "L_j": {
+                      "default": 0.0,
+                      "description": "Josephson inductance [H]. linearized Josephson inductance when model='josephson_junction'",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "Z_0": {
+                      "default": 50.0,
+                      "description": "Port impedance [Ohm]. reference impedance when model='thevenin_port'",
+                      "minimum": 2.2250738585072014e-308,
+                      "type": "number"
+                    },
+                    "c_f": {
+                      "default": 0.0,
+                      "description": "Capacitance [F]. lumped capacitance C in Farads",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "c_series_f": {
+                      "default": 0.0,
+                      "description": "Pi series capacitance [F]. series capacitance of a pi_network branch in Farads",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "c_shunt_end_f": {
+                      "default": 0.0,
+                      "description": "Pi end shunt capacitance [F]. end-terminal shunt capacitance of a pi_network branch in Farads",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "c_shunt_start_f": {
+                      "default": 0.0,
+                      "description": "Pi start shunt capacitance [F]. start-terminal shunt capacitance of a pi_network branch in Farads",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "complex_damping": {
+                      "default": false,
+                      "description": "Complex port damping. include resistive port damping in 3D cavity eigensolve when model='thevenin_port'",
+                      "type": "boolean"
+                    },
+                    "direction": {
+                      "default": [
+                        1.0,
+                        0.0,
+                        0.0
+                      ],
+                      "description": "Direction. unit vector along branch current flow",
+                      "items": {
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    },
+                    "end": {
+                      "default": [
+                        0.0,
+                        0.0,
+                        0.0
+                      ],
+                      "description": "End coordinate [m]. end terminal position [x, y, z] in meters",
+                      "items": {
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    },
+                    "formulation": {
+                      "default": "rank1",
+                      "description": "JJ formulation. lumped JJ terminal formulation when model='josephson_junction'",
+                      "enum": [
+                        "rank1",
+                        "distributed_sheet"
+                      ],
+                      "type": "string"
+                    },
+                    "g_shunt_end_s": {
+                      "default": 0.0,
+                      "description": "Pi end shunt conductance [S]. end-terminal shunt conductance of a pi_network branch in Siemens",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "g_shunt_start_s": {
+                      "default": 0.0,
+                      "description": "Pi start shunt conductance [S]. start-terminal shunt conductance of a pi_network branch in Siemens",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "l_h": {
+                      "default": 0.0,
+                      "description": "Inductance [H]. lumped inductance L in Henries",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "l_series_h": {
+                      "default": 0.0,
+                      "description": "Pi series inductance [H]. series inductance of a pi_network branch in Henries",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "mode": {
+                      "default": "single",
+                      "description": "Gap mode. single-gap sheet ('single') or balanced two-slot CPW even mode ('cpw_even')",
+                      "enum": [
+                        "single",
+                        "cpw_even"
+                      ],
+                      "type": "string"
+                    },
+                    "model": {
+                      "default": "rlc",
+                      "description": "Branch model. lumped branch physical model",
+                      "enum": [
+                        "rlc",
+                        "pi_network",
+                        "tabulated_sparam",
+                        "thevenin_port",
+                        "josephson_junction"
+                      ],
+                      "type": "string"
+                    },
+                    "n_g": {
+                      "default": 0.0,
+                      "description": "Offset charge [2e]. gate offset charge when model='josephson_junction'",
+                      "type": "number"
+                    },
+                    "name": {
+                      "default": "",
+                      "description": "Branch name. unique lumped branch identifier",
+                      "type": "string"
+                    },
+                    "phi_ext_rad": {
+                      "default": 0.0,
+                      "description": "External flux bias [rad]. external reduced flux bias when model='josephson_junction'",
+                      "type": "number"
+                    },
+                    "r_ohm": {
+                      "default": 0.0,
+                      "description": "Resistance [Ohm]. lumped resistance R in Ohms",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "r_series_ohm": {
+                      "default": 0.0,
+                      "description": "Pi series resistance [Ohm]. series resistance of a pi_network branch in Ohms",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "squid_asymmetry": {
+                      "default": 0.0,
+                      "description": "SQUID junction asymmetry. DC-SQUID junction asymmetry in [0, 1) when model='josephson_junction'",
+                      "maximum": 1.0,
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "start": {
+                      "default": [
+                        0.0,
+                        0.0,
+                        0.0
+                      ],
+                      "description": "Start coordinate [m]. start terminal position [x, y, z] in meters",
+                      "items": {
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    },
+                    "topology": {
+                      "default": "parallel",
+                      "description": "RLC topology. connection topology when model='rlc'",
                       "enum": [
                         "parallel",
                         "series"
                       ],
                       "type": "string"
+                    },
+                    "touchstone": {
+                      "default": "",
+                      "description": "Touchstone S-parameter text. Touchstone .s1p or .s2p text when model='tabulated_sparam'",
+                      "type": "string"
+                    },
+                    "v_source": {
+                      "default": 0.0,
+                      "description": "Open-circuit source voltage [V]. Thevenin open-circuit voltage amplitude V_s when model='thevenin_port'",
+                      "type": "number"
+                    },
+                    "v_source_phase_deg": {
+                      "default": 0.0,
+                      "description": "Source voltage phase [deg]. phase of Thevenin source voltage in degrees",
+                      "type": "number"
+                    },
+                    "width_m": {
+                      "default": 0.0,
+                      "description": "Sheet width [m]. transverse sheet width in meters (0 infers from sheet geometry)",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "z0_ohm": {
+                      "default": 0.0,
+                      "description": "Reference impedance [Ohm]. optional impedance in Ohms (0 uses Touchstone header R or Z_0)",
+                      "minimum": 0.0,
+                      "type": "number"
+                    },
+                    "z_source": {
+                      "default": 0.0,
+                      "description": "Source internal impedance [Ohm]. internal source impedance in Ohms when model='thevenin_port'",
+                      "minimum": 0.0,
+                      "type": "number"
                     }
                   },
                   "required": [],
