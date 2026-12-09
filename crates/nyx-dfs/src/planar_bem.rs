@@ -105,13 +105,7 @@ impl LayeredStack {
 
     /// Converts this 3-layer stack summary into a generalized [`femcore::planar::LayeredStack`].
     pub fn to_femcore(&self) -> CoreLayeredStack {
-        CoreLayeredStack::three_layer(
-            self.eps_top,
-            self.eps_sub,
-            self.eps_bot,
-            self.t_sub,
-            self.grounded_backplane,
-        )
+        CoreLayeredStack::three_layer(self.eps_top, self.eps_sub, self.eps_bot, self.t_sub, self.grounded_backplane)
     }
 }
 
@@ -143,11 +137,8 @@ struct Panel {
 }
 
 // 3-point symmetric positive degree-2 quadrature on a triangle
-const QUAD3_BARY: [[f64; 3]; 3] = [
-    [2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0],
-    [1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0],
-    [1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0],
-];
+const QUAD3_BARY: [[f64; 3]; 3] =
+    [[2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0], [1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0], [1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0]];
 const QUAD3_W: [f64; 3] = [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0];
 
 // 4-point symmetric degree-3 quadrature on a triangle (barycentric coordinates and weights summing to 1)
@@ -1786,11 +1777,7 @@ impl PlaneFrame3d {
         if l1 <= 1e-30 {
             return None;
         }
-        let cross = [
-            e1[1] * e2[2] - e1[2] * e2[1],
-            e1[2] * e2[0] - e1[0] * e2[2],
-            e1[0] * e2[1] - e1[1] * e2[0],
-        ];
+        let cross = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
         let cross_len = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
         let area = 0.5 * cross_len;
         if area <= 1e-30 {
@@ -1874,8 +1861,7 @@ impl Panel3d {
             ]
         };
         let q_pts_3 = [interp(&QUAD3_BARY[0]), interp(&QUAD3_BARY[1]), interp(&QUAD3_BARY[2])];
-        let q_pts_4 =
-            [interp(&QUAD4_BARY[0]), interp(&QUAD4_BARY[1]), interp(&QUAD4_BARY[2]), interp(&QUAD4_BARY[3])];
+        let q_pts_4 = [interp(&QUAD4_BARY[0]), interp(&QUAD4_BARY[1]), interp(&QUAD4_BARY[2]), interp(&QUAD4_BARY[3])];
         let q_pts_6 = [
             interp(&QUAD6_BARY[0]),
             interp(&QUAD6_BARY[1]),
@@ -2117,12 +2103,7 @@ impl OffPlaneGreenCache {
         self.zone_c_inf[Self::zone_id(za) * self.n_zones + Self::zone_id(zb)]
     }
 
-    fn build(
-        stack: &CoreLayeredStack,
-        slabs: &[PhysicalSlab],
-        panels: &mut [Panel3d],
-        lossy: bool,
-    ) -> Self {
+    fn build(stack: &CoreLayeredStack, slabs: &[PhysicalSlab], panels: &mut [Panel3d], lossy: bool) -> Self {
         let (mut min_xy, mut max_xy) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         for p in panels.iter() {
             for v in &p.v {
@@ -2147,7 +2128,13 @@ impl OffPlaneGreenCache {
         let du = (u_max - u_min) / (n_r_panels as f64);
         let inv_du = 1.0 / du;
 
-        let nz = if slabs.len() <= 2 { 7 } else if slabs.len() <= 8 { 5 } else { 3 };
+        let nz = if slabs.len() <= 2 {
+            7
+        } else if slabs.len() <= 8 {
+            5
+        } else {
+            3
+        };
         let mut node_z = Vec::with_capacity(1 + slabs.len() * nz);
         let mut node_slab: Vec<Option<usize>> = Vec::with_capacity(1 + slabs.len() * nz);
         node_z.push(stack.z_sheet);
@@ -2435,11 +2422,7 @@ impl OffPlaneGreenCache {
         if rho > self.rho_max {
             let (mut re, mut im) = (
                 self.stack.eval_static_green_split(rho, z_a, z_b).g_reg,
-                if self.lossy {
-                    self.stack.eval_static_green_split_complex(rho, z_a, z_b).g_reg.im
-                } else {
-                    0.0
-                },
+                if self.lossy { self.stack.eval_static_green_split_complex(rho, z_a, z_b).g_reg.im } else { 0.0 },
             );
             let sa = self.uz_meta.get(uz_a).map(|x| x.0);
             let sb = self.uz_meta.get(uz_b).map(|x| x.0);
@@ -2467,8 +2450,10 @@ impl OffPlaneGreenCache {
         }
 
         // On-the-fly fallback when unique wall z count exceeds 128
-        let za_zone = if uz_a == 0 { PanelZone::Sheet } else { PanelZone::Slab(PhysicalSlab::slab_for_z(&self.slabs, z_a)) };
-        let zb_zone = if uz_b == 0 { PanelZone::Sheet } else { PanelZone::Slab(PhysicalSlab::slab_for_z(&self.slabs, z_b)) };
+        let za_zone =
+            if uz_a == 0 { PanelZone::Sheet } else { PanelZone::Slab(PhysicalSlab::slab_for_z(&self.slabs, z_a)) };
+        let zb_zone =
+            if uz_b == 0 { PanelZone::Sheet } else { PanelZone::Slab(PhysicalSlab::slab_for_z(&self.slabs, z_b)) };
         let mut wa = [0.0_f64; 7];
         let mut wb = [0.0_f64; 7];
         let (na_s, na_c) = match za_zone {
@@ -2513,8 +2498,10 @@ impl OffPlaneGreenCache {
     }
 }
 
-const GL4_T: [f64; 4] = [0.069_431_844_202_973_71, 0.330_009_478_207_571_87, 0.669_990_521_792_428_1, 0.930_568_155_797_026_3];
-const GL4_W: [f64; 4] = [0.173_927_422_568_726_93, 0.326_072_577_431_273_1, 0.326_072_577_431_273_1, 0.173_927_422_568_726_93];
+const GL4_T: [f64; 4] =
+    [0.069_431_844_202_973_71, 0.330_009_478_207_571_87, 0.669_990_521_792_428_1, 0.930_568_155_797_026_3];
+const GL4_W: [f64; 4] =
+    [0.173_927_422_568_726_93, 0.326_072_577_431_273_1, 0.326_072_577_431_273_1, 0.173_927_422_568_726_93];
 const GL3_T: [f64; 3] = [0.112_701_665_379_258_31, 0.5, 0.887_298_334_620_741_7];
 const GL3_W: [f64; 3] = [5.0 / 18.0, 4.0 / 9.0, 5.0 / 18.0];
 
@@ -2586,11 +2573,7 @@ fn panel3d_pair_elastance_impl(
 
     // Sheet-Sheet fast path via StaticGreenTable
     if !pi.is_wall && !pj.is_wall {
-        let c_inf = if want_complex {
-            c64_to_arr(table.c_inf_sheet_complex())
-        } else {
-            [table.c_inf_sheet(), 0.0]
-        };
+        let c_inf = if want_complex { c64_to_arr(table.c_inf_sheet_complex()) } else { [table.c_inf_sheet(), 0.0] };
         if !near {
             let mut sum = [0.0_f64; 2];
             for qa in 0..4 {
@@ -2619,11 +2602,8 @@ fn panel3d_pair_elastance_impl(
             }
             s0 / inner.frame.area
         };
-        let sing_int = if same_idx {
-            eval_dir_sing(pi, pj)
-        } else {
-            0.5 * (eval_dir_sing(pi, pj) + eval_dir_sing(pj, pi))
-        };
+        let sing_int =
+            if same_idx { eval_dir_sing(pi, pj) } else { 0.5 * (eval_dir_sing(pi, pj) + eval_dir_sing(pj, pi)) };
         let sing_pref = [c_inf[0] * inv4pe * sing_int, c_inf[1] * inv4pe * sing_int];
 
         let thin_layer = h_min_layer < 0.2 * h_pair;
@@ -2874,15 +2854,13 @@ fn build_lossy_stack_from_model(pm: &PlanarModel, spec: &Problem, omega: f64) ->
 
     let mut apply_props = |d_opt: Option<i32>, base_er: f64, base_td: f64| -> (f64, f64) {
         let er = d_opt.and_then(|d| spec.materials.get(d, "eps_r")).unwrap_or(base_er);
-        let td = d_opt
-            .and_then(|d| spec.materials.get(d, "tan_delta"))
-            .unwrap_or_else(|| {
-                if base_td > 0.0 {
-                    base_td
-                } else {
-                    spec.materials.default.get("tan_delta").copied().unwrap_or(0.0)
-                }
-            });
+        let td = d_opt.and_then(|d| spec.materials.get(d, "tan_delta")).unwrap_or_else(|| {
+            if base_td > 0.0 {
+                base_td
+            } else {
+                spec.materials.default.get("tan_delta").copied().unwrap_or(0.0)
+            }
+        });
         let eim = d_opt
             .and_then(|d| spec.materials.get(d, "eps_r_im"))
             .or_else(|| spec.materials.default.get("eps_r_im").copied())
@@ -2895,11 +2873,7 @@ fn build_lossy_stack_from_model(pm: &PlanarModel, spec: &Problem, omega: f64) ->
             has_ohmic_sigma = true;
         }
         let c_loss = omega_eff * EPS0 * eim + sig;
-        let td_eff = if er.abs() > 0.0 {
-            (c_loss / (omega_eff * EPS0 * er)).abs()
-        } else {
-            0.0
-        };
+        let td_eff = if er.abs() > 0.0 { (c_loss / (omega_eff * EPS0 * er)).abs() } else { 0.0 };
         max_td_eff = max_td_eff.max(td_eff);
         (er, td_eff)
     };
@@ -3032,11 +3006,8 @@ fn solve_planar_model_weak_loss_rayleigh(
     let m = (n_term * (n_term + 1)) / 2;
     let par = n >= 48 && femcore::par::threads() > 1;
     let img_fp = cache.is_none().then(|| lossy_stack.try_image_series()).flatten();
-    let panels_2d: Vec<Panel> = if img_fp.is_some() {
-        panels.iter().filter_map(planar_model_to_panel2d).collect()
-    } else {
-        Vec::new()
-    };
+    let panels_2d: Vec<Panel> =
+        if img_fp.is_some() { panels.iter().filter_map(planar_model_to_panel2d).collect() } else { Vec::new() };
 
     let row_contribs: Vec<Vec<f64>> = femcore::linalg::par::chunk_map(n, par, |i| {
         let mut acc = vec![0.0_f64; m];
@@ -3163,8 +3134,7 @@ pub fn solve_planar_bem_with_planar_model(pm: &PlanarModel, spec: &Problem) -> R
             "unsupported: planar_bem requires zero-thickness planar conductor sheets on a flat interface and does not support finite sheet thickness > 0 or substrate etch_depth > 0".into(),
         );
     }
-    pm.verify_topology()
-        .map_err(|e| format!("invalid PlanarModel topology for planar_bem: {e}"))?;
+    pm.verify_topology().map_err(|e| format!("invalid PlanarModel topology for planar_bem: {e}"))?;
 
     let mut terminals: Vec<(String, Vec<i32>)> = Vec::new();
     let mut ground_labels: BTreeSet<i32> = BTreeSet::new();
@@ -3200,9 +3170,7 @@ pub fn solve_planar_bem_with_planar_model(pm: &PlanarModel, spec: &Problem) -> R
                 ground_labels.extend(bc.labels.iter().copied());
             }
             BcKind::Potential(v) => {
-                return Err(format!(
-                    "planar_bem expects Terminal or Ground (V=0) BCs, got non-zero Potential({v})"
-                ));
+                return Err(format!("planar_bem expects Terminal or Ground (V=0) BCs, got non-zero Potential({v})"));
             }
             _ => {}
         }
@@ -3226,11 +3194,7 @@ pub fn solve_planar_bem_with_planar_model(pm: &PlanarModel, spec: &Problem) -> R
 
     let slabs = PhysicalSlab::build(&pm.stack);
     let h_tot = pm.stack.total_height_m().max(1.0e-30);
-    let h_min_layer = slabs
-        .iter()
-        .map(|s| (s.z1 - s.z0).abs())
-        .filter(|&h| h > 1.0e-14 * h_tot)
-        .fold(h_tot, f64::min);
+    let h_min_layer = slabs.iter().map(|s| (s.z1 - s.z0).abs()).filter(|&h| h > 1.0e-14 * h_tot).fold(h_tot, f64::min);
 
     let mut term_panel_counts = vec![0usize; terminals.len()];
     let mut panels: Vec<Panel3d> = Vec::with_capacity(pm.panels.len() + pm.wall_panels.len());
@@ -3375,11 +3339,7 @@ pub fn solve_planar_bem_with_planar_model(pm: &PlanarModel, spec: &Problem) -> R
     };
 
     let (conductance_matrix_s, q_dielectric_matrix) = if has_loss {
-        let active_panels: &[Panel3d] = if let Some(ref fp) = fine_panels_opt {
-            fp
-        } else {
-            &panels
-        };
+        let active_panels: &[Panel3d] = if let Some(ref fp) = fine_panels_opt { fp } else { &panels };
         if single_pass_weak_loss && active_panels.len() > DENSE_CHOLESKY_MAX_N {
             let c_im_loss = solve_planar_model_weak_loss_rayleigh(
                 active_panels,
@@ -3391,15 +3351,7 @@ pub fn solve_planar_bem_with_planar_model(pm: &PlanarModel, spec: &Problem) -> R
                 cache_real.as_ref(),
             );
             drop(cache_real.take());
-            apply_loss_matrices(
-                omega,
-                has_ohmic_sigma,
-                max_td_eff,
-                &mut maxwell_matrix_f,
-                None,
-                Vec::new(),
-                c_im_loss,
-            )?
+            apply_loss_matrices(omega, has_ohmic_sigma, max_td_eff, &mut maxwell_matrix_f, None, Vec::new(), c_im_loss)?
         } else if single_pass_weak_loss {
             let (c_re_loss, c_im_loss) = solve_planar_model_complex(
                 active_panels,
@@ -3410,23 +3362,14 @@ pub fn solve_planar_bem_with_planar_model(pm: &PlanarModel, spec: &Problem) -> R
                 cache_real.as_ref(),
             )?;
             drop(cache_real.take());
-            apply_loss_matrices(
-                omega,
-                has_ohmic_sigma,
-                max_td_eff,
-                &mut maxwell_matrix_f,
-                None,
-                c_re_loss,
-                c_im_loss,
-            )?
+            apply_loss_matrices(omega, has_ohmic_sigma, max_td_eff, &mut maxwell_matrix_f, None, c_re_loss, c_im_loss)?
         } else {
             drop(cache_real.take());
             let lossy_slabs = PhysicalSlab::build(&lossy_stack);
             let lossy_table = lossy_stack.static_green_table_with_range(rho_min, rho_max);
             let mut active_panels_buf = active_panels.to_vec();
-            let cache_loss = (n_wall > 0).then(|| {
-                OffPlaneGreenCache::build(&lossy_stack, &lossy_slabs, &mut active_panels_buf, true)
-            });
+            let cache_loss = (n_wall > 0)
+                .then(|| OffPlaneGreenCache::build(&lossy_stack, &lossy_slabs, &mut active_panels_buf, true));
             let (c_re_loss, c_im_loss) = solve_planar_model_complex(
                 &active_panels_buf,
                 n_term,
@@ -3565,13 +3508,7 @@ mod tests {
 
     #[test]
     fn planar_bem_three_layer_to_femcore_matches_greens_function() {
-        let s = LayeredStack {
-            eps_top: 1.0,
-            eps_sub: 11.45,
-            eps_bot: 3.9,
-            t_sub: 250.0e-6,
-            grounded_backplane: false,
-        };
+        let s = LayeredStack { eps_top: 1.0, eps_sub: 11.45, eps_bot: 3.9, t_sub: 250.0e-6, grounded_backplane: false };
         let core = s.to_femcore();
         let tbl = core.static_green_table();
         for rho in [5.0e-6, 50.0e-6, 250.0e-6, 2.0e-3] {
@@ -3688,7 +3625,8 @@ mod tests {
         assert_eq!(pm.stack.layers.len(), 5);
         assert!(!pm.wall_panels.is_empty());
 
-        let mut prob = Problem::new(Study::Electrostatic, 2).with_formulation("planar_bem").with_freq(5.0e9).with_richardson(true);
+        let mut prob =
+            Problem::new(Study::Electrostatic, 2).with_formulation("planar_bem").with_freq(5.0e9).with_richardson(true);
         prob.bcs = vec![
             Bc { labels: vec![10], kind: BcKind::Terminal("p1".into()) },
             Bc { labels: vec![11], kind: BcKind::Terminal("p2".into()) },
@@ -3731,14 +3669,11 @@ mod tests {
             |i, j| panel3d_pair_elastance_real(&p3d[i], &p3d[j], i == j, &tbl, h_min, Some(&cache)),
         )
         .unwrap();
-        let (c_hmat, _, r_h, t_h) = solve_real_elastance_system(
-            &p3d,
-            2,
-            32,
-            HMatrix2dOptions { eta: 0.5, ..Default::default() },
-            |i, j| panel3d_pair_elastance_real(&p3d[i], &p3d[j], i == j, &tbl, h_min, Some(&cache)),
-        )
-        .unwrap();
+        let (c_hmat, _, r_h, t_h) =
+            solve_real_elastance_system(&p3d, 2, 32, HMatrix2dOptions { eta: 0.5, ..Default::default() }, |i, j| {
+                panel3d_pair_elastance_real(&p3d[i], &p3d[j], i == j, &tbl, h_min, Some(&cache))
+            })
+            .unwrap();
         assert_eq!(t_d, "dense_cholesky");
         assert_eq!(t_h, "hmat2d_cg");
         assert!(r_d < 1e-10 && r_h < 1e-8);
@@ -3763,7 +3698,8 @@ mod tests {
             for rho in [5.0e-6, 30.0e-6, 90.0e-6] {
                 let exact = pm.stack.eval_static_green(rho, z_a, z_b);
                 let (c_inf, _) = cache.c_inf(zone_a, zone_b);
-                let mut approx = (c_inf * inv4pe) / rho.hypot(z_a - z_b) + cache.eval_smooth(uz_a, uz_b, z_a, z_b, rho).0;
+                let mut approx =
+                    (c_inf * inv4pe) / rho.hypot(z_a - z_b) + cache.eval_smooth(uz_a, uz_b, z_a, z_b, rho).0;
                 if let (PanelZone::Slab(sa), PanelZone::Slab(sb)) = (zone_a, zone_b) {
                     if sa == sb {
                         for (zp, wr, _) in [slabs2[sa].bounce_dn, slabs2[sa].bounce_up].into_iter().flatten() {

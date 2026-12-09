@@ -35,9 +35,7 @@ pub use heat::{assemble_heat, heat_fields, solve_heat, solve_heat_mixed, solve_h
 pub use heat_harmonic::{solve_heat_harmonic, solve_heat_harmonic_mixed};
 pub use magneto::{solve_magnetostatics, solve_magnetostatics_mixed, solve_planar_stream_from_model, MU0};
 pub use magnetodynamic::{solve_magnetodynamic, solve_magnetodynamic_mixed};
-pub use planar_bem::{
-    layered_greens_function, solve_planar_bem, solve_planar_bem_with_planar_model, LayeredStack,
-};
+pub use planar_bem::{layered_greens_function, solve_planar_bem, solve_planar_bem_with_planar_model, LayeredStack};
 pub use problem::{decode, Bc, BcKind, IeCoordKind, IeProfile, InfiniteElementSpec, Problem, Study, SIGMA_SB};
 
 use femcore::progress::{self, Progress};
@@ -919,7 +917,12 @@ impl Physics for Dfs {
         self.solve_inner(mesh, None, spec, ctx)
     }
 
-    fn solve_prepared(&self, mesh: &Arc<PreparedMesh>, spec: &ProblemSpec, ctx: &mut Ctx) -> Result<SolveResult, Error> {
+    fn solve_prepared(
+        &self,
+        mesh: &Arc<PreparedMesh>,
+        spec: &ProblemSpec,
+        ctx: &mut Ctx,
+    ) -> Result<SolveResult, Error> {
         ctx.prepared_mesh = Some(Arc::clone(mesh));
         self.solve_inner(mesh.mesh(), Some(mesh), spec, ctx)
     }
@@ -947,10 +950,7 @@ fn spec_formulation(spec: &ProblemSpec) -> String {
 fn spec_has_volumetric_only_flags(spec: &ProblemSpec) -> bool {
     let adapt_passes = spec.study.params.get("adapt_passes").and_then(|v| v.as_i64()).unwrap_or(1);
     let flux_bounds = spec.study.params.get("flux_bounds").and_then(|v| v.as_str()).unwrap_or("none");
-    let has_vol_bc = spec
-        .bcs
-        .iter()
-        .any(|bc| matches!(bc.kind.as_str(), "open" | "far_field" | "infinite_element"));
+    let has_vol_bc = spec.bcs.iter().any(|bc| matches!(bc.kind.as_str(), "open" | "far_field" | "infinite_element"));
     adapt_passes > 1 || flux_bounds != "none" || has_vol_bc
 }
 
@@ -979,11 +979,7 @@ fn validate_mesh_free_planar_spec(spec: &ProblemSpec, mesh: &Mesh) -> Result<(),
             )));
         }
     }
-    if spec
-        .bcs
-        .iter()
-        .any(|bc| matches!(bc.kind.as_str(), "open" | "far_field" | "infinite_element"))
-    {
+    if spec.bcs.iter().any(|bc| matches!(bc.kind.as_str(), "open" | "far_field" | "infinite_element")) {
         return Err(Error::Unsupported(format!(
             "{form_name} uses a 2D planar kernel and does not support volumetric 'open', 'far_field', or 'infinite_element' conditions"
         )));
@@ -1012,15 +1008,11 @@ impl Dfs {
                 && (form == "planar_bem"
                     || (form == "auto" && (mesh.n_cells() == 0 || !spec_has_volumetric_only_flags(spec))));
             let use_planar_stream = spec.study.kind == "magnetostatic"
-                && (form == "planar_stream"
-                    || ((form == "auto" || form.is_empty()) && mesh.n_cells() == 0));
+                && (form == "planar_stream" || ((form == "auto" || form.is_empty()) && mesh.n_cells() == 0));
 
             if use_planar_bem || use_planar_stream {
                 if !(1..=2).contains(&spec.order) {
-                    return Err(Error::Unsupported(format!(
-                        "dfs supports element order 1 and 2, not {}",
-                        spec.order
-                    )));
+                    return Err(Error::Unsupported(format!("dfs supports element order 1 and 2, not {}", spec.order)));
                 }
                 validate_mesh_free_planar_spec(spec, mesh)?;
                 let problem = decode(spec, ctx)?;

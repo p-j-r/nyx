@@ -268,15 +268,14 @@ fn solve_spec_with_inputs_opts(
     }
     let spec = &resolved_spec;
     validate_spec(p, spec)?;
-    let _pin_mixed =
-        if !matches!(spec.study.kind.as_str(), "fdtd" | "dgtd" | "eme")
-            && !is_mesh_free_planar_study(spec)
-            && model.mesh().n_cells() > 0
-        {
-            Some(model.prepared().check_and_mixed()?)
-        } else {
-            None
-        };
+    let _pin_mixed = if !matches!(spec.study.kind.as_str(), "fdtd" | "dgtd" | "eme")
+        && !is_mesh_free_planar_study(spec)
+        && model.mesh().n_cells() > 0
+    {
+        Some(model.prepared().check_and_mixed()?)
+    } else {
+        None
+    };
     p.validate_prepared(spec, model.prepared())?;
     let mut ctx =
         build_solve_ctx_with_project(registry, model, p, spec, library, progress, done, chain_models, Some(project))?;
@@ -2242,20 +2241,19 @@ pub(crate) fn targets_all_mesh_free_planar(project: &Project, targets: &[String]
             .iter()
             .filter(|id| !project.has_own_mesh(id))
             .all(|id| project.spec(id).is_some_and(is_mesh_free_planar_study))
-        && targets
-            .iter()
-            .any(|id| !project.has_own_mesh(id) || project.spec(id).is_some_and(is_mesh_free_planar_study))
+        && targets.iter().any(|id| !project.has_own_mesh(id) || project.spec(id).is_some_and(is_mesh_free_planar_study))
 }
 
 /// Evaluates `project.geometry` to `Tier::Complex` and builds a zero-cell placeholder [`MeshedModel`].
 pub(crate) fn build_planar_placeholder(project: &Project) -> Result<MeshedModel, Error> {
-    let ev = femcore::meshing::geomdrive::evaluate_with_assets(&project.geometry, &project.plc_assets).map_err(|msg| {
-        if msg == femcore::progress::CANCELLED {
-            Error::Cancelled
-        } else {
-            Error::Invalid(format!("geometry: {msg}"))
-        }
-    })?;
+    let ev =
+        femcore::meshing::geomdrive::evaluate_with_assets(&project.geometry, &project.plc_assets).map_err(|msg| {
+            if msg == femcore::progress::CANCELLED {
+                Error::Cancelled
+            } else {
+                Error::Invalid(format!("geometry: {msg}"))
+            }
+        })?;
     let labels = ev.label_map().map_err(|e| Error::Invalid(format!("geometry: {e}")))?;
     MeshedModel::from_planar_placeholder(Arc::new(ev), labels)
 }
@@ -2314,10 +2312,7 @@ fn classify_planar_bcs(
 
     let mut label_to_faces: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
     for b in &labels.boundaries {
-        label_to_faces
-            .entry(b.id)
-            .or_default()
-            .extend(b.entities.iter().map(|&e| e as usize));
+        label_to_faces.entry(b.id).or_default().extend(b.entities.iter().map(|&e| e as usize));
     }
 
     let mut sheet_labels = BTreeSet::new();
@@ -2327,8 +2322,7 @@ fn classify_planar_bcs(
 
     for bc in &spec.bcs {
         let resolved = ctx.resolver.boundaries(&bc.on)?;
-        let always_sheet =
-            matches!(bc.kind.as_str(), "terminal" | "current_terminal" | "london_sheet" | "flux_loop");
+        let always_sheet = matches!(bc.kind.as_str(), "terminal" | "current_terminal" | "london_sheet" | "flux_loop");
         let zero_pot = bc.kind == "ground"
             || (matches!(bc.kind.as_str(), "potential" | "voltage")
                 && bc.params.get("value").and_then(Value::as_f64) == Some(0.0));
@@ -2431,12 +2425,9 @@ mod planar_v3_tests {
     fn placeholder_and_planar_ctx_4_layer_pec_box_and_unsupported_audit() {
         let mut e = Engine::new();
         e.call("project_new", &json!({ "title": "Unit Planar Ctx", "dim": 3 })).unwrap();
-        for (name, z0, z1) in [
-            ("b1", -120.0e-6, -60.0e-6),
-            ("b2", -60.0e-6, 0.0),
-            ("b3", 0.0, 60.0e-6),
-            ("b4", 60.0e-6, 120.0e-6),
-        ] {
+        for (name, z0, z1) in
+            [("b1", -120.0e-6, -60.0e-6), ("b2", -60.0e-6, 0.0), ("b3", 0.0, 60.0e-6), ("b4", 60.0e-6, 120.0e-6)]
+        {
             e.call(
                 "add_box",
                 &json!({ "name": name, "min": [-150.0e-6, -150.0e-6, z0], "max": [150.0e-6, 150.0e-6, z1] }),
@@ -2469,8 +2460,7 @@ mod planar_v3_tests {
             }),
         )
         .unwrap();
-        e.call("set_material", &json!({ "physics": "dfs", "region": "VacBot", "material": { "eps_r": 1.0 } }))
-            .unwrap();
+        e.call("set_material", &json!({ "physics": "dfs", "region": "VacBot", "material": { "eps_r": 1.0 } })).unwrap();
         e.call(
             "set_material",
             &json!({ "physics": "dfs", "region": "Si", "material": { "eps_r": 11.45, "tan_delta": 1.0e-4 } }),
@@ -2494,7 +2484,9 @@ mod planar_v3_tests {
         assert!(placeholder.domains("Si").is_ok());
         assert!(placeholder.boundaries("pad").is_ok());
         assert!(crate::estimate::estimate(&[], "dfs:electrostatic", 3, 0).is_none());
-        assert!(crate::estimate::analytical_cold_start_estimate(&proj, &["dfs".to_string()], placeholder.mesh()).is_none());
+        assert!(
+            crate::estimate::analytical_cold_start_estimate(&proj, &["dfs".to_string()], placeholder.mesh()).is_none()
+        );
 
         let reg = crate::registry();
         let p = physics_for(&reg, "dfs").unwrap();
@@ -2502,18 +2494,9 @@ mod planar_v3_tests {
         let lib = e.library().unwrap();
         let progress = Arc::new(Progress::new());
         let empty_models = BTreeMap::new();
-        let ctx = build_solve_ctx_with_project(
-            &reg,
-            &placeholder,
-            p,
-            spec,
-            &lib,
-            &progress,
-            &[],
-            &empty_models,
-            Some(&proj),
-        )
-        .expect("build_solve_ctx_with_project should construct PlanarModel");
+        let ctx =
+            build_solve_ctx_with_project(&reg, &placeholder, p, spec, &lib, &progress, &[], &empty_models, Some(&proj))
+                .expect("build_solve_ctx_with_project should construct PlanarModel");
         let pm = ctx.planar_model.expect("Ctx::planar_model attached");
         assert!(pm.stack.bottom_pec && pm.stack.top_pec);
         assert_eq!(pm.stack.layers.len(), 4);
@@ -2564,7 +2547,8 @@ mod planar_v3_tests {
                 }),
             )
             .unwrap();
-        e_thick.call("set_material", &json!({ "physics": "dfs", "region": "Si", "material": { "eps_r": 11.45 } }))
+        e_thick
+            .call("set_material", &json!({ "physics": "dfs", "region": "Si", "material": { "eps_r": 11.45 } }))
             .unwrap();
         e_thick
             .call("set_material", &json!({ "physics": "dfs", "region": "VacTop", "material": { "eps_r": 1.0 } }))
@@ -2625,10 +2609,8 @@ mod planar_v3_tests {
             }),
         )
         .unwrap();
-        e_ps.call("set_material", &json!({ "physics": "dfs", "region": "sub", "material": { "mu_r": 1.0 } }))
-            .unwrap();
-        e_ps.call("set_material", &json!({ "physics": "dfs", "region": "vac", "material": { "mu_r": 1.0 } }))
-            .unwrap();
+        e_ps.call("set_material", &json!({ "physics": "dfs", "region": "sub", "material": { "mu_r": 1.0 } })).unwrap();
+        e_ps.call("set_material", &json!({ "physics": "dfs", "region": "vac", "material": { "mu_r": 1.0 } })).unwrap();
         e_ps.call(
             "add_condition",
             &json!({ "physics": "dfs", "on": "strip", "kind": "london_sheet", "params": { "L_k_sq": 2.0e-12 } }),

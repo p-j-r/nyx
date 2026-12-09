@@ -1220,9 +1220,7 @@ impl Engine {
         // an AMR solve (`adapt_passes > 1`) also starts from the unadapted initial mesh rather than a prior adapted one
         let cached = if matches!(purpose, Purpose::Current) && !crate::amr::project_uses_amr(&project, &targets) {
             let chain_mesh_free = crate::solve::targets_all_mesh_free_planar(&project, &targets);
-            s.model()
-                .filter(|m| !m.is_amr_adapted() && (m.mesh().n_cells() > 0 || chain_mesh_free))
-                .cloned()
+            s.model().filter(|m| !m.is_amr_adapted() && (m.mesh().n_cells() > 0 || chain_mesh_free)).cloned()
         } else {
             None
         };
@@ -1262,10 +1260,8 @@ impl Engine {
         let job_root = self.job_root();
         let (seed_done, seed_models, upstream_used, seed_warnings) = s.collect_upstream_seeds(&project, &targets);
         let seed_bundle = if !seed_done.is_empty() {
-            let primary_m = cached
-                .clone()
-                .or_else(|| seed_models.values().next().cloned())
-                .and_then(|m| m.try_mixed_mesh().ok());
+            let primary_m =
+                cached.clone().or_else(|| seed_models.values().next().cloned()).and_then(|m| m.try_mixed_mesh().ok());
             primary_m.map(|primary_mesh| {
                 let mut own_meshes = BTreeMap::new();
                 for (code, res) in &seed_done {
@@ -1376,15 +1372,7 @@ impl Engine {
             self.jobs.submit(submit, move |progress| {
                 // the mesh: the one the engine held when the request was made, else one an earlier request built, else built here
                 let mut model = resolve_solve_mesh(
-                    cached,
-                    &stages,
-                    &mesh_key,
-                    None,
-                    &mesher,
-                    &project,
-                    &sizing,
-                    &chain,
-                    &progress,
+                    cached, &stages, &mesh_key, None, &mesher, &project, &sizing, &chain, &progress,
                 )?;
                 if model.mesh().n_cells() > 0 {
                     stages.put_mesh(&mesh_key, &model);
@@ -2161,8 +2149,8 @@ impl Engine {
                             None => self.ensure_physics_model(&target)?,
                         };
                         let key = self.problem_key(&target).unwrap_or_default();
-                        let final_rec_mesh = (model_for_res.mesh().n_cells() > 0)
-                            .then(|| model_for_res.result_mixed_mesh(&res));
+                        let final_rec_mesh =
+                            (model_for_res.mesh().n_cells() > 0).then(|| model_for_res.result_mixed_mesh(&res));
                         let results_vec = vec![res];
                         let log_lines = vec![format!(
                             "optimize_run ({algorithm}) finished in {total_iters} iterations: J = {init_obj:.6e} -> {final_obj:.6e}"

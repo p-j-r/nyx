@@ -516,9 +516,7 @@ pub fn solve_planar_stream_from_model(pm: &PlanarModel, spec: &Problem) -> Resul
         return Err(format!("planar_stream supports element order 1 and 2, not {}", spec.order));
     }
     if spec.adapt_passes > 1 {
-        return Err(
-            "unsupported: planar_stream does not support adaptive mesh refinement ('adapt_passes > 1')".into(),
-        );
+        return Err("unsupported: planar_stream does not support adaptive mesh refinement ('adapt_passes > 1')".into());
     }
     if spec.flux_bounds != "none" {
         return Err(
@@ -540,8 +538,7 @@ pub fn solve_planar_stream_from_model(pm: &PlanarModel, spec: &Problem) -> Resul
             "unsupported: planar_stream uses the 2D Biot-Savart kernel and does not support volumetric 'open', 'far_field', or 'infinite_element' conditions".into(),
         );
     }
-    pm.verify_topology()
-        .map_err(|e| format!("invalid PlanarModel topology for planar_stream: {e}"))?;
+    pm.verify_topology().map_err(|e| format!("invalid PlanarModel topology for planar_stream: {e}"))?;
     if pm.panels.is_empty() {
         return Err("planar_stream PlanarModel contains zero sheet panels".into());
     }
@@ -712,11 +709,8 @@ pub fn solve_planar_stream_from_model(pm: &PlanarModel, spec: &Problem) -> Resul
     // Classify each excitation's rim edges.
     for (p, ex) in excitations.iter().enumerate() {
         let term_lab = syn_term_base + (p as i32);
-        let ex_edge_idxs: Vec<usize> = rim_edges
-            .iter()
-            .enumerate()
-            .filter_map(|(ei, re)| (re.exc_idx == Some(p)).then_some(ei))
-            .collect();
+        let ex_edge_idxs: Vec<usize> =
+            rim_edges.iter().enumerate().filter_map(|(ei, re)| (re.exc_idx == Some(p)).then_some(ei)).collect();
         if ex_edge_idxs.is_empty() {
             return Err(format!(
                 "planar_stream PlanarModel found no sheet panels matching excitation '{}' (labels {:?})",
@@ -3412,7 +3406,11 @@ mod tests {
                 kind: "current_terminal".into(),
                 params: serde_json::json!({ "name": "strip", "current": 1.0, "direction": [1.0, 0.0, 0.0] }),
             },
-            BcSpec { on: "strip".into(), kind: "london_sheet".into(), params: serde_json::json!({ "L_k_sq": 1.5e-12 }) },
+            BcSpec {
+                on: "strip".into(),
+                kind: "london_sheet".into(),
+                params: serde_json::json!({ "L_k_sq": 1.5e-12 }),
+            },
         ];
         crate::Dfs.validate(&spec, &empty_2d).expect("0-cell mesh must pass Dfs::validate for planar_stream");
 

@@ -1030,7 +1030,13 @@ fn planar_bem_multilayer_5_layer_from_evaluated_and_dfs_0cell_validation() {
     m.sheet("pad_b", p2, 0.0);
     m.overlay(&[("si", l0), ("sio2", l1), ("al2o3", l2), ("bcb", l3), ("air", l4)]);
     for sel in ["pad_a:edge", "pad_b:edge"] {
-        m.size(&format!("sz_{}", sel.replace(':', "_")), Selector::parse(sel).unwrap(), Some(Expr::Num(4.0e-6)), None, None);
+        m.size(
+            &format!("sz_{}", sel.replace(':', "_")),
+            Selector::parse(sel).unwrap(),
+            Some(Expr::Num(4.0e-6)),
+            None,
+            None,
+        );
     }
     for sel in ["pad_a", "pad_b"] {
         m.size(&format!("sz_{sel}"), Selector::Name(sel.into()), Some(Expr::Num(7.0e-6)), None, None);
@@ -1151,11 +1157,7 @@ fn planar_bem_multilayer_5_layer_from_evaluated_and_dfs_0cell_validation() {
     eprintln!("DIAG 5-layer: c_fem={c_fem:?}\n c_bem={:?}", cap.maxwell_matrix_f);
     let rel_c00 = (cap.maxwell_matrix_f[0][0] - c_fem[0][0]).abs() / c_fem[0][0];
     let rel_cm = (cap.maxwell_matrix_f[0][1].abs() - c_fem[0][1].abs()).abs() / c_fem[0][1].abs();
-    eprintln!(
-        "5-layer PlanarModel vs 3D FEM: C00 err = {:.2}%, |C01| err = {:.2}%",
-        rel_c00 * 100.0,
-        rel_cm * 100.0
-    );
+    eprintln!("5-layer PlanarModel vs 3D FEM: C00 err = {:.2}%, |C01| err = {:.2}%", rel_c00 * 100.0, rel_cm * 100.0);
     assert!(rel_c00 < 0.03 && rel_cm < 0.03, "5-layer BEM vs 3D FEM exceeded 3%");
 }
 
@@ -1262,7 +1264,8 @@ fn planar_bem_grounded_pec_box_walls_match_3d_fem_within_half_percent() {
     let r_f = PlanarModelTestResolver::from_model(pm_fine.clone());
     let mut ctx_f = Ctx::new(&r_f);
     ctx_f.planar_model = Some(pm_fine.clone());
-    let c_boxed_fine = CapacitanceMatrixData::of(&Dfs.solve(&empty_mesh, &spec, &mut ctx_f).unwrap()).unwrap().maxwell_matrix_f;
+    let c_boxed_fine =
+        CapacitanceMatrixData::of(&Dfs.solve(&empty_mesh, &spec, &mut ctx_f).unwrap()).unwrap().maxwell_matrix_f;
 
     let resolver_open = PlanarModelTestResolver::from_model(pm_open_sides.clone());
     let mut ctx_open = Ctx::new(&resolver_open);
