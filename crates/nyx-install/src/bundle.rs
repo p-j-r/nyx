@@ -26,8 +26,8 @@ pub const CODEC_ZLIB_RS: u8 = 1;
 pub const TRAILER_LEN: usize = 96;
 
 /// Hard decompression limits to neutralize corrupted or malicious archives.
-pub const MAX_SINGLE_FILE_BYTES: u64 = 160 * 1024 * 1024;
-pub const MAX_TOTAL_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_SINGLE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_TOTAL_PAYLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleEntry {
@@ -446,7 +446,11 @@ pub fn write_nyxpack(spec: &PackSpec, out_path: &Path) -> Result<WrittenPack> {
                 }
                 raw_size += n as u64;
                 if raw_size > MAX_SINGLE_FILE_BYTES {
-                    bail!("{} exceeds single-file cap", item.rel_path);
+                    bail!(
+                        "{} exceeds single-file cap ({} MiB)",
+                        item.rel_path,
+                        MAX_SINGLE_FILE_BYTES / (1024 * 1024)
+                    );
                 }
                 hasher.update(&buf[..n]);
                 encoder.write_all(&buf[..n])?;
@@ -781,7 +785,10 @@ fn read_nyxpack_toc<R: Read + Seek>(
             .context("total uncompressed overflow")?;
     }
     if total_uncompressed > MAX_TOTAL_PAYLOAD_BYTES {
-        bail!("archive uncompressed size ({total_uncompressed}) exceeds 512 MiB cap");
+        bail!(
+            "archive uncompressed size ({total_uncompressed}) exceeds {} MiB cap",
+            MAX_TOTAL_PAYLOAD_BYTES / (1024 * 1024)
+        );
     }
     Ok(OpenedPayload {
         toc,
@@ -948,7 +955,10 @@ fn inspect_zip(path: &Path) -> Result<OpenedPayload> {
         }
         total = total.checked_add(f.size()).context("zip total overflow")?;
         if total > MAX_TOTAL_PAYLOAD_BYTES {
-            bail!("zip uncompressed total exceeds 512 MiB limit");
+            bail!(
+                "zip uncompressed total exceeds {} MiB limit",
+                MAX_TOTAL_PAYLOAD_BYTES / (1024 * 1024)
+            );
         }
         entries.push(BundleEntry {
             rel_path,
