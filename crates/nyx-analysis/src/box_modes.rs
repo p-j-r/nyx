@@ -179,9 +179,7 @@ fn parse_usize_opt(v: Option<&Value>, name: &str) -> Result<Option<usize>, Error
 
 fn parse_box_modes_json(params: &Value) -> Result<(BoxModesParams, IndexBounds), Error> {
     if params.is_null() {
-        return Err(Error::invalid(
-            "box_modes requires 'params' with box dimensions (a_m, b_m, layers or box_size_m)",
-        ));
+        return Err(Error::invalid("box_modes requires 'params' with box dimensions (a_m, b_m, layers or box_size_m)"));
     }
     let obj = params.as_object().ok_or_else(|| Error::invalid("box_modes 'params' must be a JSON object"))?;
 
@@ -237,10 +235,7 @@ fn parse_box_modes_json(params: &Value) -> Result<(BoxModesParams, IndexBounds),
     let a_m = match (a_opt, box_size_opt) {
         (Some(a), Some(sz)) => {
             if (a - sz[0]).abs() > 1.0e-12 * a.max(sz[0]) {
-                return Err(Error::invalid(format!(
-                    "conflicting 'a_m' ({a}) and 'box_size_m[0]' ({})",
-                    sz[0]
-                )));
+                return Err(Error::invalid(format!("conflicting 'a_m' ({a}) and 'box_size_m[0]' ({})", sz[0])));
             }
             a
         }
@@ -251,10 +246,7 @@ fn parse_box_modes_json(params: &Value) -> Result<(BoxModesParams, IndexBounds),
     let b_m = match (b_opt, box_size_opt) {
         (Some(b), Some(sz)) => {
             if (b - sz[1]).abs() > 1.0e-12 * b.max(sz[1]) {
-                return Err(Error::invalid(format!(
-                    "conflicting 'b_m' ({b}) and 'box_size_m[1]' ({})",
-                    sz[1]
-                )));
+                return Err(Error::invalid(format!("conflicting 'b_m' ({b}) and 'box_size_m[1]' ({})", sz[1])));
             }
             b
         }
@@ -266,10 +258,7 @@ fn parse_box_modes_json(params: &Value) -> Result<(BoxModesParams, IndexBounds),
     let d_expected = match (d_opt, box_size_opt) {
         (Some(d), Some(sz)) => {
             if (d - sz[2]).abs() > 1.0e-12 * d.max(sz[2]) {
-                return Err(Error::invalid(format!(
-                    "conflicting 'd_m' ({d}) and 'box_size_m[2]' ({})",
-                    sz[2]
-                )));
+                return Err(Error::invalid(format!("conflicting 'd_m' ({d}) and 'box_size_m[2]' ({})", sz[2])));
             }
             Some(d)
         }
@@ -335,9 +324,8 @@ fn parse_box_modes_json(params: &Value) -> Result<(BoxModesParams, IndexBounds),
         }
         out
     } else {
-        let d_m = d_expected.ok_or_else(|| {
-            Error::invalid("box_modes requires non-empty 'layers' or 'box_size_m' / 'd_m' height")
-        })?;
+        let d_m = d_expected
+            .ok_or_else(|| Error::invalid("box_modes requires non-empty 'layers' or 'box_size_m' / 'd_m' height"))?;
         let eps_r = match obj.get("eps_r").filter(|v| !v.is_null()) {
             Some(v) => finite_pos(v, "eps_r")?,
             None => 1.0,
@@ -384,16 +372,7 @@ fn parse_box_modes_json(params: &Value) -> Result<(BoxModesParams, IndexBounds),
     let m_max = parse_usize_opt(obj.get("m_max"), "m_max")?;
     let n_max = parse_usize_opt(obj.get("n_max"), "n_max")?;
 
-    let parsed = BoxModesParams {
-        a_m,
-        b_m,
-        layers,
-        f_min_hz,
-        f_max_hz,
-        band_hz,
-        wall_r_s_ohm,
-        max_modes,
-    };
+    let parsed = BoxModesParams { a_m, b_m, layers, f_min_hz, f_max_hz, band_hz, wall_r_s_ohm, max_modes };
     validate_params(&parsed)?;
     Ok((parsed, IndexBounds { m_max, n_max }))
 }
@@ -491,11 +470,7 @@ fn layer_trig_and_integrals(k_z2: f64, h: f64) -> (f64, f64, f64, f64, f64) {
     let i_cc = 0.5 * (h + c * s_n);
     let i_ss = if x.abs() < 1.0e-4 {
         let h3 = h * h * h;
-        h3 * ((1.0 / 3.0)
-            - x / 15.0
-            + (2.0 * x * x) / 315.0
-            - (x * x * x) / 2835.0
-            + (2.0 * x * x * x * x) / 155_925.0)
+        h3 * ((1.0 / 3.0) - x / 15.0 + (2.0 * x * x) / 315.0 - (x * x * x) / 2835.0 + (2.0 * x * x * x * x) / 155_925.0)
     } else {
         (h - c * s_n) / (2.0 * k_z2)
     };
@@ -727,14 +702,8 @@ where
     }
 }
 
-fn solve_nu_range<F>(
-    a: NuSample,
-    b: NuSample,
-    p_lo: usize,
-    p_hi: usize,
-    eval: &F,
-    out: &mut Vec<(usize, f64)>,
-) where
+fn solve_nu_range<F>(a: NuSample, b: NuSample, p_lo: usize, p_hi: usize, eval: &F, out: &mut Vec<(usize, f64)>)
+where
     F: Fn(f64) -> (f64, f64),
 {
     if p_lo > p_hi || b.f <= a.f {
@@ -748,11 +717,7 @@ fn solve_nu_range<F>(
 
     // Secant-guided split toward the midpoint between p_lo and p_hi.
     let target_nu = ((p_lo + p_hi) / 2) as f64 + 0.5;
-    let frac = if (b.nu - a.nu).abs() > 1.0e-12 {
-        ((target_nu - a.nu) / (b.nu - a.nu)).clamp(0.1, 0.9)
-    } else {
-        0.5
-    };
+    let frac = if (b.nu - a.nu).abs() > 1.0e-12 { ((target_nu - a.nu) / (b.nu - a.nu)).clamp(0.1, 0.9) } else { 0.5 };
     let f_mid = a.f + frac * (b.f - a.f);
     if f_mid <= a.f || f_mid >= b.f {
         return;
@@ -793,11 +758,8 @@ fn find_roots_in_band<F>(
 where
     F: Fn(f64) -> (f64, f64),
 {
-    let f_lo = if f_min_hz <= f_cut_hz {
-        (f_cut_hz * (1.0 - 1.0e-6)).max(0.0)
-    } else {
-        (f_min_hz * (1.0 - 1.0e-10)).max(0.0)
-    };
+    let f_lo =
+        if f_min_hz <= f_cut_hz { (f_cut_hz * (1.0 - 1.0e-6)).max(0.0) } else { (f_min_hz * (1.0 - 1.0e-10)).max(0.0) };
     let f_hi = f_max_hz * (1.0 + 1.0e-10);
     if f_hi <= f_lo {
         return Vec::new();
@@ -891,7 +853,11 @@ fn compute_mode_quality_factors(
 
         let n_sub = if k_z2 < 0.0 {
             let s_evan = (-k_z2).sqrt() * h_tot;
-            if s_evan > 10.0 { (s_evan / 10.0).ceil() as usize } else { 1 }
+            if s_evan > 10.0 {
+                (s_evan / 10.0).ceil() as usize
+            } else {
+                1
+            }
         } else {
             1
         };
@@ -941,11 +907,8 @@ fn compute_mode_quality_factors(
             let int_i2 = slab.int_y1_sq * weight;
 
             let u_e_ell = 0.25 * EPS0 * c_te * kt2 * layer.eps_r * int_v2;
-            let u_m_ell = 0.25
-                * c_te
-                * inv_w2_mu02
-                * MU0
-                * (layer.mu_r * kt2 * int_i2 + (kt2 * kt2 / layer.mu_r) * int_v2);
+            let u_m_ell =
+                0.25 * c_te * inv_w2_mu02 * MU0 * (layer.mu_r * kt2 * int_i2 + (kt2 * kt2 / layer.mu_r) * int_v2);
             u_e_tot += u_e_ell;
             u_m_tot += u_m_ell;
             if layer.tan_delta > 0.0 {
@@ -966,7 +929,11 @@ fn compute_mode_quality_factors(
             let w_end = (2.0 * (log_end - max_log)).exp();
             let ht2_z = c_te * kt2 * inv_w2_mu02 * (y1_start * y1_start * w_start + y1_end * y1_end * w_end);
             let p_wall = 0.5 * r_s * (ht2_z + ht2_sides);
-            if p_wall > 0.0 { Some((omega * u_tot) / p_wall) } else { None }
+            if p_wall > 0.0 {
+                Some((omega * u_tot) / p_wall)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -983,8 +950,7 @@ fn compute_mode_quality_factors(
             let int_w2 = slab.int_y0_sq * weight;
             let int_u2 = slab.int_y1_sq * weight;
 
-            let u_e_ell =
-                0.25 * EPS0 * c_tm * (layer.eps_r * kt2 * int_u2 + ((kt2 * kt2) / layer.eps_r) * int_w2);
+            let u_e_ell = 0.25 * EPS0 * c_tm * (layer.eps_r * kt2 * int_u2 + ((kt2 * kt2) / layer.eps_r) * int_w2);
             let u_m_ell = 0.25 * EPS0 * c_tm * k02 * kt2 * layer.mu_r * int_w2;
             u_e_tot += u_e_ell;
             u_m_tot += u_m_ell;
@@ -1003,7 +969,11 @@ fn compute_mode_quality_factors(
             let w_end = (2.0 * (log_end - max_log)).exp();
             let ht2_z = w2_eps02 * c_tm * kt2 * (y0_start * y0_start * w_start + y0_end * y0_end * w_end);
             let p_wall = 0.5 * r_s * (ht2_z + ht2_sides);
-            if p_wall > 0.0 { Some((omega * u_tot) / p_wall) } else { None }
+            if p_wall > 0.0 {
+                Some((omega * u_tot) / p_wall)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1128,17 +1098,7 @@ fn run_box_modes_impl(params: &BoxModesParams, bounds: IndexBounds) -> Result<Bo
             let (q_wall, q_diel, q_total) =
                 compute_mode_quality_factors(params, true, m, n, freq_hz, need_wall, need_diel);
             let in_band = params.band_hz.is_some_and(|[lo, hi]| freq_hz >= lo && freq_hz <= hi);
-            raw_modes.push(BoxMode {
-                kind: "TE".to_string(),
-                m,
-                n,
-                p,
-                freq_hz,
-                q_wall,
-                q_diel,
-                q_total,
-                in_band,
-            });
+            raw_modes.push(BoxMode { kind: "TE".to_string(), m, n, p, freq_hz, q_wall, q_diel, q_total, in_band });
             if params.max_modes.is_some() {
                 kth_freqs.push(freq_hz);
             }
@@ -1152,17 +1112,7 @@ fn run_box_modes_impl(params: &BoxModesParams, bounds: IndexBounds) -> Result<Bo
                 let (q_wall, q_diel, q_total) =
                     compute_mode_quality_factors(params, false, m, n, freq_hz, need_wall, need_diel);
                 let in_band = params.band_hz.is_some_and(|[lo, hi]| freq_hz >= lo && freq_hz <= hi);
-                raw_modes.push(BoxMode {
-                    kind: "TM".to_string(),
-                    m,
-                    n,
-                    p,
-                    freq_hz,
-                    q_wall,
-                    q_diel,
-                    q_total,
-                    in_band,
-                });
+                raw_modes.push(BoxMode { kind: "TM".to_string(), m, n, p, freq_hz, q_wall, q_diel, q_total, in_band });
                 if params.max_modes.is_some() {
                     kth_freqs.push(freq_hz);
                 }
@@ -1279,9 +1229,7 @@ impl Analysis for BoxModesAnalysis {
     }
 
     fn run(&self, _mesh: &Mesh, _result: &SolveResult) -> Result<Value, Error> {
-        Err(Error::invalid(
-            "box_modes requires 'params' with box dimensions (a_m, b_m, layers or box_size_m)",
-        ))
+        Err(Error::invalid("box_modes requires 'params' with box dimensions (a_m, b_m, layers or box_size_m)"))
     }
 
     fn run_with_params(&self, _mesh: &Mesh, _result: &SolveResult, params: &Value) -> Result<Value, Error> {
@@ -1312,8 +1260,7 @@ mod tests {
     fn closed_form_tm110_q_wall(a: f64, b: f64, d: f64, eps_r: f64, mu_r: f64, r_s: f64) -> f64 {
         let eta = (MU0 * mu_r / (EPS0 * eps_r)).sqrt();
         let a2b2 = a * a + b * b;
-        (eta * PI * d * a2b2.powf(1.5))
-            / (2.0 * r_s * (a * b * a2b2 + 2.0 * d * (a * a * a + b * b * b)))
+        (eta * PI * d * a2b2.powf(1.5)) / (2.0 * r_s * (a * b * a2b2 + 2.0 * d * (a * a * a + b * b * b)))
     }
 
     #[test]
@@ -1345,13 +1292,7 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing {kind}_{m}{n}{p} for eps_r={eps_r}"))
             };
 
-            let expected_modes = [
-                ("TE", 1, 0, 1),
-                ("TE", 0, 1, 1),
-                ("TM", 1, 1, 0),
-                ("TE", 1, 1, 1),
-                ("TM", 1, 1, 1),
-            ];
+            let expected_modes = [("TE", 1, 0, 1), ("TE", 0, 1, 1), ("TM", 1, 1, 0), ("TE", 1, 1, 1), ("TM", 1, 1, 1)];
             for &(kind, m, n, p) in &expected_modes {
                 let mode = find_mode(kind, m, n, p);
                 let f_exact = closed_form_rect_freq([a, b, d], eps_r, 1.0, [m, n, p]);
@@ -1456,13 +1397,7 @@ mod tests {
                 saw_te_p1 |= mode.p == 1;
                 // (c1 / sn1) + (c2 / sn2) = 0  <=>  c1 * sn2 + c2 * sn1 = 0
                 let residual = (c1 * sn2 + c2 * sn1).abs() / (sn1.abs() * c2.abs() + sn2.abs() * c1.abs()).max(1e-30);
-                assert!(
-                    residual < 1.0e-9,
-                    "2-layer TE_{}{}{}: residual {residual:.3e}",
-                    mode.m,
-                    mode.n,
-                    mode.p
-                );
+                assert!(residual < 1.0e-9, "2-layer TE_{}{}{}: residual {residual:.3e}", mode.m, mode.n, mode.p);
             } else {
                 saw_tm_p0 |= mode.p == 0;
                 saw_tm_p1 |= mode.p == 1;
@@ -1703,11 +1638,7 @@ mod tests {
         let rep = box_modes(&BoxModesParams {
             a_m: 18.0e-3,
             b_m: 10.0e-3,
-            layers: vec![
-                BoxLayer::new(1.5e-3, 11.45),
-                BoxLayer::new(12.0e-3, 1.0),
-                BoxLayer::new(1.5e-3, 11.45),
-            ],
+            layers: vec![BoxLayer::new(1.5e-3, 11.45), BoxLayer::new(12.0e-3, 1.0), BoxLayer::new(1.5e-3, 11.45)],
             f_min_hz: 0.0,
             f_max_hz: 15.0e9,
             band_hz: None,
@@ -1716,8 +1647,7 @@ mod tests {
         })
         .unwrap();
 
-        let te10: Vec<&BoxMode> =
-            rep.modes.iter().filter(|m| m.kind == "TE" && m.m == 1 && m.n == 0).collect();
+        let te10: Vec<&BoxMode> = rep.modes.iter().filter(|m| m.kind == "TE" && m.m == 1 && m.n == 0).collect();
         assert!(te10.len() >= 2, "expected both TE_101 and TE_102 supermodes, got {te10:?}");
         assert_eq!(te10[0].p, 1);
         assert_eq!(te10[1].p, 2);

@@ -8,7 +8,9 @@ use crate::circuit::fem_bridge::circuit_spec_from_rom;
 use crate::circuit::kyp::state_space_from_circuit_rom;
 use crate::epr::project_rom_modes;
 use crate::macromodel::{eval_macromodel_s, fit_s_macromodel, MacromodelOptions, MacromodelReport};
-use crate::passivity::{certify_kyp_and_youla_factor, solve_real_mat, sym_eigh_scaled, KypCertificate, StateSpaceSystem};
+use crate::passivity::{
+    certify_kyp_and_youla_factor, solve_real_mat, sym_eigh_scaled, KypCertificate, StateSpaceSystem,
+};
 use femcore::linalg::csr::{c, C};
 use femcore::linalg::dense::{schur, Dense};
 use femcore::linalg::driver::{dense_eigh, dense_gen_eigh, thin_svd_f64};
@@ -460,16 +462,9 @@ fn solve_complex_multi_c64(a: &[Vec<C64>], rhs_cols: &[Vec<C64>]) -> Option<Vec<
             a_flat.push(c(v.re, v.im));
         }
     }
-    let rhs: Vec<Vec<C>> = rhs_cols
-        .iter()
-        .map(|col| col.iter().map(|&v| c(v.re, v.im)).collect())
-        .collect();
+    let rhs: Vec<Vec<C>> = rhs_cols.iter().map(|col| col.iter().map(|&v| c(v.re, v.im)).collect()).collect();
     let sol = solve_dense_complex_multi(&a_flat, &rhs, n)?;
-    Some(
-        sol.into_iter()
-            .map(|col| col.into_iter().map(|v| C64::new(v.re, v.im)).collect())
-            .collect(),
-    )
+    Some(sol.into_iter().map(|col| col.into_iter().map(|v| C64::new(v.re, v.im)).collect()).collect())
 }
 
 fn complex_sqrt_c64(z: C64) -> C64 {
@@ -563,18 +558,11 @@ fn decode_c64_plane(plane: &[Vec<[f64; 2]>], p: usize, ctx: &str) -> Result<Vec<
     if plane.len() != p || plane.iter().any(|row| row.len() != p) {
         return Err(Error::invalid(format!("DrivenPortData.{ctx} plane does not match {p}x{p}")));
     }
-    Ok(plane
-        .iter()
-        .map(|row| row.iter().map(|&[re, im]| C64::new(re, im)).collect())
-        .collect())
+    Ok(plane.iter().map(|row| row.iter().map(|&[re, im]| C64::new(re, im)).collect()).collect())
 }
 
 fn plane_has_nonzero_signal(planes: &[Vec<Vec<[f64; 2]>>]) -> bool {
-    planes
-        .iter()
-        .flatten()
-        .flatten()
-        .any(|&[re, im]| re.abs() > 0.0 || im.abs() > 0.0)
+    planes.iter().flatten().flatten().any(|&[re, im]| re.abs() > 0.0 || im.abs() > 0.0)
 }
 
 type ExtractedPortData = (Vec<String>, Vec<f64>, Vec<Dense<C64>>, Vec<f64>);
@@ -826,9 +814,8 @@ fn eval_ss_z_open(sys: &StateSpaceSystem, r0: &[f64], s: C64, omega_scale: f64) 
                 lhs[i][j] = if i == j { s_n - C64::new(a_ij, 0.0) } else { C64::new(-a_ij, 0.0) };
             }
         }
-        let rhs: Vec<Vec<C64>> = (0..p)
-            .map(|col| (0..nx).map(|row| C64::new(sys.b[row][col], 0.0)).collect())
-            .collect();
+        let rhs: Vec<Vec<C64>> =
+            (0..p).map(|col| (0..nx).map(|row| C64::new(sys.b[row][col], 0.0)).collect()).collect();
         let x = solve_complex_multi_c64(&lhs, &rhs)?;
         for i in 0..p {
             for j in 0..p {
@@ -930,11 +917,7 @@ fn extract_z_open_poles(sys: &StateSpaceSystem, omega_scale: f64) -> Result<Vec<
         }
     }
     let (lams, _) = generalized_eig_c64(&a_p, &e_p).map_err(|e| Error::from_kernel(e.to_string()))?;
-    Ok(lams
-        .into_iter()
-        .filter(|lam| lam.is_finite() && lam.norm() < 1.0e5)
-        .map(|lam| lam.scale(w_sc))
-        .collect())
+    Ok(lams.into_iter().filter(|lam| lam.is_finite() && lam.norm() < 1.0e5).map(|lam| lam.scale(w_sc)).collect())
 }
 
 fn contour_residue_z_open(
@@ -1040,10 +1023,7 @@ fn fold_background_susceptance(
     let mut err_before_sq = 0.0_f64;
     for f in grid_f {
         let omega = 2.0 * PI * f;
-        if modes
-            .iter()
-            .any(|(m, _)| (omega - m.omega_rad_s).abs() <= 0.02 * m.omega_rad_s.max(1.0))
-        {
+        if modes.iter().any(|(m, _)| (omega - m.omega_rad_s).abs() <= 0.02 * m.omega_rad_s.max(1.0)) {
             continue;
         }
         let Some(z_m) = eval_ss_z_open(sys, r0, C64::new(0.0, omega), omega_scale) else {
@@ -1219,11 +1199,7 @@ pub fn synthesize_foster_from_port_data(
 
     let is_real_pole = |s: C64| s.im.abs() <= 1.0e-6 * s.norm().max(1.0);
     let omega_dc_c = 2.0 * PI * opts.f_dc_cutoff_hz.max(0.0);
-    let min_osc_mag = raw_poles
-        .iter()
-        .filter(|&&s| !is_real_pole(s))
-        .map(|s| s.norm())
-        .fold(f64::INFINITY, f64::min);
+    let min_osc_mag = raw_poles.iter().filter(|&&s| !is_real_pole(s)).map(|s| s.norm()).fold(f64::INFINITY, f64::min);
     let omega_dc_r = 2.0 * PI * opts.f_dc_cutoff_hz.max(0.02 * f_min_data_pos);
     let omega_dc_r_cap = if min_osc_mag.is_finite() { omega_dc_r.min(0.4 * min_osc_mag) } else { omega_dc_r };
 
@@ -1350,11 +1326,7 @@ pub fn synthesize_foster_from_port_data(
             continue;
         }
         let v_max = evecs_r.last().ok_or_else(|| Error::invalid("empty eigenvectors in Foster residue"))?;
-        let dominant_sign = v_max
-            .iter()
-            .copied()
-            .max_by(|a, b| a.abs().total_cmp(&b.abs()))
-            .is_some_and(|v| v < 0.0);
+        let dominant_sign = v_max.iter().copied().max_by(|a, b| a.abs().total_cmp(&b.abs())).is_some_and(|v| v < 0.0);
         let scale_r = if dominant_sign { -lam_max.sqrt() } else { lam_max.sqrt() };
         let r_vec: Vec<f64> = v_max.iter().map(|&v| scale_r * v).collect();
         let r_norm2: f64 = r_vec.iter().map(|v| v * v).sum();
@@ -1438,15 +1410,7 @@ pub fn synthesize_foster_from_port_data(
     }
     diagnostics.sort_by(|a, b| a.freq_hz.total_cmp(&b.freq_hz));
 
-    fold_background_susceptance(
-        sys,
-        &r0,
-        w_sc,
-        &freqs_hz,
-        &kept_modes,
-        &mut static_c_inv,
-        &mut l_hf_residual_h,
-    )?;
+    fold_background_susceptance(sys, &r0, w_sc, &freqs_hz, &kept_modes, &mut static_c_inv, &mut l_hf_residual_h)?;
 
     let c_static_f = invert_spd_if_well_conditioned(&static_c_inv);
 
@@ -1483,10 +1447,8 @@ pub fn synthesize_foster_from_port_data(
     let mut k_r = vec![vec![0.0_f64; r_tot]; r_tot];
     let mut m_r = vec![vec![0.0_f64; r_tot]; r_tot];
     let mut b_r = vec![vec![0.0_f64; p]; r_tot];
-    let has_genuine_loss = opts.include_loss_c_r
-        && kept_modes
-            .iter()
-            .any(|(m, g)| m.omega_rad_s > 0.0 && *g > 1.0e-7 * m.omega_rad_s);
+    let has_genuine_loss =
+        opts.include_loss_c_r && kept_modes.iter().any(|(m, g)| m.omega_rad_s > 0.0 && *g > 1.0e-7 * m.omega_rad_s);
     let mut c_r = if has_genuine_loss { vec![vec![0.0_f64; r_tot]; r_tot] } else { Vec::new() };
 
     let mut row_idx = 0usize;
@@ -1537,17 +1499,8 @@ pub fn synthesize_foster_from_port_data(
         })
         .collect();
 
-    let mut circuit_rom = CircuitRom {
-        ports: rom_ports,
-        r_static,
-        r_dyn,
-        k_r,
-        c_r,
-        m_r,
-        b_r,
-        c_port_f: Vec::new(),
-        modes: Vec::new(),
-    };
+    let mut circuit_rom =
+        CircuitRom { ports: rom_ports, r_static, r_dyn, k_r, c_r, m_r, b_r, c_port_f: Vec::new(), modes: Vec::new() };
     if !kept_modes.is_empty() {
         if let Ok(all_rows) = project_rom_modes(&circuit_rom, &circuit_rom.ports) {
             let max_keep = opts.f_max_hz * 1.1;
@@ -1561,10 +1514,7 @@ pub fn synthesize_foster_from_port_data(
     for idx in 0..8 {
         let f_base = freqs_hz[idx * (nf - 1) / 7].max(1.0e3);
         let mut f_use = f_base;
-        if kept_modes
-            .iter()
-            .any(|(m, _)| (f_use - m.freq_hz).abs() <= 0.005 * m.freq_hz.max(1.0))
-        {
+        if kept_modes.iter().any(|(m, _)| (f_use - m.freq_hz).abs() <= 0.005 * m.freq_hz.max(1.0)) {
             f_use *= 1.013;
         }
         kyp_test_freqs.push(f_use);

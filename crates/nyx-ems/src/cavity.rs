@@ -2397,12 +2397,8 @@ fn assemble_emw_eigen_at(
         }
     }
     lap(&mut tl, "emw3d: reduction and gradient matrix");
-    let ibc_diag_warnings = crate::ibc::check_surface_impedance_asymmetric_3d(
-        mesh,
-        &eff_ibcs,
-        &problem.pec,
-        mats.eps_0.as_ref(),
-    );
+    let ibc_diag_warnings =
+        crate::ibc::check_surface_impedance_asymmetric_3d(mesh, &eff_ibcs, &problem.pec, mats.eps_0.as_ref());
 
     Ok(EmwAssembly {
         order,
@@ -4497,12 +4493,8 @@ fn assemble_emw_eigen_mixed_at(
         &red,
         || gradient_mixed_full(mesh, &ned),
     );
-    let ibc_diag_warnings = crate::ibc::check_surface_impedance_asymmetric_3d_mixed(
-        mesh,
-        &eff_ibcs,
-        &problem.pec,
-        mats.eps_0.as_ref(),
-    );
+    let ibc_diag_warnings =
+        crate::ibc::check_surface_impedance_asymmetric_3d_mixed(mesh, &eff_ibcs, &problem.pec, mats.eps_0.as_ref());
     Ok((
         EmwAssembly {
             order,
@@ -5402,16 +5394,10 @@ mod tests {
             }
         }
         assert!(iface_count > 0, "split mesh has interior interface triangles");
-        let mesh = femcore::mesh::SimplexMesh::new(
-            3,
-            base.points,
-            base.cells,
-            base.cell_labels,
-            facets,
-            facet_labels,
-        );
+        let mesh = femcore::mesh::SimplexMesh::new(3, base.points, base.cells, base.cell_labels, facets, facet_labels);
 
-        let te101_freq = 0.5 * C0 * ((1.0 / 22.86e-3_f64).powi(2) + (1.0 / 25.0e-3_f64).powi(2)).sqrt() / 2.5_f64.sqrt();
+        let te101_freq =
+            0.5 * C0 * ((1.0 / 22.86e-3_f64).powi(2) + (1.0 / 25.0e-3_f64).powi(2)).sqrt() / 2.5_f64.sqrt();
         let make_prob = |eps_dom1: f64, eps_dom2: f64, film_model: &str| {
             let mut p = Problem::new(Study::Cavity { n_modes: 1, f_search: 0.8 * te101_freq }, 1);
             p.materials.set(1, "eps_r", eps_dom1);
@@ -5459,9 +5445,7 @@ mod tests {
 
         // 3. Symmetric air/air interface with "two_sided" does NOT emit the asymmetric warning
         let res_sym = solve_cavity(&mesh, &make_prob(1.0, 1.0, "two_sided")).unwrap();
-        assert!(
-            res_sym.log.iter().any(|l| l.contains("surface_impedance") && l.contains("film_model=\"two_sided\""))
-        );
+        assert!(res_sym.log.iter().any(|l| l.contains("surface_impedance") && l.contains("film_model=\"two_sided\"")));
         let warns_sym = &res_sym.diagnostics.as_ref().unwrap().warnings;
         assert!(
             !warns_sym.iter().any(|w| w.code == "surface_impedance_two_sided_asymmetric"),

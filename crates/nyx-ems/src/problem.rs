@@ -1892,16 +1892,15 @@ impl Problem {
                 || !bb.f_search.is_finite()
                 || bb.k_path.iter().any(|k| !k.kx.is_finite() || !k.kz.is_finite()))
             .then_some("bloch_bands parameters"),
-            Study::Driven { f_min, f_max, freqs_hz, prom_tol, seed_freqs_hz, blr_tol, aaa_tol, .. } => {
-                (!f_min.is_finite())
-                    .then_some("minimum frequency")
-                    .or((!f_max.is_finite()).then_some("maximum frequency"))
-                    .or(prom_tol.is_some_and(|t| !t.is_finite()).then_some("PROM tolerance"))
-                    .or((!blr_tol.is_finite()).then_some("BLR tolerance"))
-                    .or((!aaa_tol.is_finite()).then_some("AAA tolerance"))
-                    .or(freqs_hz.as_ref().is_some_and(|v| v.iter().any(|f| !f.is_finite())).then_some("freqs_hz"))
-                    .or(seed_freqs_hz.iter().any(|f| !f.is_finite()).then_some("seed_freqs_hz"))
-            }
+            Study::Driven { f_min, f_max, freqs_hz, prom_tol, seed_freqs_hz, blr_tol, aaa_tol, .. } => (!f_min
+                .is_finite())
+            .then_some("minimum frequency")
+            .or((!f_max.is_finite()).then_some("maximum frequency"))
+            .or(prom_tol.is_some_and(|t| !t.is_finite()).then_some("PROM tolerance"))
+            .or((!blr_tol.is_finite()).then_some("BLR tolerance"))
+            .or((!aaa_tol.is_finite()).then_some("AAA tolerance"))
+            .or(freqs_hz.as_ref().is_some_and(|v| v.iter().any(|f| !f.is_finite())).then_some("freqs_hz"))
+            .or(seed_freqs_hz.iter().any(|f| !f.is_finite()).then_some("seed_freqs_hz")),
             Study::Eme { freq, n_target, grid, y_range, port_z0_ohm, .. } => (!freq.is_finite())
                 .then_some("frequency")
                 .or((!n_target.is_finite()).then_some("target effective index"))

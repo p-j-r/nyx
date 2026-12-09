@@ -214,9 +214,7 @@ fn flatten_row_major(mat: &[Vec<C64>], p: usize) -> Result<Vec<C64>, String> {
 }
 
 fn unflatten_row_major(flat: &[C64], p: usize) -> Vec<Vec<C64>> {
-    (0..p)
-        .map(|r| flat[r * p..(r + 1) * p].to_vec())
-        .collect()
+    (0..p).map(|r| flat[r * p..(r + 1) * p].to_vec()).collect()
 }
 
 fn build_model(
@@ -378,9 +376,7 @@ fn fit_aaa_on_samples(
     }
 
     if let Some((b_mod, b_err, b_wt)) = best_bounded_ge2 {
-        let any_err = best_any_ge2
-            .as_ref()
-            .map_or(f64::INFINITY, |(_, e, _)| *e);
+        let any_err = best_any_ge2.as_ref().map_or(f64::INFINITY, |(_, e, _)| *e);
         if b_err <= (10.0 * preferred_tol).max(1e-10) || b_err <= 2.0 * any_err {
             return Ok((b_mod, b_err, b_wt));
         }
@@ -502,7 +498,10 @@ where
         return Err("adaptive_aaa_sample requires p_ports >= 1".into());
     }
     if !cfg.tol.is_finite() || cfg.tol <= 0.0 {
-        return Err(format!("adaptive_aaa_sample requires tol > 0 (got {})", cfg.tol));
+        return Err(format!(
+            "adaptive_aaa_sample requires tol > 0 (got {})",
+            cfg.tol
+        ));
     }
     if cfg.max_samples == 0 {
         return Err("adaptive_aaa_sample requires max_samples >= 1".into());
@@ -569,8 +568,13 @@ where
     let mut sample_order: Vec<f64> = Vec::new();
     let tol_dup = 1e-9 * f_span.max(1.0);
 
-    let init_seeds =
-        build_initial_seed_freqs(f_min, f_max, n_seed_eff, &cfg.seed_freqs_hz, cfg.max_samples);
+    let init_seeds = build_initial_seed_freqs(
+        f_min,
+        f_max,
+        n_seed_eff,
+        &cfg.seed_freqs_hz,
+        cfg.max_samples,
+    );
     for f in init_seeds {
         let s_mat = eval_s(f)?;
         let flat = flatten_row_major(&s_mat, p_ports)?;
@@ -578,10 +582,9 @@ where
         sample_order.push(f);
     }
 
-    let collect_samples =
-        |map: &BTreeMap<u64, (f64, f64, Vec<C64>)>| -> Vec<(f64, f64, Vec<C64>)> {
-            map.values().cloned().collect()
-        };
+    let collect_samples = |map: &BTreeMap<u64, (f64, f64, Vec<C64>)>| -> Vec<(f64, f64, Vec<C64>)> {
+        map.values().cloned().collect()
+    };
     let build_cands = |samples: &[(f64, f64, Vec<C64>)]| -> (Vec<f64>, Vec<f64>) {
         let mut cands = freqs_hz.to_vec();
         for w in samples.windows(2) {
@@ -602,13 +605,8 @@ where
     let sub_indices = build_subset_indices(samples.len());
     let sub_samples: Vec<(f64, f64, Vec<C64>)> =
         sub_indices.iter().map(|&i| samples[i].clone()).collect();
-    let (mut prev_model, _, _) = fit_aaa_on_samples(
-        &sub_samples,
-        p_ports,
-        omega_scale,
-        &cand_omegas,
-        cfg.tol,
-    )?;
+    let (mut prev_model, _, _) =
+        fit_aaa_on_samples(&sub_samples, p_ports, omega_scale, &cand_omegas, cfg.tol)?;
     let (mut cur_model, mut fit_rel_err, mut worst_sample_idx) =
         fit_aaa_on_samples(&samples, p_ports, omega_scale, &cand_omegas, cfg.tol)?;
 
@@ -682,7 +680,10 @@ where
 
         let s_next = eval_s(next_freq)?;
         let flat_next = flatten_row_major(&s_next, p_ports)?;
-        sample_map.insert(next_freq.to_bits(), (next_freq, 2.0 * PI * next_freq, flat_next));
+        sample_map.insert(
+            next_freq.to_bits(),
+            (next_freq, 2.0 * PI * next_freq, flat_next),
+        );
         sample_order.push(next_freq);
 
         samples = collect_samples(&sample_map);
@@ -740,7 +741,11 @@ mod tests {
 
     /// Bounded 1-port passive multi-pole reflection coefficient S11(s) = prod_k (s - z_k)/(s - p_k)
     /// with poles in left-half s-plane and zeros as mirror reflections (all-pass lossless) or shifted (lossy).
-    fn eval_1port_multipole(freq_hz: f64, poles_hz: &[(f64, f64)], loss_shift_hz: f64) -> Vec<Vec<C64>> {
+    fn eval_1port_multipole(
+        freq_hz: f64,
+        poles_hz: &[(f64, f64)],
+        loss_shift_hz: f64,
+    ) -> Vec<Vec<C64>> {
         let mut s_val = c(1.0, 0.0);
         let jw = c(0.0, freq_hz);
         for &(gamma, f0) in poles_hz {
@@ -755,7 +760,10 @@ mod tests {
     /// S(s) = I - sum_k 2 * gamma_c_k / (s - p_k) * u_k u_k^T (unitary when gamma_tot = gamma_c).
     fn eval_2port_multipole(freq_hz: f64, modes: &[(f64, f64, f64, [f64; 2])]) -> Vec<Vec<C64>> {
         let jw = c(0.0, freq_hz);
-        let mut s = vec![vec![c(1.0, 0.0), c(0.0, 0.0)], vec![c(0.0, 0.0), c(1.0, 0.0)]];
+        let mut s = vec![
+            vec![c(1.0, 0.0), c(0.0, 0.0)],
+            vec![c(0.0, 0.0), c(1.0, 0.0)],
+        ];
         for &(f0, gamma_c, gamma_i, u) in modes {
             let p = c(-(gamma_c + gamma_i), f0);
             let weight = c(2.0 * gamma_c, 0.0) / (jw - p);
@@ -846,7 +854,11 @@ mod tests {
             adaptive_aaa_sample(&freqs, 2, &cfg, |f| Ok(eval_2port_multipole(f, &modes))).unwrap()
         };
         let r1 = run_once();
-        let r2 = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap().install(run_once);
+        let r2 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap()
+            .install(run_once);
 
         let max_err = freqs
             .iter()
@@ -884,9 +896,10 @@ mod tests {
         let freqs = vec![1.0e9, 2.0e9, 3.0e9, 4.0e9, 5.0e9];
         let poles = [(0.2e9, 2.7e9)];
         let cfg = AdaptiveAaaConfig::default();
-        let res =
-            adaptive_aaa_sample(&freqs, 1, &cfg, |f| Ok(eval_1port_multipole(f, &poles, 0.05e9)))
-                .unwrap();
+        let res = adaptive_aaa_sample(&freqs, 1, &cfg, |f| {
+            Ok(eval_1port_multipole(f, &poles, 0.05e9))
+        })
+        .unwrap();
         assert_eq!(res.sample_count, 5);
         assert_eq!(res.support_count, 0);
         assert!(res.model.is_none());

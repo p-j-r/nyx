@@ -1304,7 +1304,11 @@ fn box_modes_preflight_rpc_runs_under_10ms_with_zero_geometry_zero_mesh_and_omit
         }),
     );
     let wall_dt = t0.elapsed();
-    assert!(wall_dt.as_secs_f64() < 0.01, "box_modes RPC took {:.3} ms (expected < 10 ms)", wall_dt.as_secs_f64() * 1e3);
+    assert!(
+        wall_dt.as_secs_f64() < 0.01,
+        "box_modes RPC took {:.3} ms (expected < 10 ms)",
+        wall_dt.as_secs_f64() * 1e3
+    );
     assert_eq!(rep["analysis"], json!("box_modes"));
     assert_eq!(rep["physics"], json!("ems"));
     assert_eq!(rep["stale"], json!(false));
@@ -1372,8 +1376,16 @@ fn phase0_end_to_end_box_modes_aaa_and_lumped_element_quantization_closure() {
 
     // 2. Build 3D resonator + feedline with a passive `lumped_element` shunt C (where ImageProm CircuitRom is None)
     cmd(&mut e, "project_new", json!({ "title": "Phase 0 E2E Closure", "dim": 3, "h": 420.0e-6, "ephemeral": true }));
-    cmd(&mut e, "add_box", json!({ "name": "si_box", "min": [-1.4e-3, -1.4e-3, -300.0e-6], "max": [1.4e-3, 1.4e-3, 0.0] }));
-    cmd(&mut e, "add_box", json!({ "name": "air_box", "min": [-1.4e-3, -1.4e-3, 0.0], "max": [1.4e-3, 1.4e-3, 300.0e-6] }));
+    cmd(
+        &mut e,
+        "add_box",
+        json!({ "name": "si_box", "min": [-1.4e-3, -1.4e-3, -300.0e-6], "max": [1.4e-3, 1.4e-3, 0.0] }),
+    );
+    cmd(
+        &mut e,
+        "add_box",
+        json!({ "name": "air_box", "min": [-1.4e-3, -1.4e-3, 0.0], "max": [1.4e-3, 1.4e-3, 300.0e-6] }),
+    );
     cmd(&mut e, "add_rect", json!({ "name": "p1_2d", "min": [-520.0e-6, -1.4e-3], "max": [-340.0e-6, -0.9e-3] }));
     cmd(&mut e, "add_sheet", json!({ "name": "port1_sheet", "input": "p1_2d", "z": 0.0 }));
     cmd(&mut e, "add_rect", json!({ "name": "feed_2d", "min": [-520.0e-6, -0.9e-3], "max": [-340.0e-6, 0.9e-3] }));
@@ -1386,29 +1398,49 @@ fn phase0_end_to_end_box_modes_aaa_and_lumped_element_quantization_closure() {
     cmd(&mut e, "add_sheet", json!({ "name": "res_pad2", "input": "pad2_2d", "z": 0.0 }));
     cmd(&mut e, "add_rect", json!({ "name": "le_2d", "min": [80.0e-6, -100.0e-6], "max": [320.0e-6, 100.0e-6] }));
     cmd(&mut e, "add_sheet", json!({ "name": "shunt_elem", "input": "le_2d", "z": 0.0 }));
-    cmd(&mut e, "add_overlay", json!({ "regions": [{ "name": "si", "input": "si_box" }, { "name": "air", "input": "air_box" }] }));
+    cmd(
+        &mut e,
+        "add_overlay",
+        json!({ "regions": [{ "name": "si", "input": "si_box" }, { "name": "air", "input": "air_box" }] }),
+    );
 
-    cmd(&mut e, "add_physics", json!({
-        "physics": "ems",
-        "study": "driven",
-        "order": 1,
-        "study_params": {
-            "f_min": 3.0e9,
-            "f_max": 10.0e9,
-            "n_points": 61,
-            "sweep_mode": "adaptive_aaa",
-            "aaa_tol": 1e-3,
-            "max_hdm_solves": 16
-        }
-    }));
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "driven",
+            "order": 1,
+            "study_params": {
+                "f_min": 3.0e9,
+                "f_max": 10.0e9,
+                "n_points": 61,
+                "sweep_mode": "adaptive_aaa",
+                "aaa_tol": 1e-3,
+                "max_hdm_solves": 16
+            }
+        }),
+    );
     cmd(&mut e, "set_material", json!({ "physics": "ems", "region": "si", "material": { "eps_r": 11.45 } }));
     cmd(&mut e, "set_material", json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0 } }));
     cmd(&mut e, "add_condition", json!({ "physics": "ems", "on": "feed_trace", "kind": "pec", "params": {} }));
     cmd(&mut e, "add_condition", json!({ "physics": "ems", "on": "res_pad1", "kind": "pec", "params": {} }));
     cmd(&mut e, "add_condition", json!({ "physics": "ems", "on": "res_pad2", "kind": "pec", "params": {} }));
-    cmd(&mut e, "add_condition", json!({ "physics": "ems", "on": "port1_sheet", "kind": "lumped_port", "params": { "name": "p1", "Z_0": 50.0, "direction": [0.0, 1.0, 0.0] } }));
-    cmd(&mut e, "add_condition", json!({ "physics": "ems", "on": "port2_sheet", "kind": "lumped_port", "params": { "name": "p2", "Z_0": 50.0, "direction": [0.0, 1.0, 0.0] } }));
-    cmd(&mut e, "add_condition", json!({ "physics": "ems", "on": "shunt_elem", "kind": "lumped_element", "params": { "name": "lc_shunt", "l_h": 15.0e-9, "c_f": 50.0e-15, "direction": [0.0, 1.0, 0.0] } }));
+    cmd(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "ems", "on": "port1_sheet", "kind": "lumped_port", "params": { "name": "p1", "Z_0": 50.0, "direction": [0.0, 1.0, 0.0] } }),
+    );
+    cmd(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "ems", "on": "port2_sheet", "kind": "lumped_port", "params": { "name": "p2", "Z_0": 50.0, "direction": [0.0, 1.0, 0.0] } }),
+    );
+    cmd(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "ems", "on": "shunt_elem", "kind": "lumped_element", "params": { "name": "lc_shunt", "l_h": 15.0e-9, "c_f": 50.0e-15, "direction": [0.0, 1.0, 0.0] } }),
+    );
 
     cmd(&mut e, "solve_run", json!({ "physics": "ems" }));
     let res = &e.result("ems").unwrap().0;
@@ -1418,25 +1450,37 @@ fn phase0_end_to_end_box_modes_aaa_and_lumped_element_quantization_closure() {
     assert!(pd.hdm_solves <= 16, "expected AAA <= 16 HDM solves on 61-pt grid, got {}", pd.hdm_solves);
 
     // 3. Close the quantization loop via Phase 0A through epr, hamiltonian, and circuit_quantize
-    let epr_rep = cmd(&mut e, "analyse", json!({
-        "analysis": "epr",
-        "physics": "ems",
-        "params": { "ej_hz_override": { "p1": 15.0e9 }, "vf_order": 8 }
-    }));
+    let epr_rep = cmd(
+        &mut e,
+        "analyse",
+        json!({
+            "analysis": "epr",
+            "physics": "ems",
+            "params": { "ej_hz_override": { "p1": 15.0e9 }, "vf_order": 8 }
+        }),
+    );
     assert!(epr_rep["equipartition_error"].as_f64().unwrap() < 1e-8, "{epr_rep}");
 
-    let ham_rep = cmd(&mut e, "analyse", json!({
-        "analysis": "hamiltonian",
-        "physics": "ems",
-        "params": { "basis": "normal_fock", "ej_hz_override": { "p1": 15.0e9 }, "vf_order": 8 }
-    }));
+    let ham_rep = cmd(
+        &mut e,
+        "analyse",
+        json!({
+            "analysis": "hamiltonian",
+            "physics": "ems",
+            "params": { "basis": "normal_fock", "ej_hz_override": { "p1": 15.0e9 }, "vf_order": 8 }
+        }),
+    );
     assert!(!ham_rep["f01_Hz"].as_array().unwrap().is_empty(), "{ham_rep}");
 
-    let cq_rep = cmd(&mut e, "circuit_quantize", json!({
-        "from_fem": {
-            "em_slot": "ems",
-            "junctions": [{ "name": "JJ1", "node_a": "p1", "e_j_GHz": 15.0, "c_j_fF": 2.0 }]
-        }
-    }));
+    let cq_rep = cmd(
+        &mut e,
+        "circuit_quantize",
+        json!({
+            "from_fem": {
+                "em_slot": "ems",
+                "junctions": [{ "name": "JJ1", "node_a": "p1", "e_j_GHz": 15.0, "c_j_fF": 2.0 }]
+            }
+        }),
+    );
     assert!(!cq_rep["spectrum"]["f01_hz"].as_array().unwrap().is_empty(), "{cq_rep}");
 }

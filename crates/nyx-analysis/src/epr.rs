@@ -776,13 +776,11 @@ pub(crate) fn synthesize_rom_from_port_data(
                                 ))
                             })?
                         } else if let Some(idx) = obj.get("port_index").and_then(|v| v.as_u64()) {
-                            rom.ports.get_mut(idx as usize).ok_or_else(|| {
-                                Error::invalid(format!("nl_ports port_index {idx} out of bounds"))
-                            })?
+                            rom.ports
+                                .get_mut(idx as usize)
+                                .ok_or_else(|| Error::invalid(format!("nl_ports port_index {idx} out of bounds")))?
                         } else {
-                            return Err(Error::invalid(
-                                "nl_ports object entries must specify 'name' or 'port_index'",
-                            ));
+                            return Err(Error::invalid("nl_ports object entries must specify 'name' or 'port_index'"));
                         };
                         apply_nl_port_json_fields(port, obj)?;
                         upgraded = true;

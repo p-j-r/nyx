@@ -1,5 +1,5 @@
-use crate::linalg::scalar::C64;
 pub use crate::linalg::faer_glue::dense_sym_lblt_solve;
+use crate::linalg::scalar::C64;
 
 /// Dense matrix as row-major `Vec<f64>` with `n` columns, as a faer matrix.
 fn to_faer(a: &[f64], nrows: usize, ncols: usize) -> faer::Mat<f64> {

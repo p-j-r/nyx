@@ -1329,16 +1329,12 @@ pub fn build_face_to_cells_3d_mixed(mesh: &MixedDiscretisation) -> HashMap<Mixed
         match mesh.cell_type(ci) {
             CellType::Tet => {
                 for lf in &TET_TRI_FACES {
-                    map.entry(MixedFaceKey::from_slice(&[cv[lf[0]], cv[lf[1]], cv[lf[2]]]))
-                        .or_default()
-                        .push(ci);
+                    map.entry(MixedFaceKey::from_slice(&[cv[lf[0]], cv[lf[1]], cv[lf[2]]])).or_default().push(ci);
                 }
             }
             CellType::Prism => {
                 for lf in &PRISM_TRI_FACES {
-                    map.entry(MixedFaceKey::from_slice(&[cv[lf[0]], cv[lf[1]], cv[lf[2]]]))
-                        .or_default()
-                        .push(ci);
+                    map.entry(MixedFaceKey::from_slice(&[cv[lf[0]], cv[lf[1]], cv[lf[2]]])).or_default().push(ci);
                 }
                 for lq in &PRISM_QUAD_FACES {
                     map.entry(MixedFaceKey::from_slice(&[cv[lq[0]], cv[lq[1]], cv[lq[2]], cv[lq[3]]]))

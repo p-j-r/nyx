@@ -85,10 +85,8 @@ pub fn triangle_potentials_at(p: [f64; 2], mut tri: [[f64; 2]; 3], d: f64) -> (f
                 let rho1_sq = h2 + s1 * s1;
                 // Exact identity: atan(d*s/(h*r)) - atan(s/h) = -atan2(h*s*(h^2+s^2), (h^2*r + d*s^2)*(r + d)),
                 // avoiding catastrophic cancellation when d >> diam(T).
-                let a0 =
-                    -(h_abs * s0 * rho0_sq).atan2((h2 * r0 + d_abs * s0 * s0) * (r0 + d_abs));
-                let a1 =
-                    -(h_abs * s1 * rho1_sq).atan2((h2 * r1 + d_abs * s1 * s1) * (r1 + d_abs));
+                let a0 = -(h_abs * s0 * rho0_sq).atan2((h2 * r0 + d_abs * s0 * s0) * (r0 + d_abs));
+                let a1 = -(h_abs * s1 * rho1_sq).atan2((h2 * r1 + d_abs * s1 * s1) * (r1 + d_abs));
                 h_signed.signum() * d_abs * (a1 - a0)
             } else {
                 0.0
@@ -270,7 +268,10 @@ mod tests {
 
         for k in 0..3 {
             let a = [tri_ccw[k][0] - p[0], tri_ccw[k][1] - p[1]];
-            let b = [tri_ccw[(k + 1) % 3][0] - p[0], tri_ccw[(k + 1) % 3][1] - p[1]];
+            let b = [
+                tri_ccw[(k + 1) % 3][0] - p[0],
+                tri_ccw[(k + 1) % 3][1] - p[1],
+            ];
             let signed_det = a[0] * b[1] - a[1] * b[0];
             if signed_det.abs() <= 1.0e-30 {
                 continue;
@@ -376,7 +377,8 @@ mod tests {
                     "orientation mismatch I_0 ({tag}, d={d}): {i0_ccw} vs {i0_cw}"
                 );
                 assert!(
-                    (i1_ccw[0] - i1_cw[0]).abs() < 1.0e-14 && (i1_ccw[1] - i1_cw[1]).abs() < 1.0e-14,
+                    (i1_ccw[0] - i1_cw[0]).abs() < 1.0e-14
+                        && (i1_ccw[1] - i1_cw[1]).abs() < 1.0e-14,
                     "orientation mismatch I_1 ({tag}, d={d}): {i1_ccw:?} vs {i1_cw:?}"
                 );
 

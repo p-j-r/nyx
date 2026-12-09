@@ -718,14 +718,8 @@ fn c2_z_to_s_y(z: &[[[f64; 2]; 2]; 2], r0: f64) -> (CMat, CMat) {
         ]
     };
     let y = inv_det(z);
-    let zp = [
-        [[z[0][0][0] + r0, z[0][0][1]], z[0][1]],
-        [z[1][0], [z[1][1][0] + r0, z[1][1][1]]],
-    ];
-    let zm = [
-        [[z[0][0][0] - r0, z[0][0][1]], z[0][1]],
-        [z[1][0], [z[1][1][0] - r0, z[1][1][1]]],
-    ];
+    let zp = [[[z[0][0][0] + r0, z[0][0][1]], z[0][1]], [z[1][0], [z[1][1][0] + r0, z[1][1][1]]]];
+    let zm = [[[z[0][0][0] - r0, z[0][0][1]], z[0][1]], [z[1][0], [z[1][1][0] - r0, z[1][1][1]]]];
     let zp_inv = inv_det(&zp);
     let mut s = vec![vec![[0.0, 0.0]; 2]; 2];
     let mut y_out = vec![vec![[0.0, 0.0]; 2]; 2];
@@ -831,7 +825,10 @@ fn phase0a_driven_port_applies_strict_replacement_parity_and_missing_jj_guard() 
     let mut y_matrix = Vec::with_capacity(freqs_hz.len());
     for &f in &freqs_hz {
         let zc = eval_rom_z_open(&passive_rom, 2.0 * PI * f).unwrap();
-        let z_arr = [[[zc[0][0].re, zc[0][0].im], [zc[0][1].re, zc[0][1].im]], [[zc[1][0].re, zc[1][0].im], [zc[1][1].re, zc[1][1].im]]];
+        let z_arr = [
+            [[zc[0][0].re, zc[0][0].im], [zc[0][1].re, zc[0][1].im]],
+            [[zc[1][0].re, zc[1][0].im], [zc[1][1].re, zc[1][1].im]],
+        ];
         let (s_mat, y_mat) = c2_z_to_s_y(&z_arr, r0);
         z0_ohm.push(vec![[r0, 0.0], [r0, 0.0]]);
         s_matrix.push(s_mat);
@@ -881,22 +878,23 @@ fn phase0a_driven_port_applies_strict_replacement_parity_and_missing_jj_guard() 
     .unwrap();
     for (i, (&f_drv, &f_ref)) in nf_drv.f01_hz.iter().zip(&nf_ref.f01_hz).enumerate() {
         let rel = (f_drv - f_ref).abs() / f_ref.abs();
-        eprintln!("[phase0a parity] normal_fock mode {i} |df01/f01| = {rel:.3e} (drv={f_drv:.3} Hz, ref={f_ref:.3} Hz)");
+        eprintln!(
+            "[phase0a parity] normal_fock mode {i} |df01/f01| = {rel:.3e} (drv={f_drv:.3} Hz, ref={f_ref:.3} Hz)"
+        );
         assert!(rel <= 1.0e-5, "normal_fock mode {i} |df01/f01| = {rel:.3e} (drv={f_drv:.6e}, ref={f_ref:.6e})");
     }
     let nf_a_rel = (nf_drv.alpha_hz[0] - nf_ref.alpha_hz[0]).abs() / nf_ref.alpha_hz[0].abs();
     eprintln!("[phase0a parity] normal_fock |dalpha/alpha| = {nf_a_rel:.3e}");
     assert!(nf_a_rel <= 1.0e-3, "normal_fock |dalpha/alpha| = {nf_a_rel:.3e}");
-    let nf_g_rel = (nf_drv.g_matrix_hz[0][0].abs() - nf_ref.g_matrix_hz[0][0].abs()).abs() / nf_ref.g_matrix_hz[0][0].abs();
+    let nf_g_rel =
+        (nf_drv.g_matrix_hz[0][0].abs() - nf_ref.g_matrix_hz[0][0].abs()).abs() / nf_ref.g_matrix_hz[0][0].abs();
     eprintln!("[phase0a parity] normal_fock |d|g||/|g| = {nf_g_rel:.3e}");
     assert!(nf_g_rel <= 1.0e-3, "normal_fock g_matrix_Hz rel_err = {nf_g_rel:.3e}");
 
     // 3. Craig-Bampton strict replacement parity + g_matrix_Hz / f_cav / kappa / T1 agreement
-    let cb_ref = hamiltonian_with_params(
-        &ref_res,
-        &json!({ "basis": "craig_bampton", "port_trunc": 8, "fock_trunc": [7] }),
-    )
-    .unwrap();
+    let cb_ref =
+        hamiltonian_with_params(&ref_res, &json!({ "basis": "craig_bampton", "port_trunc": 8, "fock_trunc": [7] }))
+            .unwrap();
     let cb_drv = hamiltonian_with_params(
         &drv_res,
         &json!({ "basis": "craig_bampton", "port_trunc": 8, "fock_trunc": [7], "nl_ports": jj_overlay }),
@@ -904,13 +902,16 @@ fn phase0a_driven_port_applies_strict_replacement_parity_and_missing_jj_guard() 
     .unwrap();
     for (i, (&f_drv, &f_ref)) in cb_drv.f01_hz.iter().zip(&cb_ref.f01_hz).enumerate() {
         let rel = (f_drv - f_ref).abs() / f_ref.abs();
-        eprintln!("[phase0a parity] craig_bampton mode {i} |df01/f01| = {rel:.3e} (drv={f_drv:.3} Hz, ref={f_ref:.3} Hz)");
+        eprintln!(
+            "[phase0a parity] craig_bampton mode {i} |df01/f01| = {rel:.3e} (drv={f_drv:.3} Hz, ref={f_ref:.3} Hz)"
+        );
         assert!(rel <= 1.0e-5, "craig_bampton mode {i} |df01/f01| = {rel:.3e} (drv={f_drv:.6e}, ref={f_ref:.6e})");
     }
     let cb_a_rel = (cb_drv.alpha_hz[0] - cb_ref.alpha_hz[0]).abs() / cb_ref.alpha_hz[0].abs();
     eprintln!("[phase0a parity] craig_bampton |dalpha/alpha| = {cb_a_rel:.3e}");
     assert!(cb_a_rel <= 1.0e-3, "craig_bampton |dalpha/alpha| = {cb_a_rel:.3e}");
-    let g_rel = (cb_drv.g_matrix_hz[0][0].abs() - cb_ref.g_matrix_hz[0][0].abs()).abs() / cb_ref.g_matrix_hz[0][0].abs();
+    let g_rel =
+        (cb_drv.g_matrix_hz[0][0].abs() - cb_ref.g_matrix_hz[0][0].abs()).abs() / cb_ref.g_matrix_hz[0][0].abs();
     let fcav_rel = (cb_drv.f_cav_hz[0] - cb_ref.f_cav_hz[0]).abs() / cb_ref.f_cav_hz[0].abs();
     let kap_rel = (cb_drv.kappa_cav_hz[0] - cb_ref.kappa_cav_hz[0]).abs() / cb_ref.kappa_cav_hz[0].abs();
     let t1_rel = (cb_drv.t1_purcell_s[0] - cb_ref.t1_purcell_s[0]).abs() / cb_ref.t1_purcell_s[0].abs();

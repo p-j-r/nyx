@@ -219,9 +219,7 @@ pub use femcore::fem::{build_face_to_cell_3d, build_face_to_cells_3d};
 
 /// Returns the canonical `film_model` string (`"two_sided"`, `"thin_limit"`, or `"kerr"`) for `bc`.
 pub(crate) fn resolved_film_model_str(bc: &SurfaceImpedanceBc) -> &'static str {
-    femcore::material::FilmModel::parse(&bc.film_model)
-        .unwrap_or(femcore::material::FilmModel::TwoSided)
-        .as_str()
+    femcore::material::FilmModel::parse(&bc.film_model).unwrap_or(femcore::material::FilmModel::TwoSided).as_str()
 }
 
 /// Formats provenance log lines recording each `surface_impedance` BC's resolved `film_model`.

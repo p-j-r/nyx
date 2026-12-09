@@ -3317,17 +3317,10 @@ fn eval_driven_sweep_pass(
         let seeds = seed_override.unwrap_or(&asm.seed_freqs_hz);
         // Reserve 1 solve slot for rep_x_red recovery when the peak frequency wasn't directly sampled,
         // keeping total HDM solves <= asm.max_hdm_solves whenever budget >= 8.
-        let aaa_max_samples = if !keep_all_port_fields && asm.max_hdm_solves >= 8 {
-            asm.max_hdm_solves - 1
-        } else {
-            asm.max_hdm_solves
-        };
-        let aaa_cfg = AdaptiveAaaConfig {
-            tol: aaa_tol,
-            max_samples: aaa_max_samples,
-            n_seed: 7,
-            seed_freqs_hz: seeds.to_vec(),
-        };
+        let aaa_max_samples =
+            if !keep_all_port_fields && asm.max_hdm_solves >= 8 { asm.max_hdm_solves - 1 } else { asm.max_hdm_solves };
+        let aaa_cfg =
+            AdaptiveAaaConfig { tol: aaa_tol, max_samples: aaa_max_samples, n_seed: 7, seed_freqs_hz: seeds.to_vec() };
         let aaa_out = adaptive_aaa_sample(freqs_hz, p_ports, &aaa_cfg, |f_hz| {
             femcore::progress::check()?;
             let omega = 2.0 * PI * f_hz;
@@ -5370,14 +5363,7 @@ mod tests {
             }
         }
         assert!(iface_count > 0, "split mesh has interior interface triangles");
-        let mesh = femcore::mesh::SimplexMesh::new(
-            3,
-            base.points,
-            base.cells,
-            base.cell_labels,
-            facets,
-            facet_labels,
-        );
+        let mesh = femcore::mesh::SimplexMesh::new(3, base.points, base.cells, base.cell_labels, facets, facet_labels);
 
         let make_prob = |eps_dom1: f64, eps_dom2: f64, film_model: &str| {
             let mut p = base_driven_problem("direct", None);
