@@ -20,12 +20,13 @@ use crate::piezo_asm::{
 };
 use crate::problem::{Problem, Study};
 use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+use femcore::linalg::aaa::{adaptive_aaa_sample, AdaptiveAaaConfig};
 use femcore::linalg::csr::{c, CCoo, CCsr, RCsr, C};
 use femcore::linalg::driver::DirectSolver;
 use femcore::linalg::equilibrate::{ruiz_symmetric_terms, scale_symmetric, RuizTerm, DEFAULT_RUIZ_PASSES};
 use femcore::linalg::prom::{
-    run_greedy_prom_sweep, s_matrix_passivity_and_reciprocity, y_to_z_and_s_checked, ImageProm, PromOperator,
-    SparseDrivenSolver,
+    run_greedy_prom_sweep, s_matrix_passivity_and_reciprocity, s_to_z_and_y_checked, y_to_z_and_s_checked, ImageProm,
+    PromOperator, SparseDrivenSolver,
 };
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::mesh::SimplexMesh;
@@ -34,6 +35,7 @@ use nyx_physics::{
     cell_fields_of, DiagnosticSeverity, DiagnosticWarning, DrivenPortData, FieldFrame, Mesh, Scalar, Solution,
     SolveResult,
 };
+use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::ops::Range;
 use std::time::Instant;
@@ -90,6 +92,8 @@ pub struct PiezoDrivenAssembly {
     pub seed_freqs_hz: Vec<f64>,
     pub solver: String,
     pub blr_tol: f64,
+    pub sweep_mode: String,
+    pub aaa_tol: f64,
     pub port_names: Vec<String>,
     pub z0_ports: Vec<f64>,
     pub d_ruiz: Vec<f64>,
@@ -128,10 +132,18 @@ impl PiezoDrivenAssembly {
             seed_freqs_hz,
             solver,
             blr_tol,
+            sweep_mode,
+            aaa_tol,
         } = spec.study.clone()
         else {
             return Err("assemble_piezo_driven requires Study::Driven".into());
         };
+        if !crate::problem::DRIVEN_SWEEP_MODE_CHOICES.contains(&sweep_mode.as_str()) {
+            return Err(format!("driven study: unknown sweep_mode '{sweep_mode}'"));
+        }
+        if !aaa_tol.is_finite() || aaa_tol <= 0.0 {
+            return Err(format!("driven study requires finite aaa_tol > 0 (got {aaa_tol})"));
+        }
         let (f_min, f_max, n_points) = if let Some(fs) = freqs_hz.as_ref().filter(|v| !v.is_empty()) {
             (fs[0], fs[fs.len() - 1], fs.len())
         } else {
@@ -243,6 +255,8 @@ impl PiezoDrivenAssembly {
             seed_freqs_hz,
             solver,
             blr_tol,
+            sweep_mode,
+            aaa_tol,
             port_names,
             z0_ports,
             d_ruiz,
@@ -422,8 +436,42 @@ pub(crate) fn run_piezo_driven_core(asm: &PiezoDrivenAssembly) -> Result<SweepCo
     let mut mid_x_red = Vec::new();
     let mut max_ceff_metric = -1.0_f64;
     let mut min_ceff_metric = f64::INFINITY;
-    let mut diag =
-        crate::diag::SmsDiag::new(if asm.prom_tol.is_some() { "prom_hermite_galerkin" } else { "direct_lu" });
+    enum PiezoSweepTier {
+        Prom(f64),
+        AdaptiveAaa(f64),
+        UniformHdm,
+    }
+    let tier = match asm.sweep_mode.as_str() {
+        "uniform" => PiezoSweepTier::UniformHdm,
+        "prom" => {
+            if p_ports > 0 {
+                PiezoSweepTier::Prom(asm.prom_tol.unwrap_or(asm.aaa_tol))
+            } else {
+                PiezoSweepTier::UniformHdm
+            }
+        }
+        "adaptive_aaa" => {
+            if p_ports > 0 && n_points > 7 {
+                PiezoSweepTier::AdaptiveAaa(asm.aaa_tol)
+            } else {
+                PiezoSweepTier::UniformHdm
+            }
+        }
+        "auto" => {
+            if let Some(tol) = asm.prom_tol.filter(|_| p_ports > 0) {
+                PiezoSweepTier::Prom(tol)
+            } else {
+                PiezoSweepTier::UniformHdm
+            }
+        }
+        other => return Err(format!("unknown driven sweep_mode '{other}'")),
+    };
+    let init_solver_kind = match tier {
+        PiezoSweepTier::Prom(_) => "prom_hermite_galerkin",
+        PiezoSweepTier::AdaptiveAaa(_) => "adaptive_aaa_loewner",
+        PiezoSweepTier::UniformHdm => "direct_lu",
+    };
+    let mut diag = crate::diag::SmsDiag::new(init_solver_kind);
     if let Some(ref chk) = c0_chk {
         diag.absorb_direct(chk);
     }
@@ -433,7 +481,7 @@ pub(crate) fn run_piezo_driven_core(asm: &PiezoDrivenAssembly) -> Result<SweepCo
     let mut max_passivity = 0.0_f64;
     let mut max_reciprocity = 0.0_f64;
 
-    if let Some(tol) = asm.prom_tol {
+    if let PiezoSweepTier::Prom(tol) = tier {
         let mut solver = SparseDrivenSolver::new(&asm.solver, asm.blr_tol);
         const SWEEP_CHUNK: usize = 32;
         let summary = run_greedy_prom_sweep(
@@ -521,6 +569,125 @@ pub(crate) fn run_piezo_driven_core(asm: &PiezoDrivenAssembly) -> Result<SweepCo
         diag.per_mode_residuals = summary.prom_residuals;
         diag.max_algebraic_residual = diag.max_algebraic_residual.max(summary.max_hdm_residual).max(max_conv_res);
         diag.model_truncation_rel = Some(max_residual);
+    } else if let PiezoSweepTier::AdaptiveAaa(aaa_tol) = tier {
+        let mut solver = SparseDrivenSolver::new(&asm.solver, asm.blr_tol);
+        let rhs_hat = asm.b_drive_hat.clone();
+        let mut per_freq_res = Vec::new();
+        let mut worst_bw = 0.0_f64;
+        let mut sampled_x0: BTreeMap<u64, Vec<C>> = BTreeMap::new();
+        let mut aaa_solves = 0usize;
+        // Reserve 1 budget slot so exact rep_x_red recovery at the resonance peak keeps hdm_solves <= max_hdm_solves.
+        let aaa_max_samples = if asm.max_hdm_solves >= 8 { asm.max_hdm_solves - 1 } else { asm.max_hdm_solves };
+        let aaa_cfg = AdaptiveAaaConfig {
+            tol: aaa_tol,
+            max_samples: aaa_max_samples,
+            n_seed: 7,
+            seed_freqs_hz: asm.seed_freqs_hz.clone(),
+        };
+        let aaa_out = adaptive_aaa_sample(&freqs_hz, p_ports, &aaa_cfg, |f_hz| {
+            femcore::progress::check()?;
+            let w = 2.0 * PI * f_hz;
+            let a_mat = asm.assemble_matrix_at(w);
+            solver.update_matrix(&a_mat)?;
+            let (x_hat_cols, chk) = solver.solve_many_checked(&a_mat, &rhs_hat)?;
+            diag.absorb_direct(&chk);
+            per_freq_res.push(chk.algebraic_residual);
+            worst_bw = worst_bw.max(chk.algebraic_residual);
+            aaa_solves += 1;
+
+            let mut y_k = vec![vec![c(0.0, 0.0); p_ports]; p_ports];
+            for p in 0..p_ports {
+                let b_recv_p = asm.b_recv_hat.as_ref().map_or(&asm.b_drive_hat[p], |v| &v[p]);
+                for q in 0..p_ports {
+                    let mut inner = c(0.0, 0.0);
+                    for (&bp, &xq) in b_recv_p.iter().zip(&x_hat_cols[q]) {
+                        inner += bp * xq;
+                    }
+                    y_k[p][q] = c(0.0, -w) * (asm.k_pp[p][q] - inner);
+                }
+            }
+            let (s_out, _, _, rep) = y_to_z_and_s_checked(&y_k, &asm.z0_ports);
+            any_conv_reg |= rep.used_regularization;
+            any_conv_sing |= rep.singular_fallback;
+            max_conv_res = max_conv_res.max(rep.max_solve_residual);
+            let s_k: Vec<Vec<C>> = s_out.iter().map(|row| row.iter().map(|&[re, im]| c(re, im)).collect()).collect();
+            let x_red0: Vec<C> = x_hat_cols[0].iter().zip(&asm.d_ruiz).map(|(&xi, &di)| xi * di).collect();
+            sampled_x0.insert(f_hz.to_bits(), x_red0);
+            Ok(s_k)
+        })?;
+        if asm.strict_prom_tol && aaa_out.max_rel_delta > aaa_tol && n_points > aaa_out.sample_count {
+            return Err(format!(
+                "Adaptive AAA max relative delta {:.3e} exceeded aaa_tol {:.3e} after {} HDM samples",
+                aaa_out.max_rel_delta, aaa_tol, aaa_out.sample_count
+            ));
+        }
+
+        for (k, (&w, s_k)) in omegas.iter().zip(aaa_out.matrices.iter()).enumerate() {
+            let (s_out, z_out, y_out, rep) = s_to_z_and_y_checked(s_k, &asm.z0_ports);
+            any_conv_reg |= rep.used_regularization;
+            any_conv_sing |= rep.singular_fallback;
+            max_conv_res = max_conv_res.max(rep.max_solve_residual);
+            let y00 = c(y_out[0][0][0], y_out[0][0][1]);
+            let metric = y00.norm() / w.max(1.0);
+            min_ceff_metric = min_ceff_metric.min(metric);
+            if is_new_peak(metric, max_ceff_metric) {
+                max_ceff_metric = metric;
+                rep_freq_idx = k;
+            }
+            let (pass_k, recip_k) = s_matrix_passivity_and_reciprocity(s_k);
+            max_passivity = max_passivity.max(pass_k);
+            max_reciprocity = max_reciprocity.max(recip_k);
+            z0_ohm.push(z0_pairs_row.clone());
+            s_matrix.push(s_out);
+            z_matrix.push(z_out);
+            y_matrix.push(y_out);
+        }
+
+        let mut fetch_port0_field = |f_hz: f64| -> Result<Vec<C>, String> {
+            if let Some(x) = sampled_x0.get(&f_hz.to_bits()) {
+                return Ok(x.clone());
+            }
+            let w = 2.0 * PI * f_hz;
+            let a_mat = asm.assemble_matrix_at(w);
+            solver.update_matrix(&a_mat)?;
+            let (x_hat_cols, chk) = solver.solve_many_checked(&a_mat, &rhs_hat[..1])?;
+            diag.absorb_direct(&chk);
+            per_freq_res.push(chk.algebraic_residual);
+            worst_bw = worst_bw.max(chk.algebraic_residual);
+            aaa_solves += 1;
+            let x_red0: Vec<C> = x_hat_cols[0].iter().zip(&asm.d_ruiz).map(|(&xi, &di)| xi * di).collect();
+            sampled_x0.insert(f_hz.to_bits(), x_red0.clone());
+            Ok(x_red0)
+        };
+        if p_ports > 0 {
+            rep_x_red = fetch_port0_field(freqs_hz[rep_freq_idx])?;
+            if let Some(mx) = sampled_x0.get(&freqs_hz[mid_idx].to_bits()) {
+                mid_x_red = mx.clone();
+            }
+        }
+        symbolic_count = solver.symbolic_count();
+        backend_name = solver.backend_name();
+        drop(solver);
+        hdm_solves = aaa_solves;
+        rom_dim = aaa_out.support_count;
+        anchor_freqs_hz = aaa_out.sample_freqs_hz;
+        max_residual = worst_bw.max(aaa_out.max_rel_delta);
+        diag.solver_kind = format!("aaa_{backend_name}");
+        diag.per_mode_residuals = per_freq_res;
+        diag.max_algebraic_residual = diag.max_algebraic_residual.max(worst_bw).max(max_conv_res);
+        diag.model_truncation_rel = Some(aaa_out.max_rel_delta);
+        diag.warnings.push(DiagnosticWarning {
+            code: "adaptive_aaa_sweep".into(),
+            severity: DiagnosticSeverity::Info,
+            message: format!(
+                "Adaptive AAA/Loewner sweep converged with {} HDM solves (support={}, max_rel_delta={:.2e}, tol={:.2e}, n_points={})",
+                aaa_out.sample_count,
+                aaa_out.support_count,
+                aaa_out.max_rel_delta,
+                aaa_tol,
+                n_points,
+            ),
+        });
     } else {
         let mut solver = SparseDrivenSolver::new(&asm.solver, asm.blr_tol);
         let rhs_hat = asm.b_drive_hat.clone();

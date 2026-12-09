@@ -25,7 +25,8 @@
 
 use crate::epr::{
     assemble_rom_damping, epr_with_params, is_nonlinear_port, jj_flux_scale, jj_inv_l_tot, resolve_jj_l_and_ej,
-    resolve_ports_with_overrides, squid_effective_ej, C0, EPS0, E_CHARGE, MU0, PHI0, PLANCK_H,
+    resolve_ports_with_overrides, resolve_rom_for_analysis, squid_effective_ej, C0, EPS0, E_CHARGE, MU0, PHI0,
+    PLANCK_H,
 };
 use crate::Analysis;
 use femcore::linalg::dense::{hermitian_eig, solve_small, Dense};
@@ -33,7 +34,7 @@ use femcore::linalg::driver::{dense_eigh, dense_gen_eigh};
 use femcore::linalg::expm::expm;
 use femcore::linalg::scalar::{Scalar, C64};
 use femcore::linalg::sens::hungarian_rectangular;
-use nyx_physics::{CircuitRom, Error, Mesh, RomPort, SolveResult};
+use nyx_physics::{CircuitRom, DrivenPortData, Error, Mesh, RomPort, SolveResult};
 use serde_json::{json, Value};
 use std::f64::consts::PI;
 use std::time::Instant;
@@ -244,9 +245,14 @@ impl HamiltonianReport {
     }
 }
 
-/// True when `result` carries a [`CircuitRom`] with at least one nonlinear port (`lumped_jj`).
+/// True when `result` carries a [`CircuitRom`] with at least one nonlinear port (`lumped_jj`),
+/// or carries broadband [`DrivenPortData`] for Foster + port-JJ synthesis.
 pub fn hamiltonian_applies(result: &SolveResult) -> bool {
-    CircuitRom::of(result).is_some_and(|r| r.ports.iter().any(is_nonlinear_port))
+    if let Some(rom) = CircuitRom::of(result) {
+        rom.ports.iter().any(is_nonlinear_port)
+    } else {
+        DrivenPortData::of(result).is_some()
+    }
 }
 
 /// Resolves `"sweep_port"` in `params` (0-based integer index or port `name` string) against `ports`
@@ -3024,11 +3030,21 @@ fn run_circuit_hd(result: &SolveResult, params: &Value) -> Result<HamiltonianRep
 
 /// Runs circuit quantization with optional JSON `params`.
 pub fn hamiltonian_with_params(result: &SolveResult, params: &Value) -> Result<HamiltonianReport, Error> {
+    let resolved_storage: SolveResult;
+    let effective_result = if CircuitRom::of(result).is_some() {
+        result
+    } else {
+        let (rom, _) = resolve_rom_for_analysis(result, params, true)?;
+        let mut cloned = result.clone();
+        cloned.scalars.push(rom.scalar());
+        resolved_storage = cloned;
+        &resolved_storage
+    };
     let basis = params.get("basis").and_then(|v| v.as_str()).unwrap_or("normal_fock");
     match basis {
-        "normal_fock" => run_normal_fock(result, params),
-        "craig_bampton" => run_craig_bampton(result, params),
-        "circuit_hd" => run_circuit_hd(result, params),
+        "normal_fock" => run_normal_fock(effective_result, params),
+        "craig_bampton" => run_craig_bampton(effective_result, params),
+        "circuit_hd" => run_circuit_hd(effective_result, params),
         other => Err(Error::invalid(format!(
             "unknown hamiltonian basis '{other}' (expected 'normal_fock', 'craig_bampton', or 'circuit_hd')"
         ))),

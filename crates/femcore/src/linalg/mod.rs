@@ -5,11 +5,11 @@
 //! each module comes from is in `docs/ports/solvers/PROVENANCE.md`, the notices in `docs/ports/NOTICES.md`).
 //!
 //! * eigen: thick-restart block Krylov-Schur (`eps`), Jacobi-Davidson (`jd`), LOBPCG (`lobpcg`),
-//!   nonlinear problems (`nep`, `contour::Ellipse`, `nleigs`; with `extra-solvers`: `chebfsi`, `contour`), eigenvalue
+//!   nonlinear problems (`nep`, `contour::Ellipse`, `nleigs`; with `extra-solvers`: `chebfsi`, `contour::contour_eigs`), eigenvalue
 //!   derivatives and mode tracking (`sens`); shift-and-invert with symbolic factorisation reuse (`direct`, `problem`)
-//! * linear: Krylov methods (`ksp`: CG, COCG, GMRES, FGMRES; with `extra-solvers`: MINRES, BiCGStab, COCR, IDR(s), QMR, GCRO-DR),
-//!   preconditioners (`pc`, `ilu`, `amg`, `ams`; with `extra-solvers`: `schwarz`, `ads`, `mixed`), block low-rank
-//!   (`blr`, `ordering`), low-rank tools (`lowrank`)
+//! * linear: Krylov methods (`ksp`: CG, COCG, GMRES, FGMRES, GCRO-DR; with `extra-solvers`: MINRES, BiCGStab, COCR, IDR(s), QMR),
+//!   preconditioners & mixed-precision (`pc`, `ilu`, `amg`, `ams`, `mixed`; with `extra-solvers`: `schwarz`, `ads`), block low-rank
+//!   (`blr`, `ordering`), low-rank tools (`lowrank`; with `extra-solvers`: `lowrank::Hodlr`, `bsr`)
 //! * time, nonlinear, optimisation: `snes`, `opt`, `expm` (and `ts` with `extra-solvers`)
 //! * plumbing: `csr` (interchange matrix), `linop` (operator and preconditioner traits), `scalar`, `kernels`, `vecops`,
 //!   `basis`, `par` (deterministic chunking on the shared nyx pool)
@@ -19,6 +19,7 @@
 //! author's plan for swapping them in one by one; `docs/ports/solvers/STATUS.md` says what was measured. All parallel
 //! kernels run on the pool of `crate::par` (`NYX_THREADS`) and give the same bits for any thread count.
 
+pub mod aaa;
 #[cfg(feature = "extra-solvers")]
 pub mod ads;
 pub mod amg;

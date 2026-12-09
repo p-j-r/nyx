@@ -5,6 +5,7 @@ crate: femcore
 owned_files:
   - crates/femcore/src/meshing
   - crates/femcore/src/mesh
+  - crates/femcore/src/planar
   - crates/femcore/src/fem.rs
 do_not_touch:
   - crates/geom/src

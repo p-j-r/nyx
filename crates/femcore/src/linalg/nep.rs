@@ -16,7 +16,7 @@
 //!   recomputed residual.
 //!
 //! NLEIGS (rational Krylov on a rational interpolant, the robust method for many eigenvalues of large problems)
-//! lives in `crate::linalg::nleigs` (behind `extra-solvers`). **Not done:** nonlinear Rayleigh–Ritz refinement, see `docs/STATUS.md`.
+//! lives in `crate::linalg::nleigs`. **Not done:** nonlinear Rayleigh–Ritz refinement, see `docs/STATUS.md`.
 
 use crate::linalg::basis::Basis;
 use crate::linalg::contour::Ellipse;

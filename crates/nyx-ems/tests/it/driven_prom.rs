@@ -1265,6 +1265,8 @@ fn mixed_cpw_even_lumped_port_matches_simplex_polarity_and_width() {
             seed_freqs_hz: Vec::new(),
             solver: "auto".into(),
             blr_tol: 1e-4,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         1,
     );
@@ -1347,6 +1349,8 @@ fn mixed_port_validation_and_waveport_symmetry_parity() {
             seed_freqs_hz: Vec::new(),
             solver: "auto".into(),
             blr_tol: 1e-4,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         1,
     );
@@ -1397,6 +1401,8 @@ fn mixed_port_validation_and_waveport_symmetry_parity() {
             seed_freqs_hz: Vec::new(),
             solver: "auto".into(),
             blr_tol: 1e-4,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         1,
     );
@@ -1535,6 +1541,8 @@ fn driven_pml_split_and_ams_fgmres_zero_ruiz_match_direct() {
                 seed_freqs_hz: Vec::new(),
                 solver: solver.into(),
                 blr_tol: 1e-4,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             1,
         );
@@ -1627,6 +1635,8 @@ fn driven_prom_emits_passive_circuit_rom_matching_z_matrix() {
             seed_freqs_hz: Vec::new(),
             solver: "direct".into(),
             blr_tol: 1e-4,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         1,
     );
@@ -1762,6 +1772,8 @@ fn driven_mixed_lu_and_monotonic_ams_gcrodr_match_direct() {
                 seed_freqs_hz: Vec::new(),
                 solver: solver_name.into(),
                 blr_tol: 1e-6,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             1,
         );
@@ -1830,6 +1842,8 @@ fn driven_retains_port_fields_up_to_8_freqs_mixed_and_caps_above_8() {
                 seed_freqs_hz: Vec::new(),
                 solver: "direct".into(),
                 blr_tol: 1e-6,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             1,
         );
@@ -1947,6 +1961,8 @@ fn pr1_microstrip_lossless_conservation_and_waveport_z0_renormalization() {
                 seed_freqs_hz: Vec::new(),
                 solver: "auto".into(),
                 blr_tol: 1e-6,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
             },
             2,
         );

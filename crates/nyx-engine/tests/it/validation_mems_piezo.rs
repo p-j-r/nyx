@@ -473,6 +473,8 @@ fn tsubouchi_aln_baw_piezoelectric_eigen_and_driven_mbvd_vv20() {
             seed_freqs_hz: vec![],
             solver: "auto".into(),
             blr_tol: 1e-8,
+            sweep_mode: "auto".into(),
+            aaa_tol: 1e-3,
         },
         2,
     );

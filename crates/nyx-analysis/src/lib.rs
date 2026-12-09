@@ -16,6 +16,7 @@
 
 pub mod beam;
 pub mod bode_fano_core;
+pub mod box_modes;
 pub mod canvas;
 pub mod capacitance;
 pub mod cavity_metrics;
@@ -53,6 +54,10 @@ pub use beam::{
     beam_from_params, beam_overlap, beam_plane_samples, bessel_j, bessel_k, bessel_k_scaled, overlap_beam_applies,
     overlap_beam_with_params, solve_lp_mode, Beam, BeamOverlapAnalysis, BeamShape, LpMode, OverlapReport,
 };
+pub use box_modes::{
+    box_modes, box_modes_applies, box_modes_with_params, BoxLayer, BoxMode, BoxModesAnalysis, BoxModesParams,
+    BoxModesReport,
+};
 pub use capacitance::{
     capacitance_matrix, capacitance_matrix_applies, capacitance_matrix_with_mesh_and_params,
     capacitance_matrix_with_params, extrapolate_open_box_maxwell, inductance_matrix, inductance_matrix_applies,
@@ -65,7 +70,10 @@ pub use cavity_metrics::{
 pub use circuit::{
     compute_coherence, export_circuit,
     fem_bridge::{build_circuit_spec_from_fem, circuit_spec_from_rom, FemBridgeOptions, FemJunctionOverlay},
-    foster::{eval_foster_z_open, synthesize_foster_network, FosterMode, FosterNetwork, FosterOptions},
+    foster::{
+        eval_foster_z_open, synthesize_foster_from_port_data, synthesize_foster_network, FosterMode, FosterNetwork,
+        FosterOptions, PortFosterDiagnostic, PortFosterOptions, PortFosterResult,
+    },
     inspect_circuit, inspect_circuit_with_rom, quantize_circuit, sweep_circuit, CircuitHandleState,
     CircuitInspectQuery, CircuitQuantizeReport, CircuitSweepAxis, CircuitSweepPoint, CircuitSweepReport,
     CircuitSweepRequest, CoherenceReport, CoherenceRequest, InspectOperatorKind, NoiseChannelRate, PurcellPortInput,

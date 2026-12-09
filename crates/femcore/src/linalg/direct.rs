@@ -1511,7 +1511,7 @@ fn sym_swap_lower<T: Scalar>(a: &mut [T], m: usize, p: usize, q: usize) {
 /// Dense non-conjugate Bunch–Kaufman `P^T L B L^T P = A` on an `m × m` column-major lower-triangular
 /// matrix `a`. Stores unit-lower `L` below the diagonal (with `L[k+1, k] = 0` on 2×2 pivots),
 /// diagonal of `B` on `diag(a)`, and subdiagonal of `B` in `subdiag[0..m]`.
-fn dense_sym_lblt<T: Scalar>(
+pub(crate) fn dense_sym_lblt<T: Scalar>(
     a: &mut [T],
     m: usize,
     subdiag: &mut [T],
