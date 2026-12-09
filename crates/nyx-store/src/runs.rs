@@ -781,13 +781,16 @@ mod tests {
 
     #[test]
     fn parse_indexed_patches_handle_many_runs_preserving_last_patch() {
+        let count: usize = if cfg!(miri) { 20 } else { 200 };
+        let mid: usize = if cfg!(miri) { 7 } else { 77 };
+        let last: usize = count - 1;
         let mut buf = String::new();
-        for i in 0..200 {
+        for i in 0..count {
             let r = run(&format!("r{i:04}"), (i as f64) * 1e-9, 1.0 + i as f64);
             buf.push_str(&serde_json::to_string(&r).unwrap());
             buf.push('\n');
         }
-        for i in [0, 77, 199] {
+        for i in [0, mid, last] {
             let patch = PatchLine {
                 id: format!("r{i:04}"),
                 patch: RunPatch {
@@ -801,10 +804,10 @@ mod tests {
         }
         let (runs, bad) = parse(&buf);
         assert_eq!(bad, 0);
-        assert_eq!(runs.len(), 200);
+        assert_eq!(runs.len(), count);
         assert!(runs[0].star && runs[0].note == "note-0");
-        assert!(runs[77].star && runs[77].note == "note-77");
-        assert!(runs[199].star && runs[199].note == "note-199");
+        assert!(runs[mid].star && runs[mid].note == format!("note-{mid}"));
+        assert!(runs[last].star && runs[last].note == format!("note-{last}"));
         assert!(!runs[10].star);
     }
 
@@ -871,7 +874,11 @@ mod tests {
     #[test]
     fn parse_large_trace_with_patches_is_linear_and_preserves_order() {
         use std::fmt::Write;
-        let n = 10_000usize;
+        let (n, tail) = if cfg!(miri) {
+            (64usize, 16usize)
+        } else {
+            (10_000usize, 2000usize)
+        };
         let mut buf = String::with_capacity(n * 256);
         for i in 0..n {
             let mut r = run(&format!("r{i:05}"), 5e-7, 2.4);
@@ -884,7 +891,7 @@ mod tests {
         writeln!(buf, "{}", serde_json::to_string(&dup).unwrap()).unwrap();
 
         // Worst-case reverse-order patches for the tail entries and an unmapped orphan patch + bad line
-        for i in (n - 2000..n).rev() {
+        for i in (n - tail..n).rev() {
             let p = PatchLine {
                 id: format!("r{i:05}"),
                 patch: RunPatch {

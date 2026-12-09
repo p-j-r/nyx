@@ -25,45 +25,91 @@ pub const PAR_MIN_BYTES: usize = 256 * 1024;
 pub const PAR_MIN_BYTES: usize = 64;
 
 /// Creates the shared nyx pool (honouring `NYX_THREADS`) if no kernel has done so yet.
+#[cfg(not(kani))]
 #[inline]
 fn ensure_pool() {
     let _ = crate::par::threads();
 }
 
 /// `f(0), f(1), …, f(nchunks-1)` collected in order, computed in parallel when `parallel`.
-pub fn chunk_map<R, F>(nchunks: usize, parallel: bool, f: F) -> Vec<R>
+pub fn chunk_map<R, F>(
+    nchunks: usize,
+    #[cfg_attr(kani, allow(unused_variables))] parallel: bool,
+    f: F,
+) -> Vec<R>
 where
     R: Send,
     F: Fn(usize) -> R + Sync + Send,
 {
-    if parallel && nchunks > 1 && rayon::current_thread_index().is_none() {
-        return crate::par::on_active_pool(|| {
-            use rayon::prelude::*;
-            ensure_pool();
-            (0..nchunks).into_par_iter().map(f).collect()
-        });
+    #[cfg(kani)]
+    {
+        assert!(nchunks <= 1, "Kani harnesses assume single-chunk chunk_map");
+        if nchunks == 0 {
+            return Vec::new();
+        }
+        return vec![f(0)];
     }
-    (0..nchunks).map(f).collect()
+    #[cfg(not(kani))]
+    {
+        if parallel && nchunks > 1 && rayon::current_thread_index().is_none() {
+            return crate::par::on_active_pool(|| {
+                use rayon::prelude::*;
+                ensure_pool();
+                (0..nchunks).into_par_iter().map(f).collect()
+            });
+        }
+        if nchunks == 0 {
+            return Vec::new();
+        }
+        if nchunks == 1 {
+            return vec![f(0)];
+        }
+        (0..nchunks).map(f).collect()
+    }
 }
 
 /// Applies `f(chunk_index, chunk)` to consecutive `chunk`-sized pieces of `data`.
-pub fn for_chunks_mut<T, F>(data: &mut [T], chunk: usize, parallel: bool, f: F)
-where
+pub fn for_chunks_mut<T, F>(
+    data: &mut [T],
+    chunk: usize,
+    #[cfg_attr(kani, allow(unused_variables))] parallel: bool,
+    f: F,
+) where
     T: Send,
     F: Fn(usize, &mut [T]) + Sync + Send,
 {
-    if parallel && data.len() > chunk && rayon::current_thread_index().is_none() {
-        crate::par::on_active_pool(|| {
-            use rayon::prelude::*;
-            ensure_pool();
-            data.par_chunks_mut(chunk)
-                .enumerate()
-                .for_each(|(i, c)| f(i, c));
-        });
-        return;
+    assert!(chunk > 0, "chunk size must be non-zero");
+    #[cfg(kani)]
+    {
+        assert!(
+            data.len() <= chunk,
+            "Kani harnesses assume single-chunk for_chunks_mut"
+        );
+        if !data.is_empty() {
+            f(0, data);
+        }
     }
-    for (i, c) in data.chunks_mut(chunk).enumerate() {
-        f(i, c);
+    #[cfg(not(kani))]
+    {
+        if parallel && data.len() > chunk && rayon::current_thread_index().is_none() {
+            crate::par::on_active_pool(|| {
+                use rayon::prelude::*;
+                ensure_pool();
+                data.par_chunks_mut(chunk)
+                    .enumerate()
+                    .for_each(|(i, c)| f(i, c));
+            });
+            return;
+        }
+        if data.len() <= chunk {
+            if !data.is_empty() {
+                f(0, data);
+            }
+            return;
+        }
+        for (i, c) in data.chunks_mut(chunk).enumerate() {
+            f(i, c);
+        }
     }
 }
 
@@ -71,7 +117,7 @@ where
 pub fn try_for_chunks_mut<T, E, F>(
     data: &mut [T],
     chunk: usize,
-    parallel: bool,
+    #[cfg_attr(kani, allow(unused_variables))] parallel: bool,
     f: F,
 ) -> Result<(), E>
 where
@@ -79,32 +125,57 @@ where
     E: Send,
     F: Fn(usize, &mut [T]) -> Result<(), E> + Sync + Send,
 {
-    if parallel && data.len() > chunk {
-        use rayon::prelude::*;
-        ensure_pool();
-        let results: Vec<Result<(), E>> = data
-            .par_chunks_mut(chunk)
-            .enumerate()
-            .map(|(i, c)| f(i, c))
-            .collect();
-        for res in results {
-            res?;
+    assert!(chunk > 0, "chunk size must be non-zero");
+    #[cfg(kani)]
+    {
+        assert!(
+            data.len() <= chunk,
+            "Kani harnesses assume single-chunk try_for_chunks_mut"
+        );
+        if !data.is_empty() {
+            f(0, data)?;
         }
-        return Ok(());
+        Ok(())
     }
-    for (i, c) in data.chunks_mut(chunk).enumerate() {
-        f(i, c)?;
+    #[cfg(not(kani))]
+    {
+        if parallel && data.len() > chunk {
+            use rayon::prelude::*;
+            ensure_pool();
+            let results: Vec<Result<(), E>> = data
+                .par_chunks_mut(chunk)
+                .enumerate()
+                .map(|(i, c)| f(i, c))
+                .collect();
+            for res in results {
+                res?;
+            }
+            return Ok(());
+        }
+        if data.len() <= chunk {
+            if !data.is_empty() {
+                f(0, data)?;
+            }
+            return Ok(());
+        }
+        for (i, c) in data.chunks_mut(chunk).enumerate() {
+            f(i, c)?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Applies `f` to every item, in parallel when `parallel`. The items are independent (typically disjoint
 /// `&mut` slices of one output), so the result does not depend on the thread count.
-pub fn for_each_mut<X, F>(items: &mut [X], parallel: bool, f: F)
-where
+pub fn for_each_mut<X, F>(
+    items: &mut [X],
+    #[cfg_attr(kani, allow(unused_variables))] parallel: bool,
+    f: F,
+) where
     X: Send,
     F: Fn(&mut X) + Sync + Send,
 {
+    #[cfg(not(kani))]
     if parallel && items.len() > 1 && rayon::current_thread_index().is_none() {
         crate::par::on_active_pool(|| {
             use rayon::prelude::*;
@@ -117,13 +188,18 @@ where
 }
 
 /// Runs `a` and `b` potentially in parallel when `parallel` is `true`, returning `(a(), b())`.
-pub fn join<A, B, RA, RB>(parallel: bool, a: A, b: B) -> (RA, RB)
+pub fn join<A, B, RA, RB>(
+    #[cfg_attr(kani, allow(unused_variables))] parallel: bool,
+    a: A,
+    b: B,
+) -> (RA, RB)
 where
     A: FnOnce() -> RA + Send,
     B: FnOnce() -> RB + Send,
     RA: Send,
     RB: Send,
 {
+    #[cfg(not(kani))]
     if parallel {
         ensure_pool();
         return rayon::join(a, b);
@@ -133,14 +209,28 @@ where
 
 /// Whether a kernel touching `elems` `f64`-equivalent scalars should run in parallel (never with `NYX_THREADS=1`).
 #[inline]
-pub fn worth_parallel(elems: usize) -> bool {
-    elems >= PAR_MIN_ELEMS && crate::par::threads() > 1
+pub fn worth_parallel(#[cfg_attr(kani, allow(unused_variables))] elems: usize) -> bool {
+    #[cfg(not(kani))]
+    {
+        elems >= PAR_MIN_ELEMS && crate::par::threads() > 1
+    }
+    #[cfg(kani)]
+    {
+        false
+    }
 }
 
 /// Whether a kernel touching `elems` items of type `T` (`>= 256 KiB` working set) should run in parallel.
 #[inline]
-pub fn worth_parallel_typed<T>(elems: usize) -> bool {
-    elems.saturating_mul(std::mem::size_of::<T>()) >= PAR_MIN_BYTES && crate::par::threads() > 1
+pub fn worth_parallel_typed<T>(#[cfg_attr(kani, allow(unused_variables))] elems: usize) -> bool {
+    #[cfg(not(kani))]
+    {
+        elems.saturating_mul(std::mem::size_of::<T>()) >= PAR_MIN_BYTES && crate::par::threads() > 1
+    }
+    #[cfg(kani)]
+    {
+        false
+    }
 }
 
 /// Shared mutable access to disjoint row ranges of a column-major block (`ncols` columns of

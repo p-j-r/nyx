@@ -1509,10 +1509,12 @@ pub fn run_uninstall(
     let _ = backend.remove_symlinks(&manifest.symlinks, false)?;
 
     // Change CWD away from install_root BEFORE removing files (essential on Windows & clean Unix rmdir).
-    #[cfg(windows)]
-    let _ = std::env::set_current_dir(crate::platform::windows::system32_path());
-    #[cfg(not(windows))]
-    let _ = std::env::set_current_dir(&paths.temp_dir);
+    if std::env::current_dir().is_ok_and(|cwd| is_inside_dir(&cwd, &install_root)) {
+        #[cfg(windows)]
+        let _ = std::env::set_current_dir(crate::platform::windows::system32_path());
+        #[cfg(not(windows))]
+        let _ = std::env::set_current_dir(std::env::temp_dir());
+    }
     let running_uninstaller_inside = backend.os() == TargetOs::Windows
         && current_exe
             .as_deref()

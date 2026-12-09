@@ -244,12 +244,12 @@ jobs:
     needs: tier1_pr_fast
     if: github.event_name == 'merge_group' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        shard: [core, solvers]
+        shard: [core, solvers_fem, solvers_engine]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -274,11 +274,15 @@ jobs:
         with:
           prefix-key: tier2-${{ matrix.shard }}
 
-      - name: Build nyx-script worker, nyx-worker & nyx-connect fake_mcp binaries
+      - name: Build nyx-script worker & nyx-connect fake_mcp binaries
+        if: matrix.shard == 'core'
         run: |
           cargo build --release -p nyx-script
-          cargo build --release -p nyx-engine --bin nyx-worker
           cargo build --release -p nyx-connect --example fake_mcp
+
+      - name: Build nyx-worker binary
+        if: matrix.shard == 'solvers_engine'
+        run: cargo build --release -p nyx-engine --bin nyx-worker
 
       - name: Run Tier 2 core workspace & femcore feature parity tests
         if: matrix.shard == 'core'
@@ -298,12 +302,19 @@ jobs:
           cargo build --release -p nyx-mcp --bin nyx-mcp
           NYX_REQUIRE_RPC_BIN=1 PYTHONPATH=python/src python -m unittest discover -s python/tests/integration -v
 
-      - name: Run Tier 2 solver & engine workspace tests (nyx-sms, nyx-ems, nyx-engine)
-        if: matrix.shard == 'solvers'
+      - name: Run Tier 2 FEM solver tests (nyx-sms, nyx-ems)
+        if: matrix.shard == 'solvers_fem'
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release -p nyx-sms -p nyx-ems -p nyx-engine
+          cargo test --release -p nyx-sms -p nyx-ems
+
+      - name: Run Tier 2 engine tests (nyx-engine)
+        if: matrix.shard == 'solvers_engine'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release -p nyx-engine
 
   tier3_cross_os_matrix:
     name: "Tier 3: Cross-OS Deep, Determinism, Validation & Telemetry (${{ matrix.os }})"
@@ -432,25 +443,39 @@ jobs:
       - name: Run Miri under Stacked Borrows (non-rayon crates)
         if: matrix.mode == 'stacked-non-rayon'
         env:
-          MIRIFLAGS: "-Zmiri-disable-isolation"
+          # Miri's default ±1-ULP float perturbation breaks exact Shewchuk EFT and analytic ellipse SDF assertions; -Zmiri-deterministic-floats keeps all aliasing, provenance, leak, and UB checks enabled.
+          MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-deterministic-floats"
         run: |
-          cargo +nightly miri test -p geom --lib
+          # `crates/geom/src/` has zero non-Kani `unsafe` blocks; run the 15 fast core modules + 2 `scene` tests under Miri while heavy pure-safe 3D CAD/PLC3 tessellation tests run in Tier 1/2.
+          cargo +nightly miri test -p geom --lib -- \
+            arrange:: bvh:: curve:: curve3:: error:: expr:: gds:: labels:: math:: \
+            poly_batch:: predicates:: prim:: ssi_tier1:: surface3:: topo3:: \
+            scene::tests::scene_bvh3_classify_and_sdf_bound_match_brute_force \
+            scene::tests::simplify_large_union_deduplicates_deterministically
           cargo +nightly miri test -p nyx-storage --lib
           # Third-party zlib-rs 0.6.8 `deflate::end`/`inflate::end` deallocates behind a strongly-protected `&mut` stream argument; skip OS-path/symlink tests under Miri.
           cargo +nightly miri test -p nyx-install --lib -- --skip extract_nyxpack_rejects_expansion_past_declared_uncompressed_size --skip purge_cache_and_history_skips_symlinks_and_removes_regular_nyx_dirs --skip validate_install_root_rejects_bare_temp_and_unsafe_paths
           cargo +nightly miri test -p nyx-install --test contracts
-          cargo +nightly miri test -p nyx-store --lib -- --skip size_ratio_and_count_caps_hold_and_corruption_is_detected
+          # Third-party zlib-rs 0.6.8 `deflate::end` (`zfree_rust`) deallocates behind a strongly-protected `&mut` reference in `ZipWriter::finish` under both Stacked and Tree Borrows; `crates/nyx-store/src/archive.rs` contains zero `unsafe` blocks.
+          cargo +nightly miri test -p nyx-store --lib -- --skip archive::
 
       - name: Run Miri under Tree Borrows + Strict Provenance (non-rayon crates)
         if: matrix.mode == 'tree-non-rayon'
         env:
-          MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-disable-isolation"
+          # Keep -Zmiri-deterministic-floats for exact Shewchuk EFT / ellipse SDF checks while preserving full Tree Borrows + Strict Provenance validation.
+          MIRIFLAGS: "-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-deterministic-floats"
         run: |
-          cargo +nightly miri test -p geom --lib
+          cargo +nightly miri test -p geom --lib -- \
+            arrange:: bvh:: curve:: curve3:: error:: expr:: gds:: labels:: math:: \
+            poly_batch:: predicates:: prim:: ssi_tier1:: surface3:: topo3:: \
+            scene::tests::scene_bvh3_classify_and_sdf_bound_match_brute_force \
+            scene::tests::simplify_large_union_deduplicates_deterministically
+          cargo +nightly miri test -p nyx-storage --lib
           # Third-party zlib-rs 0.6.8 `deflate::end`/`inflate::end` deallocates behind a strongly-protected `&mut` stream argument; skip OS-path/symlink tests under Miri.
           cargo +nightly miri test -p nyx-install --lib -- --skip extract_nyxpack_rejects_expansion_past_declared_uncompressed_size --skip purge_cache_and_history_skips_symlinks_and_removes_regular_nyx_dirs --skip validate_install_root_rejects_bare_temp_and_unsafe_paths
           cargo +nightly miri test -p nyx-install --test contracts
-          cargo +nightly miri test -p nyx-store --lib -- --skip size_ratio_and_count_caps_hold_and_corruption_is_detected
+          # Third-party zlib-rs 0.6.8 `deflate::end` (`zfree_rust`) deallocates behind a strongly-protected `&mut` reference in `ZipWriter::finish` under both Stacked and Tree Borrows; `crates/nyx-store/src/archive.rs` contains zero `unsafe` blocks.
+          cargo +nightly miri test -p nyx-store --lib -- --skip archive::
 
       - name: Run Miri under Tree Borrows (rayon targets, NYX_THREADS=2)
         if: matrix.mode == 'tree-rayon'
@@ -486,29 +511,42 @@ jobs:
 
       - name: Install Kani verifier
         run: |
-          cargo install --locked kani-verifier
+          cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
 
       - name: Run Kani K1 (femcore sparse CSR & RawCols)
         run: |
-          cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_csr_rows_into
-          cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_triplets_to_csr
-          cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_csr_sum_all
-          cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_raw_cols_disjoint_chunks
-          cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_raw_cols_rejects_overflow
+          cargo kani -Z unstable-options --ignore-global-asm -p femcore \
+            --harness verify_csr_rows_into \
+            --harness verify_triplets_to_csr \
+            --harness verify_csr_sum_all \
+            --harness verify_raw_cols_disjoint_chunks \
+            --harness verify_raw_cols_rejects_overflow
 
       - name: Run Kani K2 (nyx-storage read budgets & packed slice arithmetic)
-        run: cargo kani -p nyx-storage --harness verify_read_budget_no_overflow
+        run: |
+          cargo kani -p nyx-storage \
+            --harness verify_read_budget_no_overflow \
+            --harness verify_check_shape_budget_core \
+            --harness verify_check_shape_budget_overflow \
+            --harness verify_packed_shape_from_tail_core \
+            --harness verify_packed_5d_slice_bytes_core \
+            --harness verify_packed_1d_slice_range_core
 
       - name: Run Kani K3 (geom GDSII IBM float codec & framing bounds, 4/4 harnesses)
         run: |
-          cargo kani -p geom --harness verify_decode_ibm_f64_total
-          cargo kani -p geom --harness verify_decode_ibm_f32_total
-          cargo kani -p geom --harness verify_encode_ibm_f64_edge_cases
-          cargo kani -p geom --harness verify_gds_ibm_and_framing
+          cargo kani -p geom \
+            --harness verify_decode_ibm_f64_total \
+            --harness verify_decode_ibm_f32_total \
+            --harness verify_encode_ibm_f64_edge_cases \
+            --harness verify_gds_ibm_and_framing
 
       - name: Run Kani K4 (nyx-ems FDTD grid dimension overflow & Yee slab alignment)
-        run: cargo kani -p nyx-ems --harness verify_checked_fdtd_grid_dims
+        run: |
+          cargo kani -Z unstable-options --ignore-global-asm -p nyx-ems \
+            --harness verify_checked_fdtd_grid_dims \
+            --harness verify_checked_fdtd_grid_dims_cube_overflow \
+            --harness verify_checked_fdtd_grid_dims_stride_overflow
 
   tier3_linux_bolero:
     name: "Tier 3: Linux Nightly Bolero LibFuzzer + ASan (${{ matrix.pkg }})"
@@ -522,18 +560,25 @@ jobs:
       matrix:
         include:
           - pkg: geom
-            targets: "fuzz_gds_raw_bytes_no_panic fuzz_gds_structured_paths_rec_box_and_library_no_panic"
+            targets: "fuzz_gds::fuzz_gds_raw_bytes_no_panic fuzz_gds::fuzz_gds_structured_paths_rec_box_and_library_no_panic"
           - pkg: nyx-storage
-            targets: "fuzz_nyx_storage_arbitrary_bytes_no_panic fuzz_nyx_storage_mutated_hdf5_images_and_budgets_no_panic"
+            targets: "fuzz_nyx_storage::fuzz_nyx_storage_arbitrary_bytes_no_panic fuzz_nyx_storage::fuzz_nyx_storage_mutated_hdf5_images_and_budgets_no_panic"
           - pkg: nyx-script
-            targets: "fuzz_trace_guard_and_formula_parse_no_panic fuzz_kernel_timeout_and_bounded_printer_no_panic"
+            targets: "fuzz_script_trace::fuzz_trace_guard_and_formula_parse_no_panic fuzz_script_trace::fuzz_kernel_timeout_and_bounded_printer_no_panic"
           - pkg: nyx-engine
-            targets: "fuzz_path_guard_and_material_validation_no_panic fuzz_archive_raw_and_crafted_zips_no_panic"
+            targets: "fuzz_path_and_archive::fuzz_path_guard_and_material_validation_no_panic fuzz_path_and_archive::fuzz_archive_raw_and_crafted_zips_no_panic"
           - pkg: nyx-mcp
-            targets: "fuzz_read_bounded_line_arbitrary_bytes_and_chunking fuzz_pump_reader_json_rpc_and_overload_invariants fuzz_session_name_backlog_and_session_cap_no_panic"
+            targets: "fuzz_mcp_framing::fuzz_read_bounded_line_arbitrary_bytes_and_chunking fuzz_mcp_framing::fuzz_pump_reader_json_rpc_and_overload_invariants fuzz_mcp_framing::fuzz_session_name_backlog_and_session_cap_no_panic"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Ensure C++ compiler and GNU gold linker for libFuzzer + ASan
+        run: |
+          if ! command -v ld.gold >/dev/null 2>&1 || ! command -v c++ >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends binutils-gold g++
+          fi
 
       - name: Install Rust nightly for libFuzzer/ASan
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -550,5 +595,5 @@ jobs:
         run: |
           set -euo pipefail
           for target in ${TARGETS}; do
-            cargo +nightly bolero test -p "${PKG}" --engine libfuzzer --sanitizer address --timeout 900 "${target}"
+            cargo +nightly bolero test -p "${PKG}" --engine libfuzzer --sanitizer address -T 900s "${target}"
           done

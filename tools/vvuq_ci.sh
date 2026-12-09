@@ -173,20 +173,28 @@ run_tier3() {
   if [ "$(uname -s)" = "Linux" ]; then
     if rustup toolchain list | grep -q '^nightly'; then
       # Non-rayon crates run cleanly under both Stacked Borrows and Tree Borrows + Strict Provenance.
+      # Miri's default ±1-ULP float perturbation breaks exact Shewchuk EFT and analytic ellipse SDF assertions;
+      # `-Zmiri-deterministic-floats` keeps all aliasing, provenance, leak, and UB checks enabled.
       for mode in stacked tree; do
         if [ "$mode" = "stacked" ]; then
-          mflags="-Zmiri-disable-isolation"
+          mflags="-Zmiri-disable-isolation -Zmiri-deterministic-floats"
         else
-          mflags="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-disable-isolation"
+          mflags="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-deterministic-floats"
         fi
         run_step "Miri (${mode} borrows, non-rayon crates)" env MIRIFLAGS="$mflags" bash -c '
           set -euo pipefail
-          cargo +nightly miri test -p geom --lib
+          # `crates/geom/src/` has zero non-Kani `unsafe` blocks; run the 15 fast core modules + 2 `scene` tests under Miri while heavy pure-safe 3D CAD/PLC3 tessellation tests run in Tier 1/2.
+          cargo +nightly miri test -p geom --lib -- \
+            arrange:: bvh:: curve:: curve3:: error:: expr:: gds:: labels:: math:: \
+            poly_batch:: predicates:: prim:: ssi_tier1:: surface3:: topo3:: \
+            scene::tests::scene_bvh3_classify_and_sdf_bound_match_brute_force \
+            scene::tests::simplify_large_union_deduplicates_deterministically
           cargo +nightly miri test -p nyx-storage --lib
-          # Third-party zlib-rs 0.6.8 `deflate::end`/`inflate::end` triggers Stacked Borrows UB; skip OS-path/symlink tests under Miri.
+          # Third-party zlib-rs 0.6.8 `deflate::end`/`inflate::end` triggers Stacked/Tree Borrows UB; skip OS-path/symlink tests under Miri.
           cargo +nightly miri test -p nyx-install --lib -- --skip extract_nyxpack_rejects_expansion_past_declared_uncompressed_size --skip purge_cache_and_history_skips_symlinks_and_removes_regular_nyx_dirs --skip validate_install_root_rejects_bare_temp_and_unsafe_paths
           cargo +nightly miri test -p nyx-install --test contracts
-          cargo +nightly miri test -p nyx-store --lib -- --skip size_ratio_and_count_caps_hold_and_corruption_is_detected
+          # Third-party zlib-rs 0.6.8 `deflate::end` (`zfree_rust`) triggers protector UB in `ZipWriter::finish` under both Stacked and Tree Borrows; `archive.rs` contains zero `unsafe` blocks.
+          cargo +nightly miri test -p nyx-store --lib -- --skip archive::
         '
       done
       # Third-party `crossbeam-epoch 0.9.21` inside `rayon` requires Tree Borrows (without strict-provenance) and `-Zmiri-ignore-leaks` for global pool threads.
@@ -205,22 +213,28 @@ run_tier3() {
     fi
 
     if command -v cargo-kani >/dev/null 2>&1 || cargo kani --version >/dev/null 2>&1; then
-      run_step "Kani K1 (femcore)" bash -c '
-        set -euo pipefail
-        cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_csr_rows_into
-        cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_triplets_to_csr
-        cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_csr_sum_all
-        cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_raw_cols_disjoint_chunks
-        cargo kani -Z unstable-options --ignore-global-asm -p femcore --harness verify_raw_cols_rejects_overflow
-      '
-      run_step "Kani K2 (nyx-storage)" cargo kani -p nyx-storage --harness verify_read_budget_no_overflow
-      run_step "Kani K3 (geom)" bash -c '
-        set -euo pipefail
-        cargo kani -p geom --harness verify_decode_ibm_f64_total
-        cargo kani -p geom --harness verify_decode_ibm_f32_total
-        cargo kani -p geom --harness verify_encode_ibm_f64_edge_cases
-        cargo kani -p geom --harness verify_gds_ibm_and_framing
-      '
+      run_step "Kani K1 (femcore)" cargo kani -Z unstable-options --ignore-global-asm -p femcore \
+        --harness verify_csr_rows_into \
+        --harness verify_triplets_to_csr \
+        --harness verify_csr_sum_all \
+        --harness verify_raw_cols_disjoint_chunks \
+        --harness verify_raw_cols_rejects_overflow
+      run_step "Kani K2 (nyx-storage)" cargo kani -p nyx-storage \
+        --harness verify_read_budget_no_overflow \
+        --harness verify_check_shape_budget_core \
+        --harness verify_check_shape_budget_overflow \
+        --harness verify_packed_shape_from_tail_core \
+        --harness verify_packed_5d_slice_bytes_core \
+        --harness verify_packed_1d_slice_range_core
+      run_step "Kani K3 (geom)" cargo kani -p geom \
+        --harness verify_decode_ibm_f64_total \
+        --harness verify_decode_ibm_f32_total \
+        --harness verify_encode_ibm_f64_edge_cases \
+        --harness verify_gds_ibm_and_framing
+      run_step "Kani K4 (nyx-ems)" cargo kani -Z unstable-options --ignore-global-asm -p nyx-ems \
+        --harness verify_checked_fdtd_grid_dims \
+        --harness verify_checked_fdtd_grid_dims_cube_overflow \
+        --harness verify_checked_fdtd_grid_dims_stride_overflow
     else
       echo "ERROR: cargo-kani required for Tier 3 Kani checks" >&2
       exit 1
@@ -229,24 +243,24 @@ run_tier3() {
     if command -v cargo-bolero >/dev/null 2>&1; then
       run_step "Bolero time-boxed libFuzzer + ASan campaigns (900s/target)" bash -c '
         set -euo pipefail
-        cargo +nightly bolero test -p geom --engine libfuzzer --sanitizer address --timeout 900 fuzz_gds_raw_bytes_no_panic
-        cargo +nightly bolero test -p geom --engine libfuzzer --sanitizer address --timeout 900 fuzz_gds_structured_paths_rec_box_and_library_no_panic
-        cargo +nightly bolero test -p nyx-storage --engine libfuzzer --sanitizer address --timeout 900 fuzz_nyx_storage_arbitrary_bytes_no_panic
-        cargo +nightly bolero test -p nyx-storage --engine libfuzzer --sanitizer address --timeout 900 fuzz_nyx_storage_mutated_hdf5_images_and_budgets_no_panic
-        cargo +nightly bolero test -p nyx-script --engine libfuzzer --sanitizer address --timeout 900 fuzz_trace_guard_and_formula_parse_no_panic
-        cargo +nightly bolero test -p nyx-script --engine libfuzzer --sanitizer address --timeout 900 fuzz_kernel_timeout_and_bounded_printer_no_panic
-        cargo +nightly bolero test -p nyx-engine --engine libfuzzer --sanitizer address --timeout 900 fuzz_path_guard_and_material_validation_no_panic
-        cargo +nightly bolero test -p nyx-engine --engine libfuzzer --sanitizer address --timeout 900 fuzz_archive_raw_and_crafted_zips_no_panic
-        cargo +nightly bolero test -p nyx-mcp --engine libfuzzer --sanitizer address --timeout 900 fuzz_read_bounded_line_arbitrary_bytes_and_chunking
-        cargo +nightly bolero test -p nyx-mcp --engine libfuzzer --sanitizer address --timeout 900 fuzz_pump_reader_json_rpc_and_overload_invariants
-        cargo +nightly bolero test -p nyx-mcp --engine libfuzzer --sanitizer address --timeout 900 fuzz_session_name_backlog_and_session_cap_no_panic
+        cargo +nightly bolero test -p geom --engine libfuzzer --sanitizer address -T 900s fuzz_gds::fuzz_gds_raw_bytes_no_panic
+        cargo +nightly bolero test -p geom --engine libfuzzer --sanitizer address -T 900s fuzz_gds::fuzz_gds_structured_paths_rec_box_and_library_no_panic
+        cargo +nightly bolero test -p nyx-storage --engine libfuzzer --sanitizer address -T 900s fuzz_nyx_storage::fuzz_nyx_storage_arbitrary_bytes_no_panic
+        cargo +nightly bolero test -p nyx-storage --engine libfuzzer --sanitizer address -T 900s fuzz_nyx_storage::fuzz_nyx_storage_mutated_hdf5_images_and_budgets_no_panic
+        cargo +nightly bolero test -p nyx-script --engine libfuzzer --sanitizer address -T 900s fuzz_script_trace::fuzz_trace_guard_and_formula_parse_no_panic
+        cargo +nightly bolero test -p nyx-script --engine libfuzzer --sanitizer address -T 900s fuzz_script_trace::fuzz_kernel_timeout_and_bounded_printer_no_panic
+        cargo +nightly bolero test -p nyx-engine --engine libfuzzer --sanitizer address -T 900s fuzz_path_and_archive::fuzz_path_guard_and_material_validation_no_panic
+        cargo +nightly bolero test -p nyx-engine --engine libfuzzer --sanitizer address -T 900s fuzz_path_and_archive::fuzz_archive_raw_and_crafted_zips_no_panic
+        cargo +nightly bolero test -p nyx-mcp --engine libfuzzer --sanitizer address -T 900s fuzz_mcp_framing::fuzz_read_bounded_line_arbitrary_bytes_and_chunking
+        cargo +nightly bolero test -p nyx-mcp --engine libfuzzer --sanitizer address -T 900s fuzz_mcp_framing::fuzz_pump_reader_json_rpc_and_overload_invariants
+        cargo +nightly bolero test -p nyx-mcp --engine libfuzzer --sanitizer address -T 900s fuzz_mcp_framing::fuzz_session_name_backlog_and_session_cap_no_panic
       '
     else
       echo "ERROR: cargo-bolero required for Linux Tier 3 fuzzing checks" >&2
       exit 1
     fi
   else
-    echo "NOTE: Nightly Miri, Kani (K1-K3), and Bolero LibFuzzer+ASan run on Linux."
+    echo "NOTE: Nightly Miri, Kani (K1-K4), and Bolero LibFuzzer+ASan run on Linux."
   fi
 }
 

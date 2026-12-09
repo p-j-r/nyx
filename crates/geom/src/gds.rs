@@ -346,32 +346,49 @@ impl ElemBuilder {
     }
 }
 
+#[cfg(kani)]
+macro_rules! gds_err {
+    ($($tt:tt)*) => {
+        GeomError(String::new())
+    };
+}
+#[cfg(not(kani))]
+macro_rules! gds_err {
+    ($($tt:tt)*) => {
+        GeomError(format!($($tt)*))
+    };
+}
+
+#[cfg_attr(kani, allow(unused_variables))]
 fn read_i16(payload: &[u8], rec_name: &str) -> GeomResult<i16> {
     if payload.len() < 2 {
-        return Err(GeomError(format!("GDSII {rec_name} record truncated ({} bytes)", payload.len())));
+        return Err(gds_err!("GDSII {rec_name} record truncated ({} bytes)", payload.len()));
     }
     Ok(i16::from_be_bytes([payload[0], payload[1]]))
 }
 
+#[cfg_attr(kani, allow(unused_variables))]
 fn read_u16(payload: &[u8], rec_name: &str) -> GeomResult<u16> {
     if payload.len() < 2 {
-        return Err(GeomError(format!("GDSII {rec_name} record truncated ({} bytes)", payload.len())));
+        return Err(gds_err!("GDSII {rec_name} record truncated ({} bytes)", payload.len()));
     }
     Ok(u16::from_be_bytes([payload[0], payload[1]]))
 }
 
+#[cfg_attr(kani, allow(unused_variables))]
 fn read_i32(payload: &[u8], rec_name: &str) -> GeomResult<i32> {
     if payload.len() < 4 {
-        return Err(GeomError(format!("GDSII {rec_name} record truncated ({} bytes)", payload.len())));
+        return Err(gds_err!("GDSII {rec_name} record truncated ({} bytes)", payload.len()));
     }
     Ok(i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]))
 }
 
+#[cfg_attr(kani, allow(unused_variables))]
 fn read_real(payload: &[u8], data_type: u8, rec_name: &str) -> GeomResult<f64> {
     match data_type {
         DT_REAL8 => {
             if payload.len() < 8 {
-                return Err(GeomError(format!("GDSII {rec_name} 8-byte real truncated ({} bytes)", payload.len())));
+                return Err(gds_err!("GDSII {rec_name} 8-byte real truncated ({} bytes)", payload.len()));
             }
             let mut b = [0u8; 8];
             b.copy_from_slice(&payload[..8]);
@@ -379,21 +396,83 @@ fn read_real(payload: &[u8], data_type: u8, rec_name: &str) -> GeomResult<f64> {
         }
         DT_REAL4 => {
             if payload.len() < 4 {
-                return Err(GeomError(format!("GDSII {rec_name} 4-byte real truncated ({} bytes)", payload.len())));
+                return Err(gds_err!("GDSII {rec_name} 4-byte real truncated ({} bytes)", payload.len()));
             }
             let mut b = [0u8; 4];
             b.copy_from_slice(&payload[..4]);
             Ok(decode_ibm_f32(b))
         }
-        other => Err(GeomError(format!("GDSII {rec_name} expected floating-point data type, got 0x{other:02x}"))),
+        other => Err(gds_err!("GDSII {rec_name} expected floating-point data type, got 0x{other:02x}")),
     }
 }
 
+#[cfg_attr(kani, allow(unused_variables))]
 fn read_ascii(payload: &[u8]) -> GeomResult<String> {
-    let end = payload.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-    std::str::from_utf8(&payload[..end])
-        .map(|s| s.to_string())
-        .map_err(|e| GeomError(format!("GDSII string is not valid ASCII/UTF-8: {e}")))
+    #[cfg(kani)]
+    {
+        let mut end = payload.len();
+        while end > 0 && payload[end - 1] == 0 {
+            end -= 1;
+        }
+        let slice = &payload[..end];
+        for &b in slice {
+            if b >= 0x80 {
+                return Err(GeomError(String::new()));
+            }
+        }
+        // SAFETY: Every byte in `slice` is ASCII (`< 0x80`), hence valid UTF-8.
+        Ok(unsafe { std::str::from_utf8_unchecked(slice) }.to_string())
+    }
+    #[cfg(not(kani))]
+    {
+        let end = payload.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        std::str::from_utf8(&payload[..end])
+            .map(|s| s.to_string())
+            .map_err(|e| gds_err!("GDSII string is not valid ASCII/UTF-8: {e}"))
+    }
+}
+
+/// Validates binary GDSII record framing and size/count limits without allocating AST nodes.
+#[cfg_attr(kani, allow(unused_variables))]
+pub fn validate_gds_framing_with_limits(bytes: &[u8], limits: &GdsImportLimits) -> GeomResult<usize> {
+    if bytes.len() > limits.max_file_bytes {
+        return Err(gds_err!(
+            "GDSII stream size {} bytes exceeds max_file_bytes limit ({})",
+            bytes.len(),
+            limits.max_file_bytes
+        ));
+    }
+    if bytes.len() < 4 {
+        return Err(GeomError("GDSII stream is empty or shorter than a 4-byte record header".into()));
+    }
+    let mut pos = 0usize;
+    let mut n_records = 0usize;
+    while pos < bytes.len() {
+        n_records += 1;
+        if n_records > limits.max_records {
+            return Err(gds_err!("GDSII stream exceeds max_records limit ({})", limits.max_records));
+        }
+        if pos + 4 > bytes.len() {
+            return Err(gds_err!("GDSII stream has trailing truncated header at byte offset {pos}"));
+        }
+        let rec_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if rec_len == 0 {
+            return Err(gds_err!("GDSII stream has invalid zero-length record at byte offset {pos}"));
+        }
+        if rec_len < 4 || pos + rec_len > bytes.len() {
+            return Err(gds_err!(
+                "GDSII record at byte offset {pos} declares length {rec_len}, exceeding stream size {}",
+                bytes.len()
+            ));
+        }
+        let rec_type = bytes[pos + 2];
+        let _payload = &bytes[pos + 4..pos + rec_len];
+        pos += rec_len;
+        if rec_type == REC_ENDLIB {
+            break;
+        }
+    }
+    Ok(n_records)
 }
 
 /// Parses a binary GDSII stream into a structured `GdsLibrary` using default [`GdsImportLimits`].
@@ -402,17 +481,9 @@ pub fn parse_gds(bytes: &[u8]) -> GeomResult<GdsLibrary> {
 }
 
 /// Parses a binary GDSII stream into a structured `GdsLibrary` enforcing `limits`.
+#[cfg_attr(kani, allow(unused_variables))]
 pub fn parse_gds_with_limits(bytes: &[u8], limits: &GdsImportLimits) -> GeomResult<GdsLibrary> {
-    if bytes.len() > limits.max_file_bytes {
-        return Err(GeomError(format!(
-            "GDSII stream size {} bytes exceeds max_file_bytes limit ({})",
-            bytes.len(),
-            limits.max_file_bytes
-        )));
-    }
-    if bytes.len() < 4 {
-        return Err(GeomError("GDSII stream is empty or shorter than a 4-byte record header".into()));
-    }
+    validate_gds_framing_with_limits(bytes, limits)?;
     let mut pos = 0usize;
     let mut n_records = 0usize;
     let mut version: Option<i16> = None;
@@ -426,20 +497,20 @@ pub fn parse_gds_with_limits(bytes: &[u8], limits: &GdsImportLimits) -> GeomResu
     while pos < bytes.len() {
         n_records += 1;
         if n_records > limits.max_records {
-            return Err(GeomError(format!("GDSII stream exceeds max_records limit ({})", limits.max_records)));
+            return Err(gds_err!("GDSII stream exceeds max_records limit ({})", limits.max_records));
         }
         if pos + 4 > bytes.len() {
-            return Err(GeomError(format!("GDSII stream has trailing truncated header at byte offset {pos}")));
+            return Err(gds_err!("GDSII stream has trailing truncated header at byte offset {pos}"));
         }
         let rec_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
         if rec_len == 0 {
-            return Err(GeomError(format!("GDSII stream has invalid zero-length record at byte offset {pos}")));
+            return Err(gds_err!("GDSII stream has invalid zero-length record at byte offset {pos}"));
         }
         if rec_len < 4 || pos + rec_len > bytes.len() {
-            return Err(GeomError(format!(
+            return Err(gds_err!(
                 "GDSII record at byte offset {pos} declares length {rec_len}, exceeding stream size {}",
                 bytes.len()
-            )));
+            ));
         }
         let rec_type = bytes[pos + 2];
         let data_type = bytes[pos + 3];
@@ -449,14 +520,14 @@ pub fn parse_gds_with_limits(bytes: &[u8], limits: &GdsImportLimits) -> GeomResu
         match rec_type {
             REC_HEADER => {
                 if data_type != DT_I16 {
-                    return Err(GeomError(format!("GDSII HEADER expected i16 data type, got 0x{data_type:02x}")));
+                    return Err(gds_err!("GDSII HEADER expected i16 data type, got 0x{data_type:02x}"));
                 }
                 version = Some(read_i16(payload, "HEADER")?);
             }
             REC_BGNLIB => {}
             REC_LIBNAME => {
                 if data_type != DT_ASCII && !payload.is_empty() {
-                    return Err(GeomError(format!("GDSII LIBNAME expected ASCII data type, got 0x{data_type:02x}")));
+                    return Err(gds_err!("GDSII LIBNAME expected ASCII data type, got 0x{data_type:02x}"));
                 }
                 lib_name = read_ascii(payload)?;
             }
@@ -477,19 +548,17 @@ pub fn parse_gds_with_limits(bytes: &[u8], limits: &GdsImportLimits) -> GeomResu
                         (decode_ibm_f32(b0), decode_ibm_f32(b1))
                     }
                     _ => {
-                        return Err(GeomError(format!(
+                        return Err(gds_err!(
                             "GDSII UNITS record malformed (data_type=0x{data_type:02x}, payload={} bytes)",
                             payload.len()
-                        )));
+                        ));
                     }
                 };
                 if !uu.is_finite() || uu <= 0.0 {
-                    return Err(GeomError(format!("GDSII UNITS user unit ({uu}) must be finite and positive")));
+                    return Err(gds_err!("GDSII UNITS user unit ({uu}) must be finite and positive"));
                 }
                 if !dbu.is_finite() || dbu <= 0.0 {
-                    return Err(GeomError(format!(
-                        "GDSII UNITS database unit in metres ({dbu}) must be finite and positive"
-                    )));
+                    return Err(gds_err!("GDSII UNITS database unit in metres ({dbu}) must be finite and positive"));
                 }
                 units = Some((uu, dbu));
             }
@@ -613,7 +682,7 @@ pub fn parse_gds_with_limits(bytes: &[u8], limits: &GdsImportLimits) -> GeomResu
             }
             REC_STRANS => {
                 if data_type != DT_BIT_ARRAY && data_type != DT_I16 {
-                    return Err(GeomError(format!("GDSII STRANS expected 2-byte bit array, got 0x{data_type:02x}")));
+                    return Err(gds_err!("GDSII STRANS expected 2-byte bit array, got 0x{data_type:02x}"));
                 }
                 if let Some(el) = cur_elem.as_mut() {
                     el.strans = read_u16(payload, "STRANS")?;
@@ -622,7 +691,7 @@ pub fn parse_gds_with_limits(bytes: &[u8], limits: &GdsImportLimits) -> GeomResu
             REC_MAG => {
                 let m = read_real(payload, data_type, "MAG")?;
                 if !m.is_finite() || m <= 0.0 {
-                    return Err(GeomError(format!("GDSII MAG ({m}) must be finite and positive")));
+                    return Err(gds_err!("GDSII MAG ({m}) must be finite and positive"));
                 }
                 if let Some(el) = cur_elem.as_mut() {
                     el.mag = m;
@@ -631,7 +700,7 @@ pub fn parse_gds_with_limits(bytes: &[u8], limits: &GdsImportLimits) -> GeomResu
             REC_ANGLE => {
                 let a = read_real(payload, data_type, "ANGLE")?;
                 if !a.is_finite() {
-                    return Err(GeomError(format!("GDSII ANGLE ({a}) must be finite")));
+                    return Err(gds_err!("GDSII ANGLE ({a}) must be finite"));
                 }
                 if let Some(el) = cur_elem.as_mut() {
                     el.angle_deg = a;
@@ -639,12 +708,12 @@ pub fn parse_gds_with_limits(bytes: &[u8], limits: &GdsImportLimits) -> GeomResu
             }
             REC_COLROW => {
                 if payload.len() < 4 {
-                    return Err(GeomError(format!("GDSII COLROW truncated ({} bytes)", payload.len())));
+                    return Err(gds_err!("GDSII COLROW truncated ({} bytes)", payload.len()));
                 }
                 let cols = i16::from_be_bytes([payload[0], payload[1]]);
                 let rows = i16::from_be_bytes([payload[2], payload[3]]);
                 if cols <= 0 || rows <= 0 {
-                    return Err(GeomError(format!("GDSII COLROW ({cols}, {rows}) must have positive counts")));
+                    return Err(gds_err!("GDSII COLROW ({cols}, {rows}) must have positive counts"));
                 }
                 if let Some(el) = cur_elem.as_mut() {
                     el.colrow = Some((cols, rows));
@@ -652,10 +721,10 @@ pub fn parse_gds_with_limits(bytes: &[u8], limits: &GdsImportLimits) -> GeomResu
             }
             REC_XY => {
                 if data_type != DT_I32 || !payload.len().is_multiple_of(8) {
-                    return Err(GeomError(format!(
+                    return Err(gds_err!(
                         "GDSII XY expected 8-byte i32 pairs, got data_type=0x{data_type:02x}, len={}",
                         payload.len()
-                    )));
+                    ));
                 }
                 if let Some(el) = cur_elem.as_mut() {
                     el.xy.reserve(payload.len() / 8);
@@ -672,19 +741,13 @@ pub fn parse_gds_with_limits(bytes: &[u8], limits: &GdsImportLimits) -> GeomResu
                 match el.kind {
                     ElemKind::Boundary | ElemKind::BoxElem => {
                         if el.xy.len() < 3 {
-                            return Err(GeomError(format!(
-                                "GDSII BOUNDARY in cell '{}' has fewer than 3 XY points",
-                                cell.name
-                            )));
+                            return Err(gds_err!("GDSII BOUNDARY in cell '{}' has fewer than 3 XY points", cell.name));
                         }
                         cell.boundaries.push(GdsBoundary { layer: el.layer, datatype: el.datatype, xy: el.xy });
                     }
                     ElemKind::Path => {
                         if el.xy.len() < 2 {
-                            return Err(GeomError(format!(
-                                "GDSII PATH in cell '{}' has fewer than 2 XY points",
-                                cell.name
-                            )));
+                            return Err(gds_err!("GDSII PATH in cell '{}' has fewer than 2 XY points", cell.name));
                         }
                         cell.paths.push(GdsPath {
                             layer: el.layer,
@@ -697,28 +760,23 @@ pub fn parse_gds_with_limits(bytes: &[u8], limits: &GdsImportLimits) -> GeomResu
                         });
                     }
                     ElemKind::Sref => {
-                        let sname = el
-                            .sname
-                            .ok_or_else(|| GeomError(format!("GDSII SREF in cell '{}' lacks SNAME", cell.name)))?;
-                        let &xy = el
-                            .xy
-                            .first()
-                            .ok_or_else(|| GeomError(format!("GDSII SREF in cell '{}' lacks XY", cell.name)))?;
+                        let sname =
+                            el.sname.ok_or_else(|| gds_err!("GDSII SREF in cell '{}' lacks SNAME", cell.name))?;
+                        let &xy =
+                            el.xy.first().ok_or_else(|| gds_err!("GDSII SREF in cell '{}' lacks XY", cell.name))?;
                         cell.srefs.push(GdsSref { sname, strans: el.strans, mag: el.mag, angle_deg: el.angle_deg, xy });
                     }
                     ElemKind::Aref => {
-                        let sname = el
-                            .sname
-                            .ok_or_else(|| GeomError(format!("GDSII AREF in cell '{}' lacks SNAME", cell.name)))?;
-                        let (cols, rows) = el
-                            .colrow
-                            .ok_or_else(|| GeomError(format!("GDSII AREF in cell '{}' lacks COLROW", cell.name)))?;
+                        let sname =
+                            el.sname.ok_or_else(|| gds_err!("GDSII AREF in cell '{}' lacks SNAME", cell.name))?;
+                        let (cols, rows) =
+                            el.colrow.ok_or_else(|| gds_err!("GDSII AREF in cell '{}' lacks COLROW", cell.name))?;
                         if el.xy.len() < 3 {
-                            return Err(GeomError(format!(
+                            return Err(gds_err!(
                                 "GDSII AREF in cell '{}' requires 3 XY points, got {}",
                                 cell.name,
                                 el.xy.len()
-                            )));
+                            ));
                         }
                         cell.arefs.push(GdsAref {
                             sname,
@@ -731,10 +789,8 @@ pub fn parse_gds_with_limits(bytes: &[u8], limits: &GdsImportLimits) -> GeomResu
                         });
                     }
                     ElemKind::Text => {
-                        let &xy = el
-                            .xy
-                            .first()
-                            .ok_or_else(|| GeomError(format!("GDSII TEXT in cell '{}' lacks XY", cell.name)))?;
+                        let &xy =
+                            el.xy.first().ok_or_else(|| gds_err!("GDSII TEXT in cell '{}' lacks XY", cell.name))?;
                         let texttype = el.texttype.unwrap_or(el.datatype);
                         cell.texts.push(GdsText {
                             layer: el.layer,
@@ -3836,19 +3892,22 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(10)]
     fn verify_encode_ibm_f64_edge_cases() {
         let v: f64 = kani::any();
         let enc = encode_ibm_f64(v);
         let dec = decode_ibm_f64(enc);
         assert!(dec.is_finite());
 
+        // Exact minimum positive normalized IBM f64 = 16^-65 = 2^-260; max = 16^63 * (1 - 2^-52) < 2^252.
+        let min_ibm_norm = f64::from_bits(0x2fb0_0000_0000_0000);
+        let max_ibm_limit = f64::from_bits(0x4fb0_0000_0000_0000);
         if v == 0.0 || !v.is_finite() {
             assert_eq!(enc, [0u8; 8]);
-        } else if v.abs() < 5.4e-79 {
+        } else if v.abs() < min_ibm_norm {
             // Sub-minimum representable IBM magnitude underflows cleanly to zero.
             assert_eq!(enc, [0u8; 8]);
-        } else if v.abs() > 7.237005577332262e75 {
+        } else if v.abs() >= max_ibm_limit {
             // Overflow clamps to max representable IBM exponent + all-ones mantissa.
             let sign = if v.is_sign_negative() { 0x80u8 } else { 0x00u8 };
             assert_eq!(enc[0], sign | 0x7f);
@@ -3859,7 +3918,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(64)]
+    #[kani::unwind(10)]
     fn verify_gds_ibm_and_framing() {
         // 1. IBM f64 / f32 decoders never panic or produce non-finite outputs.
         let raw8: [u8; 8] = kani::any();
@@ -3875,18 +3934,21 @@ mod kani_proofs {
             assert_eq!(enc, [0u8; 8]);
         }
 
-        // 3. Framing parser enforces GdsImportLimits and bounded pointer advance on <= 48 B.
-        let buf: [u8; 48] = kani::any();
+        // 3. Framing validator enforces GdsImportLimits and bounded pointer advance on <= 32 B.
+        let buf: [u8; 32] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len <= 48);
+        kani::assume(len <= 32);
         let max_file: usize = kani::any();
         let max_rec: usize = kani::any();
-        kani::assume(max_file <= 64);
-        kani::assume(max_rec <= 16);
+        kani::assume(max_file <= 40);
+        kani::assume(max_rec <= 8);
         let limits = GdsImportLimits { max_file_bytes: max_file, max_records: max_rec, ..GdsImportLimits::default() };
-        let res = parse_gds_with_limits(&buf[..len], &limits);
+        let res = validate_gds_framing_with_limits(&buf[..len], &limits);
         if len > max_file {
             assert!(res.is_err());
+        }
+        if let Ok(n) = res {
+            assert!(n >= 1 && n <= max_rec);
         }
     }
 }

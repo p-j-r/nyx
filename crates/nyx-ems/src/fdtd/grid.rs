@@ -47,9 +47,12 @@ pub fn checked_fdtd_grid_dims(
         .and_then(|v| v.checked_mul(nz as u128))
         .ok_or_else(|| "FDTD cell count nx * ny * nz overflows u128".to_string())?;
     if total_cells > max_cells as u128 {
+        #[cfg(not(kani))]
         return Err(format!(
             "FDTD grid ({nx} x {ny} x {nz} = {total_cells} cells) exceeds MAX_FDTD_CELLS limit ({max_cells}); coarsen grid spacing or raise max_fdtd_cells"
         ));
+        #[cfg(kani)]
+        return Err("FDTD grid exceeds MAX_FDTD_CELLS limit".into());
     }
     let nz_pad_u128 = ((nz as u128) + 1 + 7) & !7;
     let stride_y_u128 = nz_pad_u128;
@@ -1130,13 +1133,8 @@ mod sec22_tests {
 mod kani_proofs {
     use super::*;
 
-    #[kani::proof]
-    fn verify_checked_fdtd_grid_dims() {
-        let nx: usize = kani::any();
-        let ny: usize = kani::any();
-        let nz: usize = kani::any();
-        let max_cells: usize = kani::any();
-
+    #[inline(always)]
+    fn check_fdtd_dims_invariants(nx: usize, ny: usize, nz: usize, max_cells: usize) {
         if let Ok((nz_pad, stride_x, stride_y, slab_len)) = checked_fdtd_grid_dims(nx, ny, nz, max_cells) {
             assert!(max_cells >= 1);
             let total_cells = (nx as u128) * (ny as u128) * (nz as u128);
@@ -1147,6 +1145,40 @@ mod kani_proofs {
             assert_eq!(stride_x, (ny + 1) * nz_pad);
             assert_eq!(slab_len, (nx + 1) * stride_x);
             assert!(slab_len.checked_add(7).is_some());
+        }
+    }
+
+    #[kani::proof]
+    fn verify_checked_fdtd_grid_dims() {
+        let nx = kani::any::<u8>() as usize;
+        let ny = kani::any::<u8>() as usize;
+        let nz = kani::any::<u8>() as usize;
+        let max_cells: usize = kani::any();
+        check_fdtd_dims_invariants(nx, ny, nz, max_cells);
+    }
+
+    #[kani::proof]
+    fn verify_checked_fdtd_grid_dims_cube_overflow() {
+        let nx = ((1usize << 21) - 4) + (kani::any::<u8>() as usize & 7);
+        let ny = ((1usize << 21) - 4) + (kani::any::<u8>() as usize & 7);
+        let nz = ((1usize << 21) - 4) + (kani::any::<u8>() as usize & 7);
+        let max_cells: usize = kani::any();
+        check_fdtd_dims_invariants(nx, ny, nz, max_cells);
+    }
+
+    #[kani::proof]
+    fn verify_checked_fdtd_grid_dims_stride_overflow() {
+        let max_cells: usize = kani::any();
+        let a = (kani::any::<u8>() & 7) as usize;
+        let b = (kani::any::<u8>() & 3) as usize;
+        let c = (kani::any::<u8>() & 3) as usize;
+        let axis: u8 = kani::any();
+        kani::assume(axis < 4);
+        match axis {
+            0 => check_fdtd_dims_invariants(b, c, ((1usize << 61) - 4) + a, max_cells),
+            1 => check_fdtd_dims_invariants(b, c, usize::MAX - a, max_cells),
+            2 => check_fdtd_dims_invariants(((1usize << 61) - 4) + a, b, c, max_cells),
+            _ => check_fdtd_dims_invariants(b, ((1usize << 61) - 4) + a, c, max_cells),
         }
     }
 }

@@ -2298,7 +2298,81 @@ mod tests {
     use crate::validate::check_params;
     use serde_json::json;
     use std::path::Path;
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
+
+    fn shared_test_library() -> Arc<femcore::material::Library> {
+        static LIB: OnceLock<Arc<femcore::material::Library>> = OnceLock::new();
+        Arc::clone(LIB.get_or_init(|| {
+            let lib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials");
+            #[cfg(not(miri))]
+            let lib = femcore::material::Library::load_dir(&lib_dir).expect("load material library");
+            #[cfg(miri)]
+            let lib = {
+                // Concise format-2 fixtures (without long citations or large tabulated arrays)
+                // so Miri tests the exact material decoding logic without spending minutes in TOML parsing.
+                let fixtures: &[(&str, &str)] = &[
+                    (
+                        "silicon_4k",
+                        "format = 2\nname = \"silicon_4k\"\nreference_temperature = \"4.0 K\"\n\
+                        [dielectric]\neps_clamped = 11.45\nloss_tangent = 2.0e-7\n\
+                        [interfaces.sa]\noxide = \"SiO2\"\nthickness = \"2.0 nm\"\neps_r = 3.9\ntan_delta_tls_0 = 1.5e-3\ne_crit = \"15 V/m\"\n\
+                        [interfaces.ms]\noxide = \"Si/AlOx\"\nthickness = \"2.0 nm\"\neps_r = 9.8\ntan_delta_tls_0 = 1.5e-3\ne_crit = \"10.0 V/m\"\n",
+                    ),
+                    (
+                        "aluminium_sc_emft",
+                        "format = 2\nname = \"aluminium_sc_emft\"\nreference_temperature = \"0.01 K\"\n\
+                        [interfaces.ma]\noxide = \"AlOx\"\nthickness = \"3.0 nm\"\neps_r = 9.8\ntan_delta_tls_0 = 1.5e-3\ne_crit = \"10.0 V/m\"\n",
+                    ),
+                    (
+                        "aluminum_nitride_piezomumps",
+                        "format = 2\nname = \"aluminum_nitride_piezomumps\"\npoint_group = \"6mm\"\nreference_temperature = \"293.15 K\"\ndensity = \"3260 kg/m^3\"\n\
+                        [elastic]\nunit = \"GPa\"\nE = 330.0\nnu = 0.24\n\
+                        [dielectric]\neps_clamped = 9.5\nloss_tangent = 1.5e-3\n\
+                        [piezoelectric]\nform = \"strain_charge\"\nunit = \"pC/N\"\nd31 = -2.0\nd33 = 4.5\nd15 = -3.6\n\
+                        [optical]\nmodel = \"constant\"\nn = 2.02\nk = 0.0\n",
+                    ),
+                    (
+                        "gold",
+                        "format = 2\nname = \"gold\"\nkind = \"metal\"\npoint_group = \"isotropic\"\nreference_temperature = \"293.15 K\"\n\
+                        [electrical]\nconductivity = 4.52e7\nconductivity_unit = \"S/m\"\n",
+                    ),
+                    (
+                        "sapphire",
+                        "format = 2\nname = \"sapphire\"\nkind = \"crystalline\"\npoint_group = \"-3m\"\ncrystal_setting = \"IEEE-1987\"\nreference_temperature = \"293.15 K\"\n\
+                        [thermal]\nconductivity = { perp = 23.0, par = 25.8 }\nconductivity_unit = \"W/(m*K)\"\n\
+                        [dielectric]\neps_clamped = { perp = 9.4, par = 11.5 }\nloss_tangent = 1.0e-5\n",
+                    ),
+                    (
+                        "silicon",
+                        "format = 2\nname = \"silicon\"\npoint_group = \"m-3m\"\nreference_temperature = \"293.15 K\"\n\
+                        [dielectric]\neps_clamped = 11.7\nloss_tangent = 5.0e-6\n\
+                        [optical]\nmodel = \"constant\"\nn = 3.48\nk = 0.0\n",
+                    ),
+                    (
+                        "lithium_niobate_mgo",
+                        "format = 2\nname = \"lithium_niobate_mgo\"\nkind = \"crystalline\"\npoint_group = \"3m\"\ncrystal_setting = \"IEEE-1987\"\nreference_temperature = \"294.15 K\"\n\
+                        [dielectric]\neps_clamped = { perp = 44.3, par = 27.9 }\neps_free = { perp = 85.2, par = 28.7 }\nloss_tangent = 5.0e-4\n\
+                        [electro_optic]\nwavelength = \"633 nm\"\nunit = \"pm/V\"\n\
+                        [electro_optic.clamped]\nr13 = 8.6\nr22 = 3.4\nr33 = 28.6\nr51 = 28.0\n\
+                        [electro_optic.free]\nr13 = 9.6\nr22 = 6.8\nr33 = 30.9\nr51 = 32.6\n",
+                    ),
+                    (
+                        "silica",
+                        "format = 2\nname = \"silica\"\nkind = \"amorphous\"\npoint_group = \"isotropic\"\nreference_temperature = \"293.15 K\"\n\
+                        [dielectric]\neps_clamped = 3.75\nloss_tangent = 1.0e-4\n\
+                        [optical]\nwavelength_unit = \"um\"\nrange = [0.21, 6.7]\nmodel = \"sellmeier\"\nB = [0.6961663, 0.4079426, 0.8974794]\nlambda0 = [0.0684043, 0.1162414, 9.896161]\n",
+                    ),
+                ];
+                let texts: std::collections::BTreeMap<String, String> =
+                    fixtures.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+                let _ = &lib_dir;
+                femcore::material::Library::default()
+                    .with_texts(&texts)
+                    .expect("load miri material subset")
+            };
+            Arc::new(lib)
+        }))
+    }
 
     struct DummyResolver;
     impl LabelResolver for DummyResolver {
@@ -2390,8 +2464,7 @@ mod tests {
 
     #[test]
     fn tls_interfaces_resolve_from_material_library() {
-        let lib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials");
-        let lib = Arc::new(femcore::material::Library::load_dir(&lib_dir).expect("load material library"));
+        let lib = shared_test_library();
         let mut ctx = Ctx::new(&DummyResolver);
         ctx.library = Some(lib);
 
@@ -2419,8 +2492,7 @@ mod tests {
 
     #[test]
     fn sms_decode_keeps_piezo_on_isotropic_host_and_never_loads_optical_or_sigma() {
-        let lib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials");
-        let lib = Arc::new(femcore::material::Library::load_dir(&lib_dir).expect("load material library"));
+        let lib = shared_test_library();
         let mut ctx = Ctx::new(&DummyResolver);
         ctx.library = Some(lib);
         ctx.wavelength = Some(1.55e-6); // Must be ignored for sms!
@@ -2475,8 +2547,7 @@ mod tests {
 
     #[test]
     fn ux_e2_3_library_material_with_inline_overrides_roundtrips_and_preserves_base() {
-        let lib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials");
-        let lib = Arc::new(femcore::material::Library::load_dir(&lib_dir).expect("load material library"));
+        let lib = shared_test_library();
 
         // 1. {"material": "silicon", "loss_tangent": 1e-4} decodes eps_r = 11.45 and eps_r_im = 11.45 * 1e-4
         let raw_si = json!({
@@ -2533,8 +2604,7 @@ mod tests {
 
     #[test]
     fn ax_em_6_optical_only_custom_material_works_at_microwave_while_dual_materials_preserve_microwave_dielectric() {
-        let lib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials");
-        let base_lib = femcore::material::Library::load_dir(&lib_dir).expect("load material library");
+        let base_lib = shared_test_library();
         let custom_texts = std::collections::BTreeMap::from([(
             "custom_opt_only".to_string(),
             r#"
@@ -2610,9 +2680,7 @@ reference_temperature = "293.15 K"
         assert!(materials_by_label(&spec_neg, &ctx, &ems_props).is_err());
 
         // 4. AX-8 + FR-E2-4 check: silica provenance + clamped vs free EO tensor on lithium_niobate_mgo
-        let lib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials");
-        let lib = femcore::material::Library::load_dir(&lib_dir).expect("load library");
-        ctx.library = Some(Arc::new(lib));
+        ctx.library = Some(shared_test_library());
         ctx.wavelength = Some(1.55e-6);
         ctx.frequency = Some(299_792_458.0 / 1.55e-6);
 
@@ -2637,8 +2705,7 @@ reference_temperature = "293.15 K"
 
     #[test]
     fn ux_e3_2_faraday_rotation_deg_per_cm_converts_to_gyrotropy() {
-        let lib_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../materials");
-        let lib = Arc::new(femcore::material::Library::load_dir(&lib_dir).expect("load library"));
+        let lib = shared_test_library();
         let ems_props = vec![
             PropDesc::new("eps_r", "Permittivity", "", PropKind::Tensor, &[], Some(1.0)),
             PropDesc::new("mu_r", "Permeability", "", PropKind::Tensor, &[], Some(1.0)),

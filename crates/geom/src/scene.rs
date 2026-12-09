@@ -7338,8 +7338,9 @@ mod tests {
 
     #[test]
     fn simplify_large_union_deduplicates_deterministically() {
-        let mut prims = Vec::with_capacity(2_048);
-        for i in 0..2_048usize {
+        let n: usize = if cfg!(miri) { 64 } else { 2_048 };
+        let mut prims = Vec::with_capacity(n);
+        for i in 0..n {
             let x = i as f64;
             prims.push(Arc::new(
                 Prim::new_styled(
@@ -7355,13 +7356,13 @@ mod tests {
                 .unwrap(),
             ));
         }
-        let mut children = Vec::with_capacity(4_096);
-        for i in 0..2_048 {
-            children.push(Node::Prim(2_047 - i));
-            children.push(Node::Prim(2_047 - i));
+        let mut children = Vec::with_capacity(2 * n);
+        for i in 0..n {
+            children.push(Node::Prim(n - 1 - i));
+            children.push(Node::Prim(n - 1 - i));
         }
         let simplified = Node::Union(children).simplify(&prims);
-        let expected: Vec<Node> = (0..2_048).map(|i| Node::Prim(2_047 - i)).collect();
+        let expected: Vec<Node> = (0..n).map(|i| Node::Prim(n - 1 - i)).collect();
         assert_eq!(simplified, Node::Union(expected));
     }
 

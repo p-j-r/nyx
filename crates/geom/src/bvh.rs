@@ -699,8 +699,10 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             ((seed >> 11) as f64) / ((1u64 << 53) as f64)
         };
-        let mut entries = Vec::with_capacity(1_024);
-        for i in 0..1_024u32 {
+        let n_entries: u32 = if cfg!(miri) { 64 } else { 1_024 };
+        let n_queries: usize = if cfg!(miri) { 8 } else { 32 };
+        let mut entries = Vec::with_capacity(n_entries as usize);
+        for i in 0..n_entries {
             if i % 53 == 0 {
                 entries.push((Bbox3::EMPTY, i * 10));
                 continue;
@@ -710,8 +712,8 @@ mod tests {
             entries.push((Bbox3::new(p0, [p0[0] + ext[0], p0[1] + ext[1], p0[2] + ext[2]]), i * 10));
         }
         let bvh = Bvh3::build(entries.clone());
-        assert_eq!(bvh.len(), 1_024);
-        for q in 0..32 {
+        assert_eq!(bvh.len(), n_entries as usize);
+        for q in 0..n_queries {
             let p = [next_f() * 110.0 - 55.0, next_f() * 110.0 - 55.0, next_f() * 110.0 - 55.0];
             let pad = if q % 3 == 0 { 0.0 } else { 0.25 };
             let target = Bbox3::new([p[0] - 3.0, p[1] - 2.0, p[2] - 4.0], [p[0] + 3.0, p[1] + 2.0, p[2] + 4.0]);
