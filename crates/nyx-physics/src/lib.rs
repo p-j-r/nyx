@@ -27,6 +27,7 @@ pub mod diag;
 pub mod error;
 pub mod extensions;
 pub mod frame;
+pub mod lumped;
 pub mod physics;
 pub mod prepared;
 pub mod registry;
@@ -62,6 +63,11 @@ pub use femcore::mesh::mixed::{FacetType, MixedDiscretisation};
 /// The mesh a physics is given: the one native cell mesh, 2D or 3D (restructure phase 4, ADR 32 and 41; it was `SimplexMesh`).
 pub use femcore::mesh::Mesh;
 pub use frame::{FieldFrame, FRAME_KEY};
+pub use lumped::{
+    branch_divergence_column, calibrate_airbridge_pi_network, compute_pad_weights, s_to_y_1port, s_to_y_2port,
+    verify_branch_stamp_passive, y_to_s_1port, y_to_s_2port, AirbridgeCalibrationParams, BranchModel, LumpedBranch,
+    PadProjection, TouchstoneNetwork,
+};
 /// The numbering of unknowns (edges, P2 dofs) a kernel assembles on. Each solve builds its own from the `Mesh` with `discretise`. The type
 /// is still the solver mesh of femcore, which the window uses until phase 7. Kernels name only `Mesh` and `Discretisation`.
 pub type Discretisation = femcore::mesh::SimplexMesh;
