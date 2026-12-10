@@ -199,6 +199,7 @@ fn kernel_stage_api_is_public() {
     let _ = (nyx_ems::assemble_dispersive_qnm, nyx_ems::solve_dispersive_qnm_modes, nyx_ems::solve_dispersive_qnm);
     let _ = (nyx_ems::assemble_bloch, nyx_ems::solve_bloch_eigen, nyx_ems::bloch_fields_cells);
     let _ = (nyx_ems::assemble_eme, nyx_ems::solve_eme_cascade, nyx_ems::eme_fields);
+    let _ = (nyx_ems::EmeModeSelection::Nearest, nyx_ems::EmeModeSelection::HighestGuided);
     let _ = (nyx_ems::eme_length_sweep, nyx_ems::eme_periodicity_sweep, nyx_ems::eme_mode_sweep);
     let _ =
         (nyx_ems::assemble_nonlinear_driven, nyx_ems::solve_nonlinear_driven_system, nyx_ems::nonlinear_driven_fields);

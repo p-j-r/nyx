@@ -593,6 +593,10 @@ pub struct SolvedSliceModes {
     pub d_self_tilde: Vec<C>,
     /// Polarization & confinement classification per mode (`D1-3`).
     pub mode_info: Vec<EmeModeClassification>,
+    /// Per-slice non-PML cladding refractive-index cutoff (`WS-3.3`).
+    pub cladding_n_eff_cutoff: f64,
+    /// Per-slice maximum non-PML non-metal core refractive index (`WS-3.3`).
+    pub n_max_domain: f64,
     pub residuals: Vec<f64>,
     pub restarts: usize,
     pub converged: bool,
@@ -2933,29 +2937,54 @@ fn solve_unique_slice_modes(
         }
     }
 
+    let mut eps_slice_w = eps_base_w.clone();
+    let mut n_max_domain = 0.0_f64;
+    for ci in 0..nc {
+        let mut ep_w = eps_slice_w[ci];
+        let dom = mesh.cell_labels[ci];
+        if let (Some(td), Some(&tk)) = (problem.thermo_optic_domains.get(&dom), us.cell_avg_temps.get(ci)) {
+            if tk > 0.0 && tk.is_finite() {
+                if let Some((re, im)) = td.eval_at(tk)? {
+                    ep_w = apply_thermo_optic_to_c3(ep_w, &re, &im);
+                }
+            }
+        }
+        if let Some((r_g, p_g)) = eo_pe_domains.get(&dom) {
+            ep_w = apply_eo_pe_to_c3(
+                ep_w,
+                r_g.as_ref(),
+                p_g.as_ref(),
+                us.cell_avg_e_dc.get(ci),
+                us.cell_avg_strain.get(ci),
+            );
+        }
+        eps_slice_w[ci] = ep_w;
+        if !pml_cells[ci] {
+            let re_w = [
+                [ep_w[0][0].re, 0.5 * (ep_w[0][1].re + ep_w[1][0].re), 0.5 * (ep_w[0][2].re + ep_w[2][0].re)],
+                [0.5 * (ep_w[0][1].re + ep_w[1][0].re), ep_w[1][1].re, 0.5 * (ep_w[1][2].re + ep_w[2][1].re)],
+                [0.5 * (ep_w[0][2].re + ep_w[2][0].re), 0.5 * (ep_w[1][2].re + ep_w[2][1].re), ep_w[2][2].re],
+            ];
+            let (n_dom, is_metal) = crate::modes_complex::cell_dielectric_n_and_metal(&re_w, 1.0, 1.0);
+            if !is_metal {
+                n_max_domain = n_max_domain.max(n_dom);
+            }
+        }
+    }
+    let solve_target = if problem.eme_mode_selection == crate::problem::EmeModeSelection::HighestGuided
+        && !evanescent
+        && n_max_domain > 0.0
+    {
+        n_max_domain + 0.05
+    } else {
+        n_target
+    };
+
     if can_try_real {
         // Build cellwise real EpsCell (incorporating cell-average thermo-optic, EO, and PE perturbations when present)
         let mut eps_cells = Vec::with_capacity(nc);
         let mut real_ok = true;
-        for ci in 0..nc {
-            let mut ep_w = eps_base_w[ci];
-            let dom = mesh.cell_labels[ci];
-            if let (Some(td), Some(&tk)) = (problem.thermo_optic_domains.get(&dom), us.cell_avg_temps.get(ci)) {
-                if tk > 0.0 && tk.is_finite() {
-                    if let Some((re, im)) = td.eval_at(tk)? {
-                        ep_w = apply_thermo_optic_to_c3(ep_w, &re, &im);
-                    }
-                }
-            }
-            if let Some((r_g, p_g)) = eo_pe_domains.get(&dom) {
-                ep_w = apply_eo_pe_to_c3(
-                    ep_w,
-                    r_g.as_ref(),
-                    p_g.as_ref(),
-                    us.cell_avg_e_dc.get(ci),
-                    us.cell_avg_strain.get(ci),
-                );
-            }
+        for &ep_w in &eps_slice_w {
             let re_w = [
                 [ep_w[0][0].re, ep_w[0][1].re, ep_w[0][2].re],
                 [ep_w[1][0].re, ep_w[1][1].re, ep_w[1][2].re],
@@ -2983,7 +3012,7 @@ fn solve_unique_slice_modes(
                 problem.symmetry,
             )?;
             let k_req = us.max_modes.min(r_asm.a.nrows().saturating_sub(1)).max(1);
-            if let Ok(r_modes) = solve_mode_pairs(&r_asm, n_target, evanescent, k_req) {
+            if let Ok(r_modes) = solve_mode_pairs(&r_asm, solve_target, evanescent, k_req) {
                 if r_modes.converged && !r_modes.complex_wanted && r_modes.neff.len() >= k_req {
                     let m_got = r_modes.neff.len().min(us.max_modes);
                     let neff_c: Vec<C> = (0..m_got).map(|i| c(r_modes.neff[i].0, r_modes.neff[i].1)).collect();
@@ -3011,8 +3040,9 @@ fn solve_unique_slice_modes(
                         k0,
                         false,
                         &pml_cells,
-                        &eps_base_w,
+                        &eps_slice_w,
                         &mui_phys_wafer,
+                        n_max_domain,
                         mc,
                         None,
                     );
@@ -3027,12 +3057,20 @@ fn solve_unique_slice_modes(
     if n_free < 2 {
         return Err("EME 2D cross-section has fewer than 2 free electromagnetic DOFs".into());
     }
-    let k_ask = (us.max_modes + 4).min(n_free - 1).max(1);
-    let target = if evanescent { c(0.0, n_target) } else { c(n_target, 0.0) };
-    let mut mc_fwd = solve_mode_pairs_complex(&c_asm, target, k_ask)?;
-    if mc_fwd.neff.len() < us.max_modes && k_ask < n_free - 1 {
-        let k_retry = (2 * us.max_modes + 6).min(n_free - 1);
-        if let Ok(mc_more) = solve_mode_pairs_complex(&c_asm, target, k_retry) {
+    let k_ask =
+        if has_pml { (us.max_modes + 8).min(n_free - 1).max(1) } else { (us.max_modes + 4).min(n_free - 1).max(1) };
+    let target = if evanescent { c(0.0, solve_target) } else { c(solve_target, 0.0) };
+    let mut sess = crate::modes_complex::ModeComplexSession::new(&c_asm, target)?;
+    let mut mc_fwd = sess.solve(k_ask, true)?;
+    let needs_more = if has_pml {
+        let lf = compute_pml_layer_fractions(mesh, order, &pml_cells, &eps_slice_w, &mc_fwd, k0);
+        lf.iter().filter(|&&f| f < 0.35).count() < us.max_modes
+    } else {
+        mc_fwd.neff.len() < us.max_modes
+    };
+    if needs_more && k_ask < n_free - 1 {
+        let k_retry = (2 * us.max_modes + 12).min(n_free - 1);
+        if let Ok(mc_more) = sess.solve(k_retry, true) {
             if mc_more.neff.len() > mc_fwd.neff.len() {
                 mc_fwd = mc_more;
             }
@@ -3050,7 +3088,19 @@ fn solve_unique_slice_modes(
         None
     };
 
-    finalize_slice_modes(us, problem, freq, k0, has_pml, &pml_cells, &eps_base_w, &mui_phys_wafer, mc_fwd, mc_bwd)
+    finalize_slice_modes(
+        us,
+        problem,
+        freq,
+        k0,
+        has_pml,
+        &pml_cells,
+        &eps_slice_w,
+        &mui_phys_wafer,
+        n_max_domain,
+        mc_fwd,
+        mc_bwd,
+    )
 }
 
 /// Returns per-unique-slice mode polarization and confinement classifications (`D1-3`).
@@ -3320,8 +3370,9 @@ fn finalize_slice_modes(
     k0: f64,
     has_pml: bool,
     pml_cells: &[bool],
-    eps_base_w: &[C3],
+    eps_slice_w: &[C3],
     mui_phys_wafer: &[C3],
+    n_max_domain: f64,
     mut mc: ModesC,
     mc_bwd: Option<ModesC>,
 ) -> Result<SolvedSliceModes, String> {
@@ -3331,14 +3382,27 @@ fn finalize_slice_modes(
     // Ward-Pendry cylindrical bend metric `h_y(x) = 1 + x / R_bend > 0` is a strictly real positive
     // congruence (`T_bend = J_b^-1 T J_b^-T det(J_b)`), so a lossless non-PML bent slice remains Hermitian.
     let slice_is_hermitian =
-        !has_pml && slice_ibc_lossless && is_slice_hermitian(eps_base_w, mui_phys_wafer, &problem.sheet_2d, freq);
+        !has_pml && slice_ibc_lossless && is_slice_hermitian(eps_slice_w, mui_phys_wafer, &problem.sheet_2d, freq);
     let passive_lossless = slice_is_hermitian || (!has_pml && !problem.has_loss());
 
     // Filter PML-dominated spurious modes when PML is active
     if has_pml && mc.neff.len() > 1 {
-        let lf = compute_pml_layer_fractions(mesh, order, pml_cells, eps_base_w, &mc, k0);
-        let keep: Vec<usize> = (0..mc.neff.len()).filter(|&i| lf[i] < 0.35).take(us.max_modes).collect();
-        let sel = if keep.is_empty() { (0..mc.neff.len().min(us.max_modes)).collect::<Vec<_>>() } else { keep };
+        let lf = compute_pml_layer_fractions(mesh, order, pml_cells, eps_slice_w, &mc, k0);
+        let mut phys_indices: Vec<usize> = (0..mc.neff.len()).filter(|&i| lf[i] < 0.35).collect();
+        if problem.eme_mode_selection == crate::problem::EmeModeSelection::HighestGuided {
+            phys_indices.sort_by(|&a, &b| {
+                let (na, nb) = (mc.neff[a], mc.neff[b]);
+                let prop_a = na.re.abs() >= na.im.abs() && na.re.abs() > 1e-4;
+                let prop_b = nb.re.abs() >= nb.im.abs() && nb.re.abs() > 1e-4;
+                prop_b.cmp(&prop_a).then_with(|| nb.re.abs().total_cmp(&na.re.abs()))
+            });
+        }
+        phys_indices.truncate(us.max_modes);
+        let sel = if phys_indices.is_empty() {
+            (0..mc.neff.len().min(us.max_modes)).collect::<Vec<_>>()
+        } else {
+            phys_indices
+        };
         mc.neff = sel.iter().map(|&i| mc.neff[i]).collect();
         mc.et = sel.iter().map(|&i| mc.et[i].clone()).collect();
         mc.phi = sel.iter().map(|&i| mc.phi[i].clone()).collect();
@@ -3569,12 +3633,13 @@ fn finalize_slice_modes(
         d_self_tilde.push(dmt);
     }
 
-    let mode_info = classify_eme_slice_modes(
+    let (cladding_n_eff_cutoff, mode_info) = classify_eme_slice_modes(
         mesh,
         order,
+        problem,
         us.bend_radius_m,
         pml_cells,
-        eps_base_w,
+        eps_slice_w,
         mui_phys_wafer,
         &neff_fwd,
         &beta_fwd,
@@ -3600,6 +3665,8 @@ fn finalize_slice_modes(
         d_self,
         d_self_tilde,
         mode_info,
+        cladding_n_eff_cutoff,
+        n_max_domain,
         residuals: mc.residuals,
         restarts: mc.restarts,
         converged: mc.converged,
@@ -3608,83 +3675,67 @@ fn finalize_slice_modes(
 }
 
 /// Computes integrated Stokes polarization (`quasi-TE (x)`, `quasi-TM (z)`, `hybrid`, etc.), longitudinal fraction,
-/// core energy confinement, and cladding-box vs guided classification for every eigenmode on a 2D EME slice (`D1-3`).
+/// core energy confinement, and cladding-box vs guided classification for every eigenmode on a 2D EME slice (`D1-3`, `WS-3.3`).
 #[allow(clippy::too_many_arguments)]
 fn classify_eme_slice_modes(
     mesh: &SimplexMesh,
     order: usize,
+    problem: &Problem,
     bend_radius_m: Option<f64>,
     pml_cells: &[bool],
-    eps_base_w: &[C3],
+    eps_slice_w: &[C3],
     mui_phys_wafer: &[C3],
     neff_fwd: &[C],
     beta_fwd: &[C],
     et: &[Vec<C>],
     phi: &[Vec<C>],
-) -> Vec<EmeModeClassification> {
+) -> (f64, Vec<EmeModeClassification>) {
+    let nc = mesh.n_cells();
+    let cutoff = crate::modes_complex::compute_cladding_cutoff_core(
+        nc,
+        &mesh.cell_labels,
+        pml_cells,
+        problem.cladding_domains.as_deref().unwrap_or(&[]),
+        &problem.guided_domains,
+        |ci| mesh.cell(ci).to_vec(),
+        |ci| {
+            let cv = mesh.cell(ci);
+            let xc =
+                (mesh.point(cv[0] as usize)[0] + mesh.point(cv[1] as usize)[0] + mesh.point(cv[2] as usize)[0]) / 3.0;
+            let hy = bend_radius_m.map_or(1.0, |r| (1.0 + xc / r).max(1e-3));
+            let ep = &eps_slice_w[ci];
+            let re_eps = [
+                [ep[0][0].re, 0.5 * (ep[0][1].re + ep[1][0].re), 0.5 * (ep[0][2].re + ep[2][0].re)],
+                [0.5 * (ep[0][1].re + ep[1][0].re), ep[1][1].re, 0.5 * (ep[1][2].re + ep[2][1].re)],
+                [0.5 * (ep[0][2].re + ep[2][0].re), 0.5 * (ep[1][2].re + ep[2][1].re), ep[2][2].re],
+            ];
+            let mui0 = (mui_phys_wafer[ci][0][0].re * hy).abs().max(1e-12);
+            let mui2 = (mui_phys_wafer[ci][2][2].re * hy).abs().max(1e-12);
+            let mu_eff = (1.0 / mui0.min(mui2)).max(0.0);
+            (re_eps, mu_eff, 1.0)
+        },
+    );
+    let n_clad_cutoff = cutoff.n_clad_cutoff;
     let m_count = neff_fwd.len();
     if m_count == 0 {
-        return Vec::new();
+        return (n_clad_cutoff, Vec::new());
     }
-    let nc = mesh.n_cells();
-    let mut cell_n_mat = vec![1.0_f64; nc];
-    let mut cell_eps_re = vec![1.0_f64; nc];
-    let mut n_min = f64::INFINITY;
-    let mut n_max = 0.0_f64;
-
-    for ci in 0..nc {
-        let cv = mesh.cell(ci);
-        let xc = (mesh.point(cv[0] as usize)[0] + mesh.point(cv[1] as usize)[0] + mesh.point(cv[2] as usize)[0]) / 3.0;
-        let hy = bend_radius_m.map_or(1.0, |r| (1.0 + xc / r).max(1e-3));
-        let ep_max = eps_base_w[ci][0][0].re.max(eps_base_w[ci][1][1].re).max(eps_base_w[ci][2][2].re).max(0.0);
-        let mui0 = (mui_phys_wafer[ci][0][0].re * hy).abs().max(1e-12);
-        let mui2 = (mui_phys_wafer[ci][2][2].re * hy).abs().max(1e-12);
-        let mu_max = (1.0 / mui0.min(mui2)).max(0.0);
-        let n_m = (ep_max * mu_max).sqrt();
-        cell_n_mat[ci] = n_m;
-        cell_eps_re[ci] = ep_max.max(1.0);
-        if !pml_cells[ci] {
-            n_min = n_min.min(n_m);
-            n_max = n_max.max(n_m);
-        }
-    }
-
-    let n_clad_cutoff = if n_max - n_min <= 1e-4 || !n_min.is_finite() {
-        0.0
-    } else {
-        let exterior = mesh.exterior_facets();
-        let mut ext_verts = vec![false; mesh.n_points()];
-        for (fi, &is_ext) in exterior.iter().enumerate() {
-            if is_ext {
-                let fv = mesh.facet(fi);
-                ext_verts[fv[0] as usize] = true;
-                ext_verts[fv[1] as usize] = true;
+    let cell_eps_re: Vec<f64> = (0..nc)
+        .map(|ci| {
+            if pml_cells[ci] || cutoff.cell_is_metal[ci] {
+                1.0
+            } else {
+                let ep = &eps_slice_w[ci];
+                let re_eps = [
+                    [ep[0][0].re, 0.5 * (ep[0][1].re + ep[1][0].re), 0.5 * (ep[0][2].re + ep[2][0].re)],
+                    [0.5 * (ep[0][1].re + ep[1][0].re), ep[1][1].re, 0.5 * (ep[1][2].re + ep[2][1].re)],
+                    [0.5 * (ep[0][2].re + ep[2][0].re), 0.5 * (ep[1][2].re + ep[2][1].re), ep[2][2].re],
+                ];
+                crate::modes_complex::sym3x3_eigenvalues(&re_eps)[2].max(1.0)
             }
-        }
-        let mut n_ext_max = 0.0_f64;
-        let mut n_sub_max = 0.0_f64;
-        for ci in 0..nc {
-            if pml_cells[ci] {
-                continue;
-            }
-            let cv = mesh.cell(ci);
-            let touches_ext = cv.iter().any(|&v| ext_verts[v as usize]);
-            if touches_ext {
-                n_ext_max = n_ext_max.max(cell_n_mat[ci]);
-            }
-            if cell_n_mat[ci] < n_max - 1e-4 {
-                n_sub_max = n_sub_max.max(cell_n_mat[ci]);
-            }
-        }
-        if n_ext_max > 0.0 && n_ext_max < n_max - 1e-4 {
-            n_ext_max
-        } else {
-            n_sub_max
-        }
-    };
-
-    let is_core: Vec<bool> =
-        (0..nc).map(|ci| !pml_cells[ci] && (n_clad_cutoff == 0.0 || cell_n_mat[ci] > n_clad_cutoff + 1e-4)).collect();
+        })
+        .collect();
+    let is_core: Vec<bool> = (0..nc).map(|ci| cutoff.is_core_cell(ci, mesh.cell_labels[ci], pml_cells[ci])).collect();
 
     let geo = geometry(mesh);
     let cd = cell_data(mesh, order);
@@ -3748,7 +3799,7 @@ fn classify_eme_slice_modes(
         }
     }
 
-    (0..m_count)
+    let modes_vec: Vec<EmeModeClassification> = (0..m_count)
         .map(|m| {
             let te_fraction = if s0[m] > 0.0 { (0.5 * (1.0 + s1[m] / s0[m])).clamp(0.0, 1.0) } else { 0.5 };
             let e_tot = s0[m] + long_e2[m];
@@ -3795,7 +3846,7 @@ fn classify_eme_slice_modes(
             let is_evanescent = nf.re.abs() < 1e-5 * nf.norm().max(1e-30) || nf.im.abs() > 20.0 * nf.re.abs();
             let confinement = if is_evanescent {
                 "evanescent"
-            } else if n_clad_cutoff > 0.0 && (nf.re <= n_clad_cutoff - 1e-4 || core_fraction < 0.15) {
+            } else if n_clad_cutoff > 0.0 && (nf.re <= n_clad_cutoff + 1e-4 || core_fraction < 0.15) {
                 "cladding_box"
             } else {
                 "guided"
@@ -3815,7 +3866,8 @@ fn classify_eme_slice_modes(
                 confinement,
             }
         })
-        .collect()
+        .collect();
+    (n_clad_cutoff, modes_vec)
 }
 
 fn is_slice_hermitian(eps_w: &[C3], mui_w: &[C3], sheets: &[Sheet2dBc], freq: f64) -> bool {
@@ -6547,12 +6599,42 @@ pub fn eme_fields(_mesh: &Mesh, asm: &EmeAssembly, cascade: &EmeCascade) -> Resu
         scalars.push(("T_21".into(), Scalar::Num(s21.norm_sqr())));
         scalars.push(("phase_S21_rad".into(), Scalar::Num(s21.im.atan2(s21.re))));
     }
+    let mut eme_cladding_modes_reached = true;
+    let mut truncated_slices: Vec<(usize, usize, f64, f64)> = Vec::new();
+    let mut modes_above_n_target = 0usize;
+    let mut max_slice_n_max = 0.0_f64;
+    let mut any_mode_above_tight = false;
+
     for (u_idx, sm) in cascade.slice_modes.iter().enumerate() {
         if let Some(nf0) = sm.neff_fwd.first() {
             scalars.push((format!("slice_{}_neff1_re", u_idx + 1), Scalar::Num(nf0.re)));
             scalars.push((format!("slice_{}_neff1_im", u_idx + 1), Scalar::Num(nf0.im)));
         }
+        scalars.push((format!("slice_{}_cladding_n_eff_cutoff", u_idx + 1), Scalar::Num(sm.cladding_n_eff_cutoff)));
+        let k_req = asm.unique_slices.get(u_idx).map_or(sm.mode_info.len(), |u| u.max_modes);
+        max_slice_n_max = max_slice_n_max.max(sm.n_max_domain);
+        if let Some(mc0) = sm.mode_info.first() {
+            if mc0.neff_re > asm.n_target + 1e-4 {
+                any_mode_above_tight = true;
+            }
+        }
+        for mc in &sm.mode_info {
+            if mc.neff_re > asm.n_target + 1e-4 {
+                modes_above_n_target += 1;
+            }
+        }
+        if k_req > 0 && sm.mode_info.len() >= k_req && sm.mode_info.iter().all(|mc| mc.confinement == "guided") {
+            eme_cladding_modes_reached = false;
+            let min_g = sm.mode_info.iter().map(|m| m.neff_re).fold(f64::INFINITY, f64::min);
+            truncated_slices.push((u_idx + 1, k_req, min_g, sm.cladding_n_eff_cutoff));
+        }
     }
+    if let Some(sm0) = cascade.slice_modes.first() {
+        scalars.push(("cladding_n_eff_cutoff".into(), Scalar::Num(sm0.cladding_n_eff_cutoff)));
+    }
+    scalars
+        .push(("eme_cladding_modes_reached".into(), Scalar::Num(if eme_cladding_modes_reached { 1.0 } else { 0.0 })));
+    scalars.push(("modes_above_n_target".into(), Scalar::Num(modes_above_n_target as f64)));
     let grating_coupling = eme_grating_coupling(&cascade.data).ok().flatten();
     if let Some(ref gc) = grating_coupling {
         scalars.push(("grating_kappa_m_inv".into(), Scalar::Num(gc.kappa_eme_m_inv)));
@@ -6619,6 +6701,31 @@ pub fn eme_fields(_mesh: &Mesh, asm: &EmeAssembly, cascade: &EmeCascade) -> Resu
     }
 
     let mut diag = crate::diag::EmsDiag::new("eme_redheffer_cascade");
+    if !eme_cladding_modes_reached {
+        let detail: Vec<String> = truncated_slices
+            .iter()
+            .map(|(s_idx, k, min_g, n_clad)| {
+                format!("slice {s_idx}: all {k} modes are guided (lowest Re(neff)={min_g:.4} > n_clad={n_clad:.4})")
+            })
+            .collect();
+        let msg = format!(
+            "eme_guided_modes_truncated: requested n_modes saturated with guided modes without reaching cladding cutoff ({})",
+            detail.join("; ")
+        );
+        log.push(format!("warning [{msg}]"));
+        diag.push_warning("eme_guided_modes_truncated", nyx_physics::DiagnosticSeverity::Warning, &msg);
+    }
+    if asm.problem.eme_mode_selection == crate::problem::EmeModeSelection::Nearest
+        && any_mode_above_tight
+        && asm.n_target < max_slice_n_max - 1e-3
+    {
+        let msg = format!(
+            "eme_modes_above_n_target: {modes_above_n_target} solved mode(s) exceed caller n_target = {:.4} (slice max core index n_max_domain = {:.4}); set mode_selection = \"highest_guided\" to track top bound modes from n_max_domain + 0.05",
+            asm.n_target, max_slice_n_max
+        );
+        log.push(format!("warning [{msg}]"));
+        diag.push_warning("eme_modes_above_n_target", nyx_physics::DiagnosticSeverity::Warning, &msg);
+    }
     let all_res: Vec<f64> = cascade.slice_modes.iter().flat_map(|s| s.residuals.iter().copied()).collect();
     diag.record_mode_residuals(
         "eme_redheffer_cascade",

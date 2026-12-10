@@ -91,6 +91,17 @@ impl<T: Scalar> Dense<T> {
     pub fn adjoint(&self) -> Self {
         Self::from_fn(self.cols, self.rows, |i, j| self[(j, i)].conj())
     }
+    /// Returns a zero-padded (or truncated) copy resized to `(new_rows, new_cols)`.
+    pub fn resized(&self, new_rows: usize, new_cols: usize) -> Self {
+        let mut out = Self::zeros(new_rows, new_cols);
+        let rc = self.rows.min(new_rows);
+        let cc = self.cols.min(new_cols);
+        for j in 0..cc {
+            out.data[j * new_rows..j * new_rows + rc]
+                .copy_from_slice(&self.data[j * self.rows..j * self.rows + rc]);
+        }
+        out
+    }
     /// Matrix product `self · rhs`.
     pub fn matmul(&self, rhs: &Dense<T>) -> Dense<T> {
         assert_eq!(self.cols, rhs.rows);

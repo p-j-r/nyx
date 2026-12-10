@@ -6,6 +6,9 @@
     "Ey share 2": 0.38206847107240877,
     "Ez share 1": 0.0025567330942627654,
     "Ez share 2": 0.606804138257948,
+    "cladding_n_eff_cutoff": 1.444,
+    "confinement 1": "guided",
+    "confinement 2": "guided",
     "field frame": "lateral x, normal z, propagation y, left-handed",
     "freq (Hz)": 193414489032258.06,
     "layer fraction 1": 0.0,
@@ -258,8 +261,8 @@
           ]
         },
         "|E|": {
-          "l1": 474.5455710268762,
-          "l2": 17.375723518205714,
+          "l1": 474.54557102687625,
+          "l2": 17.37572351820571,
           "max": 1.0,
           "n": 2015,
           "probe": [

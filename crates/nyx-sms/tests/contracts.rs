@@ -340,6 +340,7 @@ fn kernel_stage_api_is_public() {
         axisym::average_tensor_about_axis,
     );
     let _ = (waveguide::assemble_stiffness_waveguide, waveguide::mode_energy_waveguide);
+    let _ = nyx_sms::MODES_EIGEN_SOLVER_CHOICES;
     let _ = (
         nyx_sms::solve_solid,
         nyx_sms::solve_solid_axisym,

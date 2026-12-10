@@ -42,13 +42,14 @@ use femcore::fem_mixed::{
 use femcore::fields::{local_bary, node_average, node_average_mixed, CellFields};
 use femcore::linalg::csr::{c, CCoo, CCsr, C};
 use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
-use femcore::linalg::driver::{eigs_complex, eigs_quadratic_complex};
+use femcore::linalg::driver::{eigs_complex, ComplexEigsSession, QuadraticComplexEigsSession};
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::optical::{cell_materials, EpsC, MuC};
 use femcore::props::Pml;
 use femcore::section::local_component;
-use nyx_physics::{cell_fields_of, Discretisation, Field, Mesh, Scalar, Solution, SolveResult};
+use nyx_physics::{cell_fields_of, DiagnosticSeverity, Discretisation, Field, Mesh, Scalar, Solution, SolveResult};
 use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
 /// Relative change of the propagation constant at which the coupled (tilted-crystal) fixed-point iteration stops.
@@ -550,6 +551,345 @@ fn left_inverse_iter_with_fac(
     Ok(y)
 }
 
+/// Resumable complex waveguide mode solver session hoisting `scale_csr_balanced` and keeping
+/// the underlying linear/quadratic shift-and-invert LU factorisation and locked Krylov-Schur
+/// basis alive across `n_ask` continuation retries (`WS-3.1`).
+pub(crate) enum ModeComplexBackend {
+    Empty,
+    Linear(ComplexEigsSession),
+    Quadratic(QuadraticComplexEigsSession),
+}
+
+pub(crate) struct ModeComplexSession<'a> {
+    asm: &'a ModeAssemblyC,
+    n_target: C,
+    d_diag: Vec<f64>,
+    a0_hat: CCsr,
+    b_hat: CCsr,
+    a1_hat_opt: Option<CCsr>,
+    norm_a0: f64,
+    norm_a1: f64,
+    norm_b: f64,
+    backend: ModeComplexBackend,
+}
+
+impl<'a> ModeComplexSession<'a> {
+    pub(crate) fn new(asm: &'a ModeAssemblyC, n_target: C) -> Result<Self, String> {
+        let (af, bf, free, net, k0) = (&asm.a, &asm.b, &asm.free, asm.net, asm.k0);
+        let n_dof = af.nrows();
+        let frob = |m: &CCsr| m.values().iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+        let norm_a0 = frob(af);
+        let norm_a1 = asm.a1.as_ref().map(frob).unwrap_or(0.0);
+        let norm_b = frob(bf);
+        if n_dof == 0 {
+            return Ok(Self {
+                asm,
+                n_target,
+                d_diag: Vec::new(),
+                a0_hat: CCsr::zeros(0, 0),
+                b_hat: CCsr::zeros(0, 0),
+                a1_hat_opt: None,
+                norm_a0,
+                norm_a1,
+                norm_b,
+                backend: ModeComplexBackend::Empty,
+            });
+        }
+
+        // Symmetrically equilibrate phi DOFs (`u_orig = D u_hat`, `D = diag(I_e, k0 I_phi)`) and scale
+        // by `1 / k0^2` once per session outside any `n_ask` retry loop (`WS-3.1`).
+        let k_scale = if k0 > 0.0 && k0.is_finite() { k0 } else { 1.0 };
+        let d_diag: Vec<f64> = if free.len() == n_dof && k0 > 0.0 && k0.is_finite() {
+            free.iter().map(|&gd| if gd >= net { k0 } else { 1.0 }).collect()
+        } else {
+            vec![1.0; n_dof]
+        };
+        let a0_hat = scale_csr_balanced(af, &d_diag, c(1.0 / (k_scale * k_scale), 0.0));
+        let b_hat = scale_csr_balanced(bf, &d_diag, c(1.0, 0.0));
+        let a1_hat_opt = asm.a1.as_ref().map(|a1f| scale_csr_balanced(a1f, &d_diag, c(0.0, 1.0 / k_scale)));
+
+        let backend = if let Some(ref a1_hat) = a1_hat_opt {
+            ModeComplexBackend::Quadratic(QuadraticComplexEigsSession::new(
+                a0_hat.clone(),
+                a1_hat.clone(),
+                b_hat.clone(),
+                n_target,
+                1e-10,
+            )?)
+        } else {
+            let sigma_hat = -(n_target * n_target);
+            ModeComplexBackend::Linear(ComplexEigsSession::new(a0_hat.clone(), b_hat.clone(), sigma_hat, 1e-10, 0)?)
+        };
+
+        Ok(Self { asm, n_target, d_diag, a0_hat, b_hat, a1_hat_opt, norm_a0, norm_a1, norm_b, backend })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn factor_numeric_count(&self) -> usize {
+        match &self.backend {
+            ModeComplexBackend::Empty => 0,
+            ModeComplexBackend::Linear(s) => s.factor_numeric_count(),
+            ModeComplexBackend::Quadratic(s) => s.factor_numeric_count(),
+        }
+    }
+
+    pub(crate) fn solve(&mut self, k: usize, compute_left: bool) -> Result<ModesC, String> {
+        let (af, bf, free, n_tot, net, k0) =
+            (&self.asm.a, &self.asm.b, &self.asm.free, self.asm.n_tot, self.asm.net, self.asm.k0);
+        let n_dof = af.nrows();
+        if k == 0 || n_dof == 0 {
+            return Ok(ModesC {
+                neff: Vec::new(),
+                et: Vec::new(),
+                phi: Vec::new(),
+                et_left: Vec::new(),
+                phi_left: Vec::new(),
+                biorth_norms: Vec::new(),
+                is_non_symmetric: self.asm.is_non_symmetric,
+                residuals: Vec::new(),
+                restarts: 0,
+                matvecs: 0,
+                converged: k == 0,
+            });
+        }
+
+        let recover_u = |u_hat: &[C]| -> Vec<C> {
+            let mut u: Vec<C> = u_hat.iter().zip(&self.d_diag).map(|(&z, &d)| z * d).collect();
+            let nr = u.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
+            let inv = 1.0 / nr;
+            for z in &mut u {
+                *z *= inv;
+            }
+            u
+        };
+        let check_true_residual = |nf: C, u: &[C]| -> (Vec<C>, f64) {
+            let beta = nf * k0;
+            let lam = -(beta * beta);
+            let ax = if let Some(a1f) = &self.asm.a1 {
+                let a0u = af.matvec(u);
+                let a1u = a1f.matvec(u);
+                let jb = c(0.0, 1.0) * beta;
+                a0u.into_iter().zip(a1u).map(|(x, y)| x + jb * y).collect::<Vec<C>>()
+            } else {
+                af.matvec(u)
+            };
+            let bx = bf.matvec(u);
+            let res_num: f64 = ax.iter().zip(&bx).map(|(&a, &b)| (a - lam * b).norm_sqr()).sum::<f64>().sqrt();
+            let norm_u: f64 = u.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
+            let res_true =
+                res_num / ((self.norm_a0 + beta.norm() * self.norm_a1 + lam.norm() * self.norm_b) * norm_u + 1e-300);
+            (bx, res_true)
+        };
+
+        let mut total_restarts = 0usize;
+        let mut total_matvecs = 0usize;
+        let mut solver_converged;
+        let mut raw_modes: Vec<(C, Vec<C>, Vec<C>, f64)> = Vec::new();
+        let n_target = self.n_target;
+
+        match &mut self.backend {
+            ModeComplexBackend::Empty => unreachable!(),
+            ModeComplexBackend::Quadratic(qep_sess) => {
+                let k_qep = k.clamp(1, (2 * n_dof).saturating_sub(1).max(1));
+                let mut qep = qep_sess.solve(k_qep)?;
+                total_restarts += qep.restarts;
+                total_matvecs += qep.matvecs;
+                if !qep.converged && qep.values.len() < k {
+                    if let Ok(qep_loose) = qep_sess.solve_with_tol(k_qep, 1e-8) {
+                        total_restarts += qep_loose.restarts;
+                        total_matvecs += qep_loose.matvecs;
+                        if qep_loose.values.len() > qep.values.len() || qep_loose.converged {
+                            qep = qep_loose;
+                        }
+                    }
+                }
+                solver_converged = qep.converged;
+                for (i, &nu) in qep.values.iter().enumerate() {
+                    let u = recover_u(&qep.vectors[i]);
+                    let (bx, res_true) = check_true_residual(nu, &u);
+                    if res_true.is_finite() && res_true <= 1e-6 {
+                        raw_modes.push((nu, u, bx, res_true));
+                    }
+                }
+                // Targeted fixed-point fallback only if QEP returned no usable modes on an unusual pencil.
+                if raw_modes.is_empty() && n_dof > 1 {
+                    if let Some(ref a1_hat) = self.a1_hat_opt {
+                        let sigma_hat = -(n_target * n_target);
+                        let sign_re = if n_target.re < 0.0 { -1.0 } else { 1.0 };
+                        let cmat0 = self.a0_hat.add_scaled(a1_hat, n_target);
+                        let mut pairs = eigs_complex(&cmat0, &self.b_hat, sigma_hat, k, 1e-10, 400)?;
+                        total_restarts += pairs.restarts;
+                        total_matvecs += pairs.matvecs;
+                        for i in 0..pairs.values.len() {
+                            let pick = |z: C| -> C {
+                                if z.re.abs() < 1e-9 * z.norm() {
+                                    if z.im * sign_re > 0.0 {
+                                        -z
+                                    } else {
+                                        z
+                                    }
+                                } else if z.re * sign_re < 0.0 {
+                                    -z
+                                } else {
+                                    z
+                                }
+                            };
+                            let mut nu = pick((-pairs.values[i]).sqrt());
+                            if nu.re.abs() >= 0.1 * nu.im.abs() {
+                                for _it in 0..4 {
+                                    femcore::progress::check()?;
+                                    let cmat = self.a0_hat.add_scaled(a1_hat, nu);
+                                    let shift = -(nu * nu) + c(1e-7 * nu.norm_sqr().max(1.0), 0.0);
+                                    let one = eigs_complex(&cmat, &self.b_hat, shift, 1, 1e-9, 400)?;
+                                    total_restarts += one.restarts;
+                                    total_matvecs += one.matvecs;
+                                    let n_next = pick((-one.values[0]).sqrt());
+                                    let change = (n_next - nu).norm() / nu.norm().max(1e-300);
+                                    nu = n_next;
+                                    pairs.vectors[i] = one.vectors[0].clone();
+                                    if change < COUPLED_BETA_TOL {
+                                        break;
+                                    }
+                                }
+                            }
+                            let u = recover_u(&pairs.vectors[i]);
+                            let (bx, res_true) = check_true_residual(nu, &u);
+                            if res_true.is_finite() && res_true <= 1e-6 {
+                                raw_modes.push((nu, u, bx, res_true));
+                            }
+                        }
+                        solver_converged = raw_modes.len() >= k && raw_modes.iter().take(k).all(|m| m.3 <= 1e-8);
+                    }
+                }
+            }
+            ModeComplexBackend::Linear(lin_sess) => {
+                let sign_re = if n_target.re < 0.0 { -1.0 } else { 1.0 };
+                let pairs = lin_sess.solve(k)?;
+                total_restarts += pairs.restarts;
+                total_matvecs += pairs.matvecs;
+                solver_converged = pairs.converged;
+                for (i, &lam_hat) in pairs.values.iter().enumerate() {
+                    let mut nf = (-lam_hat).sqrt();
+                    if nf.re * sign_re < 0.0 {
+                        nf = -nf;
+                    }
+                    let u = recover_u(&pairs.vectors[i]);
+                    let (bx, res_true) = check_true_residual(nf, &u);
+                    if res_true.is_finite() && res_true <= 1e-6 {
+                        raw_modes.push((nf, u, bx, res_true));
+                    }
+                }
+            }
+        }
+
+        raw_modes.sort_by(|a, b| {
+            let da = (a.0 - n_target).norm();
+            let db = (b.0 - n_target).norm();
+            da.total_cmp(&db).then_with(|| b.0.re.total_cmp(&a.0.re))
+        });
+
+        let mut bh_hat_opt: Option<CCsr> = None;
+        let mut shared_fac_opt: Option<ShiftedFactorization<C>> = None;
+        if compute_left && self.asm.is_non_symmetric {
+            let bh_hat = conj_transpose_csr(&self.b_hat);
+            if self.a1_hat_opt.is_none() {
+                let ah_hat = conj_transpose_csr(&self.a0_hat);
+                if let Ok(mut fac) = ShiftedFactorization::new(&ah_hat, Some(&bh_hat), Definiteness::General) {
+                    fac.force_general_lu = true;
+                    shared_fac_opt = Some(fac);
+                }
+            }
+            bh_hat_opt = Some(bh_hat);
+        }
+
+        let mut neff = Vec::with_capacity(raw_modes.len());
+        let mut et_all = Vec::with_capacity(raw_modes.len());
+        let mut phi_all = Vec::with_capacity(raw_modes.len());
+        let mut et_left_all = if compute_left { Vec::with_capacity(raw_modes.len()) } else { Vec::new() };
+        let mut phi_left_all = if compute_left { Vec::with_capacity(raw_modes.len()) } else { Vec::new() };
+        let mut biorth_all = if compute_left { Vec::with_capacity(raw_modes.len()) } else { Vec::new() };
+        let mut res_all = Vec::with_capacity(raw_modes.len());
+
+        for (nf, u, bx, res_true) in raw_modes {
+            if compute_left {
+                let (u_left, biorth_ip) = if self.asm.is_non_symmetric {
+                    let u_hat: Vec<C> = u.iter().zip(&self.d_diag).map(|(&z, &d)| z / d).collect();
+                    let lam_hat = -(nf * nf);
+                    let eps_s = 1e-6 * lam_hat.norm().max(1.0);
+                    let shift_hat = lam_hat + c(eps_s, eps_s);
+                    let y_hat_res = if let Some(ref mut shared_fac) = shared_fac_opt {
+                        left_inverse_iter_with_fac(shared_fac, bh_hat_opt.as_ref(), shift_hat.conj(), &u_hat, 3)
+                    } else if let Some(ref a1_hat) = self.a1_hat_opt {
+                        let cmat_hat = self.a0_hat.add_scaled(a1_hat, nf);
+                        let ah_hat = conj_transpose_csr(&cmat_hat);
+                        match ShiftedFactorization::new(&ah_hat, bh_hat_opt.as_ref(), Definiteness::General) {
+                            Ok(mut fac) => {
+                                left_inverse_iter_with_fac(&mut fac, bh_hat_opt.as_ref(), shift_hat.conj(), &u_hat, 3)
+                            }
+                            Err(e) => Err(e.to_string()),
+                        }
+                    } else {
+                        Err("missing non-symmetric factorization".into())
+                    };
+                    let mut y: Vec<C> = match y_hat_res {
+                        Ok(yh) => yh.into_iter().zip(&self.d_diag).map(|(z, &d)| z * d).collect(),
+                        Err(_) => u.iter().map(|z| z.conj()).collect(),
+                    };
+                    let ip: C = y.iter().zip(&bx).map(|(&yi, &bxi)| yi.conj() * bxi).sum();
+                    if ip.norm() > 1e-30 && ip.re.is_finite() && ip.im.is_finite() {
+                        let scale_y = c(1.0, 0.0) / ip.conj();
+                        for yi in &mut y {
+                            *yi *= scale_y;
+                        }
+                        (y, c(1.0, 0.0))
+                    } else {
+                        (y, ip)
+                    }
+                } else {
+                    let y: Vec<C> = u.iter().map(|z| z.conj()).collect();
+                    let ip: C = u.iter().zip(&bx).map(|(&ui, &bxi)| ui * bxi).sum();
+                    (y, ip)
+                };
+                let mut x_left = vec![c(0.0, 0.0); n_tot];
+                for (a, &dof) in free.iter().enumerate() {
+                    x_left[dof] = u_left[a];
+                }
+                et_left_all.push(x_left[..net].to_vec());
+                phi_left_all.push(x_left[net..].iter().map(|v| *v / k0).collect::<Vec<C>>());
+                biorth_all.push(biorth_ip);
+            }
+
+            neff.push(nf);
+            res_all.push(res_true);
+            let mut x = vec![c(0.0, 0.0); n_tot];
+            for (a, &dof) in free.iter().enumerate() {
+                x[dof] = u[a];
+            }
+            et_all.push(x[..net].to_vec());
+            phi_all.push(x[net..].iter().map(|v| *v / k0).collect::<Vec<C>>());
+        }
+
+        let converged = if self.asm.a1.is_some() {
+            solver_converged || (neff.len() >= k && res_all.iter().take(k).all(|&r| r.is_finite() && r <= 1e-8))
+        } else {
+            solver_converged
+        };
+        Ok(ModesC {
+            neff,
+            et: et_all,
+            phi: phi_all,
+            et_left: et_left_all,
+            phi_left: phi_left_all,
+            biorth_norms: biorth_all,
+            is_non_symmetric: self.asm.is_non_symmetric,
+            residuals: res_all,
+            restarts: total_restarts,
+            matvecs: total_matvecs,
+            converged,
+        })
+    }
+}
+
 /// Stage 2: the `k` eigenpairs nearest the complex effective index `n_target`, as effective indices, edge coefficients
 /// and `phi = Ez / (j beta)`, sorted by closeness to it. Pairs the Krylov process could not converge are dropped.
 pub fn solve_mode_pairs_complex(asm: &ModeAssemblyC, n_target: C, k: usize) -> Result<ModesC, String> {
@@ -562,274 +902,7 @@ fn solve_mode_pairs_complex_with_left(
     k: usize,
     compute_left: bool,
 ) -> Result<ModesC, String> {
-    let (af, bf, free, n_tot, net, k0) = (&asm.a, &asm.b, &asm.free, asm.n_tot, asm.net, asm.k0);
-    let n_dof = af.nrows();
-    if k == 0 || n_dof == 0 {
-        return Ok(ModesC {
-            neff: Vec::new(),
-            et: Vec::new(),
-            phi: Vec::new(),
-            et_left: Vec::new(),
-            phi_left: Vec::new(),
-            biorth_norms: Vec::new(),
-            is_non_symmetric: asm.is_non_symmetric,
-            residuals: Vec::new(),
-            restarts: 0,
-            matvecs: 0,
-            converged: k == 0,
-        });
-    }
-
-    // Symmetrically equilibrate phi DOFs (`u_orig = D u_hat`, `D = diag(I_e, k0 I_phi)`) and scale
-    // by `1 / k0^2` so all matrix blocks sit around O(1..100) instead of O(10^14) vs O(1),
-    // preventing spurious LU pivot-ratio triggers and matching O(1) effective-index shifts.
-    let k_scale = if k0 > 0.0 && k0.is_finite() { k0 } else { 1.0 };
-    let d_diag: Vec<f64> = if free.len() == n_dof && k0 > 0.0 && k0.is_finite() {
-        free.iter().map(|&gd| if gd >= net { k0 } else { 1.0 }).collect()
-    } else {
-        vec![1.0; n_dof]
-    };
-    let a0_hat = scale_csr_balanced(af, &d_diag, c(1.0 / (k_scale * k_scale), 0.0));
-    let b_hat = scale_csr_balanced(bf, &d_diag, c(1.0, 0.0));
-    let a1_hat_opt = asm.a1.as_ref().map(|a1f| scale_csr_balanced(a1f, &d_diag, c(0.0, 1.0 / k_scale)));
-
-    let recover_u = |u_hat: &[C]| -> Vec<C> {
-        let mut u: Vec<C> = u_hat.iter().zip(&d_diag).map(|(&z, &d)| z * d).collect();
-        let nr = u.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
-        let inv = 1.0 / nr;
-        for z in &mut u {
-            *z *= inv;
-        }
-        u
-    };
-    let check_true_residual = |nf: C, u: &[C]| -> (Vec<C>, f64) {
-        let beta = nf * k0;
-        let lam = -(beta * beta);
-        let ax = if let Some(a1f) = &asm.a1 {
-            let a0u = af.matvec(u);
-            let a1u = a1f.matvec(u);
-            let jb = c(0.0, 1.0) * beta;
-            a0u.into_iter().zip(a1u).map(|(x, y)| x + jb * y).collect::<Vec<C>>()
-        } else {
-            af.matvec(u)
-        };
-        let bx = bf.matvec(u);
-        let frob = |m: &CCsr| m.values().iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
-        let norm_a0 = frob(af);
-        let norm_a1 = asm.a1.as_ref().map(frob).unwrap_or(0.0);
-        let norm_b = frob(bf);
-        let res_num: f64 = ax.iter().zip(&bx).map(|(&a, &b)| (a - lam * b).norm_sqr()).sum::<f64>().sqrt();
-        let norm_u: f64 = u.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
-        let res_true = res_num / ((norm_a0 + beta.norm() * norm_a1 + lam.norm() * norm_b) * norm_u + 1e-300);
-        (bx, res_true)
-    };
-
-    let mut total_restarts = 0usize;
-    let mut total_matvecs = 0usize;
-    let mut solver_converged;
-    // Candidate tuple: (neff, u_orig, u_hat_unnormalized_or_rescaled, bx, res_true)
-    let mut raw_modes: Vec<(C, Vec<C>, Vec<C>, f64)> = Vec::new();
-
-    if let Some(a1_hat) = &a1_hat_opt {
-        // Direct single-factorization quadratic solve: (a0_hat + nu a1_hat + nu^2 b_hat) u_hat = 0, nu = neff.
-        let k_qep = k.clamp(1, (2 * n_dof).saturating_sub(1).max(1));
-        let mut qep = eigs_quadratic_complex(&a0_hat, a1_hat, &b_hat, n_target, k_qep, 1e-10)?;
-        total_restarts += qep.restarts;
-        total_matvecs += qep.matvecs;
-        if !qep.converged && qep.values.len() < k {
-            if let Ok(qep_loose) = eigs_quadratic_complex(&a0_hat, a1_hat, &b_hat, n_target, k_qep, 1e-8) {
-                total_restarts += qep_loose.restarts;
-                total_matvecs += qep_loose.matvecs;
-                if qep_loose.values.len() > qep.values.len() || qep_loose.converged {
-                    qep = qep_loose;
-                }
-            }
-        }
-        solver_converged = qep.converged;
-        for (i, &nu) in qep.values.iter().enumerate() {
-            let u = recover_u(&qep.vectors[i]);
-            let (bx, res_true) = check_true_residual(nu, &u);
-            if res_true.is_finite() && res_true <= 1e-6 {
-                raw_modes.push((nu, u, bx, res_true));
-            }
-        }
-        // Targeted fixed-point fallback only if QEP returned no usable modes on an unusual pencil
-        if raw_modes.is_empty() && n_dof > 1 {
-            let sigma_hat = -(n_target * n_target);
-            let sign_re = if n_target.re < 0.0 { -1.0 } else { 1.0 };
-            let cmat0 = a0_hat.add_scaled(a1_hat, n_target);
-            let mut pairs = eigs_complex(&cmat0, &b_hat, sigma_hat, k, 1e-10, 400)?;
-            total_restarts += pairs.restarts;
-            total_matvecs += pairs.matvecs;
-            for i in 0..pairs.values.len() {
-                let pick = |z: C| -> C {
-                    if z.re.abs() < 1e-9 * z.norm() {
-                        if z.im * sign_re > 0.0 {
-                            -z
-                        } else {
-                            z
-                        }
-                    } else if z.re * sign_re < 0.0 {
-                        -z
-                    } else {
-                        z
-                    }
-                };
-                let mut nu = pick((-pairs.values[i]).sqrt());
-                if nu.re.abs() >= 0.1 * nu.im.abs() {
-                    for _it in 0..4 {
-                        femcore::progress::check()?;
-                        let cmat = a0_hat.add_scaled(a1_hat, nu);
-                        // Offset shift slightly off -(nu^2) to prevent sigma_hit detune restarts
-                        let shift = -(nu * nu) + c(1e-7 * nu.norm_sqr().max(1.0), 0.0);
-                        let one = eigs_complex(&cmat, &b_hat, shift, 1, 1e-9, 400)?;
-                        total_restarts += one.restarts;
-                        total_matvecs += one.matvecs;
-                        let n_next = pick((-one.values[0]).sqrt());
-                        let change = (n_next - nu).norm() / nu.norm().max(1e-300);
-                        nu = n_next;
-                        pairs.vectors[i] = one.vectors[0].clone();
-                        if change < COUPLED_BETA_TOL {
-                            break;
-                        }
-                    }
-                }
-                let u = recover_u(&pairs.vectors[i]);
-                let (bx, res_true) = check_true_residual(nu, &u);
-                if res_true.is_finite() && res_true <= 1e-6 {
-                    raw_modes.push((nu, u, bx, res_true));
-                }
-            }
-            solver_converged = raw_modes.len() >= k && raw_modes.iter().take(k).all(|m| m.3 <= 1e-8);
-        }
-    } else {
-        let sigma_hat = -(n_target * n_target);
-        let sign_re = if n_target.re < 0.0 { -1.0 } else { 1.0 };
-        let pairs = eigs_complex(&a0_hat, &b_hat, sigma_hat, k, 1e-10, 400)?;
-        total_restarts += pairs.restarts;
-        total_matvecs += pairs.matvecs;
-        solver_converged = pairs.converged;
-        for (i, &lam_hat) in pairs.values.iter().enumerate() {
-            let mut nf = (-lam_hat).sqrt();
-            if nf.re * sign_re < 0.0 {
-                nf = -nf;
-            }
-            let u = recover_u(&pairs.vectors[i]);
-            let (bx, res_true) = check_true_residual(nf, &u);
-            if res_true.is_finite() && res_true <= 1e-6 {
-                raw_modes.push((nf, u, bx, res_true));
-            }
-        }
-    }
-
-    // Sort deterministically by closeness to target (tie-break by -Re(neff)) BEFORE computing
-    // left eigenvectors so only kept modes pay left-eigenvector cost if truncated upstream.
-    raw_modes.sort_by(|a, b| {
-        let da = (a.0 - n_target).norm();
-        let db = (b.0 - n_target).norm();
-        da.total_cmp(&db).then_with(|| b.0.re.total_cmp(&a.0.re))
-    });
-
-    let mut bh_hat_opt: Option<CCsr> = None;
-    let mut shared_fac_opt: Option<ShiftedFactorization<C>> = None;
-    if compute_left && asm.is_non_symmetric {
-        let bh_hat = conj_transpose_csr(&b_hat);
-        if a1_hat_opt.is_none() {
-            let ah_hat = conj_transpose_csr(&a0_hat);
-            if let Ok(mut fac) = ShiftedFactorization::new(&ah_hat, Some(&bh_hat), Definiteness::General) {
-                fac.force_general_lu = true;
-                shared_fac_opt = Some(fac);
-            }
-        }
-        bh_hat_opt = Some(bh_hat);
-    }
-
-    let mut neff = Vec::with_capacity(raw_modes.len());
-    let mut et_all = Vec::with_capacity(raw_modes.len());
-    let mut phi_all = Vec::with_capacity(raw_modes.len());
-    let mut et_left_all = if compute_left { Vec::with_capacity(raw_modes.len()) } else { Vec::new() };
-    let mut phi_left_all = if compute_left { Vec::with_capacity(raw_modes.len()) } else { Vec::new() };
-    let mut biorth_all = if compute_left { Vec::with_capacity(raw_modes.len()) } else { Vec::new() };
-    let mut res_all = Vec::with_capacity(raw_modes.len());
-
-    for (nf, u, bx, res_true) in raw_modes {
-        if compute_left {
-            let (u_left, biorth_ip) = if asm.is_non_symmetric {
-                let u_hat: Vec<C> = u.iter().zip(&d_diag).map(|(&z, &d)| z / d).collect();
-                let lam_hat = -(nf * nf);
-                let eps_s = 1e-6 * lam_hat.norm().max(1.0);
-                let shift_hat = lam_hat + c(eps_s, eps_s);
-                let y_hat_res = if let Some(ref mut shared_fac) = shared_fac_opt {
-                    left_inverse_iter_with_fac(shared_fac, bh_hat_opt.as_ref(), shift_hat.conj(), &u_hat, 3)
-                } else if let Some(ref a1_hat) = a1_hat_opt {
-                    let cmat_hat = a0_hat.add_scaled(a1_hat, nf);
-                    let ah_hat = conj_transpose_csr(&cmat_hat);
-                    match ShiftedFactorization::new(&ah_hat, bh_hat_opt.as_ref(), Definiteness::General) {
-                        Ok(mut fac) => {
-                            left_inverse_iter_with_fac(&mut fac, bh_hat_opt.as_ref(), shift_hat.conj(), &u_hat, 3)
-                        }
-                        Err(e) => Err(e.to_string()),
-                    }
-                } else {
-                    Err("missing non-symmetric factorization".into())
-                };
-                let mut y: Vec<C> = match y_hat_res {
-                    Ok(yh) => yh.into_iter().zip(&d_diag).map(|(z, &d)| z * d).collect(),
-                    Err(_) => u.iter().map(|z| z.conj()).collect(),
-                };
-                let ip: C = y.iter().zip(&bx).map(|(&yi, &bxi)| yi.conj() * bxi).sum();
-                if ip.norm() > 1e-30 && ip.re.is_finite() && ip.im.is_finite() {
-                    let scale_y = c(1.0, 0.0) / ip.conj();
-                    for yi in &mut y {
-                        *yi *= scale_y;
-                    }
-                    (y, c(1.0, 0.0))
-                } else {
-                    (y, ip)
-                }
-            } else {
-                // Zero-overhead complex-symmetric shortcut y = conj(u), y^H B u = u^T B u
-                let y: Vec<C> = u.iter().map(|z| z.conj()).collect();
-                let ip: C = u.iter().zip(&bx).map(|(&ui, &bxi)| ui * bxi).sum();
-                (y, ip)
-            };
-            let mut x_left = vec![c(0.0, 0.0); n_tot];
-            for (a, &dof) in free.iter().enumerate() {
-                x_left[dof] = u_left[a];
-            }
-            et_left_all.push(x_left[..net].to_vec());
-            phi_left_all.push(x_left[net..].iter().map(|v| *v / k0).collect::<Vec<C>>());
-            biorth_all.push(biorth_ip);
-        }
-
-        neff.push(nf);
-        res_all.push(res_true);
-        let mut x = vec![c(0.0, 0.0); n_tot];
-        for (a, &dof) in free.iter().enumerate() {
-            x[dof] = u[a];
-        }
-        et_all.push(x[..net].to_vec());
-        phi_all.push(x[net..].iter().map(|v| *v / k0).collect::<Vec<C>>());
-    }
-
-    let converged = if asm.a1.is_some() {
-        solver_converged || (neff.len() >= k && res_all.iter().take(k).all(|&r| r.is_finite() && r <= 1e-8))
-    } else {
-        solver_converged
-    };
-    Ok(ModesC {
-        neff,
-        et: et_all,
-        phi: phi_all,
-        et_left: et_left_all,
-        phi_left: phi_left_all,
-        biorth_norms: biorth_all,
-        is_non_symmetric: asm.is_non_symmetric,
-        residuals: res_all,
-        restarts: total_restarts,
-        matvecs: total_matvecs,
-        converged,
-    })
+    ModeComplexSession::new(asm, n_target)?.solve(k, compute_left)
 }
 
 /// Nodal magnitude fields of a complex mode, scaled to max |E| = 1, under wafer names: `|E|, |Exz|, |Ey|, Re Ex,
@@ -971,11 +1044,489 @@ fn mode_fields_complex_cells_with_mu(
     (fields, cells)
 }
 
+/// Diagonalizes a real symmetric 3x3 matrix and returns sorted eigenvalues `[e_min, e_mid, e_max]`.
+pub(crate) fn sym3x3_eigenvalues(m: &[[f64; 3]; 3]) -> [f64; 3] {
+    let mut a = [
+        [m[0][0], 0.5 * (m[0][1] + m[1][0]), 0.5 * (m[0][2] + m[2][0])],
+        [0.5 * (m[0][1] + m[1][0]), m[1][1], 0.5 * (m[1][2] + m[2][1])],
+        [0.5 * (m[0][2] + m[2][0]), 0.5 * (m[1][2] + m[2][1]), m[2][2]],
+    ];
+    let scale = a.iter().flatten().map(|x| x.abs()).fold(0.0_f64, f64::max).max(1e-300);
+    for _ in 0..12 {
+        let mut converged = true;
+        for (p, q) in [(0usize, 1usize), (0, 2), (1, 2)] {
+            let apq = a[p][q];
+            if apq.abs() <= 1e-14 * scale {
+                continue;
+            }
+            converged = false;
+            let tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+            let t = if tau >= 0.0 {
+                1.0 / (tau + (1.0 + tau * tau).sqrt())
+            } else {
+                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+            };
+            let c = 1.0 / (1.0 + t * t).sqrt();
+            let s = t * c;
+            let app = a[p][p];
+            let aqq = a[q][q];
+            a[p][p] = app - t * apq;
+            a[q][q] = aqq + t * apq;
+            a[p][q] = 0.0;
+            a[q][p] = 0.0;
+            let r = 3 - p - q;
+            let arp = a[r][p];
+            let arq = a[r][q];
+            a[r][p] = c * arp - s * arq;
+            a[p][r] = a[r][p];
+            a[r][q] = s * arp + c * arq;
+            a[q][r] = a[r][q];
+        }
+        if converged {
+            break;
+        }
+    }
+    let mut e = [a[0][0], a[1][1], a[2][2]];
+    e.sort_by(|x, y| x.total_cmp(y));
+    e
+}
+
+#[inline]
+pub(crate) fn cell_dielectric_n_and_metal(eps_re: &[[f64; 3]; 3], mu_r: f64, hy: f64) -> (f64, bool) {
+    let diag_min = eps_re[0][0].min(eps_re[1][1]).min(eps_re[2][2]);
+    let eigs = sym3x3_eigenvalues(eps_re);
+    let eps_max = eigs[2];
+    if !diag_min.is_finite() || !eps_max.is_finite() || diag_min <= 0.0 || eps_max <= 0.0 {
+        return (0.0, true);
+    }
+    let mu_eff = mu_r.max(0.0) * hy.max(1e-3);
+    ((eps_max * mu_eff).sqrt(), false)
+}
+
+/// Shared cross-section cladding cutoff & core index bounds (`WS-3.1`, `WS-3.3`).
+#[derive(Clone, Debug)]
+pub(crate) struct CladdingCutoffInfo {
+    pub n_clad_cutoff: f64,
+    pub n_max_core: f64,
+    pub cell_n_mat: Vec<f64>,
+    pub cell_is_metal: Vec<bool>,
+    domain_n_max: BTreeMap<i32, f64>,
+    metal_domains: BTreeSet<i32>,
+    isolated_wafers: BTreeSet<i32>,
+}
+
+impl CladdingCutoffInfo {
+    #[inline]
+    pub(crate) fn is_metal_domain(&self, dom: i32) -> bool {
+        self.metal_domains.contains(&dom)
+    }
+
+    #[inline]
+    pub(crate) fn domain_n(&self, dom: i32) -> f64 {
+        self.domain_n_max.get(&dom).copied().unwrap_or(0.0)
+    }
+
+    #[inline]
+    pub(crate) fn is_isolated_wafer(&self, dom: i32) -> bool {
+        self.isolated_wafers.contains(&dom)
+    }
+
+    #[inline]
+    pub(crate) fn is_core_cell(&self, ci: usize, dom: i32, is_pml: bool) -> bool {
+        !is_pml
+            && !self.cell_is_metal[ci]
+            && !self.isolated_wafers.contains(&dom)
+            && (self.n_clad_cutoff == 0.0 || self.cell_n_mat[ci] > self.n_clad_cutoff + 1e-4)
+    }
+}
+
+pub(crate) fn compute_cladding_cutoff_core<FCell, FMat>(
+    nc: usize,
+    cell_labels: &[i32],
+    pml_cells: &[bool],
+    cladding_domains: &[i32],
+    guided_domains: &[i32],
+    cell_verts: FCell,
+    cell_mat: FMat,
+) -> CladdingCutoffInfo
+where
+    FCell: Fn(usize) -> Vec<u32>,
+    FMat: Fn(usize) -> ([[f64; 3]; 3], f64, f64),
+{
+    let mut cell_n_mat = vec![0.0_f64; nc];
+    let mut cell_is_metal = vec![false; nc];
+    let mut domain_n_max: BTreeMap<i32, f64> = BTreeMap::new();
+    let mut metal_domains: BTreeSet<i32> = BTreeSet::new();
+    let mut any_metal = false;
+
+    let mut edge_cells: HashMap<(u32, u32), (usize, Option<usize>)> = HashMap::with_capacity(nc.saturating_mul(2));
+    for ci in 0..nc {
+        let dom = cell_labels[ci];
+        let (eps_re, mu_r, hy) = cell_mat(ci);
+        let (nm, is_metal) = cell_dielectric_n_and_metal(&eps_re, mu_r, hy);
+        cell_n_mat[ci] = nm;
+        cell_is_metal[ci] = is_metal;
+        if !pml_cells[ci] {
+            if is_metal {
+                any_metal = true;
+                metal_domains.insert(dom);
+            } else {
+                let entry = domain_n_max.entry(dom).or_insert(0.0);
+                if nm > *entry {
+                    *entry = nm;
+                }
+            }
+        }
+        let vs = cell_verts(ci);
+        let nv = vs.len();
+        for e in 0..nv {
+            let a = vs[e];
+            let b = vs[(e + 1) % nv];
+            let key = if a < b { (a, b) } else { (b, a) };
+            edge_cells
+                .entry(key)
+                .and_modify(|slot| {
+                    if slot.1.is_none() && slot.0 != ci {
+                        slot.1 = Some(ci);
+                    }
+                })
+                .or_insert((ci, None));
+        }
+    }
+
+    let mut touches_outer: BTreeSet<i32> = BTreeSet::new();
+    let mut phys_adj: BTreeMap<i32, BTreeSet<i32>> = BTreeMap::new();
+    for &dom in domain_n_max.keys() {
+        phys_adj.entry(dom).or_default();
+    }
+    for (_key, (c1, c2_opt)) in edge_cells {
+        match c2_opt {
+            None => {
+                if !pml_cells[c1] {
+                    touches_outer.insert(cell_labels[c1]);
+                }
+            }
+            Some(c2) => {
+                if pml_cells[c1] != pml_cells[c2] {
+                    let phys = if pml_cells[c1] { c2 } else { c1 };
+                    touches_outer.insert(cell_labels[phys]);
+                } else if !pml_cells[c1] && !pml_cells[c2] {
+                    let d1 = cell_labels[c1];
+                    let d2 = cell_labels[c2];
+                    if d1 != d2 && domain_n_max.contains_key(&d1) && domain_n_max.contains_key(&d2) {
+                        phys_adj.entry(d1).or_default().insert(d2);
+                        phys_adj.entry(d2).or_default().insert(d1);
+                    }
+                }
+            }
+        }
+    }
+
+    if domain_n_max.is_empty() {
+        return CladdingCutoffInfo {
+            n_clad_cutoff: 0.0,
+            n_max_core: 1.0,
+            cell_n_mat,
+            cell_is_metal,
+            domain_n_max,
+            metal_domains,
+            isolated_wafers: BTreeSet::new(),
+        };
+    }
+
+    let mut n_min_all = f64::INFINITY;
+    let mut n_max_all = 0.0_f64;
+    for &n in domain_n_max.values() {
+        n_min_all = n_min_all.min(n);
+        n_max_all = n_max_all.max(n);
+    }
+
+    if !cladding_domains.is_empty() {
+        let mut n_clad = 0.0_f64;
+        for &d in cladding_domains {
+            if let Some(&nd) = domain_n_max.get(&d) {
+                n_clad = n_clad.max(nd);
+            }
+        }
+        let mut n_core = 0.0_f64;
+        for (&d, &nd) in &domain_n_max {
+            if !cladding_domains.contains(&d) {
+                n_core = n_core.max(nd);
+            }
+        }
+        if n_core == 0.0 {
+            n_core = n_max_all;
+        }
+        return CladdingCutoffInfo {
+            n_clad_cutoff: n_clad,
+            n_max_core: n_core,
+            cell_n_mat,
+            cell_is_metal,
+            domain_n_max,
+            metal_domains,
+            isolated_wafers: BTreeSet::new(),
+        };
+    }
+
+    if n_max_all - n_min_all <= 1e-4 {
+        let n_clad = if any_metal { n_max_all } else { 0.0 };
+        return CladdingCutoffInfo {
+            n_clad_cutoff: n_clad,
+            n_max_core: n_max_all,
+            cell_n_mat,
+            cell_is_metal,
+            domain_n_max,
+            metal_domains,
+            isolated_wafers: BTreeSet::new(),
+        };
+    }
+
+    let core_seeds: BTreeSet<i32> = if !guided_domains.is_empty() {
+        guided_domains.iter().copied().filter(|d| domain_n_max.contains_key(d)).collect()
+    } else {
+        domain_n_max.keys().copied().filter(|d| !touches_outer.contains(d)).collect()
+    };
+
+    // Exclude deep high-index wafers isolated beneath contiguous lower-index cladding (e.g. Si wafer beneath SiO2/SiN).
+    let mut isolated_wafers: BTreeSet<i32> = BTreeSet::new();
+    if !core_seeds.is_empty() {
+        for (&d, &nd) in &domain_n_max {
+            if core_seeds.contains(&d) || !touches_outer.contains(&d) {
+                continue;
+            }
+            let touches_core_seed = phys_adj.get(&d).is_some_and(|nbrs| nbrs.iter().any(|nb| core_seeds.contains(nb)));
+            if touches_core_seed {
+                continue;
+            }
+            let all_nbrs_strictly_lower = phys_adj.get(&d).is_some_and(|nbrs| {
+                !nbrs.is_empty() && nbrs.iter().all(|nb| domain_n_max.get(nb).copied().unwrap_or(0.0) < nd - 1e-4)
+            });
+            let exists_lower_outer_clad = touches_outer
+                .iter()
+                .any(|&od| od != d && domain_n_max.get(&od).copied().is_some_and(|nod| nod < nd - 1e-4));
+            if all_nbrs_strictly_lower && exists_lower_outer_clad {
+                isolated_wafers.insert(d);
+            }
+        }
+    }
+
+    let mut n_core_eff = 0.0_f64;
+    if !guided_domains.is_empty() {
+        for &d in guided_domains {
+            if let Some(&nd) = domain_n_max.get(&d) {
+                n_core_eff = n_core_eff.max(nd);
+            }
+        }
+    }
+    if n_core_eff == 0.0 {
+        for (&d, &nd) in &domain_n_max {
+            if !isolated_wafers.contains(&d) {
+                n_core_eff = n_core_eff.max(nd);
+            }
+        }
+    }
+    if n_core_eff == 0.0 {
+        n_core_eff = n_max_all;
+    }
+
+    let mut n_ext_clad = 0.0_f64;
+    for &d in &touches_outer {
+        if isolated_wafers.contains(&d) || (!guided_domains.is_empty() && guided_domains.contains(&d)) {
+            continue;
+        }
+        if let Some(&nd) = domain_n_max.get(&d) {
+            if nd < n_core_eff - 1e-4 {
+                n_ext_clad = n_ext_clad.max(nd);
+            }
+        }
+    }
+    let n_clad_cutoff = if n_ext_clad > 0.0 {
+        n_ext_clad
+    } else {
+        domain_n_max
+            .iter()
+            .filter(|&(&d, &nd)| !isolated_wafers.contains(&d) && nd < n_core_eff - 1e-4)
+            .map(|(_, &nd)| nd)
+            .fold(0.0_f64, f64::max)
+    };
+
+    CladdingCutoffInfo {
+        n_clad_cutoff,
+        n_max_core: n_core_eff,
+        cell_n_mat,
+        cell_is_metal,
+        domain_n_max,
+        metal_domains,
+        isolated_wafers,
+    }
+}
+
+pub(crate) fn compute_cladding_cutoff_simplex(
+    mesh: &Discretisation,
+    problem: &Problem,
+) -> Result<CladdingCutoffInfo, String> {
+    let nc = mesh.n_cells();
+    let tens_re: Vec<[[f64; 3]; 3]> = problem.cell_complex_permittivity(mesh)?.into_iter().map(|(re, _)| re).collect();
+    let mur = problem.materials.cell_values(mesh, "mu_r", Some(1.0))?;
+    let pml_cells: Vec<bool> =
+        (0..nc).map(|ci| problem.materials.pml.get(&mesh.cell_labels[ci]).is_some_and(Pml::is_active)).collect();
+    let clad = problem.cladding_domains.as_deref().unwrap_or(&[]);
+    Ok(compute_cladding_cutoff_core(
+        nc,
+        &mesh.cell_labels,
+        &pml_cells,
+        clad,
+        &problem.guided_domains,
+        |ci| mesh.cell(ci).to_vec(),
+        |ci| {
+            let hy = problem.bend_radius.map_or(1.0, |r| {
+                let cv = mesh.cell(ci);
+                let xc =
+                    (mesh.point(cv[0] as usize)[0] + mesh.point(cv[1] as usize)[0] + mesh.point(cv[2] as usize)[0])
+                        / 3.0;
+                (1.0 + xc / r).max(1e-3)
+            });
+            (tens_re[ci], mur[ci], hy)
+        },
+    ))
+}
+
+pub(crate) fn compute_cladding_cutoff_mixed(
+    mesh: &MixedDiscretisation,
+    problem: &Problem,
+    mats: &MixedCellMaterials,
+) -> CladdingCutoffInfo {
+    let nc = mesh.n_cells();
+    let pml_cells: Vec<bool> =
+        (0..nc).map(|ci| problem.materials.pml.get(&mesh.cell_labels[ci]).is_some_and(Pml::is_active)).collect();
+    let clad = problem.cladding_domains.as_deref().unwrap_or(&[]);
+    compute_cladding_cutoff_core(
+        nc,
+        &mesh.cell_labels,
+        &pml_cells,
+        clad,
+        &problem.guided_domains,
+        |ci| mesh.cell(ci).to_vec(),
+        |ci| {
+            let hy = problem.bend_radius.map_or(1.0, |r| {
+                let cv = mesh.cell(ci);
+                let xc = cv.iter().map(|&v| mesh.point(v as usize)[0]).sum::<f64>() / (cv.len().max(1) as f64);
+                (1.0 + xc / r).max(1e-3)
+            });
+            (*mats.eps_phys_re.get_cell(&mesh.cell_labels, ci), *mats.mur_phys.get_cell(&mesh.cell_labels, ci), hy)
+        },
+    )
+}
+
+pub(crate) fn mode_confinement_label(
+    neff_re: f64,
+    neff_im: f64,
+    cutoff: &CladdingCutoffInfo,
+    domain_shares: &[(i32, f64)],
+) -> &'static str {
+    let norm = neff_re.hypot(neff_im).max(1e-30);
+    let is_evanescent = neff_re.abs() < 1e-5 * norm || neff_im.abs() > 20.0 * neff_re.abs();
+    if is_evanescent {
+        return "evanescent";
+    }
+    if cutoff.n_clad_cutoff > 0.0 {
+        if neff_re <= cutoff.n_clad_cutoff + 1e-4 {
+            return "cladding_box";
+        }
+        let has_core_domains = cutoff.n_max_core > cutoff.n_clad_cutoff + 1e-4;
+        if has_core_domains {
+            let core_share: f64 = domain_shares
+                .iter()
+                .filter(|&&(d, _)| {
+                    !cutoff.is_metal_domain(d)
+                        && !cutoff.is_isolated_wafer(d)
+                        && cutoff.domain_n(d) > cutoff.n_clad_cutoff + 1e-4
+                })
+                .map(|&(_, s)| s)
+                .sum();
+            if core_share < 0.15 {
+                return "cladding_box";
+            }
+        }
+    }
+    "guided"
+}
+
+pub(crate) fn resolve_guided_filter(
+    problem: &Problem,
+    cutoff: &CladdingCutoffInfo,
+    n_target: f64,
+    evanescent: bool,
+) -> (f64, Option<f64>, Option<f64>) {
+    let mut eff_target = n_target;
+    if problem.guided_only && !evanescent && (n_target - 1.0).abs() <= 1e-12 && cutoff.n_max_core > 1.0 + 1e-4 {
+        eff_target = cutoff.n_max_core;
+    }
+    let min_neff = problem.min_neff.or(if problem.guided_only && cutoff.n_clad_cutoff > 0.0 {
+        Some(cutoff.n_clad_cutoff + 1e-4)
+    } else {
+        None
+    });
+    (eff_target, min_neff, problem.max_neff)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_waveguide_cutoff_and_warnings(
+    problem: &Problem,
+    cutoff: &CladdingCutoffInfo,
+    requested_n_modes: usize,
+    neff: &[(f64, f64)],
+    mode_metrics: &[WaveguideModeMetrics],
+    scalars: &mut Vec<(String, Scalar)>,
+    mode_scalars: &mut Vec<nyx_physics::ModeScalarMeta>,
+    log: &mut Vec<String>,
+    diag: &mut crate::diag::EmsDiag,
+) {
+    scalars.push(("cladding_n_eff_cutoff".into(), Scalar::Num(cutoff.n_clad_cutoff)));
+    for (j, &(re, im)) in neff.iter().enumerate() {
+        let shares = mode_metrics.get(j).map_or(&[][..], |m| &m.domain_shares);
+        let label = mode_confinement_label(re, im, cutoff, shares);
+        nyx_physics::push_mode_scalar(
+            scalars,
+            mode_scalars,
+            j,
+            "confinement",
+            "",
+            format!("confinement {}", j + 1),
+            Scalar::Text(label.into()),
+        );
+    }
+    let guided_filter_active = problem.guided_only || problem.min_neff.is_some() || problem.max_neff.is_some();
+    if guided_filter_active {
+        if neff.is_empty() {
+            let msg = format!(
+                "no guided modes survived cutoff filter (cladding_n_eff_cutoff = {:.6}, min_neff = {:?}, max_neff = {:?})",
+                cutoff.n_clad_cutoff, problem.min_neff, problem.max_neff
+            );
+            log.push(format!("warning [no_guided_modes_above_cutoff]: {msg}"));
+            diag.push_warning("no_guided_modes_above_cutoff", DiagnosticSeverity::Warning, &msg);
+        } else if neff.len() < requested_n_modes {
+            let msg = format!(
+                "fewer guided modes than requested: returned {} of {} mode(s) above cladding cutoff ({:.6})",
+                neff.len(),
+                requested_n_modes,
+                cutoff.n_clad_cutoff
+            );
+            log.push(format!("warning [fewer_guided_modes_than_requested]: {msg}"));
+            diag.push_warning("fewer_guided_modes_than_requested", DiagnosticSeverity::Warning, &msg);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn solve_modes_with_pml_expansion<F>(
     asm: &ModeAssemblyC,
     target: C,
     n_modes: usize,
     has_pml: bool,
+    guided_filter_active: bool,
+    min_neff: Option<f64>,
+    max_neff: Option<f64>,
     mut compute_metrics: F,
 ) -> Result<(ModesC, Vec<WaveguideModeMetrics>), String>
 where
@@ -983,24 +1534,35 @@ where
 {
     let max_dof = asm.a.nrows().saturating_sub(1).max(1);
     let min_ask = n_modes.min(max_dof);
+    let need_expansion = has_pml || guided_filter_active;
     let cap = (n_modes * 4).max(n_modes + 16).min(max_dof).max(min_ask);
-    let mut n_ask = if has_pml { (n_modes + 4).min(cap).max(min_ask) } else { min_ask };
-    let mut modes = solve_mode_pairs_complex_with_left(asm, target, n_ask, false)?;
+    let mut n_ask = if need_expansion { (n_modes + 4).min(cap).max(min_ask) } else { min_ask };
+    let mut sess = ModeComplexSession::new(asm, target)?;
+    let mut modes = sess.solve(n_ask, false)?;
     let mut mode_metrics = compute_metrics(&modes)?;
-    if has_pml && !modes.neff.is_empty() {
-        let mut keep: Vec<usize> =
-            (0..modes.neff.len()).filter(|&i| mode_metrics[i].layer_fraction < 0.25).take(n_modes).collect();
+    if need_expansion && !modes.neff.is_empty() {
+        let keep_indices = |m: &ModesC, met: &[WaveguideModeMetrics]| -> Vec<usize> {
+            (0..m.neff.len())
+                .filter(|&i| {
+                    (!has_pml || met[i].layer_fraction < 0.25)
+                        && min_neff.is_none_or(|mn| m.neff[i].re >= mn)
+                        && max_neff.is_none_or(|mx| m.neff[i].re <= mx)
+                })
+                .take(n_modes)
+                .collect()
+        };
+        let mut keep = keep_indices(&modes, &mode_metrics);
         while keep.len() < n_modes && n_ask < cap && modes.neff.len() >= n_ask {
             let next_ask = (n_ask * 2).min(cap);
             if next_ask <= n_ask {
                 break;
             }
             n_ask = next_ask;
-            modes = solve_mode_pairs_complex_with_left(asm, target, n_ask, false)?;
+            modes = sess.solve(n_ask, false)?;
             mode_metrics = compute_metrics(&modes)?;
-            keep = (0..modes.neff.len()).filter(|&i| mode_metrics[i].layer_fraction < 0.25).take(n_modes).collect();
+            keep = keep_indices(&modes, &mode_metrics);
         }
-        if !keep.is_empty() {
+        if !keep.is_empty() || guided_filter_active {
             modes.neff = keep.iter().map(|&i| modes.neff[i]).collect();
             modes.et = keep.iter().map(|&i| modes.et[i].clone()).collect();
             modes.phi = keep.iter().map(|&i| modes.phi[i].clone()).collect();
@@ -1068,7 +1630,10 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
                     || matches!(p.stabilization, femcore::props::PmlStabilization::Mpml { ratio } if ratio != 0.0)
                     || p.profile != femcore::props::PmlProfile::KappaPolynomial { kappa_max: 1.0 })
         });
-    let target = if evanescent { c(0.0, n_target) } else { c(n_target, 0.0) };
+    let cutoff = compute_cladding_cutoff_simplex(mesh, problem)?;
+    let (eff_n_target, min_neff, max_neff) = resolve_guided_filter(problem, &cutoff, n_target, evanescent);
+    let guided_filter_active = problem.guided_only || min_neff.is_some() || max_neff.is_some();
+    let target = if evanescent { c(0.0, eff_n_target) } else { c(eff_n_target, 0.0) };
     let has_pml = pml_table.has_any();
     let asm = if needs_quad_pml || problem.has_cell_material_perturbation() || problem.bend_radius.is_some() {
         assemble_modes_complex_quad_pml(mesh, problem, freq, &pml_table)?
@@ -1099,13 +1664,20 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
             problem.symmetry,
         )?
     };
-    let (modes, mode_metrics) = solve_modes_with_pml_expansion(&asm, target, n_modes, has_pml, |m| {
-        compute_waveguide_2d_metrics(mesh, problem, freq, &m.neff, &m.et, &m.phi)
-    })?;
+    let (modes, mode_metrics) = solve_modes_with_pml_expansion(
+        &asm,
+        target,
+        n_modes,
+        has_pml,
+        guided_filter_active,
+        min_neff,
+        max_neff,
+        |m| compute_waveguide_2d_metrics(mesh, problem, freq, &m.neff, &m.et, &m.phi),
+    )?;
     let mut solutions = vec![];
     let mut scalars = vec![];
     let mut mode_scalars = vec![];
-    let q_opt_modes = if problem.has_loss() {
+    let q_opt_modes = if problem.has_loss() && !modes.neff.is_empty() {
         Some(crate::heat_source::compute_2d_waveguide_heat_source_simplex(
             mesh,
             problem,
@@ -1167,6 +1739,18 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
     scalars.push(("freq (Hz)".into(), Scalar::Num(freq)));
     scalars.push(crate::optical::mode_frame(problem).scalar());
     let mut diag = crate::diag::EmsDiag::new("shift_invert_complex");
+    let neff_pairs: Vec<(f64, f64)> = modes.neff.iter().map(|z| (z.re, z.im)).collect();
+    push_waveguide_cutoff_and_warnings(
+        problem,
+        &cutoff,
+        n_modes,
+        &neff_pairs,
+        &mode_metrics,
+        &mut scalars,
+        &mut mode_scalars,
+        &mut log,
+        &mut diag,
+    );
     diag.record_mode_residuals("shift_invert_complex", modes.residuals.clone(), modes.converged, Some(modes.restarts));
     let (diagnostics, error_budget) = diag.finish();
     let result = SolveResult {
@@ -1876,14 +2460,25 @@ pub fn solve_waveguide_complex_mixed(
     if freq <= 0.0 || n_modes < 1 {
         return Err("frequency must be positive and at least one mode is needed".into());
     }
+    let mats_f = MixedCellMaterials::from_problem(mixed, problem)?;
+    let cutoff = compute_cladding_cutoff_mixed(mixed, problem, &mats_f);
+    let (eff_n_target, min_neff, max_neff) = resolve_guided_filter(problem, &cutoff, n_target, evanescent);
+    let guided_filter_active = problem.guided_only || min_neff.is_some() || max_neff.is_some();
     let (asm, ned, phi_map) = assemble_modes_complex_mixed(mixed, problem, freq)?;
-    let target = if evanescent { c(0.0, n_target) } else { c(n_target, 0.0) };
+    let target = if evanescent { c(0.0, eff_n_target) } else { c(eff_n_target, 0.0) };
     let has_pml = problem.materials.has_pml();
-    let (modes, mode_metrics) = solve_modes_with_pml_expansion(&asm, target, n_modes, has_pml, |m| {
-        compute_waveguide_2d_metrics_mixed(mixed, &ned, &phi_map, problem, freq, &m.neff, &m.et, &m.phi)
-    })?;
+    let (modes, mode_metrics) = solve_modes_with_pml_expansion(
+        &asm,
+        target,
+        n_modes,
+        has_pml,
+        guided_filter_active,
+        min_neff,
+        max_neff,
+        |m| compute_waveguide_2d_metrics_mixed(mixed, &ned, &phi_map, problem, freq, &m.neff, &m.et, &m.phi),
+    )?;
 
-    let q_opt_modes = if problem.has_loss() {
+    let q_opt_modes = if problem.has_loss() && !modes.neff.is_empty() {
         let mats_q = MixedCellMaterials::from_problem(mixed, problem)?;
         Some(crate::heat_source::compute_2d_waveguide_heat_source_mixed(
             mixed,
@@ -1899,7 +2494,6 @@ pub fn solve_waveguide_complex_mixed(
     } else {
         None
     };
-    let mats_f = MixedCellMaterials::from_problem(mixed, problem)?;
     let mur_phys = mats_f.mur_phys.to_cell_vec(&mixed.cell_labels);
     let mut solutions = Vec::with_capacity(modes.neff.len());
     let mut scalars = Vec::new();
@@ -1954,6 +2548,18 @@ pub fn solve_waveguide_complex_mixed(
     scalars.push(("freq (Hz)".into(), Scalar::Num(freq)));
     scalars.push(crate::optical::mode_frame(problem).scalar());
     let mut diag = crate::diag::EmsDiag::new("shift_invert_complex");
+    let neff_pairs: Vec<(f64, f64)> = modes.neff.iter().map(|z| (z.re, z.im)).collect();
+    push_waveguide_cutoff_and_warnings(
+        problem,
+        &cutoff,
+        n_modes,
+        &neff_pairs,
+        &mode_metrics,
+        &mut scalars,
+        &mut mode_scalars,
+        &mut log,
+        &mut diag,
+    );
     diag.record_mode_residuals("shift_invert_complex", modes.residuals.clone(), modes.converged, Some(modes.restarts));
     let (diagnostics, error_budget) = diag.finish();
     Ok(SolveResult {
@@ -3346,5 +3952,243 @@ mod tests {
         assert!((neff_tight_m - neff_tight).abs() < 1e-5);
 
         assert!(crate::modes::solve_waveguide(&rect_s, &make_prob(Some(2.0e-3))).is_err());
+    }
+
+    fn build_4sided_pml_waveguide_mesh(
+        core_bounds: [f64; 4],
+        wafer_bounds: Option<[f64; 4]>,
+        metal_bounds: Option<[f64; 4]>,
+    ) -> (Mesh, MixedDiscretisation, PmlSpec<2>) {
+        let mut rect = femcore::testkit::rect(16.0e-3, 12.0e-3, 10, 8);
+        for k in 0..rect.n_points() {
+            rect.points[k * 2] -= 8.0e-3;
+            rect.points[k * 2 + 1] -= 6.0e-3;
+        }
+        let mut labels = Vec::with_capacity(rect.n_cells());
+        for ci in 0..rect.n_cells() {
+            let v = rect.cell(ci);
+            let p0 = rect.point(v[0] as usize);
+            let p1 = rect.point(v[1] as usize);
+            let p2 = rect.point(v[2] as usize);
+            let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
+            let cz = (p0[1] + p1[1] + p2[1]) / 3.0;
+            let in_box = |b: [f64; 4]| cx >= b[0] && cx <= b[1] && cz >= b[2] && cz <= b[3];
+            let dom = if in_box(core_bounds) {
+                2
+            } else if metal_bounds.is_some_and(in_box) {
+                3
+            } else if wafer_bounds.is_some_and(in_box) {
+                4
+            } else {
+                1
+            };
+            labels.push(dom);
+        }
+        let rect_work = femcore::adapt::work::SimplexMesh::<2> {
+            points: (0..rect.n_points())
+                .map(|i| {
+                    let p = rect.point(i);
+                    [p[0], p[1]]
+                })
+                .collect(),
+            cells: rect.cells.clone(),
+            cell_label: labels,
+            facets: rect.facets.clone(),
+            facet_label: rect.facet_labels.clone(),
+        };
+        let mut spec = PmlSpec::<2>::uniform(0.0, 0);
+        spec.thickness = [[3.0e-3, 3.0e-3], [3.0e-3, 3.0e-3]];
+        spec.layers = [[2, 2], [2, 2]];
+        spec.outer_label = Some(20);
+        let built = build_pml(&rect_work, &spec).unwrap();
+        let ex = Mesh::D2(built.mesh);
+        let md = discretise_mixed(&ex).unwrap();
+        (ex, md, spec)
+    }
+
+    fn apply_pml_spec_to_problem(prob: &mut Problem, spec: &PmlSpec<2>, domains: &[i32]) {
+        let dir_of = |d: i8| match d {
+            -1 => PmlDir::Minus,
+            1 => PmlDir::Plus,
+            _ => PmlDir::Off,
+        };
+        for &dom in domains {
+            if let Some((code, _)) = spec.decode(dom) {
+                prob.materials.pml.insert(
+                    dom,
+                    Pml {
+                        x: dir_of(code[0]),
+                        y: dir_of(code[1]),
+                        z: PmlDir::Off,
+                        coord: PmlCoord::Cartesian,
+                        profile: PmlProfile::Rational { curvature: 0.85 },
+                        order: 2.0,
+                        strength: 3.5,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ws3_1_retry_expansion_reuses_single_lu_factorization() {
+        let (_ex, md, spec) = build_4sided_pml_waveguide_mesh([-3.2e-3, 3.2e-3, -2.0e-3, 2.0e-3], None, None);
+
+        // 1. Linear complex pencil (`a1 == None`): incremental expansions k=2 -> 6 -> 10 perform 0 extra LUs
+        let mut prob_lin = Problem::new(Study::Modes { freq: 20.0e9, n_target: 2.5, evanescent: false, n_modes: 2 }, 1);
+        prob_lin.materials.set(1, "eps_r", 2.1);
+        prob_lin.materials.set(2, "eps_r", 9.0);
+        prob_lin.materials.default.insert("eps_r".into(), 2.1);
+        prob_lin.materials.default.insert("mu_r".into(), 1.0);
+        apply_pml_spec_to_problem(&mut prob_lin, &spec, &md.domain_labels());
+
+        let (asm_lin, _, _) = assemble_modes_complex_mixed(&md, &prob_lin, 20.0e9).unwrap();
+        assert!(asm_lin.a1.is_none(), "isotropic waveguide should use linear complex pencil");
+        let mut sess_lin = ModeComplexSession::new(&asm_lin, c(2.5, 0.0)).unwrap();
+        let m2 = sess_lin.solve(2, false).unwrap();
+        assert_eq!(m2.neff.len(), 2);
+        assert_eq!(sess_lin.factor_numeric_count(), 1, "initial solve must use 1 LU factorization");
+        let m6 = sess_lin.solve(6, false).unwrap();
+        assert!(m6.neff.len() >= 6);
+        assert_eq!(sess_lin.factor_numeric_count(), 1, "first expansion must execute 0 extra LU factorizations");
+        let m10 = sess_lin.solve(10, true).unwrap();
+        assert!(m10.neff.len() >= 10);
+        assert_eq!(sess_lin.factor_numeric_count(), 1, "second expansion must execute 0 extra LU factorizations");
+        assert!(
+            m10.residuals.iter().all(|&r| r <= 1e-6),
+            "linear session residuals must satisfy <= 1e-6: {:?}",
+            m10.residuals
+        );
+
+        // 2. Quadratic complex pencil (`a1.is_some()` via non-zero transverse-longitudinal anisotropy):
+        // incremental expansions k=2 -> 6 -> 10 also execute 0 extra LU factorizations.
+        let mut prob_qep = prob_lin.clone();
+        let th = 0.45_f64;
+        let (ct, st) = (th.cos(), th.sin());
+        // Rotate diag(9.0, 9.0, 6.25) in the x-y plane (indices [0] and [1] in NYX wafer coords) -> eps[0][1] != 0 -> QEP
+        let eps_00 = c(9.0 * ct * ct + 6.25 * st * st, 0.0);
+        let eps_11 = c(9.0 * st * st + 6.25 * ct * ct, 0.0);
+        let eps_01 = c((9.0 - 6.25) * st * ct, 0.0);
+        prob_qep.materials.set_permittivity_tensor_c(
+            2,
+            [[eps_00, eps_01, c(0.0, 0.0)], [eps_01, eps_11, c(0.0, 0.0)], [c(0.0, 0.0), c(0.0, 0.0), c(9.0, 0.0)]],
+        );
+        let (asm_qep, _, _) = assemble_modes_complex_mixed(&md, &prob_qep, 20.0e9).unwrap();
+        assert!(asm_qep.a1.is_some(), "off-diagonal eps_xy must trigger QEP a1");
+        let mut sess_qep = ModeComplexSession::new(&asm_qep, c(2.5, 0.0)).unwrap();
+        let q2 = sess_qep.solve(2, false).unwrap();
+        assert_eq!(q2.neff.len(), 2);
+        assert_eq!(sess_qep.factor_numeric_count(), 1, "QEP initial solve must use 1 LU factorization");
+        let q6 = sess_qep.solve(6, false).unwrap();
+        assert!(q6.neff.len() >= 6);
+        assert_eq!(sess_qep.factor_numeric_count(), 1, "QEP first expansion must execute 0 extra LU factorizations");
+        let q10 = sess_qep.solve(10, true).unwrap();
+        assert!(q10.neff.len() >= 10);
+        assert_eq!(sess_qep.factor_numeric_count(), 1, "QEP second expansion must execute 0 extra LU factorizations");
+        assert!(
+            q10.residuals.iter().all(|&r| r <= 1e-6),
+            "QEP session residuals must satisfy <= 1e-6: {:?}",
+            q10.residuals
+        );
+    }
+
+    #[test]
+    fn ws3_1_mixed_pml_drude_au_wafer_cladding_cutoff_and_guided_only() {
+        // Mixed Tri + Quad 4-sided PML with:
+        // - core (domain 2, eps=12.0)
+        // - deep isolated Si wafer (domain 4, eps=12.0) surrounded entirely by cladding 1
+        // - Drude/metal Au patch (domain 3, eps=-115.0)
+        // - outer crystal-rotated cladding (domain 1) with principal eps diag(2.1, 2.25, 2.1) -> n_clad = sqrt(2.25) = 1.5
+        let (_ex, md, spec) = build_4sided_pml_waveguide_mesh(
+            [-1.6e-3, 1.6e-3, 1.5e-3, 3.0e-3],
+            Some([-3.2e-3, 3.2e-3, -4.5e-3, -3.0e-3]),
+            Some([-4.8e-3, -3.2e-3, 1.5e-3, 3.0e-3]),
+        );
+        let mut prob = Problem::new(Study::Modes { freq: 25.0e9, n_target: 1.0, evanescent: false, n_modes: 6 }, 1);
+        let ang = 0.61_f64;
+        let (ca, sa) = (ang.cos(), ang.sin());
+        let e_xx = c(2.25 * ca * ca + 2.1 * sa * sa, 0.0);
+        let e_zz = c(2.25 * sa * sa + 2.1 * ca * ca, 0.0);
+        let e_xz = c((2.25 - 2.1) * sa * ca, 0.0);
+        prob.materials.set_permittivity_tensor_c(
+            1,
+            [[e_xx, c(0.0, 0.0), e_xz], [c(0.0, 0.0), c(2.1, 0.0), c(0.0, 0.0)], [e_xz, c(0.0, 0.0), e_zz]],
+        );
+        prob.materials.set(2, "eps_r", 12.0);
+        prob.materials.set(3, "eps_r", -115.0);
+        prob.materials.set(4, "eps_r", 12.0);
+        prob.materials.default.insert("eps_r".into(), 2.1);
+        prob.materials.default.insert("mu_r".into(), 1.0);
+        apply_pml_spec_to_problem(&mut prob, &spec, &md.domain_labels());
+
+        let mats = crate::mixed_ops::MixedCellMaterials::from_problem(&md, &prob).unwrap();
+        let cutoff = compute_cladding_cutoff_mixed(&md, &prob, &mats);
+        assert!(
+            (cutoff.n_clad_cutoff - 1.5).abs() < 1e-12,
+            "cladding_n_eff_cutoff must extract 3x3 Re(eps) eigenvalue sqrt(2.25)=1.5 and exclude Drude Au (-115), PML, and isolated Si wafer: got {}",
+            cutoff.n_clad_cutoff
+        );
+
+        // Explicit cladding_domains override selects domain 1 directly too
+        let mut prob_ov = prob.clone();
+        prob_ov.cladding_domains = Some(vec![1]);
+        let cutoff_ov = compute_cladding_cutoff_mixed(&md, &prob_ov, &mats);
+        assert!((cutoff_ov.n_clad_cutoff - 1.5).abs() < 1e-12);
+
+        // Weakly guided step-index mixed-PML waveguide under `guided_only = true`:
+        // Core eps = 4.0, Cladding eps = 2.1 (n_clad = sqrt(2.1) ~ 1.44914), at 32 GHz only 1..4 guided modes exist.
+        // Requesting n_modes = 6 with default n_target = 1.0 must succeed cleanly, auto-raise target,
+        // keep only guided modes (> n_clad + 1e-4), and log "fewer_guided_modes_than_requested".
+        let (ex_w, md_w, spec_w) = build_4sided_pml_waveguide_mesh([-3.2e-3, 3.2e-3, -2.0e-3, 2.0e-3], None, None);
+        let mut prob_w = Problem::new(Study::Modes { freq: 32.0e9, n_target: 1.0, evanescent: false, n_modes: 6 }, 1);
+        prob_w.materials.set(1, "eps_r", 2.1);
+        prob_w.materials.set(2, "eps_r", 4.0);
+        prob_w.materials.default.insert("eps_r".into(), 2.1);
+        prob_w.materials.default.insert("mu_r".into(), 1.0);
+        prob_w.guided_only = true;
+        apply_pml_spec_to_problem(&mut prob_w, &spec_w, &md_w.domain_labels());
+
+        let res_partial = solve_waveguide_complex_mixed(&ex_w, &md_w, &prob_w).unwrap();
+        let clad_sc = res_partial.scalar("cladding_n_eff_cutoff").unwrap();
+        assert!((clad_sc - 2.1_f64.sqrt()).abs() < 1e-12);
+        assert!(
+            !res_partial.solutions.is_empty() && res_partial.solutions.len() < 6,
+            "weakly guided core should return 1..5 guided modes (got {})",
+            res_partial.solutions.len()
+        );
+        for (idx, sol) in res_partial.solutions.iter().enumerate() {
+            assert!(sol.eigenvalue.unwrap()[0] > clad_sc + 1e-4, "mode {} has neff <= cutoff", idx + 1);
+            let conf_key = format!("confinement {}", idx + 1);
+            let conf_val = res_partial.scalars.iter().find_map(|(k, v)| match (k == &conf_key, v) {
+                (true, nyx_physics::Scalar::Text(s)) => Some(s.as_str()),
+                _ => None,
+            });
+            assert_eq!(conf_val, Some("guided"));
+        }
+        assert!(
+            res_partial.log.iter().any(|l| l.contains("fewer_guided_modes_than_requested")),
+            "expected fewer_guided_modes_than_requested warning, got {:?}",
+            res_partial.log
+        );
+        assert!(res_partial
+            .diagnostics
+            .as_ref()
+            .is_some_and(|d| { d.warnings.iter().any(|w| w.code == "fewer_guided_modes_than_requested") }));
+
+        // Sub-cutoff (`freq = 2.0e9` with same weak core): 0 guided modes above cutoff, must NOT crash!
+        let mut prob_zero = prob_w.clone();
+        prob_zero.study = Study::Modes { freq: 2.0e9, n_target: 1.0, evanescent: false, n_modes: 4 };
+        let res_zero = solve_waveguide_complex_mixed(&ex_w, &md_w, &prob_zero).unwrap();
+        assert_eq!(res_zero.solutions.len(), 0, "below cutoff should return 0 guided modes cleanly");
+        assert!(
+            res_zero.log.iter().any(|l| l.contains("no_guided_modes_above_cutoff")),
+            "expected no_guided_modes_above_cutoff warning, got {:?}",
+            res_zero.log
+        );
+        assert!(res_zero
+            .diagnostics
+            .as_ref()
+            .is_some_and(|d| { d.warnings.iter().any(|w| w.code == "no_guided_modes_above_cutoff") }));
     }
 }

@@ -551,6 +551,20 @@ fn mode_fields_cells_with_mu(
     (fields, cells)
 }
 
+fn filter_real_modes(modes: &mut Modes, min_neff: Option<f64>, max_neff: Option<f64>, n_modes: usize) {
+    let keep: Vec<usize> = (0..modes.neff.len())
+        .filter(|&i| {
+            let re = modes.neff[i].0;
+            min_neff.is_none_or(|mn| re >= mn) && max_neff.is_none_or(|mx| re <= mx)
+        })
+        .take(n_modes)
+        .collect();
+    modes.neff = keep.iter().map(|&i| modes.neff[i]).collect();
+    modes.et = keep.iter().map(|&i| modes.et[i].clone()).collect();
+    modes.phi = keep.iter().map(|&i| modes.phi[i].clone()).collect();
+    modes.residuals = keep.iter().map(|&i| modes.residuals[i]).collect();
+}
+
 /// The guided modes of a 2D cross-section for a `Modes` study: stages 1 to 3 of the real solver, or the complex solver (`modes_complex`)
 /// when the problem has absorbing layers, a tilted crystal, or a complex pair among the wanted eigenvalues. The result carries the
 /// polarization of the modes (scalars and log, as before the move; the analysis itself is in `Solved::analysis`).
@@ -596,18 +610,22 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
             return crate::modes_complex::solve_waveguide_complex(mesh, problem);
         }
     }
+    let cutoff = crate::modes_complex::compute_cladding_cutoff_simplex(mesh, problem)?;
+    let (eff_n_target, min_neff, max_neff) =
+        crate::modes_complex::resolve_guided_filter(problem, &cutoff, n_target, evanescent);
+    let guided_filter_active = problem.guided_only || min_neff.is_some() || max_neff.is_some();
     let eps: Vec<EpsCell> =
         tens.iter().map(|t| EpsCell { xx: t[0][0], xy: t[0][1], yy: t[1][1], zz: t[2][2] }).collect();
     let mur = problem.materials.cell_values(mesh, "mu_r", Some(1.0))?;
-    let modes = if problem.pec.is_empty()
+    let asm = if problem.pec.is_empty()
         && problem.surface_impedance.is_empty()
         && problem.pmc.is_empty()
         && problem.open.is_empty()
         && problem.symmetry == Symmetry::None
     {
-        solve_modes_tensor(mesh, freq, &eps, &mur, n_target, evanescent, n_modes, problem.order)?
+        assemble_modes(mesh, freq, &eps, &mur, problem.order)?
     } else {
-        let asm = assemble_modes_with_open_and_symmetry(
+        assemble_modes_with_open_and_symmetry(
             mesh,
             freq,
             &eps,
@@ -618,15 +636,24 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
             &problem.pmc,
             &problem.open,
             problem.symmetry,
-        )?;
-        solve_mode_pairs(&asm, n_target, evanescent, n_modes)?
+        )?
     };
+    let n_ask = if guided_filter_active {
+        let max_dof = asm.a.nrows().saturating_sub(2).max(1);
+        (n_modes * 3).max(n_modes + 8).min(max_dof).max(n_modes.min(max_dof))
+    } else {
+        n_modes
+    };
+    let mut modes = solve_mode_pairs(&asm, eff_n_target, evanescent, n_ask)?;
     if modes.complex_wanted {
         // a leaky or complex-propagation-constant mode is among the nearest eigenvalues: the complex solver represents it (complex vectors)
         femcore::progress::note(
             "a complex eigenvalue pair of the real mode pencil is among the wanted modes: solving again in complex arithmetic",
         );
         return crate::modes_complex::solve_waveguide_complex(mesh, problem);
+    }
+    if guided_filter_active {
+        filter_real_modes(&mut modes, min_neff, max_neff, n_modes);
     }
     let mut solutions = vec![];
     let mut scalars = vec![];
@@ -661,12 +688,23 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
     if !modes.converged {
         log.push("warning: the eigensolver did not converge every mode to the requested tolerance".into());
     }
-    if modes.neff.len() < n_modes {
+    if !guided_filter_active && modes.neff.len() < n_modes {
         log.push(format!("only {} of {} real-valued modes were found near the target", modes.neff.len(), n_modes));
     }
     scalars.push(("freq (Hz)".into(), Scalar::Num(freq)));
     scalars.push(crate::optical::mode_frame(problem).scalar());
     let mut diag = crate::diag::EmsDiag::new("shift_invert_real");
+    crate::modes_complex::push_waveguide_cutoff_and_warnings(
+        problem,
+        &cutoff,
+        n_modes,
+        &modes.neff,
+        &mode_metrics,
+        &mut scalars,
+        &mut mode_scalars,
+        &mut log,
+        &mut diag,
+    );
     diag.record_mode_residuals("shift_invert_real", modes.residuals.clone(), modes.converged, Some(modes.restarts));
     let (diagnostics, error_budget) = diag.finish();
     let result = SolveResult {
@@ -731,6 +769,10 @@ pub fn solve_waveguide_mixed(
     if has_out_of_plane {
         return crate::modes_complex::solve_waveguide_complex_mixed(mesh, mixed, problem);
     }
+    let cutoff = crate::modes_complex::compute_cladding_cutoff_mixed(mixed, problem, &mats);
+    let (eff_n_target, min_neff, max_neff) =
+        crate::modes_complex::resolve_guided_filter(problem, &cutoff, n_target, evanescent);
+    let guided_filter_active = problem.guided_only || min_neff.is_some() || max_neff.is_some();
     let eps: Vec<EpsCell> = (0..mixed.n_cells())
         .map(|ci| {
             let t = tens_prop.get_cell(&mixed.cell_labels, ci);
@@ -751,12 +793,21 @@ pub fn solve_waveguide_mixed(
         &problem.open,
         problem.symmetry,
     )?;
-    let modes = solve_mode_pairs(&asm, n_target, evanescent, n_modes)?;
+    let n_ask = if guided_filter_active {
+        let max_dof = asm.a.nrows().saturating_sub(2).max(1);
+        (n_modes * 3).max(n_modes + 8).min(max_dof).max(n_modes.min(max_dof))
+    } else {
+        n_modes
+    };
+    let mut modes = solve_mode_pairs(&asm, eff_n_target, evanescent, n_ask)?;
     if modes.complex_wanted {
         femcore::progress::note(
             "a complex eigenvalue pair of the real mode pencil is among the wanted modes: solving again in complex arithmetic",
         );
         return crate::modes_complex::solve_waveguide_complex_mixed(mesh, mixed, problem);
+    }
+    if guided_filter_active {
+        filter_real_modes(&mut modes, min_neff, max_neff, n_modes);
     }
 
     let neff_c: Vec<_> = modes.neff.iter().map(|&(re, im)| c(re, im)).collect();
@@ -796,12 +847,23 @@ pub fn solve_waveguide_mixed(
     if !modes.converged {
         log.push("warning: the eigensolver did not converge every mode to the requested tolerance".into());
     }
-    if modes.neff.len() < n_modes {
+    if !guided_filter_active && modes.neff.len() < n_modes {
         log.push(format!("only {} of {} real-valued modes were found near the target", modes.neff.len(), n_modes));
     }
     scalars.push(("freq (Hz)".into(), Scalar::Num(freq)));
     scalars.push(crate::optical::mode_frame(problem).scalar());
     let mut diag = crate::diag::EmsDiag::new("shift_invert_real");
+    crate::modes_complex::push_waveguide_cutoff_and_warnings(
+        problem,
+        &cutoff,
+        n_modes,
+        &modes.neff,
+        &mode_metrics,
+        &mut scalars,
+        &mut mode_scalars,
+        &mut log,
+        &mut diag,
+    );
     diag.record_mode_residuals("shift_invert_real", modes.residuals.clone(), modes.converged, Some(modes.restarts));
     let (diagnostics, error_budget) = diag.finish();
     Ok(SolveResult {

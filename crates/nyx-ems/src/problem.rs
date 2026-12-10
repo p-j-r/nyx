@@ -1229,6 +1229,17 @@ impl PartialEq for ImportedTransfer {
     }
 }
 
+/// Cross-section eigenmode search strategy for 3D `eme` slices (`WS-3.3`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EmeModeSelection {
+    /// Solve the `n_modes` eigenmodes closest to caller `n_target` (legacy default).
+    #[default]
+    Nearest,
+    /// Compute per-slice `n_max_domain` and solve downward from `n_max_domain + 0.05`
+    /// so highest-index guided modes are captured automatically across wide-to-narrow tapers.
+    HighestGuided,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Problem {
     /// element order, 1 or 2
@@ -1329,8 +1340,18 @@ pub struct Problem {
     pub min_fraction: f64,
     /// sort 2D waveguide modes by descending `Re(n_eff)` and annotate `mode class N` (`Study::Modes`, `UX-E2-1`)
     pub sort_by_neff: bool,
+    /// optional lower bound on `Re(n_eff)` for `Study::Modes` (`WS-3.1`)
+    pub min_neff: Option<f64>,
+    /// optional upper bound on `Re(n_eff)` for `Study::Modes` (`WS-3.1`)
+    pub max_neff: Option<f64>,
+    /// retain only guided modes above cladding cutoff (`cladding_n_eff_cutoff + 1e-4` when `min_neff` is `None`)
+    pub guided_only: bool,
+    /// optional explicit cladding domain IDs used to compute `cladding_n_eff_cutoff` (`WS-3.1`)
+    pub cladding_domains: Option<Vec<i32>>,
     /// optional explicit finite-width terminal coordinates `[start, end, width_m]` from `lumped_branch` keyed by branch name
     pub branch_geoms: BTreeMap<String, BranchTerminalGeom>,
+    /// cross-section mode selection strategy on `Study::Eme` slices (`"nearest"` | `"highest_guided"`, `WS-3.3`)
+    pub eme_mode_selection: EmeModeSelection,
 }
 
 impl Problem {
@@ -1384,7 +1405,12 @@ impl Problem {
             guided_domains: vec![],
             min_fraction: 0.0,
             sort_by_neff: false,
+            min_neff: None,
+            max_neff: None,
+            guided_only: false,
+            cladding_domains: None,
             branch_geoms: BTreeMap::new(),
+            eme_mode_selection: EmeModeSelection::Nearest,
         }
     }
 
@@ -3448,35 +3474,84 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         None
     };
 
-    let (bend_radius, guided_domains, min_fraction, sort_by_neff) = if sd.kind == "modes" {
-        let br = sp.number("bend_radius")?;
-        if !br.is_finite() {
-            return Err(Error::invalid(format!("modes: 'bend_radius' must be finite (got {br})")));
-        }
-        let bend_radius = (br != 0.0).then_some(br);
-        let g_sel = sp.text("guided_in")?;
-        let mut g_doms = Vec::new();
-        for part in g_sel.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            for l in ctx.resolver.domains(part)? {
-                if !g_doms.contains(&l) {
-                    g_doms.push(l);
-                }
+    let eme_mode_selection = if sd.kind == "eme" {
+        match sp.text("mode_selection")?.as_str() {
+            "nearest" | "" => EmeModeSelection::Nearest,
+            "highest_guided" => EmeModeSelection::HighestGuided,
+            other => {
+                return Err(Error::invalid(format!(
+                    "eme: unknown mode_selection '{other}' (expected 'nearest' or 'highest_guided')"
+                )));
             }
         }
-        let mut mf = sp.number("min_fraction")?;
-        if !mf.is_finite() || !(0.0..=1.0).contains(&mf) {
-            return Err(Error::invalid(format!("modes: 'min_fraction' must lie in [0, 1] (got {mf})")));
-        }
-        if !g_doms.is_empty() && !sp.has("min_fraction") {
-            mf = 0.2;
-        }
-        if g_doms.is_empty() && mf > 0.0 {
-            return Err(Error::invalid("modes: 'min_fraction' > 0 requires specifying 'guided_in' region(s)"));
-        }
-        (bend_radius, g_doms, mf, sp.boolean("sort_by_neff")?)
     } else {
-        (None, Vec::new(), 0.0, false)
+        EmeModeSelection::Nearest
     };
+
+    let (bend_radius, guided_domains, min_fraction, sort_by_neff, min_neff, max_neff, guided_only, cladding_domains) =
+        if sd.kind == "modes" {
+            let br = sp.number("bend_radius")?;
+            if !br.is_finite() {
+                return Err(Error::invalid(format!("modes: 'bend_radius' must be finite (got {br})")));
+            }
+            let bend_radius = (br != 0.0).then_some(br);
+            let g_sel = sp.text("guided_in")?;
+            let mut g_doms = Vec::new();
+            for part in g_sel.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                for l in ctx.resolver.domains(part)? {
+                    if !g_doms.contains(&l) {
+                        g_doms.push(l);
+                    }
+                }
+            }
+            let mut mf = sp.number("min_fraction")?;
+            if !mf.is_finite() || !(0.0..=1.0).contains(&mf) {
+                return Err(Error::invalid(format!("modes: 'min_fraction' must lie in [0, 1] (got {mf})")));
+            }
+            if !g_doms.is_empty() && !sp.has("min_fraction") {
+                mf = 0.2;
+            }
+            if g_doms.is_empty() && mf > 0.0 {
+                return Err(Error::invalid("modes: 'min_fraction' > 0 requires specifying 'guided_in' region(s)"));
+            }
+            let min_neff = if sp.has("min_neff") {
+                let v = sp.number("min_neff")?;
+                if !v.is_finite() {
+                    return Err(Error::invalid(format!("modes: 'min_neff' must be finite (got {v})")));
+                }
+                Some(v)
+            } else {
+                None
+            };
+            let max_neff = if sp.has("max_neff") {
+                let v = sp.number("max_neff")?;
+                if !v.is_finite() {
+                    return Err(Error::invalid(format!("modes: 'max_neff' must be finite (got {v})")));
+                }
+                Some(v)
+            } else {
+                None
+            };
+            if let (Some(lo), Some(hi)) = (min_neff, max_neff) {
+                if lo > hi {
+                    return Err(Error::invalid(format!("modes: 'min_neff' ({lo}) must be <= 'max_neff' ({hi})")));
+                }
+            }
+            let guided_only = sp.boolean("guided_only")?;
+            let c_names = sp.names("cladding_domains")?;
+            let mut c_doms = Vec::new();
+            for part in c_names.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                for l in ctx.resolver.domains(part)? {
+                    if !c_doms.contains(&l) {
+                        c_doms.push(l);
+                    }
+                }
+            }
+            let cladding_domains = (!c_doms.is_empty()).then_some(c_doms);
+            (bend_radius, g_doms, mf, sp.boolean("sort_by_neff")?, min_neff, max_neff, guided_only, cladding_domains)
+        } else {
+            (None, Vec::new(), 0.0, false, None, None, false, None)
+        };
 
     let f_ref = study.reference_freq();
     let derived_lambda = (f_ref > 0.0 && f_ref.is_finite()).then(|| crate::modes::C0 / f_ref);
@@ -4960,7 +5035,12 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         guided_domains,
         min_fraction,
         sort_by_neff,
+        min_neff,
+        max_neff,
+        guided_only,
+        cladding_domains,
         branch_geoms,
+        eme_mode_selection,
     })
 }
 

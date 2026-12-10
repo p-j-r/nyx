@@ -470,6 +470,108 @@ fn pr1_engine_condition_study_sugar_and_wildcard_pml_diagnostics() {
 }
 
 #[test]
+fn pr_c_study_normalization_and_window_guided_contracts() {
+    // 1. `sms::modes`: `f_min` sugar normalizes to `min_freq_hz`, `max_freq_hz` auto-enables `count_modes_in_window`
+    let mut e_sms = Engine::new();
+    cmd(&mut e_sms, "project_new", json!({ "title": "PR C SMS Window", "dim": 2, "h": 0.5e-6, "ephemeral": true }));
+    cmd(&mut e_sms, "add_rect", json!({ "name": "rib", "min": [-1.0e-6, 0.0], "max": [1.0e-6, 1.0e-6] }));
+    cmd(&mut e_sms, "add_overlay", json!({ "regions": [{ "name": "si", "input": "rib" }] }));
+    cmd(
+        &mut e_sms,
+        "add_physics",
+        json!({
+            "physics": "sms",
+            "study": "modes",
+            "order": 1,
+            "study_params": { "n_modes": 6, "wavevector": 2.0e6, "f_min": 5.0e8, "max_freq_hz": 5.0e9 }
+        }),
+    );
+    let sms_spec = e_sms.project().spec("sms").unwrap();
+    assert!(sms_spec.study.params.get("f_min").is_none(), "f_min must normalize to min_freq_hz");
+    assert_eq!(sms_spec.study.params["min_freq_hz"], json!(5.0e8));
+    cmd(&mut e_sms, "add_condition", json!({ "physics": "sms", "on": "plane(z = 0)", "kind": "fixed", "params": {} }));
+    cmd(
+        &mut e_sms,
+        "set_material",
+        json!({ "physics": "sms", "region": "si", "material": { "E": 169.0e9, "nu": 0.22, "rho": 2329.0 } }),
+    );
+    let sol_sms = cmd(&mut e_sms, "solve_run", json!({}));
+    let sms_scalars = sol_sms["results"][0]["scalars"].as_array().unwrap();
+    assert!(sms_scalars.iter().any(|kv| kv[0] == "window_mode_count"));
+    assert!(sms_scalars.iter().any(|kv| kv[0] == "window_count_method" && kv[1] == "sylvester_inertia"));
+
+    // 2. `ems::modes`: `guided_only` + `cladding_domains` emits cutoff and per-mode `confinement N`
+    let mut e_ems = Engine::new();
+    cmd(&mut e_ems, "project_new", json!({ "title": "PR C EMS Guided", "dim": 2, "h": 0.4e-6, "ephemeral": true }));
+    cmd(&mut e_ems, "add_rect", json!({ "name": "box", "min": [-2.0e-6, -1.0e-6], "max": [2.0e-6, 1.0e-6] }));
+    cmd(&mut e_ems, "add_rect", json!({ "name": "core", "min": [-0.5e-6, -0.25e-6], "max": [0.5e-6, 0.25e-6] }));
+    cmd(
+        &mut e_ems,
+        "add_overlay",
+        json!({ "regions": [{ "name": "clad", "input": "box" }, { "name": "wg", "input": "core" }] }),
+    );
+    cmd(
+        &mut e_ems,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "modes",
+            "order": 1,
+            "study_params": { "freq": 193.4e12, "n_modes": 2, "guided_only": true, "cladding_domains": ["clad"] }
+        }),
+    );
+    cmd(&mut e_ems, "set_material", json!({ "physics": "ems", "region": "clad", "material": { "eps_r": 2.1 } }));
+    cmd(&mut e_ems, "set_material", json!({ "physics": "ems", "region": "wg", "material": { "eps_r": 12.1 } }));
+    let sol_ems = cmd(&mut e_ems, "solve_run", json!({}));
+    let ems_scalars = sol_ems["results"][0]["scalars"].as_array().unwrap();
+    let clad_cutoff =
+        ems_scalars.iter().find_map(|kv| if kv[0] == "cladding_n_eff_cutoff" { kv[1].as_f64() } else { None }).unwrap();
+    assert!((clad_cutoff - 2.1_f64.sqrt()).abs() < 1e-12);
+    assert!(ems_scalars.iter().any(|kv| kv[0] == "confinement 1" && kv[1] == "guided"));
+
+    // 3. `ems::eme`: `mode_selection = "highest_guided"` validates & runs cleanly through Engine
+    let mut e_eme = Engine::new();
+    cmd(
+        &mut e_eme,
+        "project_new",
+        json!({ "title": "PR C EME HighestGuided", "dim": 3, "h": 0.45e-6, "ephemeral": true }),
+    );
+    cmd(
+        &mut e_eme,
+        "add_box",
+        json!({ "name": "box", "min": [-1.2e-6, 0.0, -0.8e-6], "max": [1.2e-6, 1.0e-6, 0.8e-6] }),
+    );
+    cmd(
+        &mut e_eme,
+        "add_box",
+        json!({ "name": "core", "min": [-0.3e-6, 0.0, -0.2e-6], "max": [0.3e-6, 1.0e-6, 0.2e-6] }),
+    );
+    cmd(
+        &mut e_eme,
+        "add_overlay",
+        json!({ "regions": [{ "name": "clad", "input": "box" }, { "name": "wg", "input": "core" }] }),
+    );
+    cmd(
+        &mut e_eme,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "eme",
+            "order": 1,
+            "study_params": { "freq": 193.4e12, "n_modes": 1, "mode_selection": "highest_guided", "reconstruct_fields": false }
+        }),
+    );
+    cmd(&mut e_eme, "set_material", json!({ "physics": "ems", "region": "clad", "material": { "eps_r": 2.1 } }));
+    cmd(&mut e_eme, "set_material", json!({ "physics": "ems", "region": "wg", "material": { "eps_r": 12.1 } }));
+    let sol_eme = cmd(&mut e_eme, "solve_run", json!({}));
+    let eme_scalars = sol_eme["results"][0]["scalars"].as_array().unwrap();
+    let neff1 =
+        eme_scalars.iter().find_map(|kv| if kv[0] == "slice_1_neff1_re" { kv[1].as_f64() } else { None }).unwrap();
+    assert!(neff1 > 1.8, "EME HighestGuided should capture core mode, got {neff1}");
+    assert!(eme_scalars.iter().any(|kv| kv[0] == "eme_cladding_modes_reached"));
+}
+
+#[test]
 fn pr1_engine_driven_sparams_network_farfield_and_active_reflection() {
     // 1. 3D rectangular waveguide with symmetry="pmc_y", radiation on +y, waveport on -y + second 2-port guide
     let mut e = Engine::new();

@@ -55,408 +55,600 @@ where
     T: Scalar + FaerScalar,
     A: LinearOperator<T> + ?Sized,
 {
-    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-    match catch_unwind(AssertUnwindSafe(|| {
-        krylov_schur_inner(op, weight, start, opts)
-    })) {
-        Ok(res) => res,
-        Err(payload) => match payload.downcast::<crate::linalg::direct::SolverUnwind>() {
-            Ok(su) => match su.0 {
-                crate::linalg::direct::SolverError::Cancelled => Err(EpsError::Cancelled),
-                other => Err(EpsError::Solver(other)),
-            },
-            Err(payload) => resume_unwind(payload),
-        },
-    }
+    let (_session, res) = KrylovSchurSession::start(op, weight, start, opts)?;
+    Ok(res)
 }
 
-fn krylov_schur_inner<T, A>(
-    op: &A,
-    weight: Option<&dyn LinearOperator<T>>,
-    start: Option<&[T]>,
-    opts: &EpsOptions,
-) -> Result<EigenResult<T>, EpsError>
-where
-    T: Scalar + FaerScalar,
-    A: LinearOperator<T> + ?Sized,
-{
-    let t_start = Instant::now();
-    let n = op.dim();
-    let nev = opts.nev;
-    let b = opts.block_size;
-    if nev == 0 || nev > n {
-        return Err(EpsError::InvalidArgument("nev must be in 1..=n"));
-    }
-    if b == 0 {
-        return Err(EpsError::InvalidArgument("block_size must be at least 1"));
-    }
-    if opts.tol.is_nan() || opts.tol <= 0.0 {
-        return Err(EpsError::InvalidArgument("tol must be positive"));
-    }
-    if !(0.1..=0.9).contains(&opts.keep) {
-        return Err(EpsError::InvalidArgument("keep must be in [0.1, 0.9]"));
-    }
-    if opts.kind == Kind::General && !T::IS_COMPLEX {
-        return Err(EpsError::Unsupported(
-            "the general (non-Hermitian) kind needs a complex scalar",
-        ));
-    }
-    if weight.is_some_and(|w| w.dim() != n) {
-        return Err(EpsError::InvalidArgument(
-            "weight matrix dimension differs from the operator",
-        ));
-    }
-    if start.is_some_and(|s| s.is_empty() || s.len() % n != 0) {
-        return Err(EpsError::InvalidArgument("start vector has wrong length"));
-    }
-    // The decomposition needs `ncv + b` basis columns, which must fit in the space.
-    let default_ncv = (2 * nev).max(nev + 15).max(nev + 3 * b);
-    let ncv = match opts.ncv {
-        Some(c) => c,
-        None => default_ncv,
-    }
-    .min(n.saturating_sub(b));
-    if ncv < nev + 1 || ncv < b + 1 {
-        return Err(EpsError::InvalidArgument(
-            "problem too small for this nev/block size (n >= nev + block_size + 1 is needed); use a dense solver",
-        ));
-    }
-    let max_it = opts.max_it.unwrap_or_else(|| 100.max(2 * n / ncv));
-    let weighted = weight.is_some();
-    let ld = ncv + b;
+/// Resumable Krylov–Schur decomposition keeping locked Schur vectors `V` and projected factor
+/// `T` intact across incremental `nev` expansions (e.g. PML / guided-mode oversolve retries).
+pub struct KrylovSchurSession<T: Scalar> {
+    n: usize,
+    b: usize,
+    ncv: usize,
+    weighted: bool,
+    opts: EpsOptions,
+    v: Basis<T>,
+    t: Dense<T>,
+    lam: Vec<C64>,
+    errs: Vec<f64>,
+    work: OrthWork<T>,
+    nconv: usize,
+    kept: usize,
+    its: usize,
+    matvecs: usize,
+    last_final_nv: usize,
+    last_reason: EpsReason,
+}
 
-    let mut v = Basis::<T>::new(n, ncv + b);
-    let mut t = Dense::<T>::zeros(ld, ncv);
-    let mut lam = vec![C64::ZERO; ncv];
-    let mut errs = vec![f64::INFINITY; ncv];
-    let mut work = OrthWork::<T>::new(n, ncv + b, b, weighted, opts.seed ^ 0xB0B0_B0B0);
-    let mut tm = Timings::default();
-    let mut history = Vec::new();
-    let mut matvecs = 0usize;
-
-    // Start block: the user's columns first (one vector, or the several columns of a warm start, at most `b`), pseudo-random fill, then
-    // B-orthonormalise. A single start vector, or none, gives the block it always did.
+impl<T: Scalar + FaerScalar> KrylovSchurSession<T> {
+    /// Starts a Krylov–Schur session and solves for `opts.nev` eigenpairs.
+    pub fn start<A>(
+        op: &A,
+        weight: Option<&dyn LinearOperator<T>>,
+        start: Option<&[T]>,
+        opts: &EpsOptions,
+    ) -> Result<(Self, EigenResult<T>), EpsError>
+    where
+        A: LinearOperator<T> + ?Sized,
     {
-        let cols = v.cols_mut(0, b);
-        let given = start.map_or(0, |s| (s.len() / n).min(b));
-        match start {
-            Some(s) => cols[..n * given].copy_from_slice(&s[..n * given]),
-            None => cols[..n].copy_from_slice(&random_vector::<T>(n, opts.seed)),
+        let mut sess = Self::init(op, weight, start, opts)?;
+        let res = sess.run_guarded(op, weight, opts.max_it)?;
+        Ok((sess, res))
+    }
+
+    /// Expands the active subspace to solve for `new_nev` eigenpairs while reusing all locked
+    /// Schur vectors and the continuation block already stored in `self`.
+    pub fn expand<A>(
+        &mut self,
+        op: &A,
+        weight: Option<&dyn LinearOperator<T>>,
+        new_nev: usize,
+        new_ncv: Option<usize>,
+        new_tol: Option<f64>,
+        additional_max_it: Option<usize>,
+    ) -> Result<EigenResult<T>, EpsError>
+    where
+        A: LinearOperator<T> + ?Sized,
+    {
+        if new_nev == 0 || new_nev > self.n {
+            return Err(EpsError::InvalidArgument("nev must be in 1..=n"));
         }
-        for c in given.max(1)..b {
-            cols[c * n..(c + 1) * n].copy_from_slice(&random_vector::<T>(
-                n,
-                opts.seed.wrapping_add(0x1000 + c as u64),
-            ));
+        if let Some(tol) = new_tol {
+            if tol.is_nan() || tol <= 0.0 {
+                return Err(EpsError::InvalidArgument("tol must be positive"));
+            }
+            self.opts.tol = tol;
         }
-        let nrm = norm2(&cols[..n]);
-        if nrm.is_nan() || nrm <= 0.0 || !nrm.is_finite() {
+        if weight.is_some() != self.weighted {
             return Err(EpsError::InvalidArgument(
-                "start vector must be non-zero and finite",
+                "weight presence cannot change during KrylovSchurSession continuation",
             ));
         }
-        let in_range = opts
-            .start_in_range
-            .unwrap_or(weighted && opts.kind == Kind::Hermitian);
-        if in_range {
-            // Force the start block into the range of the operator (see `EpsOptions`).
-            let mut tmp = vec![T::ZERO; n * b];
-            let t0 = Instant::now();
-            op.try_apply_block(&cols[..n * b], &mut tmp, b)
-                .map_err(map_op_err)?;
-            tm.operator += t0.elapsed().as_secs_f64();
-            matvecs += b;
-            cols[..n * b].copy_from_slice(&tmp);
-            let nr = norm2(&cols[..n]);
-            if nr.is_nan() || nr <= 0.0 {
-                return Err(EpsError::InvalidArgument(
-                    "start vector lies in the null space of the operator",
+        if weight.is_some_and(|w| w.dim() != self.n) {
+            return Err(EpsError::InvalidArgument(
+                "weight matrix dimension differs from the operator",
+            ));
+        }
+        self.opts.nev = new_nev;
+        if new_tol.is_none() && self.nconv >= new_nev && self.last_reason == EpsReason::Converged {
+            let tm = Timings {
+                weight: self.work.b_time.as_secs_f64(),
+                ..Timings::default()
+            };
+            return Ok(self.extract_result(
+                self.last_final_nv.max(self.nconv),
+                EpsReason::Converged,
+                0,
+                0,
+                tm,
+                Vec::new(),
+            ));
+        }
+        let default_ncv = (2 * new_nev).max(new_nev + 15).max(new_nev + 3 * self.b);
+        let max_allowed = self.n.saturating_sub(self.b);
+        let desired_ncv = new_ncv
+            .unwrap_or(default_ncv)
+            .max(self.ncv)
+            .max(self.kept + self.b)
+            .min(max_allowed);
+        if desired_ncv < new_nev + 1 || desired_ncv < self.b + 1 || desired_ncv < self.kept + self.b
+        {
+            return Err(EpsError::InvalidArgument(
+                "problem too small for this nev/block size (n >= nev + block_size + 1 is needed); use a dense solver",
+            ));
+        }
+        if desired_ncv > self.ncv {
+            self.v.grow_cols(desired_ncv + self.b);
+            self.t = self.t.resized(desired_ncv + self.b, desired_ncv);
+            self.lam.resize(desired_ncv, C64::ZERO);
+            self.errs.resize(desired_ncv, f64::INFINITY);
+            self.work.ensure_max_k(desired_ncv + self.b);
+            self.ncv = desired_ncv;
+            self.opts.ncv = Some(desired_ncv);
+        }
+        self.run_guarded(op, weight, additional_max_it.or(self.opts.max_it))
+    }
+
+    pub fn block_size(&self) -> usize {
+        self.b
+    }
+
+    pub fn total_restarts(&self) -> usize {
+        self.its
+    }
+
+    pub fn total_matvecs(&self) -> usize {
+        self.matvecs
+    }
+
+    fn run_guarded<A>(
+        &mut self,
+        op: &A,
+        weight: Option<&dyn LinearOperator<T>>,
+        max_it_opt: Option<usize>,
+    ) -> Result<EigenResult<T>, EpsError>
+    where
+        A: LinearOperator<T> + ?Sized,
+    {
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+        match catch_unwind(AssertUnwindSafe(|| self.run_loop(op, weight, max_it_opt))) {
+            Ok(res) => res,
+            Err(payload) => match payload.downcast::<crate::linalg::direct::SolverUnwind>() {
+                Ok(su) => match su.0 {
+                    crate::linalg::direct::SolverError::Cancelled => Err(EpsError::Cancelled),
+                    other => Err(EpsError::Solver(other)),
+                },
+                Err(payload) => resume_unwind(payload),
+            },
+        }
+    }
+
+    fn init<A>(
+        op: &A,
+        weight: Option<&dyn LinearOperator<T>>,
+        start: Option<&[T]>,
+        opts: &EpsOptions,
+    ) -> Result<Self, EpsError>
+    where
+        A: LinearOperator<T> + ?Sized,
+    {
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+        match catch_unwind(AssertUnwindSafe(|| {
+            Self::init_inner(op, weight, start, opts)
+        })) {
+            Ok(res) => res,
+            Err(payload) => match payload.downcast::<crate::linalg::direct::SolverUnwind>() {
+                Ok(su) => match su.0 {
+                    crate::linalg::direct::SolverError::Cancelled => Err(EpsError::Cancelled),
+                    other => Err(EpsError::Solver(other)),
+                },
+                Err(payload) => resume_unwind(payload),
+            },
+        }
+    }
+
+    fn init_inner<A>(
+        op: &A,
+        weight: Option<&dyn LinearOperator<T>>,
+        start: Option<&[T]>,
+        opts: &EpsOptions,
+    ) -> Result<Self, EpsError>
+    where
+        A: LinearOperator<T> + ?Sized,
+    {
+        let n = op.dim();
+        let nev = opts.nev;
+        let b = opts.block_size;
+        if nev == 0 || nev > n {
+            return Err(EpsError::InvalidArgument("nev must be in 1..=n"));
+        }
+        if b == 0 {
+            return Err(EpsError::InvalidArgument("block_size must be at least 1"));
+        }
+        if opts.tol.is_nan() || opts.tol <= 0.0 {
+            return Err(EpsError::InvalidArgument("tol must be positive"));
+        }
+        if !(0.1..=0.9).contains(&opts.keep) {
+            return Err(EpsError::InvalidArgument("keep must be in [0.1, 0.9]"));
+        }
+        if opts.kind == Kind::General && !T::IS_COMPLEX {
+            return Err(EpsError::Unsupported(
+                "the general (non-Hermitian) kind needs a complex scalar",
+            ));
+        }
+        if weight.is_some_and(|w| w.dim() != n) {
+            return Err(EpsError::InvalidArgument(
+                "weight matrix dimension differs from the operator",
+            ));
+        }
+        if start.is_some_and(|s| s.is_empty() || s.len() % n != 0) {
+            return Err(EpsError::InvalidArgument("start vector has wrong length"));
+        }
+        let default_ncv = (2 * nev).max(nev + 15).max(nev + 3 * b);
+        let ncv = opts.ncv.unwrap_or(default_ncv).min(n.saturating_sub(b));
+        if ncv < nev + 1 || ncv < b + 1 {
+            return Err(EpsError::InvalidArgument(
+                "problem too small for this nev/block size (n >= nev + block_size + 1 is needed); use a dense solver",
+            ));
+        }
+        let weighted = weight.is_some();
+        let ld = ncv + b;
+
+        let mut v = Basis::<T>::new(n, ncv + b);
+        let t = Dense::<T>::zeros(ld, ncv);
+        let lam = vec![C64::ZERO; ncv];
+        let errs = vec![f64::INFINITY; ncv];
+        let mut work = OrthWork::<T>::new(n, ncv + b, b, weighted, opts.seed ^ 0xB0B0_B0B0);
+        let mut matvecs = 0usize;
+
+        {
+            let cols = v.cols_mut(0, b);
+            let given = start.map_or(0, |s| (s.len() / n).min(b));
+            match start {
+                Some(s) => cols[..n * given].copy_from_slice(&s[..n * given]),
+                None => cols[..n].copy_from_slice(&random_vector::<T>(n, opts.seed)),
+            }
+            for c in given.max(1)..b {
+                cols[c * n..(c + 1) * n].copy_from_slice(&random_vector::<T>(
+                    n,
+                    opts.seed.wrapping_add(0x1000 + c as u64),
                 ));
             }
-        }
-        let t0 = Instant::now();
-        let (head, w) = v.split_cols_mut(0);
-        orthogonalize(head, 0, &mut w[..n * b], b, weight, &mut work);
-        tm.orthogonalize += t0.elapsed().as_secs_f64();
-        if weighted {
-            std::mem::swap(&mut work.u, &mut work.bx);
-        }
-    }
-
-    let (mut nconv, mut kept) = (0usize, 0usize);
-    let mut its = 0usize;
-    let mut stagnant_outlier_its = 0usize;
-    let mut last_note = t_start;
-    let final_nv;
-    let reason;
-    loop {
-        if crate::progress::check().is_err() {
-            return Err(EpsError::Cancelled);
-        }
-        its += 1;
-
-        // ---- Expand the Krylov–Schur decomposition from `kept` columns to `nv`.
-        let mut j0 = kept;
-        while j0 + b <= ncv {
-            let k = j0 + b;
-            {
-                let (head, tail) = v.split_cols_mut(k);
-                let y = &mut tail[..n * b];
-                let t0 = Instant::now();
-                if weighted {
-                    op.try_apply_block_with_bx(head.cols(j0, k), &work.bx, y, b)
-                        .map_err(map_op_err)?;
-                } else {
-                    op.try_apply_block(head.cols(j0, k), y, b)
-                        .map_err(map_op_err)?;
-                }
-                tm.operator += t0.elapsed().as_secs_f64();
+            let nrm = norm2(&cols[..n]);
+            if nrm.is_nan() || nrm <= 0.0 || !nrm.is_finite() {
+                return Err(EpsError::InvalidArgument(
+                    "start vector must be non-zero and finite",
+                ));
+            }
+            let in_range = opts
+                .start_in_range
+                .unwrap_or(weighted && opts.kind == Kind::Hermitian);
+            if in_range {
+                let mut tmp = vec![T::ZERO; n * b];
+                op.try_apply_block(&cols[..n * b], &mut tmp, b)
+                    .map_err(map_op_err)?;
                 matvecs += b;
-                let (t1, bt0) = (Instant::now(), work.b_time);
-                orthogonalize(head, k, y, b, weight, &mut work);
-                let dt = t1.elapsed().as_secs_f64() - (work.b_time - bt0).as_secs_f64();
-                tm.orthogonalize += dt;
-            }
-            for c in 0..b {
-                for i in 0..k {
-                    t[(i, j0 + c)] = work.h[i + c * k];
-                }
-                for i in 0..=c {
-                    t[(k + i, j0 + c)] = work.r[i + c * b];
+                cols[..n * b].copy_from_slice(&tmp);
+                let nr = norm2(&cols[..n]);
+                if nr.is_nan() || nr <= 0.0 {
+                    return Err(EpsError::InvalidArgument(
+                        "start vector lies in the null space of the operator",
+                    ));
                 }
             }
+            let (head, w) = v.split_cols_mut(0);
+            orthogonalize(head, 0, &mut w[..n * b], b, weight, &mut work);
             if weighted {
                 std::mem::swap(&mut work.u, &mut work.bx);
             }
-            j0 += b;
         }
-        let nv = j0;
 
-        // ---- Projected problem on the active window [nconv, nv).
-        let m = nv - nconv;
-        let t0 = Instant::now();
-        let ritz = solve_projected(&t, nconv, nv, b, opts)?;
-        tm.dense += t0.elapsed().as_secs_f64();
+        Ok(Self {
+            n,
+            b,
+            ncv,
+            weighted,
+            opts: opts.clone(),
+            v,
+            t,
+            lam,
+            errs,
+            work,
+            nconv: 0,
+            kept: 0,
+            its: 0,
+            matvecs,
+            last_final_nv: 0,
+            last_reason: EpsReason::Converged,
+        })
+    }
 
-        let mut k = nconv;
-        let mut run = true;
-        let (mut cycle_errs, mut cycle_ritz) = (Vec::new(), Vec::new());
-        for p in 0..m {
-            let (theta, rho) = (ritz.theta[p], ritz.rho[p]);
-            let err = if rho == 0.0 {
-                0.0
-            } else if theta.norm() > 0.0 {
-                match opts.original_shift {
-                    None => rho / theta.norm(),
-                    Some(sigma) => {
-                        let lam_norm = (sigma + C64::ONE / theta).norm();
-                        // Never relax stopping below transformed residual `rho / |theta|` when |lambda| > 1
-                        // (e.g. SI-unit FEM pencils where omega^2 or k0^2 >> 1); only tighten when |lambda| < 1.
-                        let denom = theta.norm() * lam_norm.min(1.0);
-                        if denom > 0.0 {
-                            rho / denom
-                        } else {
-                            f64::MAX
-                        }
+    fn run_loop<A>(
+        &mut self,
+        op: &A,
+        weight: Option<&dyn LinearOperator<T>>,
+        max_it_opt: Option<usize>,
+    ) -> Result<EigenResult<T>, EpsError>
+    where
+        A: LinearOperator<T> + ?Sized,
+    {
+        let t_start = Instant::now();
+        let (n, b, ncv, nev) = (self.n, self.b, self.ncv, self.opts.nev);
+        let max_it = max_it_opt.unwrap_or_else(|| 100.max(2 * n / ncv));
+        let mut tm = Timings::default();
+        let mut history = Vec::new();
+        let mut call_its = 0usize;
+        let matvecs_before = self.matvecs;
+        let mut stagnant_outlier_its = 0usize;
+        let mut last_note = t_start;
+        let final_nv;
+        let reason;
+        let bt_start = self.work.b_time;
+
+        loop {
+            if crate::progress::check().is_err() {
+                return Err(EpsError::Cancelled);
+            }
+            self.its += 1;
+            call_its += 1;
+
+            // ---- Expand the Krylov–Schur decomposition from `kept` columns to `nv`.
+            let mut j0 = self.kept;
+            while j0 + b <= ncv {
+                let k = j0 + b;
+                {
+                    let (head, tail) = self.v.split_cols_mut(k);
+                    let y = &mut tail[..n * b];
+                    let t0 = Instant::now();
+                    if self.weighted {
+                        op.try_apply_block_with_bx(head.cols(j0, k), &self.work.bx, y, b)
+                            .map_err(map_op_err)?;
+                    } else {
+                        op.try_apply_block(head.cols(j0, k), y, b)
+                            .map_err(map_op_err)?;
+                    }
+                    tm.operator += t0.elapsed().as_secs_f64();
+                    self.matvecs += b;
+                    let (t1, bt0) = (Instant::now(), self.work.b_time);
+                    orthogonalize(head, k, y, b, weight, &mut self.work);
+                    let dt = t1.elapsed().as_secs_f64() - (self.work.b_time - bt0).as_secs_f64();
+                    tm.orthogonalize += dt;
+                }
+                for c in 0..b {
+                    for i in 0..k {
+                        self.t[(i, j0 + c)] = self.work.h[i + c * k];
+                    }
+                    for i in 0..=c {
+                        self.t[(k + i, j0 + c)] = self.work.r[i + c * b];
                     }
                 }
-            } else {
-                f64::MAX
-            };
-            lam[nconv + p] = theta;
-            errs[nconv + p] = err;
-            if run && err < opts.tol {
-                k += 1;
-            } else {
-                run = false;
+                if self.weighted {
+                    std::mem::swap(&mut self.work.u, &mut self.work.bx);
+                }
+                j0 += b;
             }
-            if opts.record_history && p < nev + 2 {
-                cycle_errs.push(err);
-                cycle_ritz.push(theta);
-            }
-        }
-        if opts.record_history {
-            history.push(HistoryEntry {
-                cycle: its,
-                nconv: k,
-                nv,
-                matvecs,
-                errors: cycle_errs,
-                ritz: cycle_ritz,
-            });
-        }
-        crate::progress::fraction((k as f64 / nev.max(1) as f64).clamp(0.0, 0.99));
-        if its == 1 || k > nconv || last_note.elapsed().as_secs_f64() >= 2.0 {
-            let active = if k < nev.min(nv) {
-                &errs[k..nev.min(nv)]
-            } else {
-                &errs[..nev.min(nv)]
-            };
-            let best = active.iter().copied().fold(f64::INFINITY, f64::min);
-            let worst = active.iter().copied().fold(0.0_f64, f64::max);
-            crate::progress::note(format!(
-                "Krylov-Schur restart {its}: converged {k}/{nev}, active residual {best:.1e}..{worst:.1e} (goal {:.0e}), {matvecs} matvecs",
-                opts.tol
-            ));
-            last_note = Instant::now();
-        }
+            let nv = j0;
 
-        if opts.original_shift.is_some() && k < nev && k >= 1 && k == nconv {
-            let locked_max = lam[..k].iter().map(|v| v.norm()).fold(0.0_f64, f64::max);
-            let active_max = ritz.theta.get(k - nconv).map_or(0.0, |v| v.norm());
-            if active_max > 0.0 && locked_max / active_max > 1e8 {
-                stagnant_outlier_its += 1;
+            // ---- Projected problem on the active window [nconv, nv).
+            let nconv_old = self.nconv;
+            let m = nv - nconv_old;
+            let t0 = Instant::now();
+            let ritz = solve_projected(&self.t, nconv_old, nv, b, &self.opts)?;
+            tm.dense += t0.elapsed().as_secs_f64();
+
+            let mut k = nconv_old;
+            let mut run = true;
+            let (mut cycle_errs, mut cycle_ritz) = (Vec::new(), Vec::new());
+            for p in 0..m {
+                let (theta, rho) = (ritz.theta[p], ritz.rho[p]);
+                let err = if rho == 0.0 {
+                    0.0
+                } else if theta.norm() > 0.0 {
+                    match self.opts.original_shift {
+                        None => rho / theta.norm(),
+                        Some(sigma) => {
+                            let lam_norm = (sigma + C64::ONE / theta).norm();
+                            let denom = theta.norm() * lam_norm.min(1.0);
+                            if denom > 0.0 {
+                                rho / denom
+                            } else {
+                                f64::MAX
+                            }
+                        }
+                    }
+                } else {
+                    f64::MAX
+                };
+                self.lam[nconv_old + p] = theta;
+                self.errs[nconv_old + p] = err;
+                if run && err < self.opts.tol {
+                    k += 1;
+                } else {
+                    run = false;
+                }
+                if self.opts.record_history && p < nev + 2 {
+                    cycle_errs.push(err);
+                    cycle_ritz.push(theta);
+                }
+            }
+            if self.opts.record_history {
+                history.push(HistoryEntry {
+                    cycle: self.its,
+                    nconv: k,
+                    nv,
+                    matvecs: self.matvecs,
+                    errors: cycle_errs,
+                    ritz: cycle_ritz,
+                });
+            }
+            crate::progress::fraction((k as f64 / nev.max(1) as f64).clamp(0.0, 0.99));
+            if call_its == 1 || k > nconv_old || last_note.elapsed().as_secs_f64() >= 2.0 {
+                let active = if k < nev.min(nv) {
+                    &self.errs[k..nev.min(nv)]
+                } else {
+                    &self.errs[..nev.min(nv)]
+                };
+                let best = active.iter().copied().fold(f64::INFINITY, f64::min);
+                let worst = active.iter().copied().fold(0.0_f64, f64::max);
+                crate::progress::note(format!(
+                    "Krylov-Schur restart {}: converged {k}/{nev}, active residual {best:.1e}..{worst:.1e} (goal {:.0e}), {} matvecs",
+                    self.its, self.opts.tol, self.matvecs
+                ));
+                last_note = Instant::now();
+            }
+
+            if self.opts.original_shift.is_some() && k < nev && k >= 1 && k == nconv_old {
+                let locked_max = self.lam[..k]
+                    .iter()
+                    .map(|v| v.norm())
+                    .fold(0.0_f64, f64::max);
+                let active_max = ritz.theta.get(k - nconv_old).map_or(0.0, |v| v.norm());
+                if active_max > 0.0 && locked_max / active_max > 1e8 {
+                    stagnant_outlier_its += 1;
+                } else {
+                    stagnant_outlier_its = 0;
+                }
             } else {
                 stagnant_outlier_its = 0;
             }
-        } else {
-            stagnant_outlier_its = 0;
-        }
 
-        let stop = if k >= nev {
-            Some(EpsReason::Converged)
-        } else if its >= max_it || stagnant_outlier_its >= 12 {
-            Some(EpsReason::DivergedIts)
-        } else {
-            None
-        };
-        let l = match stop {
-            Some(EpsReason::Converged) => 0,
-            Some(EpsReason::DivergedIts) => nev.min(nv).saturating_sub(k),
-            None if k == nv => 0,
-            None => {
-                // SLEPc: l = max(1, (nv-k)*keep); never leave less than one block of room.
-                1.max(((nv - k) as f64 * opts.keep) as usize)
-                    .min(ncv - k - b)
-            }
-        };
+            let stop = if k >= nev {
+                Some(EpsReason::Converged)
+            } else if call_its >= max_it || stagnant_outlier_its >= 12 {
+                Some(EpsReason::DivergedIts)
+            } else {
+                None
+            };
+            let l = match stop {
+                Some(EpsReason::Converged) => 0,
+                Some(EpsReason::DivergedIts) => nev.min(nv).saturating_sub(k),
+                None if k == nv => 0,
+                None => 1
+                    .max(((nv - k) as f64 * self.opts.keep) as usize)
+                    .min(ncv - k - b),
+            };
 
-        // ---- Restart: V[:, nconv..] ← V[:, nconv..nv]·Q, rebuild the leading part of T.
-        let t0 = Instant::now();
-        let cols = k - nconv + l;
-        let new_kept = nconv + cols;
-        // Coupling rows F·Q (b × cols) and, for the general kind, the coupling of the
-        // locked part to the new Schur vectors.
-        let q_sel = &ritz.q.as_slice()[..m * cols];
-        let mut fq = Dense::<T>::zeros(b, cols);
-        for c in 0..cols {
-            for r in 0..b {
-                let mut s = T::ZERO;
-                for i in 0..m {
-                    s += t[(nv + r, nconv + i)] * q_sel[c * m + i];
-                }
-                fq[(r, c)] = s;
-            }
-        }
-        let mut locked_coupling = Dense::<T>::zeros(nconv, cols);
-        if opts.kind == Kind::General {
+            // ---- Restart: V[:, nconv..] ← V[:, nconv..nv]·Q, rebuild the leading part of T.
+            let t0 = Instant::now();
+            let cols = k - nconv_old + l;
+            let new_kept = nconv_old + cols;
+            let q_sel = &ritz.q.as_slice()[..m * cols];
+            let mut fq = Dense::<T>::zeros(b, cols);
             for c in 0..cols {
-                for r in 0..nconv {
+                for r in 0..b {
                     let mut s = T::ZERO;
                     for i in 0..m {
-                        s += t[(r, nconv + i)] * q_sel[c * m + i];
+                        s += self.t[(nv + r, nconv_old + i)] * q_sel[c * m + i];
                     }
-                    locked_coupling[(r, c)] = s;
+                    fq[(r, c)] = s;
                 }
             }
-        }
-        if cols > 0 {
-            v.mult_in_place(nconv, m, cols, q_sel, m);
-        }
-        // Clear everything from column `nconv` on, then write the new structure.
-        for c in nconv..ncv {
-            t.col_mut(c).fill(T::ZERO);
-        }
-        for c in 0..cols {
-            let th = ritz.theta[c];
-            match &ritz.s {
-                None => t[(nconv + c, nconv + c)] = T::from_f64(th.re),
-                Some(s) => {
-                    for r in 0..=c {
-                        t[(nconv + r, nconv + c)] = T::from_parts(s[(r, c)].re, s[(r, c)].im);
-                    }
-                    for r in 0..nconv {
-                        t[(r, nconv + c)] = locked_coupling[(r, c)];
+            let mut locked_coupling = Dense::<T>::zeros(nconv_old, cols);
+            if self.opts.kind == Kind::General {
+                for c in 0..cols {
+                    for r in 0..nconv_old {
+                        let mut s = T::ZERO;
+                        for i in 0..m {
+                            s += self.t[(r, nconv_old + i)] * q_sel[c * m + i];
+                        }
+                        locked_coupling[(r, c)] = s;
                     }
                 }
             }
-            // Residual coupling of the pairs that stay active; locked pairs count as exact.
-            if nconv + c >= k {
-                for r in 0..b {
-                    t[(new_kept + r, nconv + c)] = fq[(r, c)];
+            if cols > 0 {
+                self.v.mult_in_place(nconv_old, m, cols, q_sel, m);
+            }
+            for c in nconv_old..ncv {
+                self.t.col_mut(c).fill(T::ZERO);
+            }
+            for c in 0..cols {
+                let th = ritz.theta[c];
+                match &ritz.s {
+                    None => self.t[(nconv_old + c, nconv_old + c)] = T::from_f64(th.re),
+                    Some(s) => {
+                        for r in 0..=c {
+                            self.t[(nconv_old + r, nconv_old + c)] =
+                                T::from_parts(s[(r, c)].re, s[(r, c)].im);
+                        }
+                        for r in 0..nconv_old {
+                            self.t[(r, nconv_old + c)] = locked_coupling[(r, c)];
+                        }
+                    }
+                }
+                if nconv_old + c >= k {
+                    for r in 0..b {
+                        self.t[(new_kept + r, nconv_old + c)] = fq[(r, c)];
+                    }
                 }
             }
+            self.lam[nconv_old..nconv_old + cols].copy_from_slice(&ritz.theta[..cols]);
+            self.nconv = k;
+            self.v.move_cols(nv, new_kept, b);
+            self.kept = new_kept;
+            tm.restart += t0.elapsed().as_secs_f64();
+
+            if let Some(r) = stop {
+                final_nv = nv;
+                reason = r;
+                break;
+            }
         }
-        lam[nconv..nconv + cols].copy_from_slice(&ritz.theta[..cols]);
-        nconv = k;
-        if stop.is_none() {
-            v.move_cols(nv, new_kept, b);
-            kept = new_kept;
+
+        self.last_final_nv = final_nv;
+        self.last_reason = reason;
+        tm.weight = self.work.b_time.saturating_sub(bt_start).as_secs_f64();
+        tm.total = t_start.elapsed().as_secs_f64();
+        let call_matvecs = self.matvecs - matvecs_before;
+        Ok(self.extract_result(final_nv, reason, call_its, call_matvecs, tm, history))
+    }
+
+    fn extract_result(
+        &self,
+        final_nv: usize,
+        reason: EpsReason,
+        call_its: usize,
+        call_matvecs: usize,
+        mut tm: Timings,
+        history: Vec<HistoryEntry>,
+    ) -> EigenResult<T> {
+        let t0 = Instant::now();
+        let n_out = if reason == EpsReason::DivergedIts {
+            self.nconv.max(self.opts.nev.min(final_nv))
+        } else {
+            self.nconv
+        };
+        let mut idx: Vec<usize> = (0..n_out).collect();
+        idx.sort_by(|&x, &y| {
+            self.opts
+                .which
+                .key(self.lam[x])
+                .total_cmp(&self.opts.which.key(self.lam[y]))
+        });
+        let mut vectors = Basis::<T>::new(self.n, n_out.max(1));
+        if self.opts.kind == Kind::General && n_out > 0 {
+            let tc = Dense::<C64>::from_fn(n_out, n_out, |i, j| {
+                if i <= j {
+                    self.t[(i, j)].to_c64()
+                } else {
+                    C64::ZERO
+                }
+            });
+            let mut y = Dense::<T>::zeros(n_out, n_out);
+            for (dst, &src) in idx.iter().enumerate() {
+                let col = triangular_eigenvector(&tc, n_out, src);
+                for (i, c) in col.iter().enumerate() {
+                    y[(i, dst)] = T::from_parts(c.re, c.im);
+                }
+            }
+            self.v
+                .mult_into(0, n_out, n_out, y.as_slice(), n_out, &mut vectors, 0);
+            for p in 0..n_out {
+                let nrm = norm2(vectors.col(p));
+                scale_real(1.0 / nrm, vectors.col_mut(p));
+            }
+        } else {
+            for (dst, &src) in idx.iter().enumerate() {
+                vectors.col_mut(dst).copy_from_slice(self.v.col(src));
+            }
         }
         tm.restart += t0.elapsed().as_secs_f64();
-
-        if let Some(r) = stop {
-            final_nv = nv;
-            reason = r;
-            break;
+        EigenResult {
+            reason,
+            values: idx.iter().map(|&i| self.lam[i]).collect(),
+            errors: idx.iter().map(|&i| self.errs[i]).collect(),
+            vectors,
+            nconv: self.nconv,
+            ncv: self.ncv,
+            iterations: call_its,
+            matvecs: call_matvecs,
+            b_products: self.work.b_products,
+            breakdowns: self.work.breakdowns,
+            orth_calls: self.work.calls,
+            orth_refinements: self.work.refinements,
+            timings: tm,
+            history,
         }
     }
-
-    // ---- Collect results: eigenvectors, ordered from most to least wanted.
-    let t0 = Instant::now();
-    let n_out = if reason == EpsReason::DivergedIts {
-        nconv.max(nev.min(final_nv))
-    } else {
-        nconv
-    };
-    if opts.kind == Kind::General && n_out > 0 {
-        // Schur vectors → eigenvectors: V·Y with Y the eigenvector matrix of the (locked)
-        // upper triangular block.
-        let tc = Dense::<C64>::from_fn(n_out, n_out, |i, j| {
-            if i <= j {
-                t[(i, j)].to_c64()
-            } else {
-                C64::ZERO
-            }
-        });
-        let mut y = Dense::<T>::zeros(n_out, n_out);
-        for p in 0..n_out {
-            let col = triangular_eigenvector(&tc, n_out, p);
-            for (i, c) in col.iter().enumerate() {
-                y[(i, p)] = T::from_parts(c.re, c.im);
-            }
-        }
-        v.mult_in_place(0, n_out, n_out, y.as_slice(), n_out);
-        for p in 0..n_out {
-            let nrm = norm2(v.col(p));
-            scale_real(1.0 / nrm, v.col_mut(p));
-        }
-    }
-    let mut idx: Vec<usize> = (0..n_out).collect();
-    idx.sort_by(|&x, &y| opts.which.key(lam[x]).total_cmp(&opts.which.key(lam[y])));
-    let mut vectors = Basis::<T>::new(n, n_out.max(1));
-    for (dst, &src) in idx.iter().enumerate() {
-        vectors.col_mut(dst).copy_from_slice(v.col(src));
-    }
-    tm.restart += t0.elapsed().as_secs_f64();
-    tm.weight = work.b_time.as_secs_f64();
-    tm.total = t_start.elapsed().as_secs_f64();
-    Ok(EigenResult {
-        reason,
-        values: idx.iter().map(|&i| lam[i]).collect(),
-        errors: idx.iter().map(|&i| errs[i]).collect(),
-        vectors,
-        nconv,
-        ncv,
-        iterations: its,
-        matvecs,
-        b_products: work.b_products,
-        breakdowns: work.breakdowns,
-        orth_calls: work.calls,
-        orth_refinements: work.refinements,
-        timings: tm,
-        history,
-    })
 }
 
 /// Solves the projected problem of the active window `[nconv, nv)` and orders the Ritz pairs.

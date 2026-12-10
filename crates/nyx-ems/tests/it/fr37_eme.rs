@@ -15,7 +15,7 @@ use femcore::mesh::SimplexMesh;
 use femcore::meshing::mesher::{extrude_y_with_remap, Layer};
 use nyx_ems::{
     conformal_bend_coord, eme_length_sweep, eme_mode_sweep, eme_periodicity_sweep, run, solve_waveguide, EmeData,
-    EmeGridSpec, Problem, Study, WavePortBc, C0,
+    EmeGridSpec, EmeModeSelection, Problem, Study, WavePortBc, C0,
 };
 use nyx_physics::{DrivenPortData, Mesh, Scalar};
 use std::collections::BTreeMap;
@@ -1297,4 +1297,111 @@ fn d2_1_eme_grating_coupled_mode_kappa_diagnostics() {
         gc_g
     );
     assert!(!nyx_ems::eme::eme_interface_couplings(&data_g).is_empty());
+}
+
+#[test]
+fn ws3_3_eme_taper_highest_guided_and_truncation_warnings() {
+    let x_grid = [-2.2e-6, -1.3e-6, -0.9e-6, -0.45e-6, -0.22e-6, 0.22e-6, 0.45e-6, 0.9e-6, 1.3e-6, 2.2e-6];
+    let z_grid = [-1.0e-6, -0.5e-6, -0.22e-6, 0.22e-6, 0.5e-6, 1.0e-6];
+    let sec = build_structured_2d_section(&x_grid, &z_grid, |xc, zc| {
+        if zc.abs() > 0.22e-6 {
+            1
+        } else if xc.abs() < 0.22e-6 {
+            2
+        } else if xc.abs() < 0.45e-6 {
+            3
+        } else if xc.abs() < 0.9e-6 {
+            4
+        } else {
+            1
+        }
+    });
+
+    let mut r_wide = BTreeMap::new();
+    r_wide.insert(1, 1);
+    r_wide.insert(2, 2);
+    r_wide.insert(3, 2);
+    r_wide.insert(4, 2);
+    let mut r_mid = BTreeMap::new();
+    r_mid.insert(1, 1);
+    r_mid.insert(2, 2);
+    r_mid.insert(3, 2);
+    r_mid.insert(4, 1);
+    let mut r_narrow = BTreeMap::new();
+    r_narrow.insert(1, 1);
+    r_narrow.insert(2, 2);
+    r_narrow.insert(3, 1);
+    r_narrow.insert(4, 1);
+
+    let layers = vec![
+        (Layer { thickness: 1.0e-6, n: 1, domain_offset: 0, fill: None }, r_wide),
+        (Layer { thickness: 1.0e-6, n: 1, domain_offset: 0, fill: None }, r_mid),
+        (Layer { thickness: 1.0e-6, n: 1, domain_offset: 0, fill: None }, r_narrow),
+    ];
+    let ex = Mesh::from_solver_mesh(&extrude_y_with_remap(&sec, &layers, 0.0).unwrap()).unwrap();
+    let lam = 1.55e-6;
+    let freq = C0 / lam;
+    let progress = femcore::progress::Progress::new();
+
+    let make_taper_prob = |n_modes: usize, n_target: f64, mode_sel: EmeModeSelection| {
+        let mut p = Problem::new(
+            Study::Eme {
+                freq,
+                n_target,
+                evanescent: false,
+                n_modes,
+                grid: EmeGridSpec::Explicit {
+                    lengths: vec![1.0e-6, 1.0e-6, 1.0e-6],
+                    n_modes: None,
+                    bend_radius: None,
+                    mesh_lengths: None,
+                },
+                y_range: None,
+                port_modes: 1,
+                port_z0_ohm: 50.0,
+                reconstruct_fields: false,
+            },
+            1,
+        );
+        p.materials.set(1, "eps_r", 2.1);
+        p.materials.set(2, "eps_r", 4.0);
+        p.eme_mode_selection = mode_sel;
+        p
+    };
+
+    // 1. Under HighestGuided with n_modes = 2 (wide SiN section holds 3+ guided modes) and low default n_target = 1.0:
+    // top guided modes must be tracked downward from n_max_domain + 0.05, cladding modes NOT reached -> fires truncation warning.
+    let res_2 = run(&ex, &make_taper_prob(2, 1.0, EmeModeSelection::HighestGuided), &progress).unwrap();
+    let neff1 = res_2.scalar("slice_1_neff1_re").unwrap();
+    assert!(neff1 > 1.55, "HighestGuided must capture fundamental core mode even with n_target=1.0, got {neff1}");
+    assert!((res_2.scalar("cladding_n_eff_cutoff").unwrap() - 2.1_f64.sqrt()).abs() < 1e-12);
+    assert_eq!(res_2.scalar("eme_cladding_modes_reached"), Some(0.0));
+    assert!(
+        res_2.diagnostics.as_ref().is_some_and(|d| d.warnings.iter().any(|w| w.code == "eme_guided_modes_truncated")),
+        "expected eme_guided_modes_truncated warning at n_modes=2, log={:?}",
+        res_2.log
+    );
+    assert!(res_2.log.iter().any(|l| l.contains("eme_guided_modes_truncated")));
+    assert!(
+        !res_2.diagnostics.as_ref().is_some_and(|d| d.warnings.iter().any(|w| w.code == "eme_modes_above_n_target")),
+        "eme_modes_above_n_target must not fire under HighestGuided"
+    );
+
+    // 2. Increasing n_modes = 8 under HighestGuided captures all bound modes + cladding modes -> warning disappears!
+    let res_8 = run(&ex, &make_taper_prob(8, 1.0, EmeModeSelection::HighestGuided), &progress).unwrap();
+    assert_eq!(res_8.scalar("eme_cladding_modes_reached"), Some(1.0));
+    assert!(
+        !res_8.diagnostics.as_ref().is_some_and(|d| d.warnings.iter().any(|w| w.code == "eme_guided_modes_truncated")),
+        "expected eme_guided_modes_truncated warning to clear once cladding modes are captured, log={:?}",
+        res_8.log
+    );
+
+    // 3. Under Nearest with n_target = 1.5 (< n_max_domain = 2.0) and n_modes = 4, higher modes sit above n_target -> warns!
+    let res_near = run(&ex, &make_taper_prob(4, 1.5, EmeModeSelection::Nearest), &progress).unwrap();
+    assert!(res_near.scalar("modes_above_n_target").unwrap() >= 1.0);
+    assert!(
+        res_near.diagnostics.as_ref().is_some_and(|d| d.warnings.iter().any(|w| w.code == "eme_modes_above_n_target")),
+        "expected eme_modes_above_n_target warning under Nearest with low n_target, log={:?}",
+        res_near.log
+    );
 }

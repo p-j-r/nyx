@@ -79,6 +79,14 @@ impl<T: Scalar> OrthWork<T> {
         self.seed = self.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         self.seed
     }
+
+    pub fn ensure_max_k(&mut self, max_k: usize) {
+        let need = max_k * self.b;
+        if self.h.len() < need {
+            self.h.resize(need, T::ZERO);
+            self.h2.resize(need, T::ZERO);
+        }
+    }
 }
 
 fn apply_b<T: Scalar>(

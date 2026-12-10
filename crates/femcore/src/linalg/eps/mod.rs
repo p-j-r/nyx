@@ -16,7 +16,7 @@
 mod krylov_schur;
 mod orth;
 
-pub use krylov_schur::krylov_schur;
+pub use krylov_schur::{krylov_schur, KrylovSchurSession};
 
 use crate::linalg::basis::Basis;
 use crate::linalg::dense::DenseError;
