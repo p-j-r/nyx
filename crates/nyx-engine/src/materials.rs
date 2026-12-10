@@ -925,6 +925,332 @@ impl Engine {
     pub fn bcs_surface_impedance(&self, args: &Value) -> Result<Value, Error> {
         self.bcs_surface_impedance_cmd(args)
     }
+
+    /// Resolves a crystal wafer cut (`cut`, e.g. `"r-plane"`, `"c-plane"`, `"x-cut"`, `"(001)"`) and
+    /// optional waveguide direction (`guide_along`, e.g. `"c_proj"`, `"a"`, `"[110]"`) to canonical Bunge Z-X-Z Euler angles.
+    pub fn crystal_euler(&self, material: &str, cut: &str, guide_along: Option<&str>) -> Result<Value, Error> {
+        let lib = self.library()?;
+        let spec = lib.require(material).map_err(|e| Error::invalid(e.to_string()))?;
+        let res = resolve_crystal_euler_with_spec(spec, cut, guide_along)?;
+        let rot = femcore::material::rotation(res.euler_deg);
+        Ok(json!({
+            "material": spec.name,
+            "point_group": spec.point_group.map(|p| p.as_str()),
+            "cut": res.cut,
+            "guide_along": res.guide_along,
+            "euler_deg": res.euler_deg,
+            "wafer_axes_in_crystal": {
+                "x_lateral": res.x_lat_in_crystal,
+                "y_propagation": res.y_prop_in_crystal,
+                "z_normal": res.z_norm_in_crystal,
+            },
+            "crystal_axes_in_wafer": {
+                "X": [rot[0][0], rot[1][0], rot[2][0]],
+                "Y": [rot[0][1], rot[1][1], rot[2][1]],
+                "Z": [rot[0][2], rot[1][2], rot[2][2]],
+            },
+        }))
+    }
+}
+
+struct CrystalCutResolved {
+    cut: String,
+    guide_along: String,
+    euler_deg: [f64; 3],
+    x_lat_in_crystal: [f64; 3],
+    y_prop_in_crystal: [f64; 3],
+    z_norm_in_crystal: [f64; 3],
+}
+
+fn norm3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    if n.is_finite() && n > 1e-12 {
+        Some([v[0] / n, v[1] / n, v[2] / n])
+    } else {
+        None
+    }
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn clean_deg(a: f64) -> f64 {
+    if !a.is_finite() {
+        return 0.0;
+    }
+    let rounded = (a * 1.0e11).round() / 1.0e11;
+    if rounded.abs() < 1e-11 {
+        0.0
+    } else if (rounded + 180.0).abs() < 1e-11 {
+        180.0
+    } else {
+        rounded
+    }
+}
+
+fn parse_miller_triple(raw: &str, open: char, close: char) -> Option<[f64; 3]> {
+    let s = raw.trim();
+    let inner = s.strip_prefix(open).and_then(|t| t.strip_suffix(close)).unwrap_or(s).trim();
+    if inner.is_empty() {
+        return None;
+    }
+    if inner.contains(',') || inner.contains(char::is_whitespace) {
+        let parts: Vec<&str> = inner.split(|c: char| c == ',' || c.is_whitespace()).filter(|p| !p.is_empty()).collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let v = [parts[0].parse().ok()?, parts[1].parse().ok()?, parts[2].parse().ok()?];
+        return norm3(v);
+    }
+    let mut vals = Vec::with_capacity(3);
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let sign = if ch == '-' {
+            -1.0
+        } else if ch == '+' {
+            1.0
+        } else {
+            vals.push(ch.to_digit(10)? as f64);
+            continue;
+        };
+        let next = chars.next()?.to_digit(10)? as f64;
+        vals.push(sign * next);
+    }
+    if vals.len() != 3 {
+        return None;
+    }
+    norm3([vals[0], vals[1], vals[2]])
+}
+
+fn resolve_crystal_euler_with_spec(
+    spec: &MaterialSpec,
+    cut: &str,
+    guide_along: Option<&str>,
+) -> Result<CrystalCutResolved, Error> {
+    let mat_name = spec.name.as_str();
+    let mat_lc = mat_name.to_ascii_lowercase();
+    let pg = spec.point_group.map(|p| p.as_str()).unwrap_or("");
+    let is_sapphire = mat_lc.starts_with("sapphire") || mat_lc.contains("al2o3");
+    let is_cubic = matches!(pg, "m-3m" | "-43m" | "432" | "23" | "m-3")
+        || mat_lc.starts_with("silicon")
+        || matches!(mat_lc.as_str(), "si" | "gaas" | "diamond" | "inp");
+    let is_trigonal_hex = matches!(pg, "-3m" | "3m" | "32" | "3" | "-3" | "6mm" | "6/mmm" | "-6m2" | "622");
+
+    let cut_norm = cut.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+    let guide_opt = guide_along.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let guide_lc = guide_opt.map(|s| s.to_ascii_lowercase().replace(['-', ' '], "_"));
+
+    let (cut_canon, guide_canon, z_norm, y_prop): (String, String, [f64; 3], [f64; 3]) = match cut_norm.as_str() {
+        "r-plane" | "r" | "(1-102)" | "(1,-1,0,2)" => {
+            if !is_sapphire && pg != "-3m" {
+                return Err(Error::invalid(format!(
+                    "cut '{cut}' (57.6 deg rhombohedral r-plane) applies to corundum/sapphire (-3m), not '{mat_name}'"
+                )));
+            }
+            let theta_r = 57.6_f64.to_radians();
+            let n = [0.0, theta_r.sin(), theta_r.cos()];
+            let g_key = guide_lc.as_deref().unwrap_or("c_proj");
+            match g_key {
+                "c_proj" | "c" | "m" | "y" | "+y" => {
+                    ("r-plane".into(), "c_proj".into(), n, [0.0, theta_r.cos(), -theta_r.sin()])
+                }
+                "_c_proj" | "-c_proj" => ("r-plane".into(), "-c_proj".into(), n, [0.0, -theta_r.cos(), theta_r.sin()]),
+                "a" | "x" | "+x" => ("r-plane".into(), "a".into(), n, [1.0, 0.0, 0.0]),
+                "_a" | "-a" | "_x" | "-x" => ("r-plane".into(), "-a".into(), n, [-1.0, 0.0, 0.0]),
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "unsupported guide_along '{}' for {mat_name} r-plane (expected 'c_proj' or 'a')",
+                        guide_opt.unwrap_or("")
+                    )));
+                }
+            }
+        }
+        "c-plane" | "(0001)" => {
+            if is_cubic {
+                return Err(Error::invalid(format!(
+                    "cut '{cut}' is a trigonal/hexagonal plane; use '(001)', '(110)', or '(111)' for cubic '{mat_name}'"
+                )));
+            }
+            let n = [0.0, 0.0, 1.0];
+            let g_key = guide_lc.as_deref().unwrap_or("m");
+            match g_key {
+                "m" | "y" | "+y" => ("c-plane".into(), g_key.to_string(), n, [0.0, 1.0, 0.0]),
+                "a" | "x" | "+x" => ("c-plane".into(), g_key.to_string(), n, [1.0, 0.0, 0.0]),
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "unsupported guide_along '{}' for c-plane (expected 'm'/'y' or 'a'/'x')",
+                        guide_opt.unwrap_or("")
+                    )));
+                }
+            }
+        }
+        "a-plane" | "(11-20)" | "x-cut" | "x" => {
+            if is_cubic && matches!(cut_norm.as_str(), "a-plane" | "(11-20)") {
+                return Err(Error::invalid(format!(
+                    "cut '{cut}' is a trigonal/hexagonal plane; use '(100)' for cubic '{mat_name}'"
+                )));
+            }
+            let n = [1.0, 0.0, 0.0];
+            let default_g = if cut_norm == "x-cut" { "y" } else { "c" };
+            let g_key = guide_lc.as_deref().unwrap_or(default_g);
+            match g_key {
+                "c" | "z" | "+z" => (cut_norm.clone(), "c".into(), n, [0.0, 0.0, 1.0]),
+                "y" | "m" | "_y" | "-y" => {
+                    (cut_norm.clone(), if cut_norm == "a-plane" { "m".into() } else { "y".into() }, n, [0.0, -1.0, 0.0])
+                }
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "unsupported guide_along '{}' for {cut_norm} (expected 'y'/'m' or 'z'/'c')",
+                        guide_opt.unwrap_or("")
+                    )));
+                }
+            }
+        }
+        "m-plane" | "(10-10)" | "y-cut" | "y" => {
+            if is_cubic && matches!(cut_norm.as_str(), "m-plane" | "(10-10)") {
+                return Err(Error::invalid(format!(
+                    "cut '{cut}' is a trigonal/hexagonal plane; use '(010)' for cubic '{mat_name}'"
+                )));
+            }
+            let n = [0.0, 1.0, 0.0];
+            let default_g = if cut_norm == "y-cut" { "x" } else { "c" };
+            let g_key = guide_lc.as_deref().unwrap_or(default_g);
+            match g_key {
+                "x" | "a" | "+x" => {
+                    (cut_norm.clone(), if cut_norm == "m-plane" { "a".into() } else { "x".into() }, n, [1.0, 0.0, 0.0])
+                }
+                "z" | "c" | "+z" => (cut_norm.clone(), "c".into(), n, [0.0, 0.0, 1.0]),
+                _ => {
+                    return Err(Error::invalid(format!(
+                        "unsupported guide_along '{}' for {cut_norm} (expected 'x'/'a' or 'z'/'c')",
+                        guide_opt.unwrap_or("")
+                    )));
+                }
+            }
+        }
+        "z-cut" | "z" => {
+            let n = [0.0, 0.0, 1.0];
+            let default_g = if is_cubic { "[110]" } else { "y" };
+            let g_raw = guide_opt.unwrap_or(default_g);
+            let g = if let Some(dir) = parse_miller_triple(g_raw, '[', ']') {
+                dir
+            } else {
+                match g_raw.trim().to_ascii_lowercase().as_str() {
+                    "y" | "+y" | "m" => [0.0, 1.0, 0.0],
+                    "x" | "+x" | "a" => [1.0, 0.0, 0.0],
+                    _ => {
+                        return Err(Error::invalid(format!(
+                            "unsupported guide_along '{g_raw}' for z-cut (expected 'y', 'x', or '[110]')"
+                        )));
+                    }
+                }
+            };
+            ("z-cut".into(), g_raw.to_string(), n, g)
+        }
+        other => {
+            let n_opt = parse_miller_triple(cut, '(', ')');
+            let Some(n) = n_opt else {
+                return Err(Error::invalid(format!(
+                    "unknown crystal cut '{cut}' for '{mat_name}' (supported: r-plane, c-plane, a-plane, m-plane, x-cut, y-cut, z-cut, (001), (110), (111), or Miller (hkl))"
+                )));
+            };
+            if !is_cubic && !is_trigonal_hex {
+                return Err(Error::invalid(format!(
+                    "material '{mat_name}' does not specify a crystalline symmetry supporting cut '{cut}'"
+                )));
+            }
+            let default_g = if n[2].abs() > 0.9999 || ((n[0] + n[1]).abs() < 1e-6 && n[2].abs() < 1e-6) {
+                "[110]"
+            } else {
+                "[1-10]"
+            };
+            let g_raw = guide_opt.unwrap_or(default_g);
+            let g_vec = match g_raw.trim().to_ascii_lowercase().as_str() {
+                "x" | "+x" => [1.0, 0.0, 0.0],
+                "y" | "+y" => [0.0, 1.0, 0.0],
+                "z" | "+z" => [0.0, 0.0, 1.0],
+                "-x" => [-1.0, 0.0, 0.0],
+                "-y" => [0.0, -1.0, 0.0],
+                "-z" => [0.0, 0.0, -1.0],
+                _ => parse_miller_triple(g_raw, '[', ']').ok_or_else(|| {
+                    Error::invalid(format!(
+                        "unsupported guide_along '{g_raw}' for cut '{cut}' (expected Miller '[uvw]' like '[110]', '[100]', or 'x'/'y'/'z')"
+                    ))
+                })?,
+            };
+            let dot = n[0] * g_vec[0] + n[1] * g_vec[1] + n[2] * g_vec[2];
+            if dot.abs() > 1e-5 {
+                return Err(Error::invalid(format!(
+                    "guide_along '{g_raw}' is not parallel to wafer plane '{cut}' (normal . guide = {dot:.3e})"
+                )));
+            }
+            (other.to_string(), g_raw.to_string(), n, g_vec)
+        }
+    };
+
+    let n_hat = norm3(z_norm).ok_or_else(|| Error::invalid("zero wafer normal vector"))?;
+    let dot_gn = n_hat[0] * y_prop[0] + n_hat[1] * y_prop[1] + n_hat[2] * y_prop[2];
+    let g_orth = [y_prop[0] - dot_gn * n_hat[0], y_prop[1] - dot_gn * n_hat[1], y_prop[2] - dot_gn * n_hat[2]];
+    let g_hat = norm3(g_orth).ok_or_else(|| Error::invalid("guide_along is collinear with wafer normal"))?;
+    let l_hat = norm3(cross3(g_hat, n_hat)).ok_or_else(|| Error::invalid("degenerate crystal frame basis"))?;
+    // Wafer basis vectors `(x_lat, y_prop, z_norm)` expressed in crystal frame form the rows of `R`.
+    let rot = [l_hat, g_hat, n_hat];
+    let raw_e = femcore::material::euler_from_rotation(&rot);
+    let euler_deg = [clean_deg(raw_e[0]), clean_deg(raw_e[1]), clean_deg(raw_e[2])];
+    Ok(CrystalCutResolved {
+        cut: cut_canon,
+        guide_along: guide_canon,
+        euler_deg,
+        x_lat_in_crystal: l_hat,
+        y_prop_in_crystal: g_hat,
+        z_norm_in_crystal: n_hat,
+    })
+}
+
+/// Resolves optional `"cut"` / `"guide_along"` in a `set_material` JSON object into canonical `"euler_deg"`.
+pub(crate) fn resolve_material_cut_assignment(lib: &Library, raw: Value) -> Result<Value, Error> {
+    let Some(obj) = raw.as_object() else {
+        return Ok(raw);
+    };
+    let has_cut = obj.get("cut").is_some_and(|v| !v.is_null());
+    let has_guide = obj.get("guide_along").is_some_and(|v| !v.is_null());
+    if !has_cut && !has_guide {
+        return Ok(raw);
+    }
+    if obj.get("euler_deg").is_some_and(|v| !v.is_null()) {
+        return Err(Error::invalid(
+            "set_material: 'cut'/'guide_along' and 'euler_deg' are mutually exclusive (pass one or the other)",
+        ));
+    }
+    let cut = obj
+        .get("cut")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::invalid("set_material: 'guide_along' requires a non-empty 'cut' string"))?;
+    let guide_along = match obj.get("guide_along").filter(|v| !v.is_null()) {
+        Some(v) => Some(
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::invalid("set_material: 'guide_along' must be a non-empty string"))?,
+        ),
+        None => None,
+    };
+    let mat_name = obj
+        .get("material")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::invalid("set_material: 'cut' requires a 'material' library/project name"))?;
+    let spec = lib.require(mat_name).map_err(|e| Error::invalid(e.to_string()))?;
+    let resolved = resolve_crystal_euler_with_spec(spec, cut, guide_along)?;
+    let mut out = obj.clone();
+    out.remove("cut");
+    out.remove("guide_along");
+    out.insert("euler_deg".into(), json!(resolved.euler_deg));
+    Ok(Value::Object(out))
 }
 
 #[cfg(test)]

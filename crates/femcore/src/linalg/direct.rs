@@ -874,6 +874,40 @@ fn csc_residual_shifted_full<T: Scalar>(
 
 /// Deterministic compensated residual `r = b - (A - sigma B) x` from lower-triangle CSC `Assembled<T>`
 /// (mirroring `r > c` with `conj` when `hermitian`, or plain transpose when complex-symmetric).
+fn csc_residual_shifted_transpose_full<T: Scalar>(
+    asm: &Assembled<T>,
+    sigma: T,
+    b: &[T],
+    x: &[T],
+    r: &mut [T],
+) {
+    let n = b.len();
+    let has_sigma = sigma != T::ZERO;
+    for c in 0..n {
+        let mut acc = CompAcc::from_scalar(b[c]);
+        let start = asm.col_ptr[c] as usize;
+        let end = asm.col_ptr[c + 1] as usize;
+        for k in start..end {
+            let row = asm.row_idx[k] as usize;
+            let xr = x[row];
+            if xr == T::ZERO {
+                continue;
+            }
+            let ak = asm.a[k];
+            if ak != T::ZERO {
+                acc.sub_prod(ak, xr);
+            }
+            if has_sigma {
+                let bk = asm.b[k];
+                if bk != T::ZERO {
+                    acc.sub_prod(bk, -(sigma * xr));
+                }
+            }
+        }
+        r[c] = acc.finish();
+    }
+}
+
 fn csc_residual_shifted_lower<T: Scalar>(
     lower: &Assembled<T>,
     sigma: T,
@@ -4017,6 +4051,165 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             r.fill(T::ZERO);
         }
     }
+
+    fn compute_shifted_transpose_residual(&self, b: &[T], x: &[T], r: &mut [T]) {
+        let shift = if self.perturbed_active && self.accept_perturbed_shift {
+            self.factor_sigma
+        } else {
+            self.sigma
+        };
+        if let Some(full) = &self.full {
+            csc_residual_shifted_transpose_full(full, shift, b, x, r);
+        } else if let Some(lower) = &self.lower {
+            let herm = matches!(self.active, ActiveFactor::Cholesky | ActiveFactor::HermLblt);
+            csc_residual_shifted_lower(lower, shift, herm, b, x, r);
+            if herm && T::IS_COMPLEX {
+                // For Hermitian M = L + D + L^H, M^T = conj(M), so compute conj(M)*x via
+                // lower triangle with conjugated entries.
+                let mut tmp = vec![T::ZERO; b.len()];
+                let mut acc: Vec<CompAcc> = b.iter().map(|&bi| CompAcc::from_scalar(bi)).collect();
+                let has_sigma = shift != T::ZERO;
+                for c in 0..b.len() {
+                    let xc = x[c];
+                    let neg_s_xc = if has_sigma { -(shift * xc) } else { T::ZERO };
+                    let start = lower.col_ptr[c] as usize;
+                    let end = lower.col_ptr[c + 1] as usize;
+                    for k in start..end {
+                        let row = lower.row_idx[k] as usize;
+                        let ak = lower.a[k].conj();
+                        let bk = lower.b[k].conj();
+                        if xc != T::ZERO {
+                            if ak != T::ZERO {
+                                acc[row].sub_prod(ak, xc);
+                            }
+                            if has_sigma && bk != T::ZERO {
+                                acc[row].sub_prod(bk, neg_s_xc);
+                            }
+                        }
+                        if row > c {
+                            let xr = x[row];
+                            if xr != T::ZERO {
+                                let ak_u = lower.a[k];
+                                if ak_u != T::ZERO {
+                                    acc[c].sub_prod(ak_u, xr);
+                                }
+                                if has_sigma {
+                                    let bk_u = lower.b[k];
+                                    if bk_u != T::ZERO {
+                                        acc[c].sub_prod(bk_u, -(shift * xr));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (ti, a) in tmp.iter_mut().zip(acc) {
+                    *ti = a.finish();
+                }
+                r.copy_from_slice(&tmp);
+            }
+        } else {
+            r.fill(T::ZERO);
+        }
+    }
+
+    /// Solves the transposed linear system `(A - sigma B)^T X = Rhs` in place across `nrhs`
+    /// column-major right-hand sides using the existing factorization without re-factoring.
+    pub fn solve_transpose_block_in_place(
+        &self,
+        rhs: &mut [T],
+        nrhs: usize,
+    ) -> Result<(), SolverError> {
+        if matches!(self.active, ActiveFactor::None) {
+            return Err(SolverError::NotFactored);
+        }
+        if matches!(self.active, ActiveFactor::Krylov) {
+            return Err(SolverError::InvalidArgument(
+                "transpose solve is not supported on Krylov fallback",
+            ));
+        }
+        let n = self.n;
+        let expected = n.checked_mul(nrhs).ok_or(SolverError::InvalidArgument(
+            "rhs block size overflows usize",
+        ))?;
+        if rhs.len() < expected {
+            return Err(SolverError::InvalidArgument(
+                "rhs slice shorter than dim * nrhs",
+            ));
+        }
+        self.solves.fetch_add(nrhs, Ordering::Relaxed);
+        if n == 0 || nrhs == 0 {
+            return Ok(());
+        }
+        if self.perturbed_active && !self.accept_perturbed_shift {
+            return Err(SolverError::InvalidArgument(
+                "transpose solve requires unperturbed or accept_perturbed_shift factorization",
+            ));
+        }
+        let ir_enabled = self.refine_solves || self.refine_latched.load(Ordering::Acquire);
+        let run_first_check = !ir_enabled && !self.first_rhs_checked.swap(true, Ordering::AcqRel);
+        if !ir_enabled && !run_first_check {
+            return self.solve_transpose_factor_only_in_place(rhs, nrhs);
+        }
+        let b_orig = rhs[..expected].to_vec();
+        self.solve_transpose_factor_only_in_place(rhs, nrhs)?;
+        let mut r = vec![T::ZERO; n];
+        if run_first_check {
+            let b0 = &b_orig[..n];
+            let x0 = &rhs[..n];
+            let b0_norm = vecops::norm2(b0);
+            if b0_norm == 0.0 || !b0_norm.is_finite() {
+                return Ok(());
+            }
+            if !x0.iter().all(|v| v.is_finite()) {
+                self.refine_latched.store(true, Ordering::Release);
+            } else {
+                self.compute_shifted_transpose_residual(b0, x0, &mut r);
+                let rel_err = vecops::norm2(&r) / b0_norm;
+                if rel_err.is_finite() && rel_err <= 1e-11 {
+                    return Ok(());
+                }
+                self.refine_latched.store(true, Ordering::Release);
+            }
+        }
+        let mut dx = vec![T::ZERO; n];
+        let mut x_prev = vec![T::ZERO; n];
+        for c in 0..nrhs {
+            let b_c = &b_orig[c * n..(c + 1) * n];
+            let x_c = &mut rhs[c * n..(c + 1) * n];
+            let b_norm = vecops::norm2(b_c);
+            if b_norm == 0.0 || !b_norm.is_finite() || !x_c.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            self.compute_shifted_transpose_residual(b_c, x_c, &mut r);
+            let mut r_norm = vecops::norm2(&r);
+            if r_norm == 0.0 || !r_norm.is_finite() {
+                continue;
+            }
+            for _step in 0..3 {
+                dx.copy_from_slice(&r);
+                self.solve_transpose_factor_only_in_place(&mut dx, 1)?;
+                if !dx.iter().all(|v| v.is_finite()) {
+                    break;
+                }
+                let dx_norm = vecops::norm2(&dx);
+                x_prev.copy_from_slice(x_c);
+                vecops::axpy(T::ONE, &dx, x_c);
+                let x_norm = vecops::norm2(x_c).max(1e-300);
+                self.compute_shifted_transpose_residual(b_c, x_c, &mut r);
+                let r_next = vecops::norm2(&r);
+                if !r_next.is_finite() || r_next > r_norm * (1.0 + 1e-12) {
+                    x_c.copy_from_slice(&x_prev);
+                    break;
+                }
+                r_norm = r_next;
+                if dx_norm <= 1e-15 * x_norm || r_norm <= 1e-15 * b_norm {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<T: FaerScalar> ShiftedSolver<T> for ShiftedFactorization<T> {
@@ -5527,5 +5720,65 @@ mod tests {
             1,
             "replace_matrices must reuse symbolic LBL^H"
         );
+    }
+
+    #[test]
+    fn solve_transpose_block_matches_explicit_transpose_across_backends() {
+        let n = 6;
+        let mut trips = Vec::new();
+        for i in 0..n {
+            trips.push((i, i, C64::new(5.0 + 0.4 * i as f64, -0.3)));
+            if i + 1 < n {
+                trips.push((i, i + 1, C64::new(-1.2, 0.25)));
+                trips.push((i + 1, i, C64::new(0.8, -0.15)));
+            }
+        }
+        let a = Csr::from_triplets(n, n, &trips).unwrap();
+        let a_t = a.transpose();
+        let rhs: Vec<C64> = (0..n)
+            .map(|i| C64::new((i + 1) as f64, -0.2 * i as f64))
+            .collect();
+
+        let mut fac = ShiftedFactorization::new(&a, None, Definiteness::General).unwrap();
+        fac.set_shift(C64::ZERO).unwrap();
+        let mut x_t = rhs.clone();
+        fac.solve_transpose_block_in_place(&mut x_t, 1).unwrap();
+
+        let mut fac_explicit_t =
+            ShiftedFactorization::new(&a_t, None, Definiteness::General).unwrap();
+        fac_explicit_t.set_shift(C64::ZERO).unwrap();
+        let mut x_ref = rhs.clone();
+        fac_explicit_t.solve_block_in_place(&mut x_ref, 1).unwrap();
+
+        for (got, want) in x_t.iter().zip(&x_ref) {
+            assert!(
+                (*got - *want).norm() < 1e-12,
+                "LU transpose mismatch: {got:?} vs {want:?}"
+            );
+        }
+
+        // Complex-symmetric LBL^T path (unconjugated A^T = A)
+        let mut sym_trips = Vec::new();
+        for i in 0..n {
+            sym_trips.push((i, i, C64::new(6.0 + 0.2 * i as f64, 0.7)));
+            if i + 1 < n {
+                sym_trips.push((i, i + 1, C64::new(-1.1, -0.35)));
+                sym_trips.push((i + 1, i, C64::new(-1.1, -0.35)));
+            }
+        }
+        let a_sym = Csr::from_triplets(n, n, &sym_trips).unwrap();
+        let mut fac_sym = ShiftedFactorization::new(&a_sym, None, Definiteness::General).unwrap();
+        fac_sym.set_shift(C64::ZERO).unwrap();
+        let mut x_sym_t = rhs.clone();
+        fac_sym
+            .solve_transpose_block_in_place(&mut x_sym_t, 1)
+            .unwrap();
+        let ax = a_sym.matvec(&x_sym_t);
+        for (got, want) in ax.iter().zip(&rhs) {
+            assert!(
+                (*got - *want).norm() < 1e-12,
+                "SymLblt transpose mismatch: {got:?} vs {want:?}"
+            );
+        }
     }
 }

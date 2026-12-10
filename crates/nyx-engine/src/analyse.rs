@@ -13,16 +13,17 @@ use nyx_analysis::{
     analyze_saw_bloch_sweep, analyze_saw_modes, analyze_saw_pair, box_modes_with_params, fit_pce, network_with_params,
     optomechanics_scan_modes, optomechanics_scan_triple_resonances, optomechanics_with_stokes_meshes, saw_with_params,
     tls_participation_quasi_electrostatic, transmission_line_with_vacuum_and_params, uq_cqed_with_companion_and_params,
-    Analysis, BeamOverlapAnalysis, BoxModesAnalysis, CapacitanceMatrixAnalysis, CavityMetricsAnalysis,
-    DissipationAnalysis, EprAnalysis, FarFieldAnalysis, HamiltonianAnalysis, InductanceMatrixAnalysis, JonesAnalysis,
-    KineticInductanceAnalysis, ModeAnalysis, ModeVolumeAnalysis, NetworkAnalysis, OptomechanicsAnalysis,
-    OptomechanicsDomainMat, OptomechanicsOptions, PceDistribution, PceOptions, PceParamSpec, PiezoResonatorAnalysis,
-    PolarizationAnalysis, SawAnalysis, SawBlochPointInput, SawOptions, ThermoOpticAnalysis, ThermoelasticQAnalysis,
-    TlsParticipationAnalysis, TransmissionLineAnalysis, TripleResonanceOptions, UqCqedAnalysis, WallLossAnalysis,
+    Analysis, BackwardScatteringRoute, BeamOverlapAnalysis, BoxModesAnalysis, CapacitanceMatrixAnalysis,
+    CavityMetricsAnalysis, DissipationAnalysis, EprAnalysis, FarFieldAnalysis, HamiltonianAnalysis,
+    InductanceMatrixAnalysis, JonesAnalysis, KineticInductanceAnalysis, ModeAnalysis, ModeVolumeAnalysis,
+    NetworkAnalysis, OptomechanicsAnalysis, OptomechanicsDomainMat, OptomechanicsOptions, PceDistribution, PceOptions,
+    PceParamSpec, PiezoResonatorAnalysis, PolarizationAnalysis, SawAnalysis, SawBlochPointInput, SawOptions,
+    ThermoOpticAnalysis, ThermoelasticQAnalysis, TlsParticipationAnalysis, TransmissionLineAnalysis,
+    TripleResonanceOptions, UqCqedAnalysis, WallLossAnalysis,
 };
 use nyx_physics::{
-    CapacitanceMatrixData, CircuitRom, Ctx, Error, LabelResolver, MaterialAssign, ProblemSpec, Registry, SolveResult,
-    TransferredField,
+    CapacitanceMatrixData, CircuitRom, Ctx, Error, FieldFrame, LabelResolver, MaterialAssign, ProblemSpec, Registry,
+    SolveResult, TransferredField,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -234,6 +235,14 @@ pub(crate) fn populate_optomechanics_options_from_specs(
                 opts.optical_freq_hz = Some(f);
             }
         }
+        let mut opt_pml_domains = BTreeSet::new();
+        for bc in &opt_spec.bcs {
+            if bc.kind == "pml" {
+                if let Ok(ids) = LabelResolver::domains(opt_model, &bc.on) {
+                    opt_pml_domains.extend(ids);
+                }
+            }
+        }
         let wl = opts.optical_freq_hz.filter(|f| *f > 0.0).map(|f| C0 / f);
         let mut mat_ref_temp = None;
         let dn_dt_by_id = extract_dn_dt_by_id(opt_spec, opt_model, library, wl, t_opt_ref_k, &mut mat_ref_temp);
@@ -248,10 +257,39 @@ pub(crate) fn populate_optomechanics_options_from_specs(
                     continue;
                 }
                 let an = mats.aniso.get(&d.id);
-                let eps_r = if let Some(t) = an.and_then(|a| a.permittivity.as_ref()) {
-                    femcore::material::tensor_global(t, an.map_or([0.0; 3], |a| a.euler_deg))
-                } else {
-                    femcore::material::iso_tensor(mats.get(d.id, "eps_r").unwrap_or(1.0))
+                let (eps_r, eps_im) = match mats.domain_full_complex_permittivity(d.id, Some(1.0)) {
+                    Ok(ec) => {
+                        let mut re = [[0.0_f64; 3]; 3];
+                        let mut im = [[0.0_f64; 3]; 3];
+                        for i in 0..3 {
+                            for j in 0..3 {
+                                re[i][j] = ec[i][j].re;
+                                im[i][j] = -ec[i][j].im;
+                            }
+                        }
+                        (re, im)
+                    }
+                    Err(_) => (
+                        femcore::material::iso_tensor(mats.get(d.id, "eps_r").unwrap_or(1.0)),
+                        femcore::material::iso_tensor(mats.get(d.id, "eps_r_im").unwrap_or(0.0)),
+                    ),
+                };
+                let (mu_re, mu_im) = match mats.domain_full_complex_permeability(d.id, Some(1.0)) {
+                    Ok(mc) => {
+                        let mut re = [[0.0_f64; 3]; 3];
+                        let mut im = [[0.0_f64; 3]; 3];
+                        for i in 0..3 {
+                            for j in 0..3 {
+                                re[i][j] = mc[i][j].re;
+                                im[i][j] = -mc[i][j].im;
+                            }
+                        }
+                        (re, im)
+                    }
+                    Err(_) => (
+                        femcore::material::iso_tensor(mats.get(d.id, "mu_r").unwrap_or(1.0)),
+                        femcore::material::iso_tensor(mats.get(d.id, "mu_r_im").unwrap_or(0.0)),
+                    ),
                 };
                 let pe = an.and_then(|a| {
                     a.photoelastic.as_ref().map(|p| femcore::material::coupled::photoelastic_global(p, a.euler_deg))
@@ -260,17 +298,28 @@ pub(crate) fn populate_optomechanics_options_from_specs(
                     a.electro_optic.as_ref().map(|r| femcore::material::coupled::electro_optic_global(r, a.euler_deg))
                 });
                 let dn_dt = dn_dt_by_id.get(&d.id).copied().filter(|x| x.is_finite() && *x != 0.0);
+                let opt_is_pml = opt_pml_domains.contains(&d.id);
                 let entry = opts.domain_materials.entry(d.name.clone()).or_insert_with(|| OptomechanicsDomainMat {
                     eps_r,
+                    eps_im,
+                    mu_re,
+                    mu_im,
                     photoelastic: pe,
                     electro_optic: eo,
                     rho: 0.0,
+                    is_pml: opt_is_pml,
                     t_ref_k: t_opt_ref_k,
                     dn_dt_per_k: dn_dt,
                     ..Default::default()
                 });
                 entry.eps_r = eps_r;
+                entry.eps_im = eps_im;
+                entry.mu_re = mu_re;
+                entry.mu_im = mu_im;
                 entry.t_ref_k = t_opt_ref_k;
+                if opt_is_pml {
+                    entry.is_pml = true;
+                }
                 if entry.photoelastic.is_none() {
                     entry.photoelastic = pe;
                 }
@@ -279,6 +328,44 @@ pub(crate) fn populate_optomechanics_options_from_specs(
                 }
                 if entry.dn_dt_per_k.is_none() {
                     entry.dn_dt_per_k = dn_dt;
+                }
+            }
+        }
+        #[cfg(feature = "ems")]
+        if let Ok(ems_prob) = nyx_ems::decode(opt_spec, &ctx) {
+            if ems_prob
+                .periodic
+                .iter()
+                .any(|p| femcore::periodic::phase_factor(p.phase) != femcore::linalg::csr::c(1.0, 0.0))
+            {
+                opts.opt_k_t_nonzero = true;
+            }
+            let eval_f = opts.optical_freq_hz.unwrap_or_else(|| match &ems_prob.study {
+                nyx_ems::Study::Modes { freq, .. }
+                | nyx_ems::Study::Bloch { freq, .. }
+                | nyx_ems::Study::Eme { freq, .. } => *freq,
+                nyx_ems::Study::AxisymmetricModes { f_search, .. } | nyx_ems::Study::Cavity { f_search, .. } => {
+                    *f_search
+                }
+                _ => opt_spec
+                    .study
+                    .params
+                    .get("freq")
+                    .or_else(|| opt_spec.study.params.get("f_search"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(193.414e12),
+            });
+            for sh in &ems_prob.sheet_2d {
+                if sh.is_non_symmetric() {
+                    opts.opt_sheet_2d_nonreciprocal = true;
+                }
+                if let Ok(s) = sh.eval_tensor_at(eval_f, None, None) {
+                    if (s[0][1] - s[1][0]).norm() > 1e-12 {
+                        opts.opt_sheet_2d_nonreciprocal = true;
+                    }
+                    if s[0][1].norm() > 1e-12 || s[1][0].norm() > 1e-12 {
+                        opts.opt_sheet_2d_coupled = true;
+                    }
                 }
             }
         }
@@ -2148,6 +2235,107 @@ impl Engine {
         );
     }
 
+    fn solve_backward_stokes_readonly(
+        &self,
+        opt_phys: &str,
+        opt_model: &MeshedModel,
+        opt_spec: &ProblemSpec,
+        opt_result: &SolveResult,
+        opt_idx: usize,
+    ) -> Result<(SolveResult, usize), Error> {
+        let mut bwd_spec = opt_spec.clone();
+        match opt_result.study.as_str() {
+            "modes" => {
+                let Some(neff_re) = opt_result
+                    .solutions
+                    .get(opt_idx)
+                    .and_then(|s| s.eigenvalue)
+                    .map(|e| e[0])
+                    .filter(|n| n.is_finite() && n.abs() > 1e-12)
+                else {
+                    return Err(Error::invalid(
+                        "automatic backward optical solve requires a finite nonzero pump effective index n_eff",
+                    ));
+                };
+                if !bwd_spec.study.params.is_object() {
+                    bwd_spec.study.params = Value::Object(serde_json::Map::new());
+                }
+                let p_obj = bwd_spec.study.params.as_object_mut().expect("object inserted above");
+                p_obj.remove("neff_target");
+                p_obj.insert("n_target".into(), json!(-neff_re));
+                let orig_min = p_obj.remove("min_neff").and_then(|v| v.as_f64()).filter(|v| v.is_finite());
+                let orig_max = p_obj.remove("max_neff").and_then(|v| v.as_f64()).filter(|v| v.is_finite());
+                match (orig_min, orig_max) {
+                    (Some(lo), Some(hi)) if lo * hi >= 0.0 && lo >= 0.0 => {
+                        p_obj.insert("min_neff".into(), json!(-hi));
+                        p_obj.insert("max_neff".into(), json!(-lo));
+                    }
+                    (Some(lo), None) if lo > 0.0 => {
+                        p_obj.insert("max_neff".into(), json!(-lo));
+                    }
+                    (None, Some(hi)) if hi > 0.0 => {
+                        p_obj.insert("min_neff".into(), json!(-hi));
+                    }
+                    (Some(lo), Some(hi)) => {
+                        p_obj.insert("min_neff".into(), json!(lo));
+                        p_obj.insert("max_neff".into(), json!(hi));
+                    }
+                    _ => {}
+                }
+                let n_modes_cur = p_obj.get("n_modes").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let min_bwd = opt_result.solutions.len().max(2).max(n_modes_cur);
+                p_obj.insert("n_modes".into(), json!(min_bwd));
+
+                for bc in &mut bwd_spec.bcs {
+                    if bc.kind == "periodic" {
+                        if let Some(ph) = bc.params.get("phase").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+                            if let Some(obj) = bc.params.as_object_mut() {
+                                obj.insert("phase".into(), json!(-ph));
+                            }
+                        }
+                    }
+                }
+            }
+            "axisymmetric_modes" => {
+                let m_p = opt_result
+                    .scalar("azimuthal_order")
+                    .or_else(|| opt_spec.study.params.get("azimuthal_order").and_then(Value::as_f64))
+                    .map(|v| v.round() as i64)
+                    .unwrap_or(0);
+                if let Some(p_obj) = bwd_spec.study.params.as_object_mut() {
+                    p_obj.insert("azimuthal_order".into(), json!(-m_p));
+                }
+            }
+            other => {
+                return Err(Error::invalid(format!(
+                    "automatic nonreciprocal backward SBS solve only supports 2D 'modes' or 'axisymmetric_modes' (got '{other}')"
+                )));
+            }
+        }
+
+        let physics_impl = crate::physics_for(&self.registry, opt_phys)?;
+        let mut ctx = Ctx::new(opt_model);
+        ctx.library = self.library().ok();
+        ctx.temperature = bwd_spec.params.get("temperature").and_then(Value::as_f64);
+        let mut bwd_result = physics_impl.solve_prepared(opt_model.prepared(), &bwd_spec, &mut ctx)?;
+        crate::solve::name_domains(&mut bwd_result, opt_model);
+
+        let bwd_idx = if opt_result.study == "modes" {
+            #[cfg(feature = "ems")]
+            {
+                nyx_ems::best_backward_mode_overlap_index(opt_model.mesh(), opt_result, opt_idx, &bwd_result)
+                    .map_err(Error::invalid)?
+            }
+            #[cfg(not(feature = "ems"))]
+            {
+                0usize
+            }
+        } else {
+            0usize
+        };
+        Ok((bwd_result, bwd_idx))
+    }
+
     fn run_optomechanics_analysis(&self, physics: &str, params: &Value) -> Result<Value, Error> {
         let lookup_slot = |slot_key: &str| -> Result<Option<StashedSlot>, Error> {
             let Some(v) = params.get(slot_key).filter(|v| !v.is_null()) else {
@@ -2305,10 +2493,50 @@ impl Engine {
             &[],
             &mut opts,
         );
-        let (opt_phys, opt_model, opt_result, _) = opt_entry;
+        let (opt_phys, opt_model, opt_result, opt_spec_saved) = opt_entry;
         let (mech_phys, mech_model, mech_result, _) = mech_entry;
 
-        let stokes_pair = stokes_slot.as_ref().map(|(_, sm, sr, _)| (sm.mesh().as_ref(), sr.as_ref()));
+        let auto_bwd_solve: Option<SolveResult> = if stokes_slot.is_none()
+            && opts.scattering == nyx_analysis::ScatteringDirection::Backward
+            && opt_model.mesh().dim() == 2
+        {
+            let opt_outside: BTreeSet<i32> =
+                FieldFrame::of(&opt_result).map(|f| f.outside.into_iter().collect()).unwrap_or_default();
+            let opt_disc = opt_model.mesh().discretise_mixed().map_err(Error::invalid)?;
+            let (route, _) = opts.classify_backward_scattering_route(&opt_disc, &opt_outside);
+            let sol_has_bwd = opt_result.solutions.get(opts.optical_mode_index).is_some_and(|s| {
+                ["Ex_bwd", "Ey_bwd", "Ez_bwd"].iter().all(|name| s.cell_fields.iter().any(|f| f.name == *name))
+            });
+            let need_bwd_solve = match route {
+                BackwardScatteringRoute::ReciprocalUncoupledFlipEy => false,
+                BackwardScatteringRoute::ReciprocalCoupledTranspose => !sol_has_bwd,
+                BackwardScatteringRoute::NonreciprocalOrBlochSolve => true,
+            };
+            if need_bwd_solve {
+                let opt_spec_ref =
+                    opt_spec_saved.as_ref().or_else(|| self.project.spec(&opt_phys)).ok_or_else(|| {
+                        Error::invalid("cannot run automatic backward optical solve without a problem specification")
+                    })?;
+                let (bwd_res, bwd_idx) = self.solve_backward_stokes_readonly(
+                    &opt_phys,
+                    &opt_model,
+                    opt_spec_ref,
+                    &opt_result,
+                    opts.optical_mode_index,
+                )?;
+                opts.stokes_mode_index = Some(bwd_idx);
+                Some(bwd_res)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let stokes_pair = stokes_slot
+            .as_ref()
+            .map(|(_, sm, sr, _)| (sm.mesh().as_ref(), sr.as_ref()))
+            .or_else(|| auto_bwd_solve.as_ref().map(|sr| (opt_model.mesh().as_ref(), sr)));
         let mut v = if opts.scan_modes {
             optomechanics_scan_modes(
                 opt_model.mesh(),

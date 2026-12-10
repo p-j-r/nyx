@@ -43,6 +43,8 @@ use femcore::fields::{local_bary, node_average, node_average_mixed, CellFields};
 use femcore::linalg::csr::{c, CCoo, CCsr, C};
 use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
 use femcore::linalg::driver::{eigs_complex, ComplexEigsSession, QuadraticComplexEigsSession};
+use femcore::linalg::ksp::{Gmres, GmresOptions, PcSide, Tolerances};
+use femcore::linalg::linop::{FnOperator, Preconditioner};
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::optical::{cell_materials, EpsC, MuC};
 use femcore::props::Pml;
@@ -75,6 +77,13 @@ pub struct ModesC {
     pub biorth_norms: Vec<C>,
     /// Whether the mode pencil is non-symmetric (`eps_{ij} != eps_{ji}` or `mu_{ij} != mu_{ji}`).
     pub is_non_symmetric: bool,
+    /// Exact backward-propagating (`-beta`) transpose eigenvector edge DOFs `P(+beta)^T w = 0` for
+    /// coupled reciprocal waveguides (`a1 != None && !is_non_symmetric`, zero extra eigensolves).
+    pub et_bwd: Vec<Vec<C>>,
+    /// Exact backward-propagating (`-beta`) transpose longitudinal scalar potential DOFs `Ey = -j beta phi_bwd`.
+    pub phi_bwd: Vec<Vec<C>>,
+    /// Unshifted backward quadratic pencil residual `||P(-beta) w||` for each coupled reciprocal mode.
+    pub bwd_residuals: Vec<f64>,
     pub residuals: Vec<f64>,
     pub restarts: usize,
     pub matvecs: usize,
@@ -521,6 +530,31 @@ fn conj_transpose_csr(m: &CCsr) -> CCsr {
     m.transpose().map(|z| z.conj())
 }
 
+#[inline]
+fn csr_transpose_spmv(m: &CCsr, x: &[C], y: &mut [C]) {
+    y.fill(c(0.0, 0.0));
+    for (r, &xr) in x.iter().enumerate().take(m.nrows()) {
+        if xr == c(0.0, 0.0) {
+            continue;
+        }
+        let (cols, vals) = m.row(r);
+        for (&col, &val) in cols.iter().zip(vals) {
+            y[col as usize] += val * xr;
+        }
+    }
+}
+
+struct QepTransposePc<'a>(&'a QuadraticComplexEigsSession);
+
+impl Preconditioner<C> for QepTransposePc<'_> {
+    fn apply(&self, r: &[C], z: &mut [C]) {
+        z.copy_from_slice(r);
+        if self.0.solve_shifted_transpose_block_in_place(z, 1).is_err() {
+            z.copy_from_slice(r);
+        }
+    }
+}
+
 fn left_inverse_iter_with_fac(
     fac: &mut ShiftedFactorization<C>,
     bh: Option<&CCsr>,
@@ -646,6 +680,9 @@ impl<'a> ModeComplexSession<'a> {
                 phi_left: Vec::new(),
                 biorth_norms: Vec::new(),
                 is_non_symmetric: self.asm.is_non_symmetric,
+                et_bwd: Vec::new(),
+                phi_bwd: Vec::new(),
+                bwd_residuals: Vec::new(),
                 residuals: Vec::new(),
                 restarts: 0,
                 matvecs: 0,
@@ -882,11 +919,230 @@ impl<'a> ModeComplexSession<'a> {
             phi_left: phi_left_all,
             biorth_norms: biorth_all,
             is_non_symmetric: self.asm.is_non_symmetric,
+            et_bwd: Vec::new(),
+            phi_bwd: Vec::new(),
+            bwd_residuals: Vec::new(),
             residuals: res_all,
             restarts: total_restarts,
             matvecs: total_matvecs,
             converged,
         })
+    }
+
+    /// Computes exact backward-propagating (`-beta`) eigenvectors for coupled reciprocal waveguides
+    /// (`a1 != None && !is_non_symmetric`) by solving `P(+beta)^T w = P(-beta) w = 0` via shifted
+    /// inverse iteration on transposed linear factors with zero extra eigensolves (`WS-4.1`).
+    pub(crate) fn populate_backward_transpose(&self, modes: &mut ModesC) -> Result<(), String> {
+        let Some(ref a1_hat) = self.a1_hat_opt else {
+            return Ok(());
+        };
+        if self.asm.is_non_symmetric || modes.neff.is_empty() {
+            return Ok(());
+        }
+        let (af, bf, free, n_tot, net, k0) =
+            (&self.asm.a, &self.asm.b, &self.asm.free, self.asm.n_tot, self.asm.net, self.asm.k0);
+        let n_dof = free.len();
+        if n_dof == 0 {
+            return Ok(());
+        }
+        let a1f = self.asm.a1.as_ref().ok_or("missing A1 for backward transpose solve")?;
+
+        let bwd_true_residual = |nf: C, w_orig: &[C]| -> f64 {
+            let beta_bwd = -nf * k0;
+            let lam = -(beta_bwd * beta_bwd);
+            let a0u = af.matvec(w_orig);
+            let a1u = a1f.matvec(w_orig);
+            let jb = c(0.0, 1.0) * beta_bwd;
+            let bx = bf.matvec(w_orig);
+            let res_num: f64 = a0u
+                .into_iter()
+                .zip(a1u)
+                .zip(&bx)
+                .map(|((a0i, a1i), &bi)| ((a0i + jb * a1i) - lam * bi).norm_sqr())
+                .sum::<f64>()
+                .sqrt();
+            let norm_w = w_orig.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
+            res_num / ((self.norm_a0 + beta_bwd.norm() * self.norm_a1 + lam.norm() * self.norm_b) * norm_w + 1e-300)
+        };
+
+        let to_orig_unit = |w_hat: &[C]| -> Vec<C> {
+            let mut w: Vec<C> = w_hat.iter().zip(&self.d_diag).map(|(&z, &d)| z * d).collect();
+            let nr = w.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
+            let inv = 1.0 / nr;
+            for z in &mut w {
+                *z *= inv;
+            }
+            w
+        };
+
+        let m_count = modes.neff.len();
+        modes.et_bwd = Vec::with_capacity(m_count);
+        modes.phi_bwd = Vec::with_capacity(m_count);
+        modes.bwd_residuals = Vec::with_capacity(m_count);
+
+        let mut rhs_a1 = vec![c(0.0, 0.0); n_dof];
+        let mut rhs_b = vec![c(0.0, 0.0); n_dof];
+        let mut rhs = vec![c(0.0, 0.0); n_dof];
+        let tmp_a1 = std::cell::RefCell::new(vec![c(0.0, 0.0); n_dof]);
+        let tmp_b = std::cell::RefCell::new(vec![c(0.0, 0.0); n_dof]);
+
+        for j in 0..m_count {
+            let nu = modes.neff[j];
+            let mut w_hat = Vec::with_capacity(n_dof);
+            for (a, &dof) in free.iter().enumerate() {
+                let u_val = if dof < net { modes.et[j][dof] } else { modes.phi[j][dof - net] * k0 };
+                w_hat.push(u_val / self.d_diag[a]);
+            }
+            let w0_norm = w_hat.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
+            for z in &mut w_hat {
+                *z /= w0_norm;
+            }
+
+            let scale = nu.norm().max(1.0);
+            let min_gap =
+                (0..m_count).filter(|&m| m != j).map(|m| (nu - modes.neff[m]).norm()).fold(f64::INFINITY, f64::min);
+            let delta_mag = (1e-8 * scale).min(0.05 * min_gap).max(1e-11 * scale);
+            let mut sigma_j = nu + c(delta_mag, 0.05 * delta_mag);
+
+            let mut best_w_orig = to_orig_unit(&w_hat);
+            let mut best_res = bwd_true_residual(nu, &best_w_orig);
+
+            let build_rhs = |w_cur: &[C], r_a1: &mut [C], r_b: &mut [C], r_out: &mut [C]| {
+                csr_transpose_spmv(a1_hat, w_cur, r_a1);
+                csr_transpose_spmv(&self.b_hat, w_cur, r_b);
+                let two_nu = c(2.0, 0.0) * nu;
+                for i in 0..n_dof {
+                    r_out[i] = r_a1[i] + two_nu * r_b[i];
+                }
+            };
+
+            let vec_diff = |a: &[C], b: &[C]| -> f64 {
+                let mut ip = c(0.0, 0.0);
+                for (&x, &y) in a.iter().zip(b.iter()) {
+                    ip += x * y.conj();
+                }
+                let ph = if ip.norm() > 1e-30 { ip / ip.norm() } else { c(1.0, 0.0) };
+                a.iter().zip(b.iter()).map(|(&x, &y)| (x - ph * y).norm_sqr()).sum::<f64>().sqrt()
+            };
+            let mut prev_w_hat = w_hat.clone();
+
+            if best_res > 1e-15 {
+                if let ModeComplexBackend::Quadratic(ref qep) = self.backend {
+                    if qep.has_factorization() && (sigma_j - qep.eff_sigma()).norm() <= 5e-3 * scale {
+                        let pc = QepTransposePc(qep);
+                        let mut z_buf = vec![c(0.0, 0.0); n_dof];
+                        for _it in 0..4 {
+                            femcore::progress::check().map_err(|_| "cancelled".to_string())?;
+                            build_rhs(&w_hat, &mut rhs_a1, &mut rhs_b, &mut rhs);
+                            let rhs_norm = rhs.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1e-300);
+                            let mut gmres = Gmres::new(GmresOptions {
+                                tol: Tolerances { rtol: 1e-13, atol: 1e-30 * rhs_norm, dtol: 1e4, max_it: 40 },
+                                restart: 25,
+                                side: PcSide::Right,
+                                ..GmresOptions::default()
+                            });
+                            let op = FnOperator::new(n_dof, |x: &[C], y: &mut [C]| {
+                                csr_transpose_spmv(&self.a0_hat, x, y);
+                                let mut t1 = tmp_a1.borrow_mut();
+                                let mut t2 = tmp_b.borrow_mut();
+                                csr_transpose_spmv(a1_hat, x, &mut t1);
+                                csr_transpose_spmv(&self.b_hat, x, &mut t2);
+                                let s2 = sigma_j * sigma_j;
+                                for i in 0..n_dof {
+                                    y[i] += sigma_j * t1[i] + s2 * t2[i];
+                                }
+                            });
+                            let _info = gmres.solve(&op, &pc, &rhs, &mut z_buf);
+                            let zn = z_buf.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+                            if !(zn > 1e-300 && zn.is_finite()) {
+                                break;
+                            }
+                            let inv = 1.0 / zn;
+                            for i in 0..n_dof {
+                                w_hat[i] = z_buf[i] * inv;
+                            }
+                            let step_chg = vec_diff(&w_hat, &prev_w_hat);
+                            prev_w_hat.copy_from_slice(&w_hat);
+                            let cand = to_orig_unit(&w_hat);
+                            let r_cand = bwd_true_residual(nu, &cand);
+                            if r_cand < best_res {
+                                best_res = r_cand;
+                                best_w_orig = cand;
+                            }
+                            if best_res <= 1e-15 && step_chg <= 1e-13 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if best_res > 1e-14 {
+                for attempt in 0..2 {
+                    if attempt == 1 {
+                        let d2 = (1e-9 * scale).min(0.05 * min_gap).max(1e-12 * scale);
+                        sigma_j = nu + c(d2, 0.1 * d2);
+                    }
+                    let p_sig = self.a0_hat.add_scaled(a1_hat, sigma_j).add_scaled(&self.b_hat, sigma_j * sigma_j);
+                    let mut fac_j = ShiftedFactorization::new(&p_sig, None, Definiteness::General)
+                        .map_err(|e| format!("backward transpose sparse factorisation failed: {e}"))?;
+                    fac_j.recovery = femcore::linalg::direct::SingularRecovery::PerturbShift;
+                    fac_j.accept_perturbed_shift = true;
+                    fac_j
+                        .set_shift(c(0.0, 0.0))
+                        .map_err(|e| format!("backward transpose shift factorisation failed: {e}"))?;
+                    let mut w_cur = w_hat.clone();
+                    let mut prev_cur = w_cur.clone();
+                    let mut last_step_chg = f64::INFINITY;
+                    for _it in 0..5 {
+                        femcore::progress::check().map_err(|_| "cancelled".to_string())?;
+                        build_rhs(&w_cur, &mut rhs_a1, &mut rhs_b, &mut rhs);
+                        if fac_j.solve_transpose_block_in_place(&mut rhs, 1).is_err() {
+                            break;
+                        }
+                        let rn = rhs.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+                        if !(rn > 1e-300 && rn.is_finite()) {
+                            break;
+                        }
+                        let inv = 1.0 / rn;
+                        for i in 0..n_dof {
+                            w_cur[i] = rhs[i] * inv;
+                        }
+                        last_step_chg = vec_diff(&w_cur, &prev_cur);
+                        prev_cur.copy_from_slice(&w_cur);
+                        let cand = to_orig_unit(&w_cur);
+                        let r_cand = bwd_true_residual(nu, &cand);
+                        if r_cand < best_res {
+                            best_res = r_cand;
+                            best_w_orig = cand;
+                            w_hat.copy_from_slice(&w_cur);
+                        }
+                        if best_res <= 1e-15 && last_step_chg <= 1e-13 {
+                            break;
+                        }
+                    }
+                    if best_res <= 1e-14 && last_step_chg <= 1e-12 {
+                        break;
+                    }
+                }
+            }
+
+            if !(best_res.is_finite() && best_res <= 1e-6) {
+                return Err(format!(
+                    "coupled reciprocal backward transpose solve failed to converge for mode {}: residual {:.3e}",
+                    j + 1,
+                    best_res
+                ));
+            }
+            let mut x_b = vec![c(0.0, 0.0); n_tot];
+            for (a, &dof) in free.iter().enumerate() {
+                x_b[dof] = best_w_orig[a];
+            }
+            modes.et_bwd.push(x_b[..net].to_vec());
+            modes.phi_bwd.push(x_b[net..].iter().map(|v| *v / k0).collect());
+            modes.bwd_residuals.push(best_res);
+        }
+        Ok(())
     }
 }
 
@@ -1041,6 +1297,84 @@ fn mode_fields_complex_cells_with_mu(
         fh(&format!("Re H{}", nor.0), signed(&hz, nor.1)),
         fh(&format!("Re H{}", prop.0), signed(&hy, prop.1)),
     ];
+    if let (Some(et_b), Some(phi_b)) = (modes.et_bwd.get(j), modes.phi_bwd.get(j)) {
+        let mut ex_b = vec![c(0.0, 0.0); nc * nloc];
+        let mut ey_b = vec![c(0.0, 0.0); nc * nloc];
+        let mut ez_b = vec![c(0.0, 0.0); nc * nloc];
+        let mut hx_b = vec![c(0.0, 0.0); nc * nloc];
+        let mut hz_b = vec![c(0.0, 0.0); nc * nloc];
+        let mut hy_b = vec![c(0.0, 0.0); nc * nloc];
+        let beta_bwd = -beta;
+        let jb_bwd = -jb;
+        for ci in 0..nc {
+            let g = tri_g(&geo, ci);
+            let gb = ci * 6;
+            mesh.cell_dofs(ci, order, &mut pd);
+            let mu_r = mur.map_or(1.0, |m| m[ci]);
+            let inv_om_mu = 1.0 / (omega * MU0 * mu_r);
+            for (a, l) in lam.iter().enumerate() {
+                edge_basis(l, &g, &cd.sign[ci], order, &mut w, &mut curl);
+                let (_, dn) = shape(l, order);
+                let (mut x, mut y, mut curl_2d) = (c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0));
+                for s_i in 0..nloc_e {
+                    let cf = et_b[cd.gdofs[ci][s_i]];
+                    x += cf * w[s_i][0];
+                    y += cf * w[s_i][1];
+                    curl_2d += cf * curl[s_i];
+                }
+                let (mut dphi_dx, mut dphi_dz) = (c(0.0, 0.0), c(0.0, 0.0));
+                for b_i in 0..pd.len() {
+                    let pf = phi_b[pd[b_i]];
+                    let mut gx = 0.0;
+                    let mut gz = 0.0;
+                    for k in 0..3 {
+                        gx += dn[b_i * 3 + k] * geo.g[gb + k * 2];
+                        gz += dn[b_i * 3 + k] * geo.g[gb + k * 2 + 1];
+                    }
+                    dphi_dx += pf * gx;
+                    dphi_dz += pf * gz;
+                }
+                let idx = ci * nloc + a;
+                ex_b[idx] = x;
+                ey_b[idx] = y;
+                ez_b[idx] = jb_bwd * phi_b[pd[a]];
+                hx_b[idx] = beta_bwd * (y + dphi_dz) * inv_om_mu;
+                hz_b[idx] = -beta_bwd * (x + dphi_dx) * inv_om_mu;
+                hy_b[idx] = -c(0.0, 1.0) * curl_2d * inv_om_mu;
+            }
+        }
+        let big_b = ex_b.iter().chain(ey_b.iter()).chain(ez_b.iter()).cloned().fold(c(0.0, 0.0), |m, z| {
+            if z.norm() > m.norm() {
+                z
+            } else {
+                m
+            }
+        });
+        let rot_b = if big_b.norm() > 0.0 { big_b.conj() / big_b.norm() } else { c(1.0, 0.0) };
+        let azm_b = avg(&mag(&ez_b));
+        let etn_b_raw: Vec<f64> = (0..nc * nloc).map(|i| (ex_b[i].norm_sqr() + ey_b[i].norm_sqr()).sqrt()).collect();
+        let etn_b = avg(&etn_b_raw);
+        let tot_b: Vec<f64> = (0..n).map(|i| etn_b[i].hypot(azm_b[i])).collect();
+        let s_b = 1.0 / tot_b.iter().cloned().fold(0.0, f64::max).max(1e-300);
+        for (comp, v, sign) in [(lat, &ex_b, lat.1), (nor, &ey_b, nor.1), (prop, &ez_b, prop.1)] {
+            let rotated: Vec<C> = v.iter().map(|z| *z * rot_b * s_b * sign).collect();
+            cells.push_complex(
+                format!("E{}_bwd", comp.0),
+                "a.u.",
+                rotated.iter().map(|z| z.re).collect(),
+                rotated.iter().map(|z| z.im).collect(),
+            );
+        }
+        for (comp, v, sign) in [(lat, &hx_b, lat.1), (nor, &hz_b, nor.1), (prop, &hy_b, prop.1)] {
+            let rotated: Vec<C> = v.iter().map(|z| *z * rot_b * s_b * sign).collect();
+            cells.push_complex(
+                format!("H{}_bwd", comp.0),
+                "A/m",
+                rotated.iter().map(|z| z.re).collect(),
+                rotated.iter().map(|z| z.im).collect(),
+            );
+        }
+    }
     (fields, cells)
 }
 
@@ -1430,7 +1764,7 @@ pub(crate) fn mode_confinement_label(
         return "evanescent";
     }
     if cutoff.n_clad_cutoff > 0.0 {
-        if neff_re <= cutoff.n_clad_cutoff + 1e-4 {
+        if neff_re.abs() <= cutoff.n_clad_cutoff + 1e-4 {
             return "cladding_box";
         }
         let has_core_domains = cutoff.n_max_core > cutoff.n_clad_cutoff + 1e-4;
@@ -1462,12 +1796,22 @@ pub(crate) fn resolve_guided_filter(
     if problem.guided_only && !evanescent && (n_target - 1.0).abs() <= 1e-12 && cutoff.n_max_core > 1.0 + 1e-4 {
         eff_target = cutoff.n_max_core;
     }
-    let min_neff = problem.min_neff.or(if problem.guided_only && cutoff.n_clad_cutoff > 0.0 {
-        Some(cutoff.n_clad_cutoff + 1e-4)
+    let (min_neff, max_neff) = if eff_target < 0.0 {
+        let max_n = problem.max_neff.or(if problem.guided_only && cutoff.n_clad_cutoff > 0.0 {
+            Some(-(cutoff.n_clad_cutoff + 1e-4))
+        } else {
+            None
+        });
+        (problem.min_neff, max_n)
     } else {
-        None
-    });
-    (eff_target, min_neff, problem.max_neff)
+        let min_n = problem.min_neff.or(if problem.guided_only && cutoff.n_clad_cutoff > 0.0 {
+            Some(cutoff.n_clad_cutoff + 1e-4)
+        } else {
+            None
+        });
+        (min_n, problem.max_neff)
+    };
+    (eff_target, min_neff, max_neff)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1600,6 +1944,9 @@ where
             modes.residuals.truncate(n_modes);
             mode_metrics.truncate(n_modes);
         }
+    }
+    if asm.a1.is_some() && !asm.is_non_symmetric && !modes.neff.is_empty() {
+        sess.populate_backward_transpose(&mut modes)?;
     }
     Ok((modes, mode_metrics))
 }
@@ -1735,6 +2082,12 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
     }
     if !modes.converged {
         log.push("warning: the eigensolver did not converge every mode to the requested tolerance".into());
+    }
+    if !modes.bwd_residuals.is_empty() {
+        let max_bwd_res = modes.bwd_residuals.iter().copied().fold(0.0_f64, f64::max);
+        log.push(format!(
+            "coupled reciprocal backward transpose solve P(+beta)^T w = 0: max residual = {max_bwd_res:.2e} (0 extra eigensolves)"
+        ));
     }
     scalars.push(("freq (Hz)".into(), Scalar::Num(freq)));
     scalars.push(crate::optical::mode_frame(problem).scalar());
@@ -2545,6 +2898,12 @@ pub fn solve_waveguide_complex_mixed(
     if !modes.converged {
         log.push("warning: the eigensolver did not converge every mode to the requested tolerance".into());
     }
+    if !modes.bwd_residuals.is_empty() {
+        let max_bwd_res = modes.bwd_residuals.iter().copied().fold(0.0_f64, f64::max);
+        log.push(format!(
+            "coupled reciprocal backward transpose solve P(+beta)^T w = 0: max residual = {max_bwd_res:.2e} (0 extra eigensolves)"
+        ));
+    }
     scalars.push(("freq (Hz)".into(), Scalar::Num(freq)));
     scalars.push(crate::optical::mode_frame(problem).scalar());
     let mut diag = crate::diag::EmsDiag::new("shift_invert_complex");
@@ -2938,6 +3297,80 @@ fn mode_fields_complex_cells_mixed(
         fh(&format!("Re H{}", nor.0), signed(&hz, nor.1)),
         fh(&format!("Re H{}", prop.0), signed(&hy, prop.1)),
     ];
+    if let (Some(et_b), Some(phi_b)) = (modes.et_bwd.get(j), modes.phi_bwd.get(j)) {
+        let beta_bwd = -beta;
+        let jb_bwd = -jb;
+        let (_, sampled_b) =
+            sample_mixed_cell_nodes(mixed, space, [[c(f64::NAN, f64::NAN); 3]; 2], |mc, iso, refs, dst| {
+                let cdofs = ned.cell_dofs(mc);
+                let pd = phi_map.cell_dofs(mc);
+                let inv_om_mu = 1.0 / (omega * MU0 * mur_phys[mc]);
+                for (loc_i, xi) in refs.iter().enumerate() {
+                    let jac = eval_cell_basis_2d(mixed, ned, mc, iso, xi, &mut scratch, &mut w, &mut curl);
+                    lagrange_shape_into(iso.cell_type, phi_map.space, xi, &mut nv_s, &mut dxi_s);
+                    let (mut x, mut y, mut curl_2d) = (c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0));
+                    for (s_i, &gd) in cdofs.iter().enumerate() {
+                        let cf = et_b[gd];
+                        x += cf * w[s_i][0];
+                        y += cf * w[s_i][1];
+                        curl_2d += cf * curl[s_i];
+                    }
+                    let (mut pval, mut dphi_dx, mut dphi_dz) = (c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0));
+                    for (a, &gp) in pd.iter().enumerate() {
+                        let pf = phi_b[gp];
+                        pval += pf * nv_s[a];
+                        let g3 = jac.map_grad(dxi_s[a]);
+                        dphi_dx += pf * g3[0];
+                        dphi_dz += pf * g3[1];
+                    }
+                    let hx_b = beta_bwd * (y + dphi_dz) * inv_om_mu;
+                    let hz_b = -beta_bwd * (x + dphi_dx) * inv_om_mu;
+                    let hy_b = -c(0.0, 1.0) * curl_2d * inv_om_mu;
+                    dst[loc_i] = [[x, y, jb_bwd * pval], [hx_b, hz_b, hy_b]];
+                }
+            });
+        let ex_b: Vec<C> = sampled_b.iter().map(|v| v[0][0]).collect();
+        let ey_b: Vec<C> = sampled_b.iter().map(|v| v[0][1]).collect();
+        let ez_b: Vec<C> = sampled_b.iter().map(|v| v[0][2]).collect();
+        let hx_b: Vec<C> = sampled_b.iter().map(|v| v[1][0]).collect();
+        let hz_b: Vec<C> = sampled_b.iter().map(|v| v[1][1]).collect();
+        let hy_b: Vec<C> = sampled_b.iter().map(|v| v[1][2]).collect();
+        let big_b = ex_b
+            .iter()
+            .chain(ey_b.iter())
+            .chain(ez_b.iter())
+            .copied()
+            .filter(|z| z.is_finite())
+            .fold(c(0.0, 0.0), |m, z| if z.norm() > m.norm() { z } else { m });
+        let rot_b = if big_b.norm() > 0.0 { big_b.conj() / big_b.norm() } else { c(1.0, 0.0) };
+        let ezn_b = avg(&mag(&ez_b));
+        let etn_b_raw: Vec<f64> = (0..ex_b.len())
+            .map(|i| if ex_b[i].is_finite() { (ex_b[i].norm_sqr() + ey_b[i].norm_sqr()).sqrt() } else { f64::NAN })
+            .collect();
+        let etn_b = avg(&etn_b_raw);
+        let tot_b: Vec<f64> = (0..n).map(|i| etn_b[i].hypot(ezn_b[i])).collect();
+        let s_b = 1.0 / tot_b.iter().copied().fold(0.0, f64::max).max(1e-300);
+        for (comp, v, sign) in [(lat, &ex_b, lat.1), (nor, &ey_b, nor.1), (prop, &ez_b, prop.1)] {
+            let rotated: Vec<C> =
+                v.iter().map(|&z| if z.is_finite() { z * rot_b * s_b * sign } else { c(f64::NAN, f64::NAN) }).collect();
+            cells.push_complex(
+                format!("E{}_bwd", comp.0),
+                "a.u.",
+                rotated.iter().map(|z| z.re).collect(),
+                rotated.iter().map(|z| z.im).collect(),
+            );
+        }
+        for (comp, v, sign) in [(lat, &hx_b, lat.1), (nor, &hz_b, nor.1), (prop, &hy_b, prop.1)] {
+            let rotated: Vec<C> =
+                v.iter().map(|&z| if z.is_finite() { z * rot_b * s_b * sign } else { c(f64::NAN, f64::NAN) }).collect();
+            cells.push_complex(
+                format!("H{}_bwd", comp.0),
+                "A/m",
+                rotated.iter().map(|z| z.re).collect(),
+                rotated.iter().map(|z| z.im).collect(),
+            );
+        }
+    }
     (fields, cells)
 }
 
@@ -3499,6 +3932,98 @@ fn eval_cell_field_inner_products(
     }
     let overlap = if na_sq > 0.0 && nb_sq > 0.0 { (ip.norm_sqr() / (na_sq * nb_sq)).clamp(0.0, 1.0) } else { 0.0 };
     Ok((overlap, (1.0 - overlap).clamp(0.0, 1.0)))
+}
+
+/// Selects the 0-based solution index in backward `SolveResult` `bwd` that maximizes modal field
+/// overlap against forward solution `fwd.solutions[fwd_idx]` (preferring normalized Poynting
+/// cross-overlap `|int (E_bwd x H_fwd^*) . y_hat dA|` and falling back to electric inner product).
+pub fn best_backward_mode_overlap_index(
+    mesh: &Mesh,
+    fwd: &SolveResult,
+    fwd_idx: usize,
+    bwd: &SolveResult,
+) -> Result<usize, String> {
+    let fsol = fwd
+        .solutions
+        .get(fwd_idx)
+        .ok_or_else(|| format!("forward solution index {fwd_idx} out of range ({} solutions)", fwd.solutions.len()))?;
+    if bwd.solutions.is_empty() {
+        return Err("backward waveguide solve returned 0 solutions".into());
+    }
+    let mixed = mesh.discretise_mixed().map_err(|e| format!("backward overlap discretise_mixed: {e}"))?;
+    let nf = solution_neff_c(fwd, fwd_idx).ok();
+    let ef = find_complex_e_cell_fields(fsol).ok();
+    let hf = find_complex_h_cell_fields(fsol);
+    let nc = mixed.n_cells();
+
+    let mut best_bi = 0usize;
+    let mut best_score = f64::NEG_INFINITY;
+    for (bi, bsol) in bwd.solutions.iter().enumerate() {
+        let nb = solution_neff_c(bwd, bi).ok();
+        let flip_y = match (nf, nb) {
+            (Some(a), Some(b)) => a.re * b.re < 0.0,
+            _ => true,
+        };
+        let poynting_ov =
+            match (ef.as_ref(), hf.as_ref(), find_complex_e_cell_fields(bsol).ok(), find_complex_h_cell_fields(bsol)) {
+                (Some(ea), Some(ha), Some(eb), Some(hb))
+                    if ea.x.re.len() >= nc * ea.x.nloc && eb.x.re.len() >= nc * eb.x.nloc =>
+                {
+                    let sa = cell_field_lagrange_space(ea.x.sample_order.unwrap_or(fwd.order), ea.x.nloc);
+                    let sb = cell_field_lagrange_space(eb.x.sample_order.unwrap_or(bwd.order), eb.x.nloc);
+                    let mut nv_a = Vec::new();
+                    let mut nv_b = Vec::new();
+                    let mut dxi = Vec::new();
+                    let mut jac_n = Vec::new();
+                    let mut jac_dn = Vec::new();
+                    let (mut cross, mut pa, mut pb) = (c(0.0, 0.0), 0.0_f64, 0.0_f64);
+                    for ci in 0..nc {
+                        let iso = IsoparametricCell::from_mesh(&mixed, ci);
+                        let rule = quad_rule_mixed(iso.cell_type, 6);
+                        let la = lagrange_ref_nodes(iso.cell_type, sa).len();
+                        let lb = lagrange_ref_nodes(iso.cell_type, sb).len();
+                        let ba = ci * ea.x.nloc;
+                        let bb = ci * eb.x.nloc;
+                        for (xi, &w_ref) in rule.pts.iter().zip(&rule.w) {
+                            let jac = iso.eval_into(xi, &mut jac_n, &mut jac_dn);
+                            let wq = w_ref * jac.det.abs();
+                            lagrange_shape_into(iso.cell_type, sa, xi, &mut nv_a, &mut dxi);
+                            lagrange_shape_into(iso.cell_type, sb, xi, &mut nv_b, &mut dxi);
+                            let e_fwd = eval_cvec3_at_quad(ea, ba, &nv_a[..la]);
+                            let h_fwd = eval_cvec3_at_quad(ha, ba, &nv_a[..la]);
+                            let e_bwd = eval_cvec3_at_quad(&eb, bb, &nv_b[..lb]);
+                            let h_bwd = eval_cvec3_at_quad(&hb, bb, &nv_b[..lb]);
+                            // (E_bwd x H_fwd^*) . y_hat = E_bwd_z H_fwd_x^* - E_bwd_x H_fwd_z^*
+                            cross += (e_bwd[2] * h_fwd[0].conj() - e_bwd[0] * h_fwd[2].conj()) * wq;
+                            pa += (e_fwd[2] * h_fwd[0].conj() - e_fwd[0] * h_fwd[2].conj()).norm() * wq;
+                            pb += (e_bwd[2] * h_bwd[0].conj() - e_bwd[0] * h_bwd[2].conj()).norm() * wq;
+                        }
+                    }
+                    if pa > 0.0 && pb > 0.0 {
+                        Some((cross.norm() / (pa * pb).sqrt()).clamp(0.0, 1.0))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+        let ov = match poynting_ov {
+            Some(v) => v,
+            None => {
+                eval_cell_field_inner_products(&mixed, fsol, bsol, fwd.order, flip_y).map(|(eov, _)| eov).unwrap_or(0.0)
+            }
+        };
+        let idx_pen = match (nf, nb) {
+            (Some(a), Some(b)) => 0.05 * (a.re.abs() - b.re.abs()).abs(),
+            _ => 0.0,
+        };
+        let score = ov - idx_pen;
+        if score > best_score {
+            best_score = score;
+            best_bi = bi;
+        }
+    }
+    Ok(best_bi)
 }
 
 /// Parameters for [`compute_nrps_report`] (`FR-E3-1`).
@@ -4190,5 +4715,110 @@ mod tests {
             .diagnostics
             .as_ref()
             .is_some_and(|d| { d.warnings.iter().any(|w| w.code == "no_guided_modes_above_cutoff") }));
+    }
+
+    #[test]
+    fn ws4_1_micron_tilted_sapphire_pml_transpose_matches_machine_eps() {
+        let mut rect = femcore::testkit::rect(1.6e-6, 1.2e-6, 10, 8);
+        for k in 0..rect.n_points() {
+            rect.points[k * 2] -= 0.8e-6;
+            rect.points[k * 2 + 1] -= 0.6e-6;
+        }
+        let core_bounds = [-0.25e-6, 0.25e-6, -0.12e-6, 0.12e-6];
+        let mut labels = Vec::with_capacity(rect.n_cells());
+        for ci in 0..rect.n_cells() {
+            let v = rect.cell(ci);
+            let p0 = rect.point(v[0] as usize);
+            let p1 = rect.point(v[1] as usize);
+            let p2 = rect.point(v[2] as usize);
+            let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
+            let cz = (p0[1] + p1[1] + p2[1]) / 3.0;
+            let dom = if cx >= core_bounds[0] && cx <= core_bounds[1] && cz >= core_bounds[2] && cz <= core_bounds[3] {
+                2
+            } else {
+                1
+            };
+            labels.push(dom);
+        }
+        let rect_work = femcore::adapt::work::SimplexMesh::<2> {
+            points: (0..rect.n_points())
+                .map(|i| {
+                    let p = rect.point(i);
+                    [p[0], p[1]]
+                })
+                .collect(),
+            cells: rect.cells.clone(),
+            cell_label: labels,
+            facets: rect.facets.clone(),
+            facet_label: rect.facet_labels.clone(),
+        };
+        let mut spec = PmlSpec::<2>::uniform(0.0, 0);
+        spec.thickness = [[0.3e-6, 0.3e-6], [0.3e-6, 0.3e-6]];
+        spec.layers = [[2, 2], [2, 2]];
+        spec.outer_label = Some(20);
+        let built = build_pml(&rect_work, &spec).unwrap();
+        let ex_um = Mesh::D2(built.mesh);
+        let md = discretise_mixed(&ex_um).unwrap();
+        let freq = 299_792_458.0 / 1.55e-6;
+        let mut prob = Problem::new(Study::Modes { freq, n_target: 2.35, evanescent: false, n_modes: 1 }, 2);
+        prob.materials.set_permittivity_tensor_c(
+            1,
+            [
+                [c(3.049, 0.0), c(0.0, 0.0), c(0.0, 0.0)],
+                [c(0.0, 0.0), c(3.030, 0.0), c(0.012, 0.0)],
+                [c(0.0, 0.0), c(0.012, 0.0), c(3.041, 0.0)],
+            ],
+        );
+        prob.materials.set(2, "eps_r", 12.08);
+        prob.materials.default.insert("eps_r".into(), 3.04);
+        prob.materials.default.insert("mu_r".into(), 1.0);
+        apply_pml_spec_to_problem(&mut prob, &spec, &md.domain_labels());
+
+        let (asm, ned, phi_map) = assemble_modes_complex_mixed(&md, &prob, freq).unwrap();
+        let mut sf = ModeComplexSession::new(&asm, c(2.35, 0.0)).unwrap();
+        let mut mf = sf.solve(1, false).unwrap();
+        sf.populate_backward_transpose(&mut mf).unwrap();
+        assert!(mf.bwd_residuals[0] <= 1e-12, "bwd residual = {:e}", mf.bwd_residuals[0]);
+
+        let mut sb = ModeComplexSession::new(&asm, c(-2.35, 0.0)).unwrap();
+        let mb = sb.solve(1, false).unwrap();
+
+        let cos_vec = |a: &[C], b: &[C]| -> f64 {
+            let (mut ir, mut ii, mut n1, mut n2) = (0.0, 0.0, 0.0, 0.0);
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                let p = x * y.conj();
+                ir += p.re;
+                ii += p.im;
+                n1 += x.norm_sqr();
+                n2 += y.norm_sqr();
+            }
+            (1.0 - ir.hypot(ii) / (n1.sqrt() * n2.sqrt()).max(1e-300)).abs()
+        };
+        assert!(cos_vec(&mf.et_bwd[0], &mb.et[0]) < 1e-12);
+        assert!(cos_vec(&mf.phi_bwd[0], &mb.phi[0]) < 1e-12);
+
+        let mur_phys = vec![1.0; md.n_cells()];
+        let (_, cf_f) = mode_fields_complex_cells_mixed(&md, &ned, &phi_map, &mur_phys, &mf, 0, freq, 2);
+        let (_, cf_b) = mode_fields_complex_cells_mixed(&md, &ned, &phi_map, &mur_phys, &mb, 0, freq, 2);
+        let cf_cos = |n1_s: &str, n2_s: &str| -> f64 {
+            let a = cf_f.fields.iter().find(|f| f.name == n1_s).unwrap();
+            let b = cf_b.fields.iter().find(|f| f.name == n2_s).unwrap();
+            let (mut ir, mut ii, mut n1, mut n2) = (0.0, 0.0, 0.0, 0.0);
+            for i in 0..a.re.len() {
+                if a.re[i].is_finite() && b.re[i].is_finite() {
+                    let za = c(a.re[i], a.im[i]);
+                    let zb = c(b.re[i], b.im[i]);
+                    let p = za * zb.conj();
+                    ir += p.re;
+                    ii += p.im;
+                    n1 += za.norm_sqr();
+                    n2 += zb.norm_sqr();
+                }
+            }
+            (1.0 - ir.hypot(ii) / (n1.sqrt() * n2.sqrt()).max(1e-300)).abs()
+        };
+        assert!(cf_cos("Ex_bwd", "Ex") < 1e-12);
+        assert!(cf_cos("Ey_bwd", "Ey") < 1e-12);
+        assert!(cf_cos("Ez_bwd", "Ez") < 1e-12);
     }
 }

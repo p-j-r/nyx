@@ -2,7 +2,7 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:3e643275ace2752052b58e2e4d002181` · 154 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:5518612a44c914cb747a5718dcaa23a5` · 155 commands. `nyx api list` and `nyx api show <command>` print the same text.
 
 Geometry selectors (`docs/ux/selectors.md`) use the 2D `(x, z)` cross-section plane (`in_box([x0, z0], [x1, z1])` or `[x0, 0, z0]`), expose `<contour>.<role>` segment names from `add_contour`, and support bounded local refinement via `add_size(..., box=[min3, max3])`.
 
@@ -65,6 +65,7 @@ Geometry selectors (`docs/ux/selectors.md`) use the 2D `(x, z)` cross-section pl
 | [`circuit_sweep`](circuit_sweep.md) | expensive | Sweep parameters of a superconducting circuit |
 | [`confinement`](confinement.md) | read | Fraction of a field in a region |
 | [`convergence_check`](convergence_check.md) | expensive | Check mesh convergence |
+| [`crystal_euler`](crystal_euler.md) | read | Resolve a crystal wafer cut to Bunge Z-X-Z Euler angles |
 | [`describe_material`](describe_material.md) | read | Describe a material |
 | [`describe_physics`](describe_physics.md) | read | Describe a physics |
 | [`driven_sparams`](driven_sparams.md) | read | Read driven port S-parameters and power |

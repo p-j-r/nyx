@@ -1433,6 +1433,7 @@ where
             log.push(msg);
         }
     }
+    scalars.push(crate::pml::sms_field_frame(d, Vec::new()).scalar());
     let (diagnostics, error_budget) = diag.finish();
     SolveResult {
         physics: "sms".into(),
@@ -7783,6 +7784,7 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     log.push(msg);
                 }
             }
+            scalars.push(crate::pml::sms_field_frame(d, Vec::new()).scalar());
             let (diagnostics, error_budget) = diag.finish();
             Ok(SolveResult {
                 order: order as u8,
@@ -8174,6 +8176,7 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     log.push(msg);
                 }
             }
+            scalars.push(crate::pml::sms_field_frame(d, Vec::new()).scalar());
             let (diagnostics, error_budget) = diag.finish();
             Ok(SolveResult {
                 order: order as u8,

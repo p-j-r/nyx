@@ -175,7 +175,8 @@
       "f2 (Hz)",
       "x share 2",
       "y share 2",
-      "z share 2"
+      "z share 2",
+      "field frame"
     ],
     "solutions": [
       {
@@ -241,7 +242,8 @@
       "f4 (Hz)",
       "x share 4",
       "y share 4",
-      "z share 4"
+      "z share 4",
+      "field frame"
     ],
     "solutions": [
       {
@@ -293,7 +295,8 @@
       "Q2",
       "x share 2",
       "y share 2",
-      "z share 2"
+      "z share 2",
+      "field frame"
     ],
     "solutions": [
       {
@@ -347,7 +350,8 @@
       "f im 2 (Hz)",
       "x share 2",
       "y share 2",
-      "z share 2"
+      "z share 2",
+      "field frame"
     ],
     "solutions": [
       {

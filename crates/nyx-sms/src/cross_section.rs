@@ -505,6 +505,39 @@ pub fn solve_cross_section_mixed(
     } else {
         None
     };
+    let has_interior = pml_cells.iter().zip(&rho).any(|(&p, &r)| !p && r > 0.0);
+    let (k_pml_undamped, m_pml_full, m_all_full) = if has_interior && !pml_domains.is_empty() {
+        let pml_only_inactive = non_pml_inactive_labels(&mixed.cell_labels, &pml_domains, &spec.inactive);
+        let eta_z = vec![0.0; mixed.n_cells()];
+        let eta6_z = vec![[[0.0; 6]; 6]; mixed.n_cells()];
+        let (kp, mp, _) = match kind {
+            CrossSection::Axisymmetric(m) => crate::axisym::assemble_axisym_damped_mixed(
+                mixed,
+                &dof_map,
+                &c6,
+                &eta_z,
+                &eta6_z,
+                &rho,
+                m,
+                resolved.as_ref(),
+                &pml_only_inactive,
+            )?,
+            CrossSection::Waveguide(q) => crate::waveguide::assemble_waveguide_damped_mixed(
+                mixed,
+                &dof_map,
+                &c6,
+                &eta_z,
+                &eta6_z,
+                &rho,
+                q,
+                resolved.as_ref(),
+                &pml_only_inactive,
+            )?,
+        };
+        (Some(kp), Some(mp), Some(mc))
+    } else {
+        (None, None, None)
+    };
     let diagnostics = resolved.map_or_else(Vec::new, |r| r.diagnostics);
 
     let asm = CrossAssembly {
@@ -538,6 +571,9 @@ pub fn solve_cross_section_mixed(
         pert,
         prestress_vm,
         prestress_mats,
+        k_pml_undamped,
+        m_pml_full,
+        m_all_full,
     };
     let solved = solve_cross_section_modes(&asm)?;
     let result = cross_section_fields_mixed(mixed, &dof_map, &asm, &solved)?;
@@ -624,6 +660,9 @@ pub struct CrossAssembly {
     pub(crate) pert: Option<CrossPertInfo>,
     pub(crate) prestress_vm: Option<f64>,
     pub(crate) prestress_mats: Option<(CCsr, CCsr)>,
+    pub(crate) k_pml_undamped: Option<CCsr>,
+    pub(crate) m_pml_full: Option<CCsr>,
+    pub(crate) m_all_full: Option<CCsr>,
 }
 
 pub fn assemble_cross_section(
@@ -877,6 +916,39 @@ pub fn assemble_cross_section(
     } else {
         None
     };
+    let has_interior = pml_cells.iter().zip(&rho).any(|(&p, &r)| !p && r > 0.0);
+    let (k_pml_undamped, m_pml_full, m_all_full) = if has_interior && !pml_domains.is_empty() {
+        let pml_only_inactive = non_pml_inactive_labels(&mesh.cell_labels, &pml_domains, &spec.inactive);
+        let eta_z = vec![0.0; mesh.n_cells()];
+        let eta6_z = vec![[[0.0; 6]; 6]; mesh.n_cells()];
+        let (kp, mp, _) = match kind {
+            CrossSection::Axisymmetric(m) => crate::axisym::assemble_axisym_damped_simplex(
+                mesh,
+                &c6,
+                &eta_z,
+                &eta6_z,
+                &rho,
+                order,
+                m,
+                resolved.as_ref(),
+                &pml_only_inactive,
+            )?,
+            CrossSection::Waveguide(q) => crate::waveguide::assemble_waveguide_damped_simplex(
+                mesh,
+                &c6,
+                &eta_z,
+                &eta6_z,
+                &rho,
+                order,
+                q,
+                resolved.as_ref(),
+                &pml_only_inactive,
+            )?,
+        };
+        (Some(kp), Some(mp), Some(mc))
+    } else {
+        (None, None, None)
+    };
     let diagnostics = resolved.map_or_else(Vec::new, |r| r.diagnostics);
 
     Ok(CrossAssembly {
@@ -910,6 +982,9 @@ pub fn assemble_cross_section(
         pert,
         prestress_vm,
         prestress_mats,
+        k_pml_undamped,
+        m_pml_full,
+        m_all_full,
     })
 }
 
@@ -2679,6 +2754,24 @@ pub fn cross_section_fields(
                 format!("P_pml {} (W)", j + 1),
                 Scalar::Num(p_pml),
             );
+            if let Some(ratio) = crate::pml::compute_pml_dissipation_ratio(
+                fz,
+                asm.k_pml_undamped.as_ref(),
+                asm.m_pml_full.as_ref(),
+                asm.m_all_full.as_ref(),
+                u_mech,
+                u,
+            ) {
+                nyx_physics::push_mode_scalar(
+                    &mut scalars,
+                    &mut mode_scalars,
+                    j,
+                    "pml dissipation ratio",
+                    "",
+                    format!("pml dissipation ratio {}", j + 1),
+                    Scalar::Num(ratio),
+                );
+            }
         }
         let total: f64 = energy[j].iter().map(|e| e[0] + e[1] + e[2]).sum();
         let share = |x: f64| if total > 0.0 { x / total } else { 0.0 };
@@ -3016,6 +3109,24 @@ fn cross_section_fields_mixed(
                 format!("P_pml {} (W)", j + 1),
                 Scalar::Num(p_pml),
             );
+            if let Some(ratio) = crate::pml::compute_pml_dissipation_ratio(
+                fz,
+                asm.k_pml_undamped.as_ref(),
+                asm.m_pml_full.as_ref(),
+                asm.m_all_full.as_ref(),
+                u_mech,
+                u,
+            ) {
+                nyx_physics::push_mode_scalar(
+                    &mut scalars,
+                    &mut mode_scalars,
+                    j,
+                    "pml dissipation ratio",
+                    "",
+                    format!("pml dissipation ratio {}", j + 1),
+                    Scalar::Num(ratio),
+                );
+            }
         }
         let total: f64 = energy[j].iter().map(|e| e[0] + e[1] + e[2]).sum();
         let share = |x: f64| if total > 0.0 { x / total } else { 0.0 };
@@ -3247,6 +3358,35 @@ fn finish_cross_section_log(
     log
 }
 
+fn non_pml_inactive_labels(cell_labels: &[i32], pml_domains: &[i32], base_inactive: &[i32]) -> Vec<i32> {
+    let mut out: Vec<i32> = cell_labels.iter().copied().filter(|d| !pml_domains.contains(d)).collect();
+    out.extend_from_slice(base_inactive);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn pml_undamped_piezo_mats(
+    mats: &[crate::piezo_mat::PiezoCellMat],
+    pml_cells: &[bool],
+) -> Vec<crate::piezo_mat::PiezoCellMat> {
+    mats.iter()
+        .zip(pml_cells)
+        .map(|(m, &in_pml)| {
+            let mut out = *m;
+            out.eta_s_eff = 0.0;
+            out.eta = [[0.0; 6]; 6];
+            out.eps_im = [[0.0; 3]; 3];
+            if !in_pml {
+                out.mech_active = false;
+                out.elec_active = false;
+                out.rho = 0.0;
+            }
+            out
+        })
+        .collect()
+}
+
 struct CrossPiezoSolveInput<'a> {
     kind: CrossSection,
     spec: &'a Problem,
@@ -3269,6 +3409,8 @@ struct CrossPiezoSolveInput<'a> {
     k_full: CCsr,
     m_uu: CCsr,
     c_uu_full: Option<CCsr>,
+    k_pml_undamped: Option<CCsr>,
+    m_pml_full: Option<CCsr>,
     n_modes: usize,
     f_search: f64,
     prestress_vm: Option<f64>,
@@ -3539,6 +3681,13 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
         })
         .collect();
 
+    let mut pml_domains: Vec<i32> =
+        (0..inp.n_cells).filter(|&ci| inp.pml_cells[ci]).map(|ci| inp.cell_labels[ci]).collect();
+    pml_domains.sort_unstable();
+    pml_domains.dedup();
+    let has_interior = inp.pml_cells.iter().zip(inp.mats).any(|(&p, m)| !p && m.rho > 0.0);
+    let m_all_full = if inp.has_pml && has_interior { Some(inp.m_uu) } else { None };
+
     let (CrossSection::Axisymmetric(m_az) | CrossSection::Waveguide(m_az)) = inp.kind;
     let asm = CrossAssembly {
         kind: inp.kind,
@@ -3561,7 +3710,7 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
         red: red_out,
         diagnostics: inp.diagnostics,
         is_piezo: true,
-        pml_domains: Vec::new(),
+        pml_domains,
         min_freq_hz: spec.min_freq_hz,
         max_freq_hz: spec.max_freq_hz,
         count_modes_in_window: spec.count_modes_in_window,
@@ -3571,6 +3720,9 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
         pert: None,
         prestress_vm: inp.prestress_vm,
         prestress_mats: inp.prestress_mats,
+        k_pml_undamped: inp.k_pml_undamped,
+        m_pml_full: inp.m_pml_full,
+        m_all_full,
     };
     let csolve = CrossSolve {
         modes: CrossModes {
@@ -3679,6 +3831,15 @@ fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Resul
     };
 
     let has_pml = pml_cells.iter().any(|&p| p);
+    let has_interior = pml_cells.iter().zip(&mats).any(|(&p, m)| !p && m.rho > 0.0);
+    let (k_pml_undamped, m_pml_full) = if has_pml && has_interior {
+        let pml_mats = pml_undamped_piezo_mats(&mats, &pml_cells);
+        let (kp, mp, _) =
+            crate::waveguide::assemble_waveguide_piezo_simplex(mesh, &pml_mats, order, q, resolved.as_ref())?;
+        (Some(kp), Some(mp))
+    } else {
+        (None, None)
+    };
     let diagnostics = resolved.map_or_else(Vec::new, |r| r.diagnostics);
 
     let get_cell_dofs = |ci: usize, out: &mut Vec<usize>| mesh.cell_dofs(ci, order, out);
@@ -3705,6 +3866,8 @@ fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Resul
         k_full,
         m_uu,
         c_uu_full,
+        k_pml_undamped,
+        m_pml_full,
         n_modes,
         f_search,
         prestress_vm,
@@ -3809,6 +3972,15 @@ fn solve_waveguide_piezo_mixed(
     };
 
     let has_pml = pml_cells.iter().any(|&p| p);
+    let has_interior = pml_cells.iter().zip(&mats).any(|(&p, m)| !p && m.rho > 0.0);
+    let (k_pml_undamped, m_pml_full) = if has_pml && has_interior {
+        let pml_mats = pml_undamped_piezo_mats(&mats, &pml_cells);
+        let (kp, mp, _) =
+            crate::waveguide::assemble_waveguide_piezo_mixed(mixed, &dof_map, &pml_mats, q, resolved.as_ref())?;
+        (Some(kp), Some(mp))
+    } else {
+        (None, None)
+    };
     let diagnostics = resolved.map_or_else(Vec::new, |r| r.diagnostics);
 
     let get_cell_dofs = |ci: usize, out: &mut Vec<usize>| {
@@ -3838,6 +4010,8 @@ fn solve_waveguide_piezo_mixed(
         k_full,
         m_uu,
         c_uu_full,
+        k_pml_undamped,
+        m_pml_full,
         n_modes,
         f_search,
         prestress_vm,
@@ -3914,6 +4088,14 @@ fn solve_axisymmetric_piezo(mesh: &Discretisation, spec: &Problem, m: f64) -> Re
     let pml_cells: Vec<bool> =
         (0..mesh.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mesh.cell_labels[ci]))).collect();
     let has_pml = pml_cells.iter().any(|&p| p);
+    let has_interior = pml_cells.iter().zip(&mats).any(|(&p, mat)| !p && mat.rho > 0.0);
+    let (k_pml_undamped, m_pml_full) = if has_pml && has_interior {
+        let pml_mats = pml_undamped_piezo_mats(&mats, &pml_cells);
+        let (kp, mp, _) = crate::axisym::assemble_axisym_piezo_simplex(mesh, &pml_mats, order, m, resolved.as_ref())?;
+        (Some(kp), Some(mp))
+    } else {
+        (None, None)
+    };
     if let Some(res) = resolved {
         diagnostics.extend(res.diagnostics);
     }
@@ -3942,6 +4124,8 @@ fn solve_axisymmetric_piezo(mesh: &Discretisation, spec: &Problem, m: f64) -> Re
         k_full,
         m_uu,
         c_uu_full,
+        k_pml_undamped,
+        m_pml_full,
         n_modes,
         f_search,
         prestress_vm: None,
@@ -4036,6 +4220,14 @@ fn solve_axisymmetric_piezo_mixed(
     let pml_cells: Vec<bool> =
         (0..mixed.n_cells()).map(|ci| resolved.as_ref().is_some_and(|r| r.contains(mixed.cell_labels[ci]))).collect();
     let has_pml = pml_cells.iter().any(|&p| p);
+    let has_interior = pml_cells.iter().zip(&mats).any(|(&p, mat)| !p && mat.rho > 0.0);
+    let (k_pml_undamped, m_pml_full) = if has_pml && has_interior {
+        let pml_mats = pml_undamped_piezo_mats(&mats, &pml_cells);
+        let (kp, mp, _) = crate::axisym::assemble_axisym_piezo_mixed(mixed, &dof_map, &pml_mats, m, resolved.as_ref())?;
+        (Some(kp), Some(mp))
+    } else {
+        (None, None)
+    };
     if let Some(res) = resolved {
         diagnostics.extend(res.diagnostics);
     }
@@ -4067,6 +4259,8 @@ fn solve_axisymmetric_piezo_mixed(
         k_full,
         m_uu,
         c_uu_full,
+        k_pml_undamped,
+        m_pml_full,
         n_modes,
         f_search,
         prestress_vm: None,

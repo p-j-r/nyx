@@ -515,6 +515,12 @@ fn expm1_alpha(x: f64) -> f64 {
 pub struct OptomechanicsDomainMat {
     /// Relative permittivity tensor $\boldsymbol{\varepsilon}_r$ in global wafer axes `(x, y, z)`.
     pub eps_r: M3,
+    /// Imaginary relative permittivity loss tensor $\boldsymbol{\varepsilon}_i$ (`eps = eps_r - i * eps_i` or general complex tensor) in global wafer axes.
+    pub eps_im: M3,
+    /// Relative permeability real tensor $\boldsymbol{\mu}_r$ in global wafer axes (default $I_3$).
+    pub mu_re: M3,
+    /// Relative permeability imaginary tensor $\boldsymbol{\mu}_i$ in global wafer axes (default $0$).
+    pub mu_im: M3,
     /// Optional photoelastic Pockels tensor $p_{IJ}$ in global wafer axes (**textbook Voigt order** `(xx, yy, zz, yz, xz, xy)`).
     pub photoelastic: Option<M6>,
     /// Optional linear electro-optic Pockels tensor $r^S_{Ik}$ in global wafer axes (**textbook Voigt 6x3**, $\text{m/V}$) for indirect piezoelectric-Pockels SBS coupling.
@@ -543,6 +549,9 @@ impl Default for OptomechanicsDomainMat {
     fn default() -> Self {
         Self {
             eps_r: iso_tensor(1.0),
+            eps_im: [[0.0; 3]; 3],
+            mu_re: iso_tensor(1.0),
+            mu_im: [[0.0; 3]; 3],
             photoelastic: None,
             electro_optic: None,
             rho: 0.0,
@@ -556,6 +565,17 @@ impl Default for OptomechanicsDomainMat {
             viscosity_temp_curve: None,
         }
     }
+}
+
+/// Physical classification of single-solve backward SBS reconstruction when no distinct `stokes_result` is passed (`WS-4.1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackwardScatteringRoute {
+    /// Reciprocal and free of `(x-y, z-y)` tensor coupling with `k_t == 0`: unconjugated `(Ex, -Ey, Ez)` (exact even with PML/loss).
+    ReciprocalUncoupledFlipEy,
+    /// Reciprocal with `(x-y, z-y)` tensor or `sheet_2d` coupling and `k_t == 0`: exact backward transpose fields `Ex_bwd, Ey_bwd, Ez_bwd`.
+    ReciprocalCoupledTranspose,
+    /// Nonreciprocal (`eps != eps^T`, `mu != mu^T`, or nonreciprocal 2D sheet) or nonzero Bloch `k_t`: requires `-n_target` backward solve.
+    NonreciprocalOrBlochSolve,
 }
 
 /// Options and material/domain tables for [`optomechanics_with_meshes`] and [`optomechanics_with_stokes_meshes`].
@@ -635,6 +655,18 @@ pub struct OptomechanicsOptions {
     pub propagation_steps: usize,
     /// When `true`, scans all mechanical solutions in `mech_result` and returns a ranked summary table (`P9-3`).
     pub scan_modes: bool,
+    /// Optional physical core region names used to compute `core_energy_fraction` and `"core"` `m_eff_normalization`.
+    pub core_domains: Option<Vec<String>>,
+    /// Optional boundary name / `"domA|domB"` filters restricting moving-boundary radiation pressure $g_{\text{MB}}$.
+    pub interface_boundaries: Option<Vec<String>>,
+    /// Normalization convention for `m_eff_kg`, `u_max`, `x_cm`: `"physical"` (default, all non-PML solid) or `"core"` (`core_domains` only).
+    pub m_eff_normalization: String,
+    /// True when the optical model contains a nonreciprocal `sheet_2d` interface (`sigma != sigma^T`).
+    pub opt_sheet_2d_nonreciprocal: bool,
+    /// True when the optical model contains an anisotropic `sheet_2d` with `(x-y, z-y)` coupling.
+    pub opt_sheet_2d_coupled: bool,
+    /// True when the optical model carries a nonzero transverse Bloch wavevector `k_t != 0`.
+    pub opt_k_t_nonzero: bool,
 }
 
 impl Default for OptomechanicsOptions {
@@ -677,26 +709,47 @@ impl Default for OptomechanicsOptions {
             stokes_orders: 1,
             propagation_steps: 200,
             scan_modes: false,
+            core_domains: None,
+            interface_boundaries: None,
+            m_eff_normalization: "physical".to_string(),
+            opt_sheet_2d_nonreciprocal: false,
+            opt_sheet_2d_coupled: false,
+            opt_k_t_nonzero: false,
         }
     }
 }
 
-fn parse_m3_value(v: &Value, name: &str) -> Result<M3, Error> {
+fn parse_m3_raw(v: &Value, name: &str, require_positive_scalar: bool) -> Result<M3, Error> {
     if let Some(s) = v.as_f64() {
-        if !s.is_finite() || s <= 0.0 {
-            return Err(Error::invalid(format!("{name}: scalar permittivity must be positive and finite")));
+        if !s.is_finite() || (require_positive_scalar && s <= 0.0) {
+            return Err(Error::invalid(if require_positive_scalar {
+                format!("{name}: scalar tensor must be positive and finite")
+            } else {
+                format!("{name}: scalar tensor must be finite")
+            }));
         }
         return Ok(iso_tensor(s));
     }
     if let Some(arr) = v.as_array() {
         if arr.len() == 3 && arr.iter().all(Value::is_number) {
-            let d0 = arr[0].as_f64().unwrap_or(1.0);
-            let d1 = arr[1].as_f64().unwrap_or(1.0);
-            let d2 = arr[2].as_f64().unwrap_or(1.0);
+            let d0 = arr[0].as_f64().unwrap_or(0.0);
+            let d1 = arr[1].as_f64().unwrap_or(0.0);
+            let d2 = arr[2].as_f64().unwrap_or(0.0);
             if !d0.is_finite() || !d1.is_finite() || !d2.is_finite() {
                 return Err(Error::invalid(format!("{name}: diagonal tensor components must be finite")));
             }
             return Ok([[d0, 0.0, 0.0], [0.0, d1, 0.0], [0.0, 0.0, d2]]);
+        }
+        if arr.len() == 9 && arr.iter().all(Value::is_number) {
+            let mut m = [[0.0; 3]; 3];
+            for idx in 0..9 {
+                let x = arr[idx]
+                    .as_f64()
+                    .filter(|val| val.is_finite())
+                    .ok_or_else(|| Error::invalid(format!("{name}[{idx}] must be finite")))?;
+                m[idx / 3][idx % 3] = x;
+            }
+            return Ok(m);
         }
         if arr.len() == 3 && arr.iter().all(Value::is_array) {
             let mut m = [[0.0; 3]; 3];
@@ -715,7 +768,31 @@ fn parse_m3_value(v: &Value, name: &str) -> Result<M3, Error> {
             return Ok(m);
         }
     }
-    Err(Error::invalid(format!("{name}: expected positive number, [eps_x, eps_y, eps_z], or 3x3 matrix")))
+    Err(Error::invalid(format!("{name}: expected number, [x, y, z], or 3x3 matrix")))
+}
+
+fn parse_m3_value(v: &Value, name: &str) -> Result<M3, Error> {
+    parse_m3_raw(v, name, true)
+}
+
+fn parse_name_list_param(v: &Value, key: &str) -> Result<Vec<String>, Error> {
+    if let Some(s) = v.as_str() {
+        return Ok(s.split(',').map(str::trim).filter(|part| !part.is_empty()).map(ToString::to_string).collect());
+    }
+    if let Some(arr) = v.as_array() {
+        let mut out = Vec::with_capacity(arr.len());
+        for (i, item) in arr.iter().enumerate() {
+            let s = item.as_str().ok_or_else(|| {
+                Error::invalid(format!("parameter '{key}[{i}]' must be a region/boundary name string"))
+            })?;
+            let t = s.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+        }
+        return Ok(out);
+    }
+    Err(Error::invalid(format!("parameter '{key}' must be a name string or array of strings")))
 }
 
 fn parse_m6_value(v: &Value, name: &str) -> Result<M6, Error> {
@@ -809,6 +886,37 @@ impl OptomechanicsOptions {
         }
         if let Some(v) = obj.get("scan_modes").filter(|v| !v.is_null()) {
             opts.scan_modes = v.as_bool().ok_or_else(|| Error::invalid("parameter 'scan_modes' must be a boolean"))?;
+        }
+        if let Some(v) = obj.get("core_domains").filter(|v| !v.is_null()) {
+            opts.core_domains = Some(parse_name_list_param(v, "core_domains")?);
+        }
+        if let Some(v) = obj.get("interface_boundaries").filter(|v| !v.is_null()) {
+            opts.interface_boundaries = Some(parse_name_list_param(v, "interface_boundaries")?);
+        }
+        if let Some(v) = obj.get("m_eff_normalization").filter(|v| !v.is_null()) {
+            let s = v
+                .as_str()
+                .ok_or_else(|| Error::invalid("parameter 'm_eff_normalization' must be 'physical' or 'core'"))?;
+            let norm = s.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "physical" | "core") {
+                return Err(Error::invalid(format!(
+                    "parameter 'm_eff_normalization' must be 'physical' or 'core', got '{s}'"
+                )));
+            }
+            opts.m_eff_normalization = norm;
+        }
+        if let Some(v) = obj.get("opt_sheet_2d_nonreciprocal").filter(|v| !v.is_null()) {
+            opts.opt_sheet_2d_nonreciprocal = v
+                .as_bool()
+                .ok_or_else(|| Error::invalid("parameter 'opt_sheet_2d_nonreciprocal' must be a boolean"))?;
+        }
+        if let Some(v) = obj.get("opt_sheet_2d_coupled").filter(|v| !v.is_null()) {
+            opts.opt_sheet_2d_coupled =
+                v.as_bool().ok_or_else(|| Error::invalid("parameter 'opt_sheet_2d_coupled' must be a boolean"))?;
+        }
+        if let Some(v) = obj.get("opt_k_t_nonzero").filter(|v| !v.is_null()) {
+            opts.opt_k_t_nonzero =
+                v.as_bool().ok_or_else(|| Error::invalid("parameter 'opt_k_t_nonzero' must be a boolean"))?;
         }
         if let Some(v) = obj.get("length_m").or_else(|| obj.get("length_y_m")).filter(|v| !v.is_null()) {
             let l = v
@@ -1012,6 +1120,18 @@ impl OptomechanicsOptions {
                     Some(ev) => parse_m3_value(ev, &format!("domain_materials['{k}'].eps_r"))?,
                     None => iso_tensor(1.0),
                 };
+                let eps_im = match mobj.get("eps_im").filter(|v| !v.is_null()) {
+                    Some(ev) => parse_m3_raw(ev, &format!("domain_materials['{k}'].eps_im"), false)?,
+                    None => [[0.0; 3]; 3],
+                };
+                let mu_re = match mobj.get("mu_re").filter(|v| !v.is_null()) {
+                    Some(mv) => parse_m3_raw(mv, &format!("domain_materials['{k}'].mu_re"), false)?,
+                    None => iso_tensor(1.0),
+                };
+                let mu_im = match mobj.get("mu_im").filter(|v| !v.is_null()) {
+                    Some(mv) => parse_m3_raw(mv, &format!("domain_materials['{k}'].mu_im"), false)?,
+                    None => [[0.0; 3]; 3],
+                };
                 let photoelastic = match mobj.get("photoelastic") {
                     Some(pv) if !pv.is_null() => {
                         Some(parse_m6_value(pv, &format!("domain_materials['{k}'].photoelastic"))?)
@@ -1067,6 +1187,9 @@ impl OptomechanicsOptions {
                     .filter(|x| x.is_finite());
                 let mat = OptomechanicsDomainMat {
                     eps_r,
+                    eps_im,
+                    mu_re,
+                    mu_im,
                     photoelastic,
                     electro_optic,
                     rho,
@@ -1142,6 +1265,58 @@ impl OptomechanicsOptions {
 
     fn resolve_mech_rho(&self, dom_id: i32) -> f64 {
         self.resolve_mech_mat(dom_id).rho
+    }
+
+    /// Classifies single-solve backward SBS reconstruction across all active non-outside optical domains (`WS-4.1`).
+    pub fn classify_backward_scattering_route(
+        &self,
+        opt_disc: &MixedDiscretisation,
+        opt_outside: &BTreeSet<i32>,
+    ) -> (BackwardScatteringRoute, String) {
+        if self.opt_k_t_nonzero {
+            return (BackwardScatteringRoute::NonreciprocalOrBlochSolve, "nonzero Bloch k_t".into());
+        }
+        if self.opt_sheet_2d_nonreciprocal {
+            return (BackwardScatteringRoute::NonreciprocalOrBlochSolve, "nonreciprocal sheet_2d conductivity".into());
+        }
+        let check_sym_and_coupling = |m: &M3, base_scale: f64| -> (bool, bool) {
+            let diag_max = m[0][0].abs().max(m[1][1].abs()).max(m[2][2].abs()).max(base_scale);
+            let tol = 1.0e-10 * diag_max;
+            let non_sym =
+                (m[0][1] - m[1][0]).abs() > tol || (m[0][2] - m[2][0]).abs() > tol || (m[1][2] - m[2][1]).abs() > tol;
+            let coupled_y = m[0][1].abs() > tol || m[1][0].abs() > tol || m[2][1].abs() > tol || m[1][2].abs() > tol;
+            (non_sym, coupled_y)
+        };
+        let mut coupled_reason: Option<String> =
+            if self.opt_sheet_2d_coupled { Some("anisotropic sheet_2d y-coupling".into()) } else { None };
+        let mut checked = BTreeSet::new();
+        for &dom in &opt_disc.cell_labels {
+            if opt_outside.contains(&dom) || !checked.insert(dom) {
+                continue;
+            }
+            let mat = self.resolve_opt_mat(dom);
+            let label = self.opt_domain_names.get(&dom).cloned().unwrap_or_else(|| dom.to_string());
+            let eps_scale = mat.eps_r[0][0].abs().max(mat.eps_r[1][1].abs()).max(mat.eps_r[2][2].abs()).max(1.0);
+            let mu_scale = mat.mu_re[0][0].abs().max(mat.mu_re[1][1].abs()).max(mat.mu_re[2][2].abs()).max(1.0);
+            let (ns_er, cy_er) = check_sym_and_coupling(&mat.eps_r, eps_scale);
+            let (ns_ei, cy_ei) = check_sym_and_coupling(&mat.eps_im, eps_scale);
+            let (ns_mr, cy_mr) = check_sym_and_coupling(&mat.mu_re, mu_scale);
+            let (ns_mi, cy_mi) = check_sym_and_coupling(&mat.mu_im, mu_scale);
+            if ns_er || ns_ei || ns_mr || ns_mi {
+                return (
+                    BackwardScatteringRoute::NonreciprocalOrBlochSolve,
+                    format!("nonreciprocal permittivity/permeability tensor on domain '{label}'"),
+                );
+            }
+            if (cy_er || cy_ei || cy_mr || cy_mi) && coupled_reason.is_none() {
+                coupled_reason = Some(format!("(xy/zy) tensor coupling on domain '{label}'"));
+            }
+        }
+        if let Some(reason) = coupled_reason {
+            (BackwardScatteringRoute::ReciprocalCoupledTranspose, reason)
+        } else {
+            (BackwardScatteringRoute::ReciprocalUncoupledFlipEy, "uncoupled reciprocal".into())
+        }
     }
 }
 
@@ -1252,6 +1427,18 @@ pub struct OptomechanicsReport {
     pub q_visc: Option<f64>,
     /// Fraction $f_{\text{visc}} = \operatorname{clamp}(Q_m / Q_{\text{visc}}, 0, 1)$ of acoustic energy damped locally into heat vs lost to PML/anchor radiation.
     pub f_visc: Option<f64>,
+    /// Acoustic leakage / anchor quality factor $Q_{\text{leak}}$ separating PML radiation from local viscous loss (`None` when undamped closed box).
+    pub q_leak: Option<f64>,
+    /// Direct PML dissipation leakage quality factor $Q_{\text{leak,pml}} = 1 / d_{\text{pml}}$ exported by `nyx-sms` when PML is present.
+    pub q_leak_pml: Option<f64>,
+    /// Provenance of `q_leak` (`"pml_dissipation"`, `"lossless_pml_eigenvalue"`, `"eigenvalue_minus_visc"`, or `None`).
+    pub q_leak_source: Option<String>,
+    /// Fraction of mechanical energy stored in PML domains (from `nyx-sms` `layer fraction N` or $U_{\text{pml}} / U_{\text{tot}}$).
+    pub layer_fraction: Option<f64>,
+    /// Fraction of physical mechanical kinetic energy localized in `core_domains` when specified.
+    pub core_energy_fraction: Option<f64>,
+    /// Normalization convention used for `m_eff_kg`, `u_max`, `x_cm`: `"physical"` or `"core"`.
+    pub m_eff_normalization: String,
     /// Acoustic kinetic-energy-weighted effective phonon bath temperature $T_{\text{eff}}$ ($\text{K}$) on non-PML physical domains.
     pub t_eff_k: Option<f64>,
     /// Thermal Bose-Einstein phonon occupation $n_{\text{th}}(T_{\text{eff}}) = (\exp(\hbar\Omega_m / k_B T_{\text{eff}}) - 1)^{-1}$ (telemetry only).
@@ -1330,6 +1517,12 @@ impl OptomechanicsReport {
         m.insert("gamma_b_hz".into(), json!(self.gamma_b_hz));
         m.insert("q_visc".into(), json!(self.q_visc));
         m.insert("f_visc".into(), json!(self.f_visc));
+        m.insert("q_leak".into(), json!(self.q_leak));
+        m.insert("q_leak_pml".into(), json!(self.q_leak_pml));
+        m.insert("q_leak_source".into(), json!(self.q_leak_source));
+        m.insert("layer_fraction".into(), json!(self.layer_fraction));
+        m.insert("core_energy_fraction".into(), json!(self.core_energy_fraction));
+        m.insert("m_eff_normalization".into(), json!(self.m_eff_normalization));
         m.insert("t_eff_k".into(), json!(self.t_eff_k));
         m.insert("n_th_phonons".into(), json!(self.n_th_phonons));
         m.insert("sbs_gain_w_inv_m_inv".into(), json!(self.sbs_gain_w_inv_m_inv));
@@ -1407,25 +1600,30 @@ fn scatter_nodal_to_cell(
     Some(out)
 }
 
-/// Extracts per-cell complex electric field `[Ex, Ey, Ez]` (`nc * stride`) in wafer axes from an optical [`Solution`].
-fn extract_optical_cell_e(
+fn extract_optical_cell_e_named(
     disc: &MixedDiscretisation,
     space: LagrangeSpace,
     sol: &Solution,
+    names: [&str; 3],
+    nodal_re_names: [&str; 3],
     is_real_waveguide_mode: bool,
 ) -> Result<(Vec<[C; 3]>, usize), Error> {
     let nc = disc.n_cells();
     let stride = disc.max_lagrange_nloc(space);
     let total = nc * stride;
 
-    let ex = find_padded_cell_field(sol, "Ex", nc, stride)
-        .or_else(|| scatter_nodal_to_cell(disc, space, stride, sol, "Ex", "Re Ex"))
-        .ok_or_else(|| Error::invalid("optical solution has no 'Ex' field (solve with save_fields: true)"))?;
-    let ez = find_padded_cell_field(sol, "Ez", nc, stride)
-        .or_else(|| scatter_nodal_to_cell(disc, space, stride, sol, "Ez", "Re Ez"))
-        .ok_or_else(|| Error::invalid("optical solution has no 'Ez' field (solve with save_fields: true)"))?;
-    let ey_raw = find_padded_cell_field(sol, "Ey", nc, stride)
-        .or_else(|| scatter_nodal_to_cell(disc, space, stride, sol, "Ey", "Re Ey"))
+    let ex = find_padded_cell_field(sol, names[0], nc, stride)
+        .or_else(|| scatter_nodal_to_cell(disc, space, stride, sol, names[0], nodal_re_names[0]))
+        .ok_or_else(|| {
+            Error::invalid(format!("optical solution has no '{}' field (solve with save_fields: true)", names[0]))
+        })?;
+    let ez = find_padded_cell_field(sol, names[2], nc, stride)
+        .or_else(|| scatter_nodal_to_cell(disc, space, stride, sol, names[2], nodal_re_names[2]))
+        .ok_or_else(|| {
+            Error::invalid(format!("optical solution has no '{}' field (solve with save_fields: true)", names[2]))
+        })?;
+    let ey_raw = find_padded_cell_field(sol, names[1], nc, stride)
+        .or_else(|| scatter_nodal_to_cell(disc, space, stride, sol, names[1], nodal_re_names[1]))
         .unwrap_or_else(|| vec![c(0.0, 0.0); total]);
 
     let is_evanescent = sol.eigenvalue.is_some_and(|e| e[1].abs() > e[0].abs());
@@ -1441,6 +1639,27 @@ fn extract_optical_cell_e(
         out.push([ex[i], ey, ez[i]]);
     }
     Ok((out, stride))
+}
+
+fn has_backward_transpose_fields(sol: &Solution) -> bool {
+    ["Ex_bwd", "Ey_bwd", "Ez_bwd"].iter().all(|name| sol.cell_fields.iter().any(|f| f.name == *name))
+}
+
+/// Extracts per-cell complex electric field `[Ex, Ey, Ez]` (`nc * stride`) in wafer axes from an optical [`Solution`].
+fn extract_optical_cell_e(
+    disc: &MixedDiscretisation,
+    space: LagrangeSpace,
+    sol: &Solution,
+    is_real_waveguide_mode: bool,
+) -> Result<(Vec<[C; 3]>, usize), Error> {
+    extract_optical_cell_e_named(
+        disc,
+        space,
+        sol,
+        ["Ex", "Ey", "Ez"],
+        ["Re Ex", "Re Ey", "Re Ez"],
+        is_real_waveguide_mode,
+    )
 }
 
 /// Extracts per-cell complex displacement `[ux, uy, uz]` (`nc * stride`) in wafer axes from a mechanical [`Solution`].
@@ -1535,29 +1754,34 @@ fn infer_q_mech_with_source(
     mech_result: &SolveResult,
     mode_idx: usize,
     opts: &OptomechanicsOptions,
+    has_pml: bool,
+    has_intrinsic_loss: bool,
 ) -> (f64, bool, &'static str) {
     if let Some(q) = opts.q_mech.filter(|&q| q > 0.0 && q.is_finite()) {
         return (q, true, "explicit_option");
     }
     let m1 = mode_idx + 1;
+    let tol = if has_pml || has_intrinsic_loss { 1.0e-11 } else { 5.0e-10 };
     let q_key = format!("Q{m1}");
-    if let Some(q) = exact_scalar(mech_result, &q_key).filter(|&q| q > 0.0 && q < 1.0e9 && q.is_finite()) {
+    if let Some(q) = exact_scalar(mech_result, &q_key)
+        .filter(|&q| q > 0.0 && q < 1.0e11 && q.is_finite() && (has_pml || has_intrinsic_loss || q < 1.0e9))
+    {
         return (q, true, "mechanical_eigenvalue");
     }
     let f_re = exact_scalar(mech_result, &format!("f re {m1}"))
         .or_else(|| exact_scalar(mech_result, &format!("f{m1} (Hz)")))
         .unwrap_or(0.0);
     let f_im = exact_scalar(mech_result, &format!("f im {m1}")).unwrap_or(0.0);
-    if f_re > 0.0 && f_im.abs() > 5.0e-10 * f_re {
+    if f_re > 0.0 && f_im.abs() > tol * f_re {
         let q = f_re / (2.0 * f_im.abs());
-        if q > 0.0 && q < 1.0e9 && q.is_finite() {
+        if q > 0.0 && q < 1.0e11 && q.is_finite() {
             return (q, true, "mechanical_eigenvalue");
         }
     }
     if let Some([re, im]) = mech_result.solutions.get(mode_idx).and_then(|s| s.eigenvalue) {
-        if re > 0.0 && im.abs() > 5.0e-10 * re {
+        if re > 0.0 && im.abs() > tol * re {
             let q = re / (2.0 * im.abs());
-            if q > 0.0 && q < 1.0e9 && q.is_finite() {
+            if q > 0.0 && q < 1.0e11 && q.is_finite() {
                 return (q, true, "mechanical_eigenvalue");
             }
         }
@@ -1627,27 +1851,6 @@ fn infer_azimuthal_order(res: &SolveResult, explicit: Option<i64>) -> Option<i64
         return explicit;
     }
     res.scalar("azimuthal_order").filter(|v| v.is_finite()).map(|v| v.round() as i64)
-}
-
-/// Checks whether a 3x3 permittivity tensor is reciprocal (`eps == eps^T`) and free of in-plane-to-propagation coupling
-/// (`eps_xy == eps_zy == 0`), which is required to infer a backward Stokes mode via $E_{s,y} = -E_{p,y}$.
-fn check_backward_reciprocity(eps: &M3, domain_label: &str) -> Result<(), Error> {
-    let scale = eps[0][0].abs().max(eps[1][1].abs()).max(eps[2][2].abs()).max(1.0);
-    let tol = 1e-9 * scale;
-    let non_sym = (eps[0][1] - eps[1][0]).abs() > tol
-        || (eps[0][2] - eps[2][0]).abs() > tol
-        || (eps[1][2] - eps[2][1]).abs() > tol;
-    if non_sym {
-        return Err(Error::invalid(format!(
-            "backward scattering from a single optical solve requires a reciprocal permittivity tensor on domain '{domain_label}' (solve the backward mode separately with n_target < 0 or azimuthal_order = -m and pass it via stokes_slot / stokes_result)"
-        )));
-    }
-    if eps[0][1].abs() > tol || eps[2][1].abs() > tol {
-        return Err(Error::invalid(format!(
-            "backward scattering from a single optical solve requires zero x-y / z-y permittivity coupling on domain '{domain_label}' (solve the backward mode separately with n_target < 0 or azimuthal_order = -m and pass it via stokes_slot / stokes_result)"
-        )));
-    }
-    Ok(())
 }
 
 #[derive(Default)]
@@ -2103,8 +2306,73 @@ fn optomechanics_with_stokes_meshes_core(
         )));
     }
 
-    // Decide whether to flip Ey on Stokes via time-reversal symmetry (only when using a single forward result with scattering=Backward)
-    let flip_stokes_ey = if !distinct_stokes_result && opts.scattering == ScatteringDirection::Backward {
+    let opt_outside: BTreeSet<i32> =
+        FieldFrame::of(opt_result).map(|f| f.outside.into_iter().collect()).unwrap_or_default();
+    let stokes_outside: BTreeSet<i32> =
+        FieldFrame::of(stokes_result).map(|f| f.outside.into_iter().collect()).unwrap_or_default();
+    let mech_outside: BTreeSet<i32> =
+        FieldFrame::of(mech_result).map(|f| f.outside.into_iter().collect()).unwrap_or_default();
+
+    let m_eff_norm = opts.m_eff_normalization.trim().to_ascii_lowercase();
+    if !matches!(m_eff_norm.as_str(), "physical" | "core") {
+        return Err(Error::invalid(format!(
+            "parameter 'm_eff_normalization' must be 'physical' or 'core', got '{}'",
+            opts.m_eff_normalization
+        )));
+    }
+    let core_dom_ids: Option<BTreeSet<i32>> = match opts.core_domains.as_ref() {
+        Some(names) => {
+            let active_mech_doms: BTreeSet<i32> = mech_disc
+                .cell_labels
+                .iter()
+                .copied()
+                .filter(|&dom| {
+                    let mmat = opts.resolve_mech_mat(dom);
+                    !mech_outside.contains(&dom) && !mmat.is_pml && mmat.rho > 0.0
+                })
+                .collect();
+            let mut matched = BTreeSet::new();
+            for raw in names {
+                let want = raw.trim();
+                if want.is_empty() {
+                    continue;
+                }
+                let mut found = false;
+                for &dom in &active_mech_doms {
+                    if opts.mech_domain_names.get(&dom).is_some_and(|n| n == want)
+                        || (opts.mech_domain_names.is_empty()
+                            && opts.opt_domain_names.get(&dom).is_some_and(|n| n == want))
+                        || dom.to_string() == want
+                    {
+                        matched.insert(dom);
+                        found = true;
+                    }
+                }
+                if !found && m_eff_norm == "core" {
+                    return Err(Error::invalid(format!(
+                        "core_domains entry '{want}' did not match any active non-PML mechanical solid domain"
+                    )));
+                }
+            }
+            if m_eff_norm == "core" && matched.is_empty() {
+                return Err(Error::invalid(
+                    "m_eff_normalization = 'core' requires non-empty core_domains matching active non-PML solid domains",
+                ));
+            }
+            Some(matched)
+        }
+        None => {
+            if m_eff_norm == "core" {
+                return Err(Error::invalid("m_eff_normalization = 'core' requires 'core_domains' to be specified"));
+            }
+            None
+        }
+    };
+
+    // Route single-solve backward SBS cleanly through physical reciprocity branches (WS-4.1).
+    let (flip_stokes_ey, use_bwd_transpose) = if !distinct_stokes_result
+        && opts.scattering == ScatteringDirection::Backward
+    {
         if dim != 2 {
             return Err(Error::invalid(
                 "single-solve backward scattering requires a 2D waveguide or axisymmetric study (for 3D, pass a distinct stokes_result)",
@@ -2116,12 +2384,28 @@ fn optomechanics_with_stokes_meshes_core(
                 opt_result.study
             )));
         }
-        true
+        let (route, reason) = opts.classify_backward_scattering_route(&opt_disc, &opt_outside);
+        match route {
+            BackwardScatteringRoute::ReciprocalUncoupledFlipEy => (true, false),
+            BackwardScatteringRoute::ReciprocalCoupledTranspose => {
+                if !has_backward_transpose_fields(opt_sol) {
+                    return Err(Error::invalid(format!(
+                        "backward scattering on coupled waveguide ({reason}) requires backward transpose fields (Ex_bwd/Ey_bwd/Ez_bwd) or a distinct stokes_result solved at n_target < 0"
+                    )));
+                }
+                (false, true)
+            }
+            BackwardScatteringRoute::NonreciprocalOrBlochSolve => {
+                return Err(Error::invalid(format!(
+                    "backward scattering with {reason} cannot be inferred from a forward mode alone; solve at n_target < 0 (handled automatically by engine analyse, or pass stokes_slot / stokes_result)"
+                )));
+            }
+        }
     } else {
-        false
+        (false, false)
     };
 
-    let effective_scattering = if flip_stokes_ey {
+    let effective_scattering = if flip_stokes_ey || use_bwd_transpose {
         ScatteringDirection::Backward
     } else if distinct_stokes_result {
         let wave_backward = match (opt_sol.eigenvalue, stokes_sol.eigenvalue) {
@@ -2178,25 +2462,6 @@ fn optomechanics_with_stokes_meshes_core(
         (true, None)
     };
 
-    let opt_outside: BTreeSet<i32> =
-        FieldFrame::of(opt_result).map(|f| f.outside.into_iter().collect()).unwrap_or_default();
-    let stokes_outside: BTreeSet<i32> =
-        FieldFrame::of(stokes_result).map(|f| f.outside.into_iter().collect()).unwrap_or_default();
-    let mech_outside: BTreeSet<i32> =
-        FieldFrame::of(mech_result).map(|f| f.outside.into_iter().collect()).unwrap_or_default();
-
-    if flip_stokes_ey {
-        let mut checked_doms = BTreeSet::new();
-        for &dom in &opt_disc.cell_labels {
-            if opt_outside.contains(&dom) || !checked_doms.insert(dom) {
-                continue;
-            }
-            let mat = opts.resolve_opt_mat(dom);
-            let label = opts.opt_domain_names.get(&dom).cloned().unwrap_or_else(|| dom.to_string());
-            check_backward_reciprocity(&mat.eps_r, &label)?;
-        }
-    }
-
     // 1. Extract and canonicalize complex mechanical mode displacement u(x) (and optional piezo potential \tilde{\phi}(x)) on mech_disc
     let (mut u_cell, mech_stride) = extract_mechanical_cell_u(&mech_disc, mech_space, mech_sol)?;
     let mut phi_cell = extract_mechanical_cell_phi(&mech_disc, mech_space, mech_sol);
@@ -2206,12 +2471,24 @@ fn optomechanics_with_stokes_meshes_core(
     let mech_vols: Vec<f64> = mech_isos.iter().map(IsoparametricCell::measure).collect();
     let (mech_q_by_ct, mech_n_by_ct) = make_vol_quad_tables(dim, 2 * mech_order, mech_space);
 
+    let norm_includes_dom = |dom: i32, mmat: &OptomechanicsDomainMat| -> bool {
+        if mech_outside.contains(&dom) || mmat.is_pml || mmat.rho <= 0.0 {
+            return false;
+        }
+        if m_eff_norm == "core" {
+            core_dom_ids.as_ref().is_some_and(|s| s.contains(&dom))
+        } else {
+            true
+        }
+    };
+
     // Find peak 3D displacement norm u_max outside PML and dominant complex phasor
     let mut u_max_sq = 0.0_f64;
     let mut dom_phasor = c(1.0, 0.0);
     for ci in 0..nc_mech {
         let dom = mech_disc.cell_labels[ci];
-        if mech_outside.contains(&dom) || opts.resolve_mech_rho(dom) <= 0.0 {
+        let mmat = opts.resolve_mech_mat(dom);
+        if !norm_includes_dom(dom, &mmat) {
             continue;
         }
         let cloc_mech = lagrange_nloc(mech_disc.cell_type(ci), mech_space);
@@ -2242,13 +2519,11 @@ fn optomechanics_with_stokes_meshes_core(
     let mut x_cm = [0.0_f64; 3];
     for (ci, &vol) in mech_vols.iter().enumerate().take(nc_mech) {
         let dom = mech_disc.cell_labels[ci];
-        if mech_outside.contains(&dom) {
+        let mmat = opts.resolve_mech_mat(dom);
+        if !norm_includes_dom(dom, &mmat) {
             continue;
         }
-        let rho = opts.resolve_mech_rho(dom);
-        if rho <= 0.0 {
-            continue;
-        }
+        let rho = mmat.rho;
         let cv = mech_disc.cell(ci);
         let mut xc = [0.0; 3];
         for &v in cv {
@@ -2359,10 +2634,13 @@ fn optomechanics_with_stokes_meshes_core(
     let mut d_mat_tot = 0.0_f64;
     let mut w_el_tot = 0.0_f64;
     let mut m_eff_phys = 0.0_f64;
+    let mut m_eff_core = 0.0_f64;
+    let mut m_eff_pml = 0.0_f64;
+    let mut any_mech_pml = !mech_outside.is_empty();
+    let mut has_intrinsic_loss_mat = false;
     let mut t_eff_num = 0.0_f64;
     let mut t_eff_den = 0.0_f64;
 
-    let mut m_eff = 0.0_f64;
     let mut int_u2_vol = 0.0_f64;
     let mut jsh = Vec::new();
     let mut jdxi = Vec::new();
@@ -2370,18 +2648,26 @@ fn optomechanics_with_stokes_meshes_core(
     let (mut p1_sh, mut p1_dxi) = (Vec::new(), Vec::new());
     for ci in 0..nc_mech {
         let dom = mech_disc.cell_labels[ci];
-        if mech_outside.contains(&dom) {
-            continue;
-        }
         let mmat = opts.resolve_mech_mat(dom);
         let rho = mmat.rho;
         if rho <= 0.0 {
             continue;
         }
-        let is_physical_diss = !mmat.is_pml;
+        let is_outside_or_pml = mech_outside.contains(&dom) || mmat.is_pml;
+        if mmat.is_pml {
+            any_mech_pml = true;
+        }
+        let is_physical_diss = !is_outside_or_pml;
         if is_physical_diss {
             phys_cells[ci] = true;
+            if mmat.loss_factor > 0.0
+                || mmat.viscosity_temp_curve.is_some()
+                || mmat.eta6.as_ref().is_some_and(|e| e.iter().flatten().any(|&v| v.abs() > 0.0))
+            {
+                has_intrinsic_loss_mat = true;
+            }
         }
+        let is_core_cell = is_physical_diss && core_dom_ids.as_ref().is_some_and(|s| s.contains(&dom));
         let has_mat_tensor =
             is_physical_diss && (mmat.c6.is_some() || mmat.eta6.is_some() || mmat.viscosity_temp_curve.is_some());
         let t_dofs_slice: &[usize] = if is_physical_diss && temp_field_len == Some(ndof_mech) && ndof_mech != nv_mech {
@@ -2407,6 +2693,9 @@ fn optomechanics_with_stokes_meshes_core(
             }
             let u_norm_sq = u_q[0].norm_sqr() + u_q[1].norm_sqr() + u_q[2].norm_sqr();
             let vol_q = jac.det.abs() * wq * if is_axisym { 2.0 * PI * r_q } else { ly };
+            if is_outside_or_pml {
+                m_eff_pml += rho * vol_q * u_norm_sq;
+            }
             if is_physical_diss {
                 let e_kin_q = rho * u_norm_sq;
                 lagrange_shape_into(ct, LagrangeSpace::Order1, &xi, &mut p1_sh, &mut p1_dxi);
@@ -2495,14 +2784,25 @@ fn optomechanics_with_stokes_meshes_core(
                     t_eff_num += vol_q * e_kin_q * tq;
                     t_eff_den += vol_q * e_kin_q;
                 }
-                m_eff += rho * vol_q * u_norm_sq;
+                if is_core_cell {
+                    m_eff_core += vol_q * e_kin_q;
+                }
                 int_u2_vol += vol_q * u_norm_sq;
             }
         }
     }
+    let m_eff = if m_eff_norm == "core" { m_eff_core } else { m_eff_phys };
     if !(m_eff > 0.0 && m_eff.is_finite()) {
         return Err(Error::invalid("modal effective mass m_eff is zero or non-finite"));
     }
+    let core_energy_fraction =
+        (core_dom_ids.is_some() && m_eff_phys > 0.0).then(|| (m_eff_core / m_eff_phys).clamp(0.0, 1.0));
+    let layer_fraction = exact_scalar(mech_result, &format!("layer fraction {}", opts.mechanical_mode_index + 1))
+        .filter(|v| v.is_finite())
+        .or_else(|| {
+            let tot = m_eff_phys + m_eff_pml;
+            (any_mech_pml && tot > 0.0).then(|| (m_eff_pml / tot).clamp(0.0, 1.0))
+        });
     let is_rigid_body = f_mech <= RIGID_BODY_FREQ_THRESHOLD_HZ;
     let x_zpf = if !is_rigid_body && omega_mech > 0.0 { (HBAR / (2.0 * m_eff * omega_mech)).sqrt() } else { 0.0 };
 
@@ -2526,7 +2826,16 @@ fn optomechanics_with_stokes_meshes_core(
     let stokes_same_mesh =
         !distinct_stokes_result || (same_mixed_mesh(&opt_disc, stokes_disc_ref) && stokes_space == opt_space);
 
-    let (mut e2_cell, stokes_stride) = if !distinct_stokes_result && stokes_idx == opts.optical_mode_index {
+    let (mut e2_cell, stokes_stride) = if use_bwd_transpose {
+        extract_optical_cell_e_named(
+            stokes_disc_ref,
+            stokes_space,
+            stokes_sol,
+            ["Ex_bwd", "Ey_bwd", "Ez_bwd"],
+            ["Re Ex_bwd", "Re Ey_bwd", "Re Ez_bwd"],
+            false,
+        )?
+    } else if !distinct_stokes_result && stokes_idx == opts.optical_mode_index {
         (e1_cell.clone(), opt_stride)
     } else {
         extract_optical_cell_e(stokes_disc_ref, stokes_space, stokes_sol, is_real_wg_stokes)?
@@ -2940,6 +3249,41 @@ fn optomechanics_with_stokes_meshes_core(
         if diff_eps <= 1e-12 {
             continue;
         }
+        if let Some(ref b_filters) = opts.interface_boundaries {
+            if !b_filters.is_empty() {
+                let explicit_lbl = explicit_facet_labels.get(key).copied();
+                let explicit_name = explicit_lbl.and_then(|l| {
+                    opts.opt_boundary_names.get(&l).or_else(|| opts.mech_boundary_names.get(&l)).map(String::as_str)
+                });
+                let n1 = opts.opt_domain_names.get(&d1).map(String::as_str);
+                let n2 = opts.opt_domain_names.get(&d2).map(String::as_str);
+                let matched = b_filters.iter().any(|pat| {
+                    let p = pat.trim();
+                    if p.is_empty() {
+                        return false;
+                    }
+                    if explicit_name.is_some_and(|bn| bn == p) || explicit_lbl.is_some_and(|l| l.to_string() == p) {
+                        return true;
+                    }
+                    if let Some((a, b)) = p.split_once('|').or_else(|| p.split_once('/')).or_else(|| p.split_once(':'))
+                    {
+                        let (a, b) = (a.trim(), b.trim());
+                        let match_side =
+                            |s: &str, id: i32, nm: Option<&str>| nm.is_some_and(|x| x == s) || id.to_string() == s;
+                        return (match_side(a, d1, n1) && match_side(b, d2, n2))
+                            || (match_side(b, d1, n1) && match_side(a, d2, n2));
+                    }
+                    explicit_lbl.is_none()
+                        && (n1.is_some_and(|x| x == p)
+                            || n2.is_some_and(|x| x == p)
+                            || d1.to_string() == p
+                            || d2.to_string() == p)
+                });
+                if !matched {
+                    continue;
+                }
+            }
+        }
 
         let fv = &entry.verts[..entry.len as usize];
         let cv1 = opt_disc.cell(c1);
@@ -3301,6 +3645,7 @@ fn optomechanics_with_stokes_meshes_core(
         && m_mech == 0
         && !distinct_stokes_result
         && !flip_stokes_ey
+        && !use_bwd_transpose
         && g_0_c.im.abs() <= 1e-9 * g_0_c.re.abs().max(1e-30);
     let phase_ref = if is_real_standing {
         c(1.0, 0.0)
@@ -3347,8 +3692,15 @@ fn optomechanics_with_stokes_meshes_core(
         None
     };
 
-    let (mut q_mech, mut q_from_loss, mut q_mech_source) =
-        infer_q_mech_with_source(mech_result, opts.mechanical_mode_index, opts);
+    let has_intrinsic_solver_loss =
+        has_intrinsic_loss_mat || d_mat_tot > 0.0 || mech_result.log.iter().any(|l| l.contains("intrinsic material"));
+    let (mut q_mech, mut q_from_loss, mut q_mech_source) = infer_q_mech_with_source(
+        mech_result,
+        opts.mechanical_mode_index,
+        opts,
+        any_mech_pml,
+        has_intrinsic_solver_loss,
+    );
     let w_ref = if w_el_tot > 0.0 { w_el_tot } else { 0.25 * omega_mech * omega_mech * m_eff_phys };
     let q_visc = (!is_rigid_body && w_ref > 0.0 && d_mat_tot > 0.0)
         .then(|| 2.0 * omega_mech * w_ref / d_mat_tot)
@@ -3363,6 +3715,26 @@ fn optomechanics_with_stokes_meshes_core(
     let gamma_b_rad_s = (!is_rigid_body && q_from_loss && q_mech > 0.0).then_some(omega_mech / q_mech);
     let gamma_b_hz = gamma_b_rad_s.map(|g| g / (2.0 * PI));
     let f_visc = q_visc.and_then(|qv| q_from_loss.then(|| (q_mech / qv).clamp(0.0, 1.0)));
+    let q_leak_pml = exact_scalar(mech_result, &format!("pml dissipation ratio {}", opts.mechanical_mode_index + 1))
+        .filter(|&r| r.is_finite() && r > 0.0)
+        .map(|r| 1.0 / r)
+        .filter(|&q| q.is_finite() && q > 0.0);
+    let (q_leak, q_leak_source) = if is_rigid_body {
+        (None, None)
+    } else if let Some(qp) = q_leak_pml {
+        (Some(qp), Some("pml_dissipation".to_string()))
+    } else if q_visc.is_none() && q_from_loss && (any_mech_pml || layer_fraction.is_some_and(|lf| lf > 0.0)) {
+        (Some(q_mech), Some("lossless_pml_eigenvalue".to_string()))
+    } else if let Some(qv) = q_visc.filter(|&q| q > 0.0) {
+        let diff = (1.0 / q_mech) - (1.0 / qv);
+        if q_from_loss && q_mech > 0.0 && diff >= 0.05 / q_mech {
+            (Some(1.0 / diff), Some("eigenvalue_minus_visc".to_string()))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
     let t_eff_k = if t_eff_den > 0.0 { Some(t_eff_num / t_eff_den) } else { opts.temperature_k };
     let n_th_phonons = if is_rigid_body || omega_mech <= 0.0 {
         None
@@ -3544,6 +3916,12 @@ fn optomechanics_with_stokes_meshes_core(
         gamma_b_hz,
         q_visc,
         f_visc,
+        q_leak,
+        q_leak_pml,
+        q_leak_source,
+        layer_fraction,
+        core_energy_fraction,
+        m_eff_normalization: m_eff_norm,
         t_eff_k,
         n_th_phonons,
         sbs_gain_w_inv_m_inv,
@@ -4418,10 +4796,17 @@ pub fn optomechanics_scan_triple_resonances(
         let m_order = if is_ax { infer_azimuthal_order(res, explicit_m) } else { None };
         let q_ac =
             if !is_ax { opts.acoustic_wavevector.or_else(|| res.scalar("wavevector")).unwrap_or(0.0) } else { 0.0 };
+        let res_has_pml = FieldFrame::of(res).is_some_and(|f| !f.outside.is_empty());
+        let res_has_intrinsic_loss = opts.domain_materials.values().any(|m| {
+            !m.is_pml
+                && (m.loss_factor > 0.0
+                    || m.viscosity_temp_curve.is_some()
+                    || m.eta6.as_ref().is_some_and(|e| e.iter().flatten().any(|&v| v.abs() > 0.0)))
+        }) || res.log.iter().any(|l| l.contains("intrinsic material"));
         for (mode_idx, sol) in res.solutions.iter().enumerate() {
             let f_hz = infer_mechanical_freq_hz(res, sol, mode_idx)?;
             let is_rigid = f_hz <= RIGID_BODY_FREQ_THRESHOLD_HZ;
-            let (q_mech, _, _) = infer_q_mech_with_source(res, mode_idx, opts);
+            let (q_mech, _, _) = infer_q_mech_with_source(res, mode_idx, opts, res_has_pml, res_has_intrinsic_loss);
             let df_hz = if !is_rigid && f_hz > 0.0 { f_hz / q_mech } else { 0.0 };
             mech_modes.push(MechModePre { src_idx, mode_idx, f_hz, df_hz, m_order, is_rigid, is_axisym: is_ax, q_ac });
         }
