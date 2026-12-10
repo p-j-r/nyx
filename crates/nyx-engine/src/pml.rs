@@ -10,6 +10,7 @@ use femcore::material::{isotropic_stiffness, rotate_m6_global, M6};
 use femcore::mesh::cells::CellType;
 use femcore::meshing::physics_size::backward_wave_mpml_ratio;
 use femcore::pml::{auto_scale_params, rational_moment_integral};
+use geom::labels::LabelMap;
 use geom::model::{PmlCoordKind, PmlGrowMode, PmlRole};
 use geom::sim::PmlRegion;
 use nyx_physics::{
@@ -948,12 +949,49 @@ pub(crate) fn resolve_wildcard_pml_bcs(
     Ok(warnings)
 }
 
-/// Emits warning diagnostics whenever `ev.pml_regions()` is non-empty but `spec.bcs` leaves
-/// all (or some) absorbing regions without an attached `"pml"` or `"infinite_element"` condition (`PCBC-2`).
+pub(crate) fn is_active_wave_pml_physics(physics: &str, study_kind: &str) -> bool {
+    matches!(physics, "ems" | "sms")
+        && !matches!(
+            study_kind,
+            "static" | "electrostatic" | "heat_stationary" | "magnetostatic" | "fdtd" | "bloch_bands"
+        )
+}
+
+/// Filters `ev.pml_regions()` to regions permitted by `active_domains`.
+pub(crate) fn active_pml_regions<'a>(
+    ev: &'a geom::eval::Evaluated,
+    labels: &LabelMap,
+    active_domains: Option<&[String]>,
+) -> Result<Vec<&'a PmlRegion>, Error> {
+    let active_ids = crate::meshing::resolve_active_domain_ids(labels, active_domains)?;
+    Ok(ev
+        .pml_regions()
+        .iter()
+        .filter(|r| {
+            active_ids
+                .as_ref()
+                .is_none_or(|ids| labels.domains.get(r.region as usize).is_some_and(|d| ids.contains(&d.id)))
+        })
+        .collect())
+}
+
+#[cfg(test)]
 pub(crate) fn audit_orphan_pml_regions(
     ev: &geom::eval::Evaluated,
     spec: &ProblemSpec,
     physics: &str,
+) -> Vec<DiagnosticWarning> {
+    audit_orphan_pml_regions_for_mesh(ev, spec, physics, None)
+}
+
+/// Emits warning or error diagnostics whenever active `ev.pml_regions()` is non-empty (restricting to regions
+/// selected by `active_domains`) and elevates zero-BC wave-physics cases (`ems`/`sms` excluding static/fdtd/bloch_bands)
+/// to `Error` unless `spec.allow_orphan_pml` is explicitly set (`PCBC-2`).
+pub(crate) fn audit_orphan_pml_regions_for_mesh(
+    ev: &geom::eval::Evaluated,
+    spec: &ProblemSpec,
+    physics: &str,
+    active_domains: Option<&[String]>,
 ) -> Vec<DiagnosticWarning> {
     if ev.pml_regions().is_empty() {
         return Vec::new();
@@ -964,6 +1002,12 @@ pub(crate) fn audit_orphan_pml_regions(
     let Ok(labels) = ev.label_map() else {
         return Vec::new();
     };
+    let Ok(filtered_pmls) = active_pml_regions(ev, &labels, active_domains) else {
+        return Vec::new();
+    };
+    if filtered_pmls.is_empty() {
+        return Vec::new();
+    }
     let absorbing_bcs: Vec<&BcSpec> =
         spec.bcs.iter().filter(|b| matches!(b.kind.as_str(), "pml" | "infinite_element")).collect();
 
@@ -974,8 +1018,8 @@ pub(crate) fn audit_orphan_pml_regions(
         }
     }
 
-    let uncovered: Vec<String> = ev
-        .pml_regions()
+    let any_active_covered = filtered_pmls.iter().any(|r| covered.contains(&r.region));
+    let uncovered: Vec<String> = filtered_pmls
         .iter()
         .filter(|r| !covered.contains(&r.region))
         .filter_map(|r| labels.domains.get(r.region as usize).map(|d| d.name.clone()))
@@ -989,7 +1033,10 @@ pub(crate) fn audit_orphan_pml_regions(
     } else {
         format!("{}, (+{} more)", uncovered[..6].join(", "), uncovered.len() - 6)
     };
-    let (code, msg) = if absorbing_bcs.is_empty() {
+    let no_active_bc = absorbing_bcs.is_empty() || !any_active_covered;
+    let is_fatal_wave = no_active_bc && !spec.allow_orphan_pml && is_active_wave_pml_physics(physics, &spec.study.kind);
+    let severity = if is_fatal_wave { DiagnosticSeverity::Error } else { DiagnosticSeverity::Warning };
+    let (code, msg) = if no_active_bc {
         (
             "orphan_pml_regions",
             format!(
@@ -1012,7 +1059,172 @@ pub(crate) fn audit_orphan_pml_regions(
             ),
         )
     };
-    vec![DiagnosticWarning { code: code.into(), severity: DiagnosticSeverity::Warning, message: msg }]
+    vec![DiagnosticWarning { code: code.into(), severity, message: msg }]
+}
+
+/// Outcome of expanding absorbing boundary conditions onto a [`ProblemSpec`].
+pub(crate) struct AppliedPmlConditions {
+    pub bc_kind: String,
+    pub profile: String,
+    pub auto_scale: bool,
+    pub added: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_absorbing_conditions_to_spec(
+    p: &dyn Physics,
+    dim2: bool,
+    ev: &geom::eval::Evaluated,
+    labels: &LabelMap,
+    lib: Option<&std::sync::Arc<femcore::material::Library>>,
+    spec: &mut ProblemSpec,
+    active_domains: Option<&[String]>,
+    strength: Option<f64>,
+    profile: Option<&str>,
+    auto_scale: Option<bool>,
+    target_reflection: Option<f64>,
+    only_missing: bool,
+) -> Result<Option<AppliedPmlConditions>, Error> {
+    let study_kind = spec.study.kind.as_str();
+    let use_infinite_element = spec.physics == "dfs"
+        || (spec.physics == "sms" && study_kind == "static")
+        || (!p.bc_kinds().iter().any(|k| k.kind == "pml") && p.bc_kinds().iter().any(|k| k.kind == "infinite_element"));
+    let bc_kind = if use_infinite_element { "infinite_element" } else { "pml" };
+    let Some(bc_desc) = p.bc_kinds().into_iter().find(|k| k.kind == bc_kind) else {
+        return Err(Error::invalid(format!("{} has no absorbing layers (no `{bc_kind}` condition)", p.name())));
+    };
+    let allowed_keys: BTreeSet<String> = bc_desc.params.into_iter().map(|pd| pd.name).collect();
+    let filtered_pmls = active_pml_regions(ev, labels, active_domains)?;
+    if filtered_pmls.is_empty() {
+        return Ok(None);
+    }
+
+    let mut covered: BTreeSet<u32> = BTreeSet::new();
+    if only_missing {
+        for bc in spec.bcs.iter().filter(|b| matches!(b.kind.as_str(), "pml" | "infinite_element")) {
+            for r in matching_pml_regions(ev, labels, &bc.on) {
+                covered.insert(r.region);
+            }
+        }
+    }
+
+    let want_auto = auto_scale.unwrap_or_else(|| strength.is_none_or(|s| s <= 0.0));
+    let r0 = target_reflection.unwrap_or(1e-6).clamp(1e-15, 0.5);
+    let is_eigen = is_absorbing_eigen_study(study_kind);
+    let resolved_profile = resolved_absorbing_profile(profile, use_infinite_element, is_eigen);
+    let is_rational = resolved_profile == "rational";
+    let lambdas = PmlLambdaTable::build(p, Some(spec), lib, ev, labels);
+
+    let mut pieces: Vec<(String, Value)> = Vec::with_capacity(filtered_pmls.len());
+    for r in filtered_pmls {
+        if only_missing && covered.contains(&r.region) {
+            continue;
+        }
+        let name = labels.domains[r.region as usize].name.clone();
+        let y_dir = if dim2 { "off" } else { dir_name(r.sides[1]) };
+        let (d_actual, psi_max, kappa_max, rational_curv) = pml_piece_d_actual(r, &lambdas, r0, is_eigen, is_rational);
+        let strength_val = match strength {
+            Some(s) if s > 0.0 && !want_auto => s,
+            _ => psi_max,
+        };
+
+        let is_legacy_cartesian_inward = !use_infinite_element
+            && !want_auto
+            && profile.is_none()
+            && target_reflection.is_none()
+            && matches!(r.coord, PmlCoordKind::Auto | PmlCoordKind::Cartesian)
+            && r.mode == PmlGrowMode::Inward;
+
+        if is_legacy_cartesian_inward {
+            pieces.push((
+                name,
+                json!({
+                    "x": dir_name(r.sides[0]),
+                    "y": y_dir,
+                    "z": dir_name(r.sides[2]),
+                    "strength": strength_val,
+                    "order": r.grading,
+                    "re": 1.0
+                }),
+            ));
+            continue;
+        }
+
+        let mut m = Map::new();
+        let mut insert_if_allowed = |k: &str, v: Value| {
+            if allowed_keys.contains(k) {
+                m.insert(k.to_string(), v);
+            }
+        };
+
+        insert_if_allowed("coord", json!(coord_name(r.coord)));
+        insert_if_allowed("x", json!(dir_name(r.sides[0])));
+        insert_if_allowed("y", json!(y_dir));
+        insert_if_allowed("z", json!(dir_name(r.sides[2])));
+
+        match r.coord {
+            PmlCoordKind::Auto | PmlCoordKind::Cartesian => {
+                if r.mode == PmlGrowMode::Outward || want_auto {
+                    let (blo, bhi) = cartesian_piece_bounds(r, d_actual, dim2);
+                    insert_if_allowed("bounds_lo", json!(blo));
+                    insert_if_allowed("bounds_hi", json!(bhi));
+                }
+            }
+            PmlCoordKind::Cylindrical => {
+                for (k, val) in cylindrical_piece_fields(r, d_actual, dim2) {
+                    insert_if_allowed(k, val);
+                }
+            }
+            PmlCoordKind::Spherical => {
+                insert_if_allowed("center", json!(r.center));
+                insert_if_allowed("r_in", json!(r.r_in));
+                insert_if_allowed("thickness", json!(d_actual));
+            }
+        }
+
+        if use_infinite_element {
+            insert_if_allowed("profile", json!(resolved_profile));
+        } else {
+            insert_if_allowed("strength", json!(strength_val));
+            insert_if_allowed("order", json!(r.grading));
+            insert_if_allowed("re", json!(1.0));
+            insert_if_allowed("profile", json!(resolved_profile));
+            if is_rational {
+                insert_if_allowed("curvature", json!(rational_curv));
+            } else {
+                insert_if_allowed("kappa_max", json!(kappa_max));
+            }
+            if want_auto {
+                insert_if_allowed("auto_scale", json!(true));
+                insert_if_allowed("target_reflection", json!(r0));
+            }
+        }
+
+        pieces.push((name, Value::Object(m)));
+    }
+
+    if pieces.is_empty() {
+        return Ok(Some(AppliedPmlConditions {
+            bc_kind: bc_kind.to_string(),
+            profile: resolved_profile,
+            auto_scale: want_auto,
+            added: Vec::new(),
+        }));
+    }
+    if !only_missing {
+        spec.bcs.retain(|b| {
+            !(matches!(b.kind.as_str(), "pml" | "infinite_element") && pieces.iter().any(|(n, _)| *n == b.on))
+        });
+    }
+    for (name, params) in &pieces {
+        spec.bcs.push(BcSpec { on: name.clone(), kind: bc_kind.into(), params: params.clone() });
+    }
+    Ok(Some(AppliedPmlConditions {
+        bc_kind: bc_kind.to_string(),
+        profile: resolved_profile,
+        auto_scale: want_auto,
+        added: pieces.into_iter().map(|(n, _)| n).collect(),
+    }))
 }
 
 impl Engine {
@@ -1025,7 +1237,7 @@ impl Engine {
     }
 
     /// Full absorbing-condition generator supporting explicit or auto-calibrated `strength`, `profile` (`"auto"`, `"kappa_polynomial"`,
-    /// `"rational"`, `"exponential"`), `auto_scale`, and `target_reflection`.
+    /// `"rational"`, `"exponential"`), `auto_scale`, and `target_reflection`, filtered by `project.mesh_for(physics).active_domains`.
     pub fn add_pml_conditions_with(
         &mut self,
         physics: &str,
@@ -1035,133 +1247,41 @@ impl Engine {
         target_reflection: Option<f64>,
     ) -> Result<Value, Error> {
         let p = crate::physics_for(&self.registry, physics)?;
-        let spec_before = self.project.spec(physics).cloned();
-        let study_kind = spec_before.as_ref().map(|s| s.study.kind.as_str()).unwrap_or("");
-        let use_infinite_element = physics == "dfs"
-            || (physics == "sms" && study_kind == "static")
-            || (!p.bc_kinds().iter().any(|k| k.kind == "pml")
-                && p.bc_kinds().iter().any(|k| k.kind == "infinite_element"));
-        let bc_kind = if use_infinite_element { "infinite_element" } else { "pml" };
-        let Some(bc_desc) = p.bc_kinds().into_iter().find(|k| k.kind == bc_kind) else {
-            return Err(Error::invalid(format!("{} has no absorbing layers (no `{bc_kind}` condition)", p.name())));
-        };
-        let allowed_keys: BTreeSet<String> = bc_desc.params.into_iter().map(|pd| pd.name).collect();
-
+        let mut spec_work = self.project.need_spec(physics)?.clone();
+        let active_domains = self.project.mesh_for(physics).active_domains.clone();
         let ev = femcore::meshing::geomdrive::evaluate_with_assets(&self.project.geometry, &self.project.plc_assets)
             .map_err(Error::Invalid)?;
         let labels = ev.label_map().map_err(|e| Error::invalid(e.to_string()))?;
         if ev.pml_regions().is_empty() {
             return Err(Error::invalid("the geometry has no absorbing layers; add them with add_pml first"));
         }
-
-        let dim2 = self.project.geometry.dim == 2;
-        let want_auto = auto_scale.unwrap_or_else(|| strength.is_none_or(|s| s <= 0.0));
-        let r0 = target_reflection.unwrap_or(1e-6).clamp(1e-15, 0.5);
-        let is_eigen = is_absorbing_eigen_study(study_kind);
-        let resolved_profile = resolved_absorbing_profile(profile, use_infinite_element, is_eigen);
-        let is_rational = resolved_profile == "rational";
-
         let lib = self.library().ok();
-        let lambdas = PmlLambdaTable::build(p, spec_before.as_ref(), lib.as_ref(), &ev, &labels);
-
-        let mut pieces: Vec<(String, Value)> = Vec::with_capacity(ev.pml_regions().len());
-        for r in ev.pml_regions() {
-            let name = labels.domains[r.region as usize].name.clone();
-            let y_dir = if dim2 { "off" } else { dir_name(r.sides[1]) };
-            let (d_actual, psi_max, kappa_max, rational_curv) =
-                pml_piece_d_actual(r, &lambdas, r0, is_eigen, is_rational);
-            let strength_val = match strength {
-                Some(s) if s > 0.0 && !want_auto => s,
-                _ => psi_max,
-            };
-
-            let is_legacy_cartesian_inward = !use_infinite_element
-                && !want_auto
-                && profile.is_none()
-                && target_reflection.is_none()
-                && matches!(r.coord, PmlCoordKind::Auto | PmlCoordKind::Cartesian)
-                && r.mode == PmlGrowMode::Inward;
-
-            if is_legacy_cartesian_inward {
-                pieces.push((
-                    name,
-                    json!({
-                        "x": dir_name(r.sides[0]),
-                        "y": y_dir,
-                        "z": dir_name(r.sides[2]),
-                        "strength": strength_val,
-                        "order": r.grading,
-                        "re": 1.0
-                    }),
-                ));
-                continue;
-            }
-
-            let mut m = Map::new();
-            let mut insert_if_allowed = |k: &str, v: Value| {
-                if allowed_keys.contains(k) {
-                    m.insert(k.to_string(), v);
-                }
-            };
-
-            insert_if_allowed("coord", json!(coord_name(r.coord)));
-            insert_if_allowed("x", json!(dir_name(r.sides[0])));
-            insert_if_allowed("y", json!(y_dir));
-            insert_if_allowed("z", json!(dir_name(r.sides[2])));
-
-            match r.coord {
-                PmlCoordKind::Auto | PmlCoordKind::Cartesian => {
-                    if r.mode == PmlGrowMode::Outward || want_auto {
-                        let (blo, bhi) = cartesian_piece_bounds(r, d_actual, dim2);
-                        insert_if_allowed("bounds_lo", json!(blo));
-                        insert_if_allowed("bounds_hi", json!(bhi));
-                    }
-                }
-                PmlCoordKind::Cylindrical => {
-                    for (k, val) in cylindrical_piece_fields(r, d_actual, dim2) {
-                        insert_if_allowed(k, val);
-                    }
-                }
-                PmlCoordKind::Spherical => {
-                    insert_if_allowed("center", json!(r.center));
-                    insert_if_allowed("r_in", json!(r.r_in));
-                    insert_if_allowed("thickness", json!(d_actual));
-                }
-            }
-
-            if use_infinite_element {
-                insert_if_allowed("profile", json!(resolved_profile));
-            } else {
-                insert_if_allowed("strength", json!(strength_val));
-                insert_if_allowed("order", json!(r.grading));
-                insert_if_allowed("re", json!(1.0));
-                insert_if_allowed("profile", json!(resolved_profile));
-                if is_rational {
-                    insert_if_allowed("curvature", json!(rational_curv));
-                } else {
-                    insert_if_allowed("kappa_max", json!(kappa_max));
-                }
-                if want_auto {
-                    insert_if_allowed("auto_scale", json!(true));
-                    insert_if_allowed("target_reflection", json!(r0));
-                }
-            }
-
-            pieces.push((name, Value::Object(m)));
-        }
-
-        let spec = self.project.need_spec(physics)?;
-        spec.bcs.retain(|b| {
-            !(matches!(b.kind.as_str(), "pml" | "infinite_element") && pieces.iter().any(|(n, _)| *n == b.on))
-        });
-        for (name, params) in &pieces {
-            spec.bcs.push(BcSpec { on: name.clone(), kind: bc_kind.into(), params: params.clone() });
-        }
+        let dim2 = self.project.geometry.dim == 2;
+        let Some(applied) = apply_absorbing_conditions_to_spec(
+            p,
+            dim2,
+            &ev,
+            &labels,
+            lib.as_ref(),
+            &mut spec_work,
+            active_domains.as_deref(),
+            strength,
+            profile,
+            auto_scale,
+            target_reflection,
+            false,
+        )?
+        else {
+            return Err(Error::invalid(format!(
+                "all geometry absorbing layers are excluded by active_domains for '{physics}'"
+            )));
+        };
+        *self.project.need_spec(physics)? = spec_work;
         Ok(json!({
-            "kind": bc_kind,
-            "profile": resolved_profile,
-            "auto_scale": want_auto,
-            "added": pieces.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()
+            "kind": applied.bc_kind,
+            "profile": applied.profile,
+            "auto_scale": applied.auto_scale,
+            "added": applied.added
         }))
     }
 
@@ -1445,7 +1565,12 @@ impl Engine {
                     }
                 }
             }
-            for w in audit_orphan_pml_regions(&ev, &resolved_spec, phys_id) {
+            for w in audit_orphan_pml_regions_for_mesh(
+                &ev,
+                &resolved_spec,
+                phys_id,
+                self.project.mesh_for(phys_id).active_domains.as_deref(),
+            ) {
                 push_warning(&mut pml_warnings, w.message);
                 push_suggestion(
                     &mut suggestions,

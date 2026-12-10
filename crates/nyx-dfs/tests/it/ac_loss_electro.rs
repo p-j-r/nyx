@@ -258,6 +258,7 @@ fn silicon_library_at_13ghz_and_anisotropic_tensor_loss_decode_without_optical_e
         params: json!({}),
         materials,
         bcs: vec![],
+        ..Default::default()
     };
 
     let resolver = MapResolver;

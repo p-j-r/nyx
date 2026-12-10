@@ -9,6 +9,7 @@ Concise module-level reference cards (`type: reference`) designed for surgical e
 | [Structured Curvilinear PML & Open BCs](pml-curvilinear-open.md) | `femcore` | active | Outward 2D/3D Cartesian/Cyl/Sphere `Quad`/`Prism`/`Hex` extrusion & Ward–Pendry tensors |
 | [Linear Algebra Drivers & Iterative Solvers](linalg-direct-iter.md) | `femcore` | active | `DirectSolver`, `LBL^H`/`SymLblt`, `GCRO-DR`, LOBPCG/NLEIGS, AMG/AMS, `wgpu` context |
 | [Material System (`format = 2`)](materials-format-v2.md) | `femcore` | active | TOML materials (`materials/*.toml`), SI tensors, optics, BCS, nonlinear & 2D sheets |
+| [Embedded Material Library (`nyx-materials`)](nyx-materials.md) | `nyx-materials` | active | Zero-dep embedded `materials/*.toml` (`EMBEDDED_MATERIALS`), byte-synced with disk library |
 | [Physics Trait & Problem Envelope](physics-plugin-api.md) | `nyx-physics` | active | `Physics` trait, `ProblemSpec` (`format = 1`), `SolveResult`, descriptors & schema |
 | [Diffusion (`dfs`: Electro, Heat, Magneto, BEM)](dfs-electro-heat-bem.md) | `nyx-dfs` | active | 2D/3D electrostatics, steady/BDF2 heat, conduction, magnetostatics, layered BEM |
 | [Solid Mechanics & Piezoelectrics (`sms`)](sms-solid-piezo-wg.md) | `nyx-sms` | active | Static, modal, axisym, 2.5D waveguide modes, M-PML backward waves, coupled piezo |

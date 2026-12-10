@@ -19,7 +19,9 @@ use crate::meshing::pml_common::{facet_key, validate_pml_ray_invariance, FacetKe
 use crate::meshing::pml_cyl::{
     build_pml_cylinder_3d_with_edges_and_sheets, CylPmlSpec3d, CylRegionRole,
 };
-use crate::meshing::pml_geom::{compute_min_pml_scaled_jacobian, PmlReport};
+use crate::meshing::pml_geom::{
+    assign_or_prune_cartesian_pml_cells, compute_min_pml_scaled_jacobian, PmlReport,
+};
 use crate::meshing::pml_sphere::{build_pml_sphere_3d_with_edges, SpherePmlSpec3d};
 use geom::model::{PmlCoordKind, PmlGrowMode, PmlRole, RegionKind};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -124,7 +126,7 @@ fn structured_pml_3d_native_with_curved_inner(
     if phys.n_cells() == 0 {
         return Err("nothing is left of the model outside its absorbing layers".into());
     }
-    let dropped_cells = g.mesh.n_cells() - phys.n_cells();
+    let mut dropped_cells = g.mesh.n_cells() - phys.n_cells();
     let interior_sheets = collect_interior_sheet_tris(&ev, &g, &phys);
     let work = simplex_to_adapt::<3>(&phys)?;
 
@@ -451,39 +453,21 @@ fn structured_pml_3d_native_with_curved_inner(
     spec.label_stride = stride;
     spec.outer_label = None;
 
-    let mut piece_of: BTreeMap<([i8; 3], i32), i32> = BTreeMap::new();
-    for p in pieces {
-        if let Some(parent) = p.parent {
-            piece_of.insert(
-                (p.sides, domain_of_region[parent as usize]),
-                domain_of_region[p.region as usize],
-            );
-        }
-    }
-
     let (mut built, extruded_sheets) = build_pml_with_sheets(&work, &spec, &interior_sheets)
         .map_err(|e| format!("structured absorbing layers: {e}"))?;
     propagate_cartesian_edge_nodes(&mut built, &work, &spec, &phys_edge_nodes, &phys_qp_edges);
     let (n_phys_cells, n_phys_points) = (built.n_physical_cells, built.n_physical_points);
 
-    let mut layer_cells = 0usize;
-    for c in n_phys_cells..built.mesh.n_cells() {
-        let (code, material) = built.spec.decode(built.mesh.label[c]).ok_or_else(|| {
-            format!(
-                "layer cell {c} carries the physical label {}",
-                built.mesh.label[c]
-            )
-        })?;
-        let id = piece_of.get(&(code, material)).copied().ok_or_else(|| {
-            format!(
-                "geom has no absorbing piece of {} for the stretch {:?}; the physical cell next to that layer is a different region than the piece was cut from",
-                g.labels.name_of_domain(material).unwrap_or("?"),
-                code
-            )
-        })?;
-        built.mesh.label[c] = id;
-        layer_cells += 1;
-    }
+    let (layer_cells, extra_dropped) = assign_or_prune_cartesian_pml_cells(
+        &mut built.mesh,
+        n_phys_cells,
+        &spec,
+        pieces,
+        &ev,
+        &g.labels,
+        &domain_of_region,
+    )?;
+    dropped_cells += extra_dropped;
 
     populate_3d_facets(
         &ev,
@@ -1263,5 +1247,41 @@ mod tests {
             "hanging-node interface must be rejected"
         );
         assert!(rep_bad.hanging_interface_facets >= 1);
+    }
+
+    #[test]
+    fn cross_domain_3d_si_air_sapphire_partial_sides_meshes_without_missing_piece_error() {
+        use crate::meshing::{mesh_model, MeshPlan, PmlMode};
+        use geom::model::{Model, PmlCoordKind, RegionKind, Side};
+
+        let mut m = Model::new_3d();
+        let sap = m.box_("sap", (-1.5, -1.5, -1.0), (1.5, 1.5, 0.0));
+        let si = m.box_("si", (-1.5, -1.5, 0.0), (1.5, 1.5, 0.4));
+        let air = m.box_("air", (-1.5, -1.5, 0.4), (1.5, 1.5, 1.4));
+        m.overlay_full(
+            &[
+                ("Sapphire", sap, RegionKind::Material, None),
+                ("Si", si, RegionKind::Material, None),
+                ("Air", air, RegionKind::Material, None),
+            ],
+            &[],
+        );
+        m.pml_outward(
+            "pml",
+            PmlCoordKind::Cartesian,
+            &[Side::XMin, Side::XMax, Side::YMin, Side::YMax, Side::ZMax],
+            0.35,
+            2.0,
+            2.0,
+        );
+
+        let plan = MeshPlan {
+            pml: PmlMode::Structured,
+            ..MeshPlan::simple(0.45)
+        };
+        let built = mesh_model(&m.list, &plan)
+            .expect("3D Air+Si+Sapphire partial-side PML must mesh cleanly");
+        assert!(built.mesh.n_cells() > 0);
+        assert!(!built.eval.pml_regions().is_empty());
     }
 }

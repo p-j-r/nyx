@@ -1,6 +1,6 @@
 {
   "command_count": 153,
-  "catalog_hash": "b3:e1ad59a4b4f7fa4780e78a266f827508",
+  "catalog_hash": "b3:8f4f048ad810afcfcfbf9587712923ea",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -7231,7 +7231,7 @@
       "access": "edit",
       "summary": "Set the mesh settings",
       "description": "Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `boundary_layers`, `first_layer`, `growth_ratio`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default \"Y\") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `curved: true`, quadratic isoparametric geometry is applied to 2D curved arcs (`Circle`, `Ellipse`, `RoundedRect`, `Polygon`), 2D-to-3D swept cross-sections, 3D curved surfaces (`ems::cavity`, `dfs`, `sheet3d`), and fitted sheet arc rims. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.",
-      "signature": "set_mesh([active_domains: list of text or null], [adapt_goal: text or null: `auto`, `q_factor`, `eigenfrequency`, `s21`, `compliance`, `energy`, `null`], [adapt_grade: number or null], [adapt_growth: number or null], [adapt_max_cells: integer or null], [adapt_passes: integer or null], [adapt_rel_tol: number or null], [adapt_scale: number or null], [boundary_layers: integer or null], [corner_grading: true or false], [curved: true or false], [dz_min: number or null], [first_layer: number or null], [gap_cells: number or null], [growth_ratio: number or null], [h: number], [max_cells: integer or null], [max_dev: number or null], [max_steiner_multiplier: integer or null], [max_z_slabs: integer or null], [own: true or false], [physics: text], [physics_sizing: true or false], [pml_mode: text or null: `auto`, `structured`, `inline`, `null`], [points_per_wavelength: number or null], [quarter_point_xi: number or null], [retain_amr_data: true or false], [singular_edges: text or null: `none`, `quarter_point`, `null`], [strict_mesh: true or false], [structured_pml: true or false or null], [sweep: list of object or null], [sweep_axis: text or null: `X`, `Y`, `Z`, `x`, `y`, `z`, `null`], [target_tol: number or null], [z_coarsen: true or false], [z_growth_ratio: number or null])",
+      "signature": "set_mesh([active_domains: list of text or null], [adapt_goal: text or null: `auto`, `q_factor`, `eigenfrequency`, `s21`, `compliance`, `energy`, `null`], [adapt_grade: number or null], [adapt_growth: number or null], [adapt_max_cells: integer or null], [adapt_passes: integer or null], [adapt_rel_tol: number or null], [adapt_scale: number or null], [allow_inactive_holes: true or false or null], [allow_inactive_materials: true or false or null], [boundary_layers: integer or null], [corner_grading: true or false], [curved: true or false], [dz_min: number or null], [exclude_domains: list of text or null], [first_layer: number or null], [gap_cells: number or null], [growth_ratio: number or null], [h: number], [max_cells: integer or null], [max_dev: number or null], [max_steiner_multiplier: integer or null], [max_z_slabs: integer or null], [own: true or false], [physics: text], [physics_sizing: true or false], [pml_mode: text or null: `auto`, `structured`, `inline`, `null`], [points_per_wavelength: number or null], [quarter_point_xi: number or null], [retain_amr_data: true or false], [singular_edges: text or null: `none`, `quarter_point`, `null`], [strict_mesh: true or false], [structured_pml: true or false or null], [sweep: list of object or null], [sweep_axis: text or null: `X`, `Y`, `Z`, `x`, `y`, `z`, `null`], [target_tol: number or null], [z_coarsen: true or false], [z_growth_ratio: number or null])",
       "arguments": [
         {
           "name": "active_domains",
@@ -7290,6 +7290,20 @@
           "description": "adaptive meshing: the factor on the sizes the model asks for (smaller is finer); null is the simple mesher"
         },
         {
+          "name": "allow_inactive_holes",
+          "type": "true or false or null",
+          "required": false,
+          "default": null,
+          "description": "allow topological holes when active_domains excludes interior/prefix-matched regions (default false)"
+        },
+        {
+          "name": "allow_inactive_materials",
+          "type": "true or false or null",
+          "required": false,
+          "default": null,
+          "description": "allow material assignments on regions excluded by active_domains (default false)"
+        },
+        {
           "name": "boundary_layers",
           "type": "integer or null",
           "required": false,
@@ -7316,6 +7330,13 @@
           "required": false,
           "default": null,
           "description": "3D sheet stack: floor on initial vertical z-slab thickness near sheet planes in metres; null disables the floor"
+        },
+        {
+          "name": "exclude_domains",
+          "type": "list of text or null",
+          "required": false,
+          "default": null,
+          "description": "regions explicitly excluded from active_domains without triggering unintentional_inactive_hole; null clears"
         },
         {
           "name": "first_layer",
@@ -7623,7 +7644,7 @@
       "category": "Physics & Materials",
       "access": "edit",
       "summary": "Set the options of a physics",
-      "description": "",
+      "description": "Sets physics solver options and optional policy flags (`auto_pml`, `allow_orphan_pml`, `allow_inactive_materials`, `allow_inactive_holes`, `exclude_domains`).",
       "signature": "set_physics_params(params: object, physics: text: `dfs`, `ems`, `sms`)",
       "arguments": [
         {

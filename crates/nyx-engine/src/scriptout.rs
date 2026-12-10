@@ -82,6 +82,10 @@ fn mesh_args(m: &MeshSettings) -> Value {
     put("growth_ratio", json!(m.growth_ratio), json!(d.growth_ratio));
     put("sweep", json!(m.sweep), json!(d.sweep));
     put("sweep_axis", json!(m.sweep_axis), json!(d.sweep_axis));
+    put("active_domains", json!(m.active_domains), json!(d.active_domains));
+    put("exclude_domains", json!(m.exclude_domains), json!(d.exclude_domains));
+    put("allow_inactive_materials", json!(m.allow_inactive_materials), json!(d.allow_inactive_materials));
+    put("allow_inactive_holes", json!(m.allow_inactive_holes), json!(d.allow_inactive_holes));
     Value::Object(a)
 }
 
@@ -128,6 +132,15 @@ fn build(p: &Project, geometry_json: bool) -> Result<Vec<Cmd>, Error> {
     }
     for s in &p.physics {
         c.push(("set_problem".into(), json!({ "physics": s.physics, "problem": serde_json::to_value(s).map_err(|e| Error::invalid(e.to_string()))? })));
+    }
+    for (phys, pm) in &p.mesh_by_physics {
+        let mut p_mesh = mesh_args(pm);
+        if let Some(obj) = p_mesh.as_object_mut() {
+            if !obj.is_empty() {
+                obj.insert("physics".into(), json!(phys));
+                c.push(("set_mesh".into(), p_mesh));
+            }
+        }
     }
     if let Some(a) = &p.active {
         c.push(("set_active".into(), json!({ "physics": a })));
@@ -370,5 +383,56 @@ mod tests {
         assert!(!replays_to(p, &wrong, true), "a list without the tag is not the project");
         let r = export(p).unwrap();
         assert_eq!(r.form, "commands");
+    }
+
+    #[test]
+    fn set_mesh_active_and_exclude_options_replay_cleanly() {
+        let mut e = Engine::new();
+        let mut c = |cmd: &str, args: Value| {
+            e.call(cmd, &args).unwrap_or_else(|er| panic!("{cmd}: {er}"));
+        };
+        c("project_new", json!({ "title": "active-replay", "dim": 2, "h": 2e-7 }));
+        c("add_rect", json!({ "name": "box", "min": [-2e-6, -2e-6], "max": [2e-6, 2e-6] }));
+        c("add_rect", json!({ "name": "core", "min": [-3e-7, -3e-7], "max": [3e-7, 3e-7] }));
+        c(
+            "add_overlay",
+            json!({
+                "name": "regions",
+                "regions": [
+                    { "name": "Air", "input": "box" },
+                    { "name": "Si", "input": "core" }
+                ]
+            }),
+        );
+        c(
+            "set_mesh",
+            json!({
+                "h": 2e-7,
+                "active_domains": ["Si*"],
+                "exclude_domains": ["Air"],
+                "allow_inactive_materials": true,
+                "allow_inactive_holes": true
+            }),
+        );
+        c("add_physics", json!({ "physics": "dfs", "study": "electrostatic", "order": 1 }));
+        c(
+            "set_mesh",
+            json!({
+                "physics": "dfs",
+                "active_domains": ["Si"],
+                "exclude_domains": ["Air"],
+                "allow_inactive_materials": true
+            }),
+        );
+
+        let p = e.project();
+        let cmds = build(p, false).unwrap();
+        assert!(replays_to(p, &cmds, true), "active/exclude domain settings must replay identically");
+        let r = export(p).unwrap();
+        assert_eq!(r.form, "commands");
+        assert!(r.script.contains("active_domains"), "{}", r.script);
+        assert!(r.script.contains("exclude_domains"), "{}", r.script);
+        assert!(r.script.contains("allow_inactive_materials"), "{}", r.script);
+        assert!(r.script.contains("allow_inactive_holes"), "{}", r.script);
     }
 }

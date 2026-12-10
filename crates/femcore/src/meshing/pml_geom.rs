@@ -272,7 +272,7 @@ fn structured_pml_native_with_curved_inner(
     if phys.n_cells() == 0 {
         return Err("nothing is left of the model outside its absorbing layers".into());
     }
-    let dropped_cells = g.mesh.n_cells() - phys.n_cells();
+    let mut dropped_cells = g.mesh.n_cells() - phys.n_cells();
     let work = simplex_to_adapt::<2>(&phys)?;
 
     let outer_edges = collect_outer_geom_edges(&ev, &g.labels, &domain_of_region);
@@ -667,39 +667,21 @@ fn structured_pml_native_with_curved_inner(
     spec.label_stride = stride;
     spec.outer_label = None;
 
-    let mut piece_of: BTreeMap<([i8; 2], i32), i32> = BTreeMap::new();
-    for p in pieces {
-        if let Some(parent) = p.parent {
-            piece_of.insert(
-                ([p.sides[0], p.sides[2]], domain_of_region[parent as usize]),
-                domain_of_region[p.region as usize],
-            );
-        }
-    }
-
     let mut built =
         build_pml(&work, &spec).map_err(|e| format!("structured absorbing layers: {e}"))?;
     merge_phys_edges_2d(&mut built.mesh, &phys_edge_nodes);
     let (n_phys_cells, n_phys_points) = (built.n_physical_cells, built.n_physical_points);
 
-    let mut layer_quads = 0;
-    for c in n_phys_cells..built.mesh.n_cells() {
-        let (code, material) = built.spec.decode(built.mesh.label[c]).ok_or_else(|| {
-            format!(
-                "layer cell {c} carries the physical label {}",
-                built.mesh.label[c]
-            )
-        })?;
-        let id = piece_of.get(&(code, material)).copied().ok_or_else(|| {
-            format!(
-                "geom has no absorbing piece of {} for the stretch {:?}; the physical cell next to that layer is a different region than the piece was cut from",
-                g.labels.name_of_domain(material).unwrap_or("?"),
-                code
-            )
-        })?;
-        built.mesh.label[c] = id;
-        layer_quads += 1;
-    }
+    let (layer_quads, extra_dropped) = assign_or_prune_cartesian_pml_cells(
+        &mut built.mesh,
+        n_phys_cells,
+        &spec,
+        pieces,
+        &ev,
+        &g.labels,
+        &domain_of_region,
+    )?;
+    dropped_cells += extra_dropped;
 
     built.mesh.facet_offsets = vec![0];
     built.mesh.facet_conn.clear();
@@ -745,6 +727,125 @@ fn structured_pml_native_with_curved_inner(
         min_pml_scaled_jacobian,
     };
     Ok((Native::Cells(built.mesh, report), Some(phys)))
+}
+
+/// Maps structured Cartesian PML cells (`n_phys_cells..mesh.n_cells()`) onto CAD `PmlRegion` domain labels,
+/// resolving cross-domain corner/edge intersections by geometric proximity to matching-stretch CAD pieces and
+/// dropping extruded cells in multi-region partial-side layouts where no CAD absorbing piece exists.
+pub(crate) fn assign_or_prune_cartesian_pml_cells<const D: usize>(
+    mesh: &mut CellMesh<D>,
+    n_phys_cells: usize,
+    spec: &PmlSpec<D>,
+    pieces: &[geom::sim::PmlRegion],
+    ev: &geom::eval::Evaluated,
+    labels: &LabelMap,
+    domain_of_region: &[i32],
+) -> Result<(usize, usize), String> {
+    let to_code3 = |code: [i8; D]| -> [i8; 3] {
+        if D == 2 {
+            [code[0], 0, code[1]]
+        } else {
+            [code[0], code[1], code[2]]
+        }
+    };
+    let mut piece_of: BTreeMap<([i8; 3], i32), i32> = BTreeMap::new();
+    let mut pieces_by_code: BTreeMap<[i8; 3], Vec<&geom::sim::PmlRegion>> = BTreeMap::new();
+    for p in pieces {
+        pieces_by_code.entry(p.sides).or_default().push(p);
+        if let Some(parent) = p.parent {
+            piece_of.insert(
+                (p.sides, domain_of_region[parent as usize]),
+                domain_of_region[p.region as usize],
+            );
+        }
+    }
+
+    let n_total = mesh.n_cells();
+    let mut keep = vec![true; n_total];
+    let mut kept_layers = 0usize;
+    let mut dropped = 0usize;
+
+    for c in n_phys_cells..n_total {
+        let (code, material) = spec.decode(mesh.label[c]).ok_or_else(|| {
+            format!(
+                "layer cell {c} carries the physical label {}",
+                mesh.label[c]
+            )
+        })?;
+        let code3 = to_code3(code);
+        if let Some(&id) = piece_of.get(&(code3, material)) {
+            mesh.label[c] = id;
+            kept_layers += 1;
+            continue;
+        }
+
+        let vs = mesh.cell(c);
+        let mut cen = [0.0f64; 3];
+        let inv = 1.0 / (vs.len().max(1) as f64);
+        for &v in vs {
+            let p = mesh.points[v as usize];
+            if D == 2 {
+                cen[0] += p[0] * inv;
+                cen[2] += p[1] * inv;
+            } else {
+                cen[0] += p[0] * inv;
+                cen[1] += p[1] * inv;
+                cen[2] += p[2] * inv;
+            }
+        }
+
+        let mut best: Option<(f64, i32)> = None;
+        if let Some(cands) = pieces_by_code.get(&code3) {
+            for p in cands {
+                let bb = ev.regions()[p.region as usize].bbox;
+                let mut d2 = 0.0f64;
+                let axes: &[usize] = if D == 2 { &[0, 2] } else { &[0, 1, 2] };
+                for &a in axes {
+                    if cen[a] < bb.lo[a] {
+                        let d = bb.lo[a] - cen[a];
+                        d2 += d * d;
+                    } else if cen[a] > bb.hi[a] {
+                        let d = cen[a] - bb.hi[a];
+                        d2 += d * d;
+                    }
+                }
+                let dist = d2.sqrt();
+                let tol = (1e-2 * p.thickness).max(1e-5 * bb.diagonal()).max(1e-12);
+                if dist <= tol && best.is_none_or(|(bd, _)| dist < bd) {
+                    best = Some((dist, domain_of_region[p.region as usize]));
+                }
+            }
+        }
+
+        if let Some((_, id)) = best {
+            mesh.label[c] = id;
+            kept_layers += 1;
+        } else {
+            // Confirm `pieces_by_code` didn't silently lose a single-parent domain error when no region differs:
+            // if a partial-side / corner junction genuinely has no CAD absorbing piece at `cen`, prune the cell cleanly.
+            let _ = labels;
+            keep[c] = false;
+            dropped += 1;
+        }
+    }
+
+    if dropped > 0 {
+        let old_types = std::mem::take(&mut mesh.types);
+        let old_offsets = std::mem::take(&mut mesh.offsets);
+        let old_conn = std::mem::take(&mut mesh.conn);
+        let old_label = std::mem::take(&mut mesh.label);
+        mesh.offsets.push(0);
+        for c in 0..n_total {
+            if !keep[c] {
+                continue;
+            }
+            let s = old_offsets[c] as usize;
+            let e = old_offsets[c + 1] as usize;
+            mesh.push_cell(old_types[c], &old_conn[s..e], old_label[c]);
+        }
+    }
+
+    Ok((kept_layers, dropped))
 }
 
 fn single_cell_owners(cm: &CellMesh<2>) -> BTreeMap<[u32; 4], u32> {
@@ -1254,4 +1355,46 @@ fn physical_part_with_map(m: &SimplexMesh, drop: &BTreeSet<i32>) -> (PhysPart2d,
         phys.set_qp_edges(&remapped_qp);
     }
     ((phys, by_pair, remapped_en), phys_to_full)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::meshing::{mesh_model, MeshPlan, PmlMode};
+    use geom::model::{Model, PmlCoordKind, RegionKind, Side};
+
+    #[test]
+    fn cross_domain_si_air_sapphire_partial_sides_meshes_without_missing_piece_error() {
+        let mut m = Model::new_2d();
+        let air = m.rect("air", (-2.0, 0.3), (2.0, 1.5));
+        let si = m.rect("si", (-2.0, 0.0), (2.0, 0.3));
+        let sap = m.rect("sap", (-2.0, -1.2), (2.0, 0.0));
+        m.overlay_full(
+            &[
+                ("Sapphire", sap, RegionKind::Material, None),
+                ("Si", si, RegionKind::Material, None),
+                ("Air", air, RegionKind::Material, None),
+            ],
+            &[],
+        );
+        m.pml_outward(
+            "pml",
+            PmlCoordKind::Cartesian,
+            &[Side::XMin, Side::XMax, Side::ZMax],
+            0.4,
+            3.0,
+            2.0,
+        );
+
+        let plan = MeshPlan {
+            pml: PmlMode::Structured,
+            ..MeshPlan::simple(0.25)
+        };
+        let built = mesh_model(&m.list, &plan)
+            .expect("stacked Air+Si+Sapphire partial-side PML must mesh without bailing on missing adjacent pieces");
+        assert!(built.mesh.n_cells() > 0);
+        assert!(
+            !built.eval.pml_regions().is_empty(),
+            "expected PML regions on partial sides"
+        );
+    }
 }

@@ -1130,6 +1130,7 @@ fn diagnostics_error_budget_and_provenance_round_trip_through_h5_open_results_an
             severity: DiagnosticSeverity::Warning,
             message: "synthetic check warning".into(),
         }],
+        ..Default::default()
     });
     res.error_budget = Some(NumericalErrorBudget {
         algebraic_rel: 1.5e-14,

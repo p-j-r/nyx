@@ -276,13 +276,8 @@ pub fn append_permittivity_provenance(
             let diag = result.diagnostics.get_or_insert_with(|| crate::SolverDiagnostics {
                 solver_kind: format!("{physics}.{study}"),
                 converged: true,
-                iterations: None,
-                restarts: None,
                 max_algebraic_residual: 0.0,
-                per_mode_residuals: Vec::new(),
-                rcond_estimate: None,
-                cholesky_fallbacks: 0,
-                warnings: Vec::new(),
+                ..Default::default()
             });
             if !diag.warnings.iter().any(|w| w.code == warn.code && w.message == warn.message) {
                 diag.warnings.push(warn);

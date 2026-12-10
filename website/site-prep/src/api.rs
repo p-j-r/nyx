@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 const EXPECTED_COMMAND_COUNT: usize = 153;
-const EXPECTED_CATALOG_HASH: &str = "b3:e1ad59a4b4f7fa4780e78a266f827508";
+const EXPECTED_CATALOG_HASH: &str = "b3:8f4f048ad810afcfcfbf9587712923ea";
 
 #[derive(Debug, Serialize)]
 pub struct ApiArgument {

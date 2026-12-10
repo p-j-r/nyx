@@ -122,6 +122,7 @@ fn solve_result_v2_exemplar_is_stable() {
             rcond_estimate: None,
             cholesky_fallbacks: 0,
             warnings: vec![],
+            ..Default::default()
         }),
         error_budget: Some(nyx_physics::NumericalErrorBudget {
             algebraic_rel: 1e-12,

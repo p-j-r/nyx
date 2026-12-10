@@ -2,6 +2,8 @@
 
 **Set the options of a physics** · access `edit`: changes the project
 
+Sets physics solver options and optional policy flags (`auto_pml`, `allow_orphan_pml`, `allow_inactive_materials`, `allow_inactive_holes`, `exclude_domains`).
+
 ## Arguments
 
 | Argument | Type | Required | Default | What it is |

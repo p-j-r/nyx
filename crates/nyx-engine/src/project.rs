@@ -136,6 +136,15 @@ pub struct MeshSettings {
     /// absorbing layers of a solid-mechanics problem) and still exchange fields by canonical region name. `None` meshes every region
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_domains: Option<Vec<String>>,
+    /// regions intentionally excluded from `active_domains` without raising `unintentional_inactive_hole`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_domains: Vec<String>,
+    /// opt-in to allow material assignments on regions outside `active_domains`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_inactive_materials: bool,
+    /// opt-in to allow topological holes when `active_domains` excludes interior/prefix-matched regions
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_inactive_holes: bool,
     /// 3D boundary-layer inflation: global number of prism layers (`>= 1`) applied to exterior boundaries
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary_layers: Option<usize>,
@@ -180,6 +189,9 @@ impl Default for MeshSettings {
             retain_amr_data: false,
             adapt_goal: None,
             active_domains: None,
+            exclude_domains: Vec::new(),
+            allow_inactive_materials: false,
+            allow_inactive_holes: false,
             boundary_layers: None,
             first_layer: None,
             growth_ratio: None,
@@ -856,11 +868,76 @@ pub(crate) fn resolve_bc_param_exprs(
     Ok(out)
 }
 
+/// Extracts and validates engine-level active-domain / PML flags from a `set_physics_params` or
+/// `ProblemSpec.params` JSON object onto `spec` fields (`auto_pml`, `allow_orphan_pml`,
+/// `allow_inactive_materials`, `allow_inactive_holes`, `exclude_domains`), returning remaining solver params.
+pub(crate) fn apply_problem_meta_params(
+    spec: &mut ProblemSpec,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, Error> {
+    if params.is_null() {
+        spec.auto_pml = false;
+        spec.allow_orphan_pml = false;
+        spec.allow_inactive_materials = false;
+        spec.allow_inactive_holes = false;
+        spec.exclude_domains.clear();
+        return Ok(serde_json::Value::Null);
+    }
+    let serde_json::Value::Object(mut map) = params else {
+        return Ok(params);
+    };
+    let take_bool =
+        |map: &mut serde_json::Map<String, serde_json::Value>, key: &str, slot: &mut bool| -> Result<bool, Error> {
+            let Some(v) = map.remove(key) else {
+                return Ok(false);
+            };
+            *slot = if v.is_null() {
+                false
+            } else {
+                v.as_bool().ok_or_else(|| Error::invalid(format!("`{key}` must be true, false, or null")))?
+            };
+            Ok(true)
+        };
+    let mut touched_meta = false;
+    touched_meta |= take_bool(&mut map, "auto_pml", &mut spec.auto_pml)?;
+    touched_meta |= take_bool(&mut map, "allow_orphan_pml", &mut spec.allow_orphan_pml)?;
+    touched_meta |= take_bool(&mut map, "allow_inactive_materials", &mut spec.allow_inactive_materials)?;
+    touched_meta |= take_bool(&mut map, "allow_inactive_holes", &mut spec.allow_inactive_holes)?;
+    if let Some(v) = map.remove("exclude_domains") {
+        touched_meta = true;
+        spec.exclude_domains = if v.is_null() {
+            Vec::new()
+        } else {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| Error::invalid("`exclude_domains` must be a list of region names or null"))?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid("`exclude_domains` entries must be non-empty region strings"))?;
+                out.push(s.to_string());
+            }
+            out
+        };
+    }
+    if touched_meta && map.is_empty() {
+        return Ok(spec.params.clone());
+    }
+    Ok(if map.is_empty() { serde_json::Value::Null } else { serde_json::Value::Object(map) })
+}
+
 /// Evaluates parameter expressions in `spec` (`study.params` `kx`/`ky`/`kz` and `periodic` BC `phase`)
 /// into a resolved clone without mutating the symbolic expressions stored in the project.
 pub(crate) fn resolve_spec_param_exprs(geometry: &FeatureList, spec: &ProblemSpec) -> Result<ProblemSpec, Error> {
     let mut env = build_param_env(geometry, &spec.study.params, &spec.params)?;
     let mut out = spec.clone();
+    if out.params.is_object() {
+        let taken = std::mem::take(&mut out.params);
+        out.params = apply_problem_meta_params(&mut out, taken)?;
+    }
     if let Some(obj) = out.study.params.as_object_mut() {
         for key in ["kx", "ky", "kz"] {
             if let Some(expr_str) = obj.get(key).and_then(serde_json::Value::as_str).map(str::to_string) {

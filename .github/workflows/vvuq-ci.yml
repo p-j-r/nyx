@@ -165,12 +165,12 @@ jobs:
           cargo audit
           cargo audit --file website/site-prep/Cargo.lock
 
-      - name: Workspace formatting check (all 15 crates)
+      - name: Workspace formatting check (all 16 crates)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          for pkg in geom femcore nyx-physics nyx-dfs nyx-sms nyx-ems nyx-analysis nyx-store nyx-storage nyx-engine nyx-connect nyx-install nyx-mcp nyx-script nyx; do
+          for pkg in geom femcore nyx-physics nyx-dfs nyx-sms nyx-ems nyx-analysis nyx-store nyx-storage nyx-materials nyx-engine nyx-connect nyx-install nyx-mcp nyx-script nyx; do
             cargo fmt -p "$pkg" -- --check
           done
 

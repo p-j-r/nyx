@@ -1234,6 +1234,7 @@ fn driven_3d_mixed_pml_prom_conserves_radiated_power_and_supports_subbands() {
             }),
         }],
         params: json!({}),
+        ..Default::default()
     };
     nyx_physics::validate_spec(&Ems, &spec).expect("new pml params validate against descriptors");
     let res_ctx = SimpleRes;

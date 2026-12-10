@@ -1478,6 +1478,18 @@
             "null"
           ]
         },
+        "allow_inactive_holes": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "allow_inactive_materials": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "boundary_layers": {
           "minimum": 1,
           "type": [
@@ -1495,6 +1507,15 @@
           "exclusiveMinimum": 0,
           "type": [
             "number",
+            "null"
+          ]
+        },
+        "exclude_domains": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
             "null"
           ]
         },

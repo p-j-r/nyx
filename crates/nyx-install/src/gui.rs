@@ -1465,7 +1465,38 @@ impl eframe::App for WizardApp {
                                     .color(success),
                             );
                             ui.add_space(8.0);
+                            let done_summary = crate::platform::compute_install_summary_paths(
+                                native_backend().os(),
+                                Path::new(&rep.install_root),
+                                rep.scope,
+                                &HostPaths::detect(),
+                                (!self.workspace_dir.trim().is_empty())
+                                    .then(|| Path::new(self.workspace_dir.trim())),
+                            );
                             ui.label(RichText::new(format!("Program: {}", rep.install_root)).monospace());
+                            ui.label(
+                                RichText::new(format!(
+                                    "Executable: {}",
+                                    done_summary.executable.display()
+                                ))
+                                .monospace(),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Materials library: {}",
+                                    done_summary.bundled_materials.display()
+                                ))
+                                .monospace(),
+                            );
+                            if let Some(ref ws_mat) = done_summary.workspace_materials {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Workspace materials: {}",
+                                        ws_mat.display()
+                                    ))
+                                    .monospace(),
+                                );
+                            }
                             if rep.scope != InstallScope::System {
                                 ui.label(
                                     RichText::new(format!("Workspace: {}", self.workspace_dir))

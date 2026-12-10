@@ -16,10 +16,13 @@ Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_ce
 | `adapt_passes` | integer or null | no |  | number of outer goal-oriented AMR passes for ems::cavity (Maxwell residual) and sms (Hessian estimator); null or 1 disables AMR |
 | `adapt_rel_tol` | number or null | no |  | relative quantity-of-interest tolerance between consecutive ems::cavity / sms AMR passes; null uses 1e-3 |
 | `adapt_scale` | number or null | no |  | adaptive meshing: the factor on the sizes the model asks for (smaller is finer); null is the simple mesher |
+| `allow_inactive_holes` | true or false or null | no |  | allow topological holes when active_domains excludes interior/prefix-matched regions (default false) |
+| `allow_inactive_materials` | true or false or null | no |  | allow material assignments on regions excluded by active_domains (default false) |
 | `boundary_layers` | integer or null | no |  | 3D boundary-layer inflation: global number of prism layers (>= 1) applied to exterior boundaries; null disables global BL unless per-boundary Size rules set it |
 | `corner_grading` | true or false | no |  | 3D sheet stack: radical Morrison-Lewis corner grading toward sharp 2D sheet corners, default false |
 | `curved` | true or false | no |  | curved (quadratic) isoparametric geometry for 2D curved arcs, 2D-to-3D swept cross-sections, 3D curved surfaces (ems::cavity, dfs, sheet3d), and fitted sheet arc rims, default false |
 | `dz_min` | number or null | no |  | 3D sheet stack: floor on initial vertical z-slab thickness near sheet planes in metres; null disables the floor |
+| `exclude_domains` | list of text or null | no |  | regions explicitly excluded from active_domains without triggering unintentional_inactive_hole; null clears |
 | `first_layer` | number or null | no |  | 3D boundary-layer inflation: global first prism layer thickness in metres (> 0); null defaults to h / 20 when boundary_layers is set |
 | `gap_cells` | number or null | no |  | 3D sheet stack: target minimum number of 2D triangles across narrow coplanar gaps between conductor sheets (positive number, e.g. 2.5); null disables automatic gap clamping |
 | `growth_ratio` | number or null | no |  | 3D boundary-layer inflation: global layer thickness growth ratio (>= 1.0); null defaults to 1.2 |

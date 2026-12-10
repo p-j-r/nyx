@@ -60,9 +60,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     if progress {
         engine.set_progress_sink(Some(std::sync::Arc::new(|line: &str| {
-            use std::io::Write as _;
-            eprintln!("[progress] {line}");
-            let _ = std::io::stderr().flush();
+            crate::errln!("[progress] {line}");
         })));
     }
     engine

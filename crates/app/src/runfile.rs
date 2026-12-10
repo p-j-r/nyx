@@ -29,7 +29,7 @@ usage: nyx check FILE [--json] [--sandbox] [--help]
        nyx run FILE [--workspace DIR] [--workflow NAME] [--no-store]
                     [--store-fields none|scalars|fields|final] [--keep-fields-last N] [--max-workspace-gb X]
                     [--isolate] [--param KEY=VAL] [--params JSON]
-                    [--progress] [--sandbox] [--strict-paths] [--no-check] [--full] [--json]
+                    [--progress] [--sandbox] [--strict-paths] [--no-check] [--full] [--json | --jsonl]
                     [--seconds N] [--memory MB] [--calls N] [--help]
        (FILE.nys is a Python script, any other file a JSON-lines command list)";
 
@@ -52,6 +52,7 @@ fn help_text(is_run: bool) -> String {
                --no-check              Skip static pre-check on JSON-lines command lists\n  \
                --full                  Print untruncated command replies\n  \
                --json                  Emit machine-readable JSON output\n  \
+               --jsonl                 Stream line-delimited JSON events (mutually exclusive with --json)\n  \
                --seconds N             Script CPU time limit in seconds (excluding engine solve time)\n  \
                --memory MB             Script worker and solver memory limit in MiB\n  \
                --calls N               Maximum engine commands allowed in the script run\n  \
@@ -75,6 +76,13 @@ fn usage(what: &str) -> Exit {
     (2, format!("{what}\n{USAGE_BODY}"))
 }
 
+fn now_ts_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 #[derive(Debug)]
 struct Opts {
     file: String,
@@ -91,6 +99,7 @@ struct Opts {
     no_check: bool,
     full: bool,
     json: bool,
+    jsonl: bool,
     has_param_flags: bool,
     params: serde_json::Map<String, Value>,
     limits: nyx_script::Limits,
@@ -174,6 +183,7 @@ fn options(args: &[String]) -> Result<Opts, Exit> {
         no_check: false,
         full: false,
         json: false,
+        jsonl: false,
         has_param_flags: false,
         params: serde_json::Map::new(),
         limits: nyx_script::Limits::default(),
@@ -325,6 +335,7 @@ fn options(args: &[String]) -> Result<Opts, Exit> {
                 }
                 "--full" => o.full = true,
                 "--json" => o.json = true,
+                "--jsonl" => o.jsonl = true,
                 a if a.starts_with('-') && a.len() > 1 => {
                     return Err(usage(&format!("unknown option {a}")))
                 }
@@ -333,6 +344,9 @@ fn options(args: &[String]) -> Result<Opts, Exit> {
             }
         }
         i += 1;
+    }
+    if o.json && o.jsonl {
+        return Err(usage("--json and --jsonl cannot be used together"));
     }
     if o.file.is_empty() {
         return Err(usage("no file"));
@@ -358,7 +372,7 @@ fn read(file: &str) -> Result<String, Exit> {
 
 fn print_problems(problems: &[Problem]) {
     for p in problems {
-        eprintln!("{p}");
+        crate::errln!("{p}");
     }
 }
 
@@ -404,9 +418,7 @@ fn configure_engine_runtime(o: &Opts, engine: &mut Engine) {
     }
     if o.progress {
         engine.set_progress_sink(Some(std::sync::Arc::new(|line: &str| {
-            use std::io::Write as _;
-            eprintln!("[progress] {line}");
-            let _ = std::io::stderr().flush();
+            crate::errln!("[progress] {line}");
         })));
     }
 }
@@ -417,13 +429,26 @@ fn run_script(o: &Opts, text: &str) -> Result<(), Exit> {
     engine.set_memory_wait_timeout(Some(30.0));
     configure_engine_runtime(o, &mut engine);
     for n in &engine.library_notes {
-        eprintln!("library: {n}");
+        crate::errln!("library: {n}");
     }
     if let Some(w) = &o.workspace {
         engine.set_workspace(std::path::PathBuf::from(w), !o.no_store);
     }
     let mut opts = nyx_script::Options::new(script_root(o));
-    if !o.json {
+    if o.jsonl {
+        opts.on_print = Some(std::sync::Arc::new(|chunk: &str| {
+            let line = chunk.strip_suffix('\n').unwrap_or(chunk);
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            crate::outln!(
+                "{}",
+                json!({
+                    "event": "print",
+                    "ts_ms": now_ts_ms(),
+                    "text": line,
+                })
+            );
+        }));
+    } else if !o.json {
         opts.on_print = Some(std::sync::Arc::new(|chunk: &str| {
             crate::write_stdout_str(chunk);
         }));
@@ -447,7 +472,29 @@ fn run_script(o: &Opts, text: &str) -> Result<(), Exit> {
             } else {
                 1
             };
-            if o.json {
+            if o.jsonl {
+                crate::outln!(
+                    "{}",
+                    json!({
+                        "event": "error",
+                        "ts_ms": now_ts_ms(),
+                        "code": code,
+                        "message": err.message,
+                        "calls": err.calls,
+                        "seconds": started.elapsed().as_secs_f64(),
+                    })
+                );
+                crate::outln!(
+                    "{}",
+                    json!({
+                        "event": "done",
+                        "ts_ms": now_ts_ms(),
+                        "ok": false,
+                        "calls": err.calls,
+                        "seconds": started.elapsed().as_secs_f64(),
+                    })
+                );
+            } else if o.json {
                 crate::outln!(
                     "{}",
                     json!({
@@ -463,7 +510,7 @@ fn run_script(o: &Opts, text: &str) -> Result<(), Exit> {
                     crate::outln!("{l}");
                 }
             }
-            let _ = std::io::Write::flush(&mut std::io::stdout());
+            crate::console::flush_std_files();
             return Err((code, err.message));
         }
     };
@@ -472,7 +519,20 @@ fn run_script(o: &Opts, text: &str) -> Result<(), Exit> {
             return Err((1, format!("failed to prune workflow fields: {e}")));
         }
     }
-    if o.json {
+    if o.jsonl {
+        crate::outln!(
+            "{}",
+            json!({
+                "event": "done",
+                "ts_ms": now_ts_ms(),
+                "ok": true,
+                "value": out.value,
+                "printed": out.printed,
+                "calls": out.calls,
+                "seconds": started.elapsed().as_secs_f64(),
+            })
+        );
+    } else if o.json {
         crate::outln!(
             "{}",
             json!({ "value": out.value, "printed": out.printed, "calls": out.calls, "seconds": started.elapsed().as_secs_f64() })
@@ -490,16 +550,21 @@ fn run_script(o: &Opts, text: &str) -> Result<(), Exit> {
             started.elapsed().as_secs_f64()
         );
     }
+    crate::console::flush_std_files();
     Ok(())
 }
 
 /// `nyx check FILE`.
 pub fn check(args: &[String]) -> Result<(), Exit> {
     if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
-        println!("{}", help_text(false));
+        crate::outln!("{}", help_text(false));
+        crate::console::flush_std_files();
         return Ok(());
     }
     let o = options(args)?;
+    if o.jsonl {
+        return Err(usage("--jsonl only applies to nyx run"));
+    }
     let text = read(&o.file)?;
     if is_script(&o.file) {
         return check_script(&o, &text);
@@ -526,12 +591,14 @@ pub fn check(args: &[String]) -> Result<(), Exit> {
             r.meshes, r.solves
         );
     }
+    crate::console::flush_std_files();
     if r.ok() {
         Ok(())
     } else {
         if !o.json {
             print_problems(&r.problems);
         }
+        crate::console::flush_std_files();
         Err((
             2,
             format!(
@@ -546,7 +613,8 @@ pub fn check(args: &[String]) -> Result<(), Exit> {
 /// `nyx run FILE`.
 pub fn run(args: &[String]) -> Result<(), Exit> {
     if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
-        println!("{}", help_text(true));
+        crate::outln!("{}", help_text(true));
+        crate::console::flush_std_files();
         return Ok(());
     }
     let o = options(args)?;
@@ -572,7 +640,33 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
     if !o.no_check {
         let r = engine.check_list(&text);
         if !r.ok() {
-            print_problems(&r.problems);
+            if o.jsonl {
+                for p in &r.problems {
+                    crate::outln!(
+                        "{}",
+                        json!({
+                            "event": "error",
+                            "ts_ms": now_ts_ms(),
+                            "code": 2,
+                            "message": p.to_string(),
+                        })
+                    );
+                }
+                crate::outln!(
+                    "{}",
+                    json!({
+                        "event": "done",
+                        "ts_ms": now_ts_ms(),
+                        "ok": false,
+                        "commands": 0,
+                        "seconds": 0.0,
+                    })
+                );
+                crate::console::flush_std_files();
+            } else {
+                print_problems(&r.problems);
+                crate::console::flush_std_files();
+            }
             return Err((
                 2,
                 format!(
@@ -585,14 +679,40 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
     }
     let (lines, problems) = commandlist::parse(&text);
     if !problems.is_empty() {
-        print_problems(&problems);
+        if o.jsonl {
+            for p in &problems {
+                crate::outln!(
+                    "{}",
+                    json!({
+                        "event": "error",
+                        "ts_ms": now_ts_ms(),
+                        "code": 2,
+                        "message": p.to_string(),
+                    })
+                );
+            }
+            crate::outln!(
+                "{}",
+                json!({
+                    "event": "done",
+                    "ts_ms": now_ts_ms(),
+                    "ok": false,
+                    "commands": 0,
+                    "seconds": 0.0,
+                })
+            );
+            crate::console::flush_std_files();
+        } else {
+            print_problems(&problems);
+            crate::console::flush_std_files();
+        }
         return Err((
             2,
             format!("{}: {} problem(s); nothing was run", o.file, problems.len()),
         ));
     }
     for n in &engine.library_notes {
-        eprintln!("library: {n}");
+        crate::errln!("library: {n}");
     }
     if o.sandbox && engine.path_root().is_none() {
         let root = script_root(&o);
@@ -607,6 +727,24 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
     }
     let started = std::time::Instant::now();
     let result = commandlist::run(&mut engine, &lines, &mut |d| {
+        if o.jsonl {
+            let mut v = json!({
+                "event": if d.reply.is_ok() { "command" } else { "error" },
+                "ts_ms": now_ts_ms(),
+                "line": d.line.number,
+                "cmd": d.line.cmd,
+                "seconds": d.seconds,
+            });
+            match d.reply {
+                Ok(r) => v["reply"] = r.clone(),
+                Err(e) => {
+                    v["code"] = json!(e.code());
+                    v["message"] = json!(e.to_string());
+                }
+            }
+            crate::outln!("{v}");
+            return;
+        }
         if o.json {
             let mut v = json!({ "line": d.line.number, "cmd": d.line.cmd, "seconds": d.seconds });
             match d.reply {
@@ -642,7 +780,31 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
         };
         crate::outln!("        {shown}");
     });
-    if !o.json {
+    if o.jsonl {
+        match &result {
+            Ok(()) => crate::outln!(
+                "{}",
+                json!({
+                    "event": "done",
+                    "ts_ms": now_ts_ms(),
+                    "ok": true,
+                    "commands": lines.len(),
+                    "seconds": started.elapsed().as_secs_f64(),
+                })
+            ),
+            Err(e) => crate::outln!(
+                "{}",
+                json!({
+                    "event": "done",
+                    "ts_ms": now_ts_ms(),
+                    "ok": false,
+                    "error": e.to_string(),
+                    "commands": lines.len(),
+                    "seconds": started.elapsed().as_secs_f64(),
+                })
+            ),
+        }
+    } else if !o.json {
         crate::outln!(
             "{} commands in {:.2} s",
             lines.len(),
@@ -652,10 +814,12 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
     if result.is_ok() {
         if let Some(keep) = o.final_keep_fields_last() {
             if let Err(e) = engine.retain_workflow_fields_last(keep) {
+                crate::console::flush_std_files();
                 return Err((1, format!("failed to prune workflow fields: {e}")));
             }
         }
     }
+    crate::console::flush_std_files();
     result.map_err(|e| (1, e.to_string()))
 }
 

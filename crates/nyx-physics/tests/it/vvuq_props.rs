@@ -122,6 +122,7 @@ fn arb_problem_spec() -> impl Strategy<Value = ProblemSpec> {
             materials,
             bcs,
             params,
+            ..Default::default()
         })
 }
 

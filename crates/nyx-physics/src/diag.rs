@@ -223,6 +223,7 @@ impl DiagBuilder {
             rcond_estimate: self.rcond_estimate,
             cholesky_fallbacks: self.cholesky_fallbacks,
             warnings: self.warnings,
+            ..Default::default()
         };
         let budget = NumericalErrorBudget {
             algebraic_rel,

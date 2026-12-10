@@ -490,6 +490,7 @@ impl PlatformBackend for WindowsBackend {
             let bin_dir = Path::new(&m.bin_dir);
             let missing_bins: Vec<&str> = [
                 "nyx.exe",
+                "nyx.com",
                 "nyx-mcp.exe",
                 "nyx-script-worker.exe",
                 "nyx-connect.exe",

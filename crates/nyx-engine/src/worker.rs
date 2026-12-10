@@ -384,12 +384,12 @@ struct LoopState {
 impl LoopState {
     fn new() -> Self {
         let base_dirs = crate::materials::default_dirs();
-        if base_dirs.is_empty() {
-            let plain_library = Arc::new(femcore::material::Library::default());
+        let (base_lib, _) = crate::materials::load_library(&base_dirs);
+        if base_lib.is_empty() {
+            let plain_library = Arc::new(base_lib);
             let plain_library_hash = crate::engine::hash_library(&plain_library);
             Self { base: None, plain_library, plain_library_hash, cached_model: None }
         } else {
-            let (base_lib, _) = crate::materials::load_library(&base_dirs);
             let base = femcore::material::BaseLibrary::from_library(base_lib);
             let plain_library = Arc::new(base.to_library());
             let plain_library_hash = crate::engine::hash_library(&plain_library);

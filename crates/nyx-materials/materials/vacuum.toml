@@ -1,0 +1,19 @@
+# Ideal classical free space (vacuum): exact SI / CODATA electromagnetic and optical reference, no matter-mediated conduction or elasticity.
+format = 2
+name = "vacuum"
+kind = "fluid"
+point_group = "isotropic"
+description = "Ideal classical free space (n = 1.0, eps_r = 1.0, mu_r = 1.0, sigma = 0 S/m; no mass, elasticity, or thermal conduction) — exact vacuum cladding and superconducting cavity baseline."
+source = { cite = "CODATA 2022 / SI 2019 exact free-space definitions (relative permittivity 1, relative permeability 1, electrical conductivity 0 S/m, refractive index 1)", doi = "10.1103/RevModPhys.97.025002", verified = "2026-12-05" }
+
+[electrical]
+permittivity = 1.0
+permeability = 1.0
+conductivity = 0.0
+conductivity_unit = "S/m"
+source = { cite = "Defined: classical vacuum / free space (eps_r = 1, mu_r = 1, sigma = 0 S/m; CODATA 2022 eps_0 = 8.8541878188e-12 F/m, mu_0 = 1.25663706127e-6 N/A^2)", doi = "10.1103/RevModPhys.97.025002", verified = "2026-12-05" }
+
+[optical]
+model = "constant"
+n = 1.0
+source = { cite = "Defined: speed of light in vacuum c = 299792458 m/s (SI 2019 exact), refractive index n = 1.0 and extinction k = 0 across all wavelengths", verified = "2026-12-05" }

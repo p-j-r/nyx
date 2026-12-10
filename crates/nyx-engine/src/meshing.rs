@@ -10,7 +10,7 @@ use geom::eval::Evaluated;
 use geom::labels::LabelMap;
 use geom::model::{FeatureList, PmlGrowMode};
 use geom::select::{EntityKind, Selector};
-use nyx_physics::{Error, LabelResolver, Mesh, Sizing};
+use nyx_physics::{Error, LabelResolver, Mesh, ProblemSpec, Sizing};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -358,6 +358,260 @@ pub(crate) fn resolve_domains(labels: &LabelMap, pattern: &str) -> Result<Vec<i3
     v.sort_unstable();
     v.dedup();
     Ok(v)
+}
+
+/// Resolves an optional `active_domains` pattern slice into exact `LabelMap` domain IDs, returning any
+/// invalid pattern or empty list error immediately.
+pub(crate) fn resolve_active_domain_ids(
+    labels: &LabelMap,
+    active: Option<&[String]>,
+) -> Result<Option<std::collections::BTreeSet<i32>>, Error> {
+    let Some(pats) = active else {
+        return Ok(None);
+    };
+    if pats.is_empty() {
+        return Err(Error::invalid("`active_domains` must contain at least one region or pattern"));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for pat in pats {
+        ids.extend(resolve_domains(labels, pat)?);
+    }
+    Ok(Some(ids))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveDomainIssueKind {
+    MaterialOnInactive,
+    UnintentionalHole,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveDomainIssue {
+    pub kind: ActiveDomainIssueKind,
+    pub entities: Vec<String>,
+    pub xyz: [f64; 3],
+    pub message: String,
+    pub suggested_fix: String,
+}
+
+/// Validates `active_domains` against `spec.materials`, explicit `exclude_domains`, and the `ev.complex()` B-rep graph,
+/// flagging assignments on inactive domains (`material_on_inactive_domain`) and topological holes / glob-prefix traps
+/// (`unintentional_inactive_hole`, e.g. `SapphireP` under `"Sapphire*"` or enclosed domains sharing interior boundaries).
+pub(crate) fn audit_active_domains(
+    ev: &geom::eval::Evaluated,
+    labels: &LabelMap,
+    mesh: &MeshSettings,
+    spec: &ProblemSpec,
+) -> Result<Vec<ActiveDomainIssue>, Error> {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+    let Some(active_pats) = &mesh.active_domains else {
+        return Ok(Vec::new());
+    };
+    let Some(active_dom_ids) = resolve_active_domain_ids(labels, Some(active_pats))? else {
+        return Ok(Vec::new());
+    };
+
+    let mut exclude_dom_ids = BTreeSet::new();
+    for pat in mesh.exclude_domains.iter().chain(spec.exclude_domains.iter()) {
+        exclude_dom_ids.extend(resolve_domains(labels, pat)?);
+    }
+
+    let mut issues = Vec::new();
+    let allow_inactive_materials = mesh.allow_inactive_materials || spec.allow_inactive_materials;
+    let allow_inactive_holes = mesh.allow_inactive_holes || spec.allow_inactive_holes;
+
+    if !allow_inactive_materials {
+        let mut bad_mats: Vec<(String, String)> = Vec::new();
+        for pat in spec.materials.keys() {
+            if let Ok(ids) = resolve_domains(labels, pat) {
+                for id in ids {
+                    if !active_dom_ids.contains(&id) {
+                        if let Some(d) = labels.domains.iter().find(|dl| dl.id == id) {
+                            bad_mats.push((d.name.clone(), pat.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        if !bad_mats.is_empty() {
+            bad_mats.sort();
+            bad_mats.dedup();
+            let names: Vec<String> = bad_mats.iter().map(|(n, _)| n.clone()).collect();
+            let xyz = bad_mats
+                .first()
+                .and_then(|(n, _)| labels.domains.iter().find(|d| d.name == *n))
+                .and_then(|d| ev.regions().get(d.region as usize))
+                .map_or_else(|| ev.bounds().center(), |r| r.bbox.center());
+            issues.push(ActiveDomainIssue {
+                kind: ActiveDomainIssueKind::MaterialOnInactive,
+                entities: names.clone(),
+                xyz,
+                message: format!(
+                    "material_on_inactive_domain: '{}' assigns a material to inactive domain(s) {} outside active_domains {:?}; remove unused assignment(s) or set allow_inactive_materials=true",
+                    spec.physics,
+                    names.join(", "),
+                    active_pats
+                ),
+                suggested_fix: "Remove material assignments on excluded regions or set allow_inactive_materials = true"
+                    .to_string(),
+            });
+        }
+    }
+
+    if !allow_inactive_holes && ev.complex.is_some() {
+        let cx = ev.complex();
+        let mut active_regs = BTreeSet::new();
+        for d in &labels.domains {
+            if active_dom_ids.contains(&d.id) {
+                active_regs.insert(d.region as usize);
+            }
+        }
+
+        let nr = cx.regions.len();
+        let mut touches_void = vec![false; nr];
+        let mut adj: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        let is_void_or_none = |r: Option<u32>| {
+            r.is_none_or(|ri| cx.regions.get(ri as usize).is_some_and(|rg| rg.kind == geom::model::RegionKind::Void))
+        };
+        let is_mat = |r: u32| cx.regions.get(r as usize).is_some_and(|rg| rg.kind == geom::model::RegionKind::Material);
+
+        if cx.dim == 2 {
+            for e in &cx.edges {
+                if let Some(l) = e.left {
+                    if is_void_or_none(e.right) {
+                        touches_void[l as usize] = true;
+                    }
+                }
+                if let Some(r) = e.right {
+                    if is_void_or_none(e.left) {
+                        touches_void[r as usize] = true;
+                    }
+                }
+                if let (Some(l), Some(r)) = (e.left, e.right) {
+                    if l != r && is_mat(l) && is_mat(r) {
+                        adj.entry(l as usize).or_default().insert(r as usize);
+                        adj.entry(r as usize).or_default().insert(l as usize);
+                    }
+                }
+            }
+        } else {
+            for f in &cx.faces {
+                if f.is_conductor_cavity() {
+                    continue;
+                }
+                if let Some(a) = f.first {
+                    if is_void_or_none(f.second) {
+                        touches_void[a as usize] = true;
+                    }
+                }
+                if let Some(b) = f.second {
+                    if is_void_or_none(f.first) {
+                        touches_void[b as usize] = true;
+                    }
+                }
+                if let (Some(a), Some(b)) = (f.first, f.second) {
+                    if a != b && is_mat(a) && is_mat(b) {
+                        adj.entry(a as usize).or_default().insert(b as usize);
+                        adj.entry(b as usize).or_default().insert(a as usize);
+                    }
+                }
+            }
+        }
+
+        // Connected components of `active_regs` through active-active interior boundaries.
+        let mut comp_of: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut next_comp = 0usize;
+        for &r in &active_regs {
+            if comp_of.contains_key(&r) {
+                continue;
+            }
+            let cid = next_comp;
+            next_comp += 1;
+            let mut q = VecDeque::new();
+            q.push_back(r);
+            comp_of.insert(r, cid);
+            while let Some(cur) = q.pop_front() {
+                if let Some(nbrs) = adj.get(&cur) {
+                    for &n in nbrs {
+                        if active_regs.contains(&n) && !comp_of.contains_key(&n) {
+                            comp_of.insert(n, cid);
+                            q.push_back(n);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut glob_patterns: Vec<(&str, &str)> = Vec::new();
+        for pat in active_pats {
+            for item in pat.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(base) = item.strip_suffix('*') {
+                    if !base.is_empty() {
+                        glob_patterns.push((item, base));
+                    }
+                }
+            }
+        }
+
+        for d in &labels.domains {
+            if d.kind != geom::model::RegionKind::Material
+                || active_dom_ids.contains(&d.id)
+                || exclude_dom_ids.contains(&d.id)
+            {
+                continue;
+            }
+            let ri = d.region as usize;
+            let Some(reg) = cx.regions.get(ri) else {
+                continue;
+            };
+            if reg.measure <= 0.0 {
+                continue;
+            }
+
+            let matched_prefix: Vec<&str> = glob_patterns
+                .iter()
+                .filter(|&&(_, base)| d.name.starts_with(base) && !d.name[base.len()..].starts_with('.'))
+                .map(|&(item, _)| item)
+                .collect();
+
+            let active_nbr_comps: BTreeSet<usize> = adj
+                .get(&ri)
+                .map(|nbrs| nbrs.iter().filter_map(|n| comp_of.get(n).copied()).collect())
+                .unwrap_or_default();
+            let shares_active_interior = !active_nbr_comps.is_empty();
+            let enclosed_hole = !touches_void[ri] && shares_active_interior;
+            let bridging_hole = active_nbr_comps.len() >= 2;
+
+            if !matched_prefix.is_empty() || enclosed_hole || bridging_hole {
+                let reason = if !matched_prefix.is_empty() {
+                    format!(
+                        "excluded by glob pattern(s) {:?} (prefix matches only 'base' and 'base.*' without '.')",
+                        matched_prefix
+                    )
+                } else if enclosed_hole {
+                    "completely enclosed interior domain sharing boundaries with active domains".to_string()
+                } else {
+                    "bridges disconnected active domains across an unintended vacuum gap".to_string()
+                };
+                issues.push(ActiveDomainIssue {
+                    kind: ActiveDomainIssueKind::UnintentionalHole,
+                    entities: vec![d.name.clone()],
+                    xyz: reg.bbox.center(),
+                    message: format!(
+                        "unintentional_inactive_hole: '{}' active_domains {:?} excludes '{}' ({reason}); include '{}' in active_domains or add '{}' to exclude_domains",
+                        spec.physics, active_pats, d.name, d.name, d.name
+                    ),
+                    suggested_fix: format!(
+                        "Include '{}' in active_domains or explicitly add '{}' to exclude_domains",
+                        d.name, d.name
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(issues)
 }
 
 /// Resolves a bare boundary name, `a|b` interface name (either side order), or tag group,
@@ -823,44 +1077,36 @@ impl FemcoreMesher {
                     _ => vec![f64::INFINITY; nr],
                 };
                 let mut skip = vec![false; nr];
+                if let Some(active) = &s.active_domains {
+                    if active.is_empty() {
+                        return Err(Error::invalid("`active_domains` must contain at least one region or pattern"));
+                    }
+                    let mut keep_ids = Vec::new();
+                    for pattern in active {
+                        keep_ids.extend(resolve_domains(&labels, pattern)?);
+                    }
+                    let mut keep_regions = vec![false; nr];
+                    for d in &labels.domains {
+                        if keep_ids.contains(&d.id) {
+                            keep_regions[d.region as usize] = true;
+                        }
+                    }
+                    if use_structured_pml && !ev.pml_regions().iter().any(|p| keep_regions[p.region as usize]) {
+                        use_structured_pml = false;
+                    }
+                    // Physical domain filtering skips excluded regions whenever structured PML does not require the full physical box.
+                    if !use_structured_pml || ev.pml_regions().is_empty() {
+                        for (r, slot) in skip.iter_mut().enumerate().take(nr) {
+                            if !keep_regions[r] {
+                                *slot = true;
+                            }
+                        }
+                    }
+                }
+                // Structured PML piece filtering skips all CAD PML pieces from simplex meshing regardless of active_domains.
                 if use_structured_pml {
                     for p in ev.pml_regions() {
                         skip[p.region as usize] = true;
-                    }
-                }
-                if let Some(active) = &s.active_domains {
-                    let mut keep_ids = Vec::new();
-                    let mut all_ok = true;
-                    for pattern in active {
-                        match resolve_domains(&labels, pattern) {
-                            Ok(ids) => keep_ids.extend(ids),
-                            Err(_) => {
-                                all_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if all_ok && !keep_ids.is_empty() {
-                        let mut keep_regions = Vec::new();
-                        for d in &labels.domains {
-                            if keep_ids.contains(&d.id) {
-                                keep_regions.push(d.region as usize);
-                            }
-                        }
-                        if !use_structured_pml || ev.pml_regions().is_empty() {
-                            for (r, slot) in skip.iter_mut().enumerate().take(nr) {
-                                if !keep_regions.contains(&r) {
-                                    *slot = true;
-                                }
-                            }
-                        } else if !ev.pml_regions().iter().any(|p| keep_regions.contains(&(p.region as usize))) {
-                            use_structured_pml = false;
-                            for (r, slot) in skip.iter_mut().enumerate().take(nr) {
-                                if !keep_regions.contains(&r) {
-                                    *slot = true;
-                                }
-                            }
-                        }
                     }
                 }
                 let sizes = femcore::meshing::geomdrive3::Sizes3 { region_h, skip };
@@ -906,6 +1152,17 @@ impl FemcoreMesher {
                 };
                 let rep = build_swept_3d_report(&model, &ev_arc, &labels, &sizes, layers, sweep_axis, pml_rep.as_ref());
                 return Ok(model.with_report(rep));
+            }
+        }
+        // Validate active_domains patterns eagerly before invoking femcore meshing.
+        if let Some(active) = &s.active_domains {
+            if active.is_empty() {
+                return Err(Error::invalid("`active_domains` must contain at least one region or pattern"));
+            }
+            let ev = femcore::meshing::geomdrive::evaluate_with_assets(geometry, plc_assets).map_err(mesh_error)?;
+            let labels = ev.label_map().map_err(|e| Error::invalid(e.to_string()))?;
+            for pattern in active {
+                resolve_domains(&labels, pattern)?;
             }
         }
         // the stage a job reports while it meshes (its log gets the mesher's laps below it)

@@ -85,6 +85,7 @@ fn fdtd_problem_spec(cfg: &FdtdStudyConfig, eps_core: f64, eps_clad: f64, bcs: V
         bcs,
         materials,
         params: serde_json::Value::Null,
+        ..Default::default()
     }
 }
 
@@ -457,6 +458,7 @@ fn fdtd_2d_tm_mode_monitor_transmission_matches_fd() {
         bcs: Vec::new(),
         materials,
         params: serde_json::Value::Null,
+        ..Default::default()
     };
     let req = SensitivityRequest::new(
         SensitivityObjective::Transmission { out_port: 1, in_port: 0, freq_index: Some(0), target: None },

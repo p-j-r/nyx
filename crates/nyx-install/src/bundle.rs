@@ -287,6 +287,19 @@ pub fn collect_pack_spec(opts: &PackCollectOpts<'_>) -> Result<(PackSpec, Option
             mode: 0o755,
         });
     }
+    if opts.os == TargetOs::Windows {
+        let src = opts.bin_source_dir.join("nyx_com.exe");
+        if !src.is_file() {
+            bail!("missing release binary '{}'", src.display());
+        }
+        items.push(StagedItem {
+            source_path: src,
+            rel_path: "nyx.com".to_string(),
+            base: FileBase::Bin,
+            role: FileRole::Binary,
+            mode: 0o755,
+        });
+    }
 
     if !opts.uninstaller_stub.is_file() {
         bail!(
@@ -903,6 +916,7 @@ fn classify_zip_or_dir_rel(rel: &str, os: TargetOs) -> Result<(FileBase, String,
         clean.as_str(),
         "nyx"
             | "nyx.exe"
+            | "nyx.com"
             | "nyx-mcp"
             | "nyx-mcp.exe"
             | "nyx-worker"
@@ -1430,6 +1444,83 @@ mod tests {
         assert!(
             err.contains("decompression limit exceeded"),
             "unexpected error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_pack_spec_stages_nyx_com_on_windows_and_stays_under_budget() {
+        let (base, rel, role, mode) =
+            classify_zip_or_dir_rel("nyx.com", TargetOs::Windows).unwrap();
+        assert_eq!(
+            (base, rel.as_str(), role, mode),
+            (FileBase::Bin, "nyx.com", FileRole::Binary, 0o755)
+        );
+        let (base2, rel2, role2, mode2) =
+            classify_zip_or_dir_rel("bin/nyx.com", TargetOs::Windows).unwrap();
+        assert_eq!(
+            (base2, rel2.as_str(), role2, mode2),
+            (FileBase::Bin, "nyx.com", FileRole::Binary, 0o755)
+        );
+
+        let dir = std::env::temp_dir().join(format!("nyx_pack_win_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bins = dir.join("bins");
+        std::fs::create_dir_all(&bins).unwrap();
+        for name in [
+            "nyx.exe",
+            "nyx_com.exe",
+            "nyx-mcp.exe",
+            "nyx-script-worker.exe",
+            "nyx-connect.exe",
+            "nyx-uninstall.exe",
+        ] {
+            std::fs::write(bins.join(name), b"stub-bin").unwrap();
+        }
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
+        let stub = bins.join("nyx-uninstall.exe");
+        let (spec, _guard) = collect_pack_spec(&PackCollectOpts {
+            bin_source_dir: &bins,
+            repo_root: &repo_root,
+            uninstaller_stub: &stub,
+            notices_text: Some("notices"),
+            os: TargetOs::Windows,
+            target_triple: "x86_64-pc-windows-msvc",
+            nyx_version: env!("CARGO_PKG_VERSION"),
+            include_worker: false,
+        })
+        .expect("collect_pack_spec for Windows");
+
+        let com_item = spec
+            .items
+            .iter()
+            .find(|i| i.rel_path == "nyx.com")
+            .expect("nyx.com must be staged on Windows");
+        assert_eq!(com_item.base, FileBase::Bin);
+        assert_eq!(com_item.role, FileRole::Binary);
+        assert!(
+            spec.items
+                .iter()
+                .any(|i| i.rel_path.starts_with("materials/") && i.rel_path.ends_with(".toml")),
+            "materials/*.toml must remain staged on disk"
+        );
+        let total_bytes: u64 = spec
+            .items
+            .iter()
+            .map(|i| {
+                std::fs::metadata(&i.source_path)
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            })
+            .sum();
+        const { assert!(MAX_TOTAL_PAYLOAD_BYTES >= 512 * 1024 * 1024) };
+        assert!(
+            total_bytes < 512 * 1024 * 1024,
+            "staged payload exceeds budget: {total_bytes}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

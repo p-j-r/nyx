@@ -696,3 +696,357 @@ fn run_workflow_store_fields_final_mutual_exclusion_and_store_cli_e2e() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ws21_version_vv_material_paths_and_embedded_isolation_precedence() {
+    let vv = nyx(&["-VV"]);
+    assert_eq!(vv.status.code(), Some(0), "{}", text(&vv.stderr));
+    let vv_out = text(&vv.stdout);
+    assert!(vv_out.contains("materials:"), "{vv_out}");
+    assert!(vv_out.contains("materials_precedence:"), "{vv_out}");
+    assert!(vv_out.contains("embedded"), "{vv_out}");
+
+    // Copy `nyx` executable into an isolated directory with NO disk `materials/` anywhere in ancestors.
+    let dir = tmp("ws21-isolated");
+    let bin_dir = dir.join("install_root").join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let exe_name = if cfg!(windows) { "nyx.exe" } else { "nyx" };
+    let isolated_exe = bin_dir.join(exe_name);
+    std::fs::copy(env!("CARGO_BIN_EXE_nyx"), &isolated_exe).unwrap();
+
+    let ws_dir = dir.join("workspace");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let paths_out = Command::new(&isolated_exe)
+        .args(["material", "paths", "--json"])
+        .current_dir(&dir)
+        .env("NYX_MATERIALS", "")
+        .env("NYX_WORKSPACE", &ws_dir)
+        .output()
+        .expect("isolated nyx material paths");
+    assert_eq!(
+        paths_out.status.code(),
+        Some(0),
+        "{}",
+        text(&paths_out.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&text(&paths_out.stdout)).expect("material paths JSON");
+    assert!(
+        report["embedded_count"].as_u64().unwrap_or(0) >= 47,
+        "{report}"
+    );
+    assert!(
+        report["precedence"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("embedded <"),
+        "{report}"
+    );
+    assert_eq!(
+        report["active_dirs"].as_array().map(|a| a.len()),
+        Some(0),
+        "expected embedded-only when no disk directories exist: {report}"
+    );
+
+    // Embedded `air`, `silicon`, and `sapphire` must resolve cleanly with zero missing-directory noise.
+    for mat in ["air", "silicon", "sapphire"] {
+        let show = Command::new(&isolated_exe)
+            .args(["material", "show", mat, "--json"])
+            .current_dir(&dir)
+            .env("NYX_MATERIALS", "")
+            .env("NYX_WORKSPACE", &ws_dir)
+            .output()
+            .expect("isolated nyx material show");
+        assert_eq!(
+            show.status.code(),
+            Some(0),
+            "mat={mat}: {}",
+            text(&show.stderr)
+        );
+        let stderr = text(&show.stderr);
+        assert!(
+            !stderr.contains("does not exist"),
+            "unexpected missing-dir note for {mat}: {stderr}"
+        );
+    }
+
+    // Precedence check: embedded < install_root/materials < NYX_MATERIALS < <workspace>/materials.
+    let install_mats = dir.join("install_root").join("materials");
+    let env_mats = dir.join("env_mats");
+    let ws_mats = ws_dir.join("materials");
+    for d in [&install_mats, &env_mats, &ws_mats] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(
+        install_mats.join("silicon.toml"),
+        "format = 2\nname = \"silicon\"\n[dielectric]\neps_r = 10.1\n",
+    )
+    .unwrap();
+    let show_inst = Command::new(&isolated_exe)
+        .args(["material", "show", "silicon", "--json"])
+        .current_dir(&dir)
+        .env("NYX_MATERIALS", "")
+        .env("NYX_WORKSPACE", &ws_dir)
+        .output()
+        .unwrap();
+    let v_inst: serde_json::Value = serde_json::from_str(&text(&show_inst.stdout)).unwrap();
+    assert!(
+        v_inst.to_string().contains("10.1"),
+        "expected install override eps_r 10.1 in {v_inst}"
+    );
+
+    std::fs::write(
+        env_mats.join("silicon.toml"),
+        "format = 2\nname = \"silicon\"\n[dielectric]\neps_r = 20.2\n",
+    )
+    .unwrap();
+    let show_env = Command::new(&isolated_exe)
+        .args(["material", "show", "silicon", "--json"])
+        .current_dir(&dir)
+        .env("NYX_MATERIALS", &env_mats)
+        .env("NYX_WORKSPACE", &ws_dir)
+        .output()
+        .unwrap();
+    let v_env: serde_json::Value = serde_json::from_str(&text(&show_env.stdout)).unwrap();
+    assert!(
+        v_env.to_string().contains("20.2"),
+        "expected NYX_MATERIALS override eps_r 20.2 in {v_env}"
+    );
+
+    std::fs::write(
+        ws_mats.join("silicon.toml"),
+        "format = 2\nname = \"silicon\"\n[dielectric]\neps_r = 30.3\n",
+    )
+    .unwrap();
+    let show_ws = Command::new(&isolated_exe)
+        .args(["material", "show", "silicon", "--json"])
+        .current_dir(&dir)
+        .env("NYX_MATERIALS", &env_mats)
+        .env("NYX_WORKSPACE", &ws_dir)
+        .output()
+        .unwrap();
+    let v_ws: serde_json::Value = serde_json::from_str(&text(&show_ws.stdout)).unwrap();
+    assert!(
+        v_ws.to_string().contains("30.3"),
+        "expected workspace/materials override eps_r 30.3 in {v_ws}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ws24_run_jsonl_streams_events_and_rejects_json_combination() {
+    let dir = tmp("ws24-jsonl");
+    let good = dir.join("good.jsonl");
+    std::fs::write(
+        &good,
+        "{\"cmd\":\"project_new\",\"args\":{\"dim\":2,\"title\":\"jsonl-ok\"}}\n\
+         {\"cmd\":\"add_rect\",\"args\":{\"name\":\"box\",\"min\":[0.0,0.0],\"max\":[1.0,1.0]}}\n",
+    )
+    .unwrap();
+
+    // Combining --json and --jsonl must exit 2.
+    let conflict = nyx(&["run", good.to_str().unwrap(), "--json", "--jsonl"]);
+    assert_eq!(
+        conflict.status.code(),
+        Some(2),
+        "{}",
+        text(&conflict.stderr)
+    );
+
+    // check --jsonl must exit 2.
+    let chk_jsonl = nyx(&["check", good.to_str().unwrap(), "--jsonl"]);
+    assert_eq!(
+        chk_jsonl.status.code(),
+        Some(2),
+        "{}",
+        text(&chk_jsonl.stderr)
+    );
+
+    // Command list --jsonl emits command + done events with ts_ms.
+    let ok = nyx(&["run", good.to_str().unwrap(), "--jsonl"]);
+    assert_eq!(ok.status.code(), Some(0), "{}", text(&ok.stderr));
+    let lines: Vec<serde_json::Value> = text(&ok.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid jsonl line"))
+        .collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[0]["event"], "command");
+    assert_eq!(lines[0]["cmd"], "project_new");
+    assert!(lines[0]["ts_ms"].as_u64().is_some());
+    assert_eq!(lines[1]["event"], "command");
+    assert_eq!(lines[1]["cmd"], "add_rect");
+    assert_eq!(lines[2]["event"], "done");
+    assert_eq!(lines[2]["ok"], true);
+
+    // Failing runtime command (--no-check bypasses static pre-check) emits error + done(ok=false) and exits 1.
+    let bad_cmd = dir.join("bad_cmd.jsonl");
+    std::fs::write(
+        &bad_cmd,
+        "{\"cmd\":\"project_new\",\"args\":{\"dim\":2,\"title\":\"fail\"}}\n\
+         {\"cmd\":\"set_material\",\"args\":{\"physics\":\"dfs\",\"region\":\"missing\",\"material\":{\"eps_r\":1.0}}}\n",
+    )
+    .unwrap();
+    let precheck_fail = nyx(&["run", bad_cmd.to_str().unwrap(), "--jsonl"]);
+    assert_eq!(
+        precheck_fail.status.code(),
+        Some(2),
+        "{}",
+        text(&precheck_fail.stderr)
+    );
+    let fail = nyx(&["run", bad_cmd.to_str().unwrap(), "--no-check", "--jsonl"]);
+    assert_eq!(fail.status.code(), Some(1), "{}", text(&fail.stderr));
+    let fail_lines: Vec<serde_json::Value> = text(&fail.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid fail jsonl"))
+        .collect();
+    assert!(
+        fail_lines.iter().any(|e| e["event"] == "error"),
+        "expected error event in {fail_lines:?}"
+    );
+    assert_eq!(
+        fail_lines.last().and_then(|e| e["ok"].as_bool()),
+        Some(false),
+        "{fail_lines:?}"
+    );
+
+    if nyx_script::find_worker().is_some() {
+        let script = dir.join("hello.nys");
+        std::fs::write(&script, "print('hello-jsonl')\n2 + 3\n").unwrap();
+        let sr = nyx(&["run", script.to_str().unwrap(), "--jsonl"]);
+        assert_eq!(sr.status.code(), Some(0), "{}", text(&sr.stderr));
+        let slines: Vec<serde_json::Value> = text(&sr.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid script jsonl"))
+            .collect();
+        assert!(
+            slines
+                .iter()
+                .any(|e| e["event"] == "print" && e["text"] == "hello-jsonl"),
+            "expected print event in {slines:?}"
+        );
+        assert_eq!(
+            slines.last().and_then(|e| e["event"].as_str()),
+            Some("done")
+        );
+        assert_eq!(slines.last().and_then(|e| e["ok"].as_bool()), Some(true));
+        assert_eq!(slines.last().and_then(|e| e["value"].as_i64()), Some(5));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn ws24_nyx_com_launcher_propagates_output_live_disk_growth_and_exit_codes() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = tmp("ws24-win-com");
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let nyx_dst = bin_dir.join("nyx.exe");
+    let com_dst = bin_dir.join("nyx.com");
+    std::fs::copy(env!("CARGO_BIN_EXE_nyx"), &nyx_dst).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_nyx_com"), &com_dst).unwrap();
+
+    // 1. --version through nyx.com prints synchronously with exit code 0.
+    let ver = Command::new(&com_dst)
+        .args(["--version"])
+        .current_dir(root())
+        .output()
+        .expect("run nyx.com --version");
+    assert_eq!(ver.status.code(), Some(0), "{}", text(&ver.stderr));
+    assert!(
+        text(&ver.stdout).starts_with("nyx "),
+        "{}",
+        text(&ver.stdout)
+    );
+
+    // 2. check exits 0 cleanly and exits 2 on bad command list via nyx.com.
+    let chk_ok = Command::new(&com_dst)
+        .args(["check", "tools/workflows/w1_soi_width.jsonl"])
+        .current_dir(root())
+        .output()
+        .expect("run nyx.com check");
+    assert_eq!(chk_ok.status.code(), Some(0), "{}", text(&chk_ok.stderr));
+    assert!(
+        text(&chk_ok.stdout).contains("6 mesh build(s)"),
+        "{}",
+        text(&chk_ok.stdout)
+    );
+
+    let bad = dir.join("bad.jsonl");
+    std::fs::write(&bad, "{invalid json\n").unwrap();
+    let chk_bad = Command::new(&com_dst)
+        .args(["check", bad.to_str().unwrap()])
+        .current_dir(root())
+        .output()
+        .expect("run nyx.com check bad");
+    assert_eq!(chk_bad.status.code(), Some(2));
+
+    // 3. Redirected disk file run shows live >0 byte growth BEFORE exit via FlushFileBuffers.
+    let run_list = dir.join("live_solve.jsonl");
+    std::fs::write(
+        &run_list,
+        "{\"cmd\":\"project_new\",\"args\":{\"dim\":2,\"title\":\"com-live\",\"h\":4e-8}}\n\
+         {\"cmd\":\"add_rect\",\"args\":{\"name\":\"box\",\"min\":[-1e-6,-1e-6],\"max\":[1e-6,1e-6]}}\n\
+         {\"cmd\":\"add_rect\",\"args\":{\"name\":\"core\",\"min\":[-2.5e-7,-1.1e-7],\"max\":[2.5e-7,1.1e-7]}}\n\
+         {\"cmd\":\"add_overlay\",\"args\":{\"regions\":[{\"name\":\"air\",\"input\":\"box\"},{\"name\":\"si\",\"input\":\"core\"}]}}\n\
+         {\"cmd\":\"add_physics\",\"args\":{\"physics\":\"ems\",\"study\":\"modes\",\"study_params\":{\"freq\":1.934e14,\"n_modes\":2,\"n_target\":2.5},\"order\":2}}\n\
+         {\"cmd\":\"set_material\",\"args\":{\"physics\":\"ems\",\"region\":\"air\",\"material\":\"air\"}}\n\
+         {\"cmd\":\"set_material\",\"args\":{\"physics\":\"ems\",\"region\":\"si\",\"material\":\"silicon\"}}\n\
+         {\"cmd\":\"solve_run\",\"args\":{}}\n",
+    )
+    .unwrap();
+    let out_file_path = dir.join("redirected_stdout.log");
+    let out_file = std::fs::File::create(&out_file_path).unwrap();
+    let mut child = Command::new(&com_dst)
+        .args(["run", run_list.to_str().unwrap(), "--jsonl"])
+        .current_dir(root())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn nyx.com run redirected to disk");
+
+    let mut observed_running = false;
+    let mut observed_live_bytes = 0u64;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        match child.try_wait().expect("poll nyx.com child") {
+            Some(st) => break st,
+            None => {
+                observed_running = true;
+                if let Ok(meta) = std::fs::metadata(&out_file_path) {
+                    observed_live_bytes = observed_live_bytes.max(meta.len());
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for nyx.com solve"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    assert_eq!(status.code(), Some(0));
+    let final_content = std::fs::read_to_string(&out_file_path).unwrap();
+    assert!(!final_content.is_empty(), "redirected stdout was empty");
+    if observed_running {
+        assert!(
+            observed_live_bytes > 0,
+            "expected live >0 byte NTFS metadata update while nyx.com run was still executing"
+        );
+    }
+    assert!(
+        final_content
+            .lines()
+            .any(|l| l.contains("\"event\":\"done\"")),
+        "{final_content}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
