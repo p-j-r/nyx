@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
 //! Command-line material library & remote database manager (`nyx material ...`, ADR 101, ADR 102):
+//! `nyx material paths [--json]`
 //! `nyx material list [--remote] [--domain DOMAIN] [--json]`
 //! `nyx material show NAME [--json]`
 //! `nyx material eval NAME [--temp K] [--freq HZ] [--wavelength M] [--e-field V_PER_M] [--thickness M] [--film-model MODEL] [--json]`
@@ -18,7 +19,8 @@ use std::path::{Path, PathBuf};
 pub type Exit = (i32, String);
 
 const USAGE: &str = "\
-usage: nyx material list [--remote] [--domain DOMAIN] [--json]
+usage: nyx material paths [--json]
+       nyx material list [--remote] [--domain DOMAIN] [--json]
        nyx material show NAME [--json]
        nyx material eval NAME [--temp K] [--freq HZ] [--wavelength M] [--e-field V_PER_M] [--thickness M] [--film-model MODEL] [--json]
        nyx material bcs [MATERIAL] --freq HZ --temp K [--thickness M] [--film-model MODEL] [--tc K] [--gap-0 J] [--lambda-l M] [--xi-0 M] [--ell M] [--sigma-n S_PER_M] [--dynes-gamma J] [--r-res OHM_SQ] [--x-qp-floor X] [--json]
@@ -39,6 +41,7 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
         return Ok(());
     }
     match sub.as_str() {
+        "paths" => cmd_paths(rest),
         "list" => cmd_list(rest),
         "show" => cmd_show(rest),
         "eval" => cmd_eval(rest),
@@ -48,6 +51,58 @@ pub fn run(args: &[String]) -> Result<(), Exit> {
         "fetch" => cmd_fetch(rest),
         other => Err(usage(&format!("unknown material subcommand '{other}'"))),
     }
+}
+
+fn cmd_paths(args: &[String]) -> Result<(), Exit> {
+    let mut json_out = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json_out = true,
+            flag if flag.starts_with('-') => return Err(usage(&format!("unknown option {flag}"))),
+            pos => return Err(usage(&format!("unexpected argument '{pos}'"))),
+        }
+    }
+    let report = nyx_engine::materials::material_paths_report();
+    if json_out {
+        crate::outln!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
+    } else {
+        crate::outln!(
+            "executable: {}",
+            report
+                .executable
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "unknown".into())
+        );
+        crate::outln!("embedded_count: {}", report.embedded_count);
+        crate::outln!("precedence: {}", report.precedence);
+        if report.active_dirs.is_empty() {
+            crate::outln!("active_dirs: (embedded only)");
+        } else {
+            crate::outln!("active_dirs:");
+            for d in &report.active_dirs {
+                crate::outln!("  {}", d.display());
+            }
+        }
+        crate::outln!("searched_dirs:");
+        for l in &report.layers {
+            let state = if l.active {
+                "active"
+            } else if l.exists {
+                "exists"
+            } else {
+                "missing"
+            };
+            crate::outln!("  [{}] {} ({state})", l.layer, l.path.display());
+        }
+        if let Some(ref user_dir) = report.user_materials_dir {
+            crate::outln!("user_materials_dir: {}", user_dir.display());
+        }
+    }
+    Ok(())
 }
 
 fn take_flag_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Exit> {
@@ -76,7 +131,7 @@ fn cmd_list(args: &[String]) -> Result<(), Exit> {
 
     let engine = Engine::new();
     for note in &engine.library_notes {
-        eprintln!("warning: {note}");
+        crate::errln!("warning: {note}");
     }
     if remote {
         let rows = engine
@@ -185,7 +240,7 @@ fn cmd_show(args: &[String]) -> Result<(), Exit> {
     };
     let engine = Engine::new();
     for note in &engine.library_notes {
-        eprintln!("warning: {note}");
+        crate::errln!("warning: {note}");
     }
     match engine.describe_material(&name) {
         Ok(d) => {
@@ -231,7 +286,7 @@ struct WriteOpts {
 }
 
 fn warn_cli_api_key() {
-    eprintln!("warning: --api-key exposes your API key in process listings and shell history; prefer setting MP_API_KEY in the environment instead.");
+    crate::errln!("warning: --api-key exposes your API key in process listings and shell history; prefer setting MP_API_KEY in the environment instead.");
 }
 
 fn parse_write_opts(args: &[String], max_pos: usize) -> Result<WriteOpts, Exit> {

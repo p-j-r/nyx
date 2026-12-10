@@ -3487,6 +3487,7 @@ dependencies = [
  "nyx-analysis",
  "nyx-dfs",
  "nyx-ems",
+ "nyx-materials",
  "nyx-physics",
  "nyx-sms",
  "nyx-storage",
@@ -3515,6 +3516,10 @@ dependencies = [
  "serde_json",
  "zip",
 ]
+
+[[package]]
+name = "nyx-materials"
+version = "0.8.0"
 
 [[package]]
 name = "nyx-mcp"

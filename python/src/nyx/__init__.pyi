@@ -385,6 +385,8 @@ class Session:
     def set_physics_params(self, *, params: Any, physics: Any) -> Any:
         """Set the options of a physics
 
+        Sets physics solver options and optional policy flags (`auto_pml`, `allow_orphan_pml`, `allow_inactive_materials`, `allow_inactive_holes`, `exclude_domains`).
+
         params: physics options
 
         physics: the three-letter code of the physics"""
@@ -603,7 +605,7 @@ class Session:
 
         w: center conductor width in metres (> 0)"""
         ...
-    def set_mesh(self, *, active_domains: Any = ..., adapt_goal: Any = ..., adapt_grade: Any = ..., adapt_growth: Any = ..., adapt_max_cells: Any = ..., adapt_passes: Any = ..., adapt_rel_tol: Any = ..., adapt_scale: Any = ..., boundary_layers: Any = ..., corner_grading: Any = ..., curved: Any = ..., dz_min: Any = ..., first_layer: Any = ..., gap_cells: Any = ..., growth_ratio: Any = ..., h: Any = ..., max_cells: Any = ..., max_dev: Any = ..., max_steiner_multiplier: Any = ..., max_z_slabs: Any = ..., own: Any = ..., physics: Any = ..., physics_sizing: Any = ..., pml_mode: Any = ..., points_per_wavelength: Any = ..., quarter_point_xi: Any = ..., retain_amr_data: Any = ..., singular_edges: Any = ..., strict_mesh: Any = ..., structured_pml: Any = ..., sweep: Any = ..., sweep_axis: Any = ..., target_tol: Any = ..., z_coarsen: Any = ..., z_growth_ratio: Any = ...) -> Any:
+    def set_mesh(self, *, active_domains: Any = ..., adapt_goal: Any = ..., adapt_grade: Any = ..., adapt_growth: Any = ..., adapt_max_cells: Any = ..., adapt_passes: Any = ..., adapt_rel_tol: Any = ..., adapt_scale: Any = ..., allow_inactive_holes: Any = ..., allow_inactive_materials: Any = ..., boundary_layers: Any = ..., corner_grading: Any = ..., curved: Any = ..., dz_min: Any = ..., exclude_domains: Any = ..., first_layer: Any = ..., gap_cells: Any = ..., growth_ratio: Any = ..., h: Any = ..., max_cells: Any = ..., max_dev: Any = ..., max_steiner_multiplier: Any = ..., max_z_slabs: Any = ..., own: Any = ..., physics: Any = ..., physics_sizing: Any = ..., pml_mode: Any = ..., points_per_wavelength: Any = ..., quarter_point_xi: Any = ..., retain_amr_data: Any = ..., singular_edges: Any = ..., strict_mesh: Any = ..., structured_pml: Any = ..., sweep: Any = ..., sweep_axis: Any = ..., target_tol: Any = ..., z_coarsen: Any = ..., z_growth_ratio: Any = ...) -> Any:
         """Set the mesh settings
 
         Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `boundary_layers`, `first_layer`, `growth_ratio`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default "Y") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `curved: true`, quadratic isoparametric geometry is applied to 2D curved arcs (`Circle`, `Ellipse`, `RoundedRect`, `Polygon`), 2D-to-3D swept cross-sections, 3D curved surfaces (`ems::cavity`, `dfs`, `sheet3d`), and fitted sheet arc rims. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing, ADR 135), and `active_domains` keeps only some regions of a mesh.
@@ -624,6 +626,10 @@ class Session:
 
         adapt_scale: adaptive meshing: the factor on the sizes the model asks for (smaller is finer); null is the simple mesher
 
+        allow_inactive_holes: allow topological holes when active_domains excludes interior/prefix-matched regions (default false)
+
+        allow_inactive_materials: allow material assignments on regions excluded by active_domains (default false)
+
         boundary_layers: 3D boundary-layer inflation: global number of prism layers (>= 1) applied to exterior boundaries; null disables global BL unless per-boundary Size rules set it
 
         corner_grading: 3D sheet stack: radical Morrison-Lewis corner grading toward sharp 2D sheet corners, default false
@@ -631,6 +637,8 @@ class Session:
         curved: curved (quadratic) isoparametric geometry for 2D curved arcs, 2D-to-3D swept cross-sections, 3D curved surfaces (ems::cavity, dfs, sheet3d), and fitted sheet arc rims, default false
 
         dz_min: 3D sheet stack: floor on initial vertical z-slab thickness near sheet planes in metres; null disables the floor
+
+        exclude_domains: regions explicitly excluded from active_domains without triggering unintentional_inactive_hole; null clears
 
         first_layer: 3D boundary-layer inflation: global first prism layer thickness in metres (> 0); null defaults to h / 20 when boundary_layers is set
 

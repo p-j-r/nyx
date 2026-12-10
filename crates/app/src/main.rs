@@ -11,19 +11,42 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 /// Writes `text` to stdout, exiting cleanly with status 0 on `BrokenPipe` (`GEN-1`).
+/// Flushes Windows NTFS file buffers (`FlushFileBuffers`) when stdout is redirected to a file.
 pub(crate) fn write_stdout_str(text: &str) {
     use std::io::Write;
-    let mut handle = std::io::stdout().lock();
-    if let Err(err) = handle
-        .write_all(text.as_bytes())
-        .and_then(|()| handle.flush())
-    {
+    let write_res = {
+        let mut handle = std::io::stdout().lock();
+        handle
+            .write_all(text.as_bytes())
+            .and_then(|()| handle.flush())
+    };
+    if let Err(err) = write_res {
         if err.kind() == std::io::ErrorKind::BrokenPipe {
+            console::flush_std_files();
             std::process::exit(0);
         }
-        let _ = writeln!(std::io::stderr(), "nyx: stdout write failed: {err}");
+        write_stderr_str(&format!("nyx: stdout write failed: {err}\n"));
+        console::flush_std_files();
         std::process::exit(1);
     }
+    console::note_stdout_write();
+}
+
+/// Writes `text` to stderr and flushes Windows NTFS file buffers when stderr is redirected to a file.
+pub(crate) fn write_stderr_str(text: &str) {
+    use std::io::Write;
+    {
+        let mut handle = std::io::stderr().lock();
+        let _ = handle
+            .write_all(text.as_bytes())
+            .and_then(|()| handle.flush());
+    }
+    console::note_stderr_write();
+}
+
+fn exit_with(code: i32) -> ! {
+    console::flush_std_files();
+    std::process::exit(code);
 }
 
 macro_rules! out {
@@ -42,7 +65,25 @@ macro_rules! outln {
         crate::write_stdout_str(&s);
     }};
 }
-pub(crate) use {out, outln};
+
+#[allow(unused_macros)]
+macro_rules! err {
+    ($($arg:tt)*) => {{
+        crate::write_stderr_str(&format!($($arg)*));
+    }};
+}
+
+macro_rules! errln {
+    () => {{
+        crate::write_stderr_str("\n");
+    }};
+    ($($arg:tt)*) => {{
+        let mut s = format!($($arg)*);
+        s.push('\n');
+        crate::write_stderr_str(&s);
+    }};
+}
+pub(crate) use {errln, out, outln};
 
 mod activity;
 mod apicmd;
@@ -101,6 +142,18 @@ fn main() -> eframe::Result {
             .unwrap_or_else(|| "unknown".into());
         let (ws_root, ws_src) =
             nyx_engine::facade::store::workspace::resolve_workspace_root_with_source();
+        let mat_report = nyx_engine::materials::material_paths_report();
+        let mat_layers = if mat_report.active_dirs.is_empty() {
+            format!("{} embedded (only)", mat_report.embedded_count)
+        } else {
+            let disk = mat_report
+                .active_dirs
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" < ");
+            format!("{} embedded < {disk}", mat_report.embedded_count)
+        };
         let dirty = if prov.git_dirty { " (dirty)" } else { "" };
         outln!("nyx {}", env!("CARGO_PKG_VERSION"));
         outln!("commit: {}{}", prov.git_commit, dirty);
@@ -112,10 +165,14 @@ fn main() -> eframe::Result {
             ws_root.display(),
             ws_src.as_str()
         );
+        outln!("materials: {mat_layers}");
+        outln!("materials_precedence: {}", mat_report.precedence);
+        console::flush_std_files();
         return Ok(());
     }
     if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
         outln!("nyx {}", env!("CARGO_PKG_VERSION"));
+        console::flush_std_files();
         return Ok(());
     }
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
@@ -126,7 +183,7 @@ fn main() -> eframe::Result {
                nyx --batch FILE [--physics LIST]   Mesh and solve without a window\n\
                nyx check FILE [--json]             Validate a command list or .nys script without running\n\
                nyx run FILE [OPTIONS]              Execute a command list or .nys script headlessly\n\
-                 (--workspace DIR, --workflow NAME, --no-store, --store-fields MODE, --keep-fields-last N, --max-workspace-gb X, --isolate, --param KEY=VAL, --params JSON, --progress, --json, --seconds N, --memory MB, --calls N)\n\
+                 (--workspace DIR, --workflow NAME, --no-store, --store-fields MODE, --keep-fields-last N, --max-workspace-gb X, --isolate, --param KEY=VAL, --params JSON, --progress, --json, --jsonl, --seconds N, --memory MB, --calls N)\n\
                nyx api <list|show|stubs|python>    Print the engine command catalog reference, stubs, or Python client\n\
                nyx rpc [OPTIONS]                   Serve persistent Engine JSON-RPC + binary arrays on stdio\n\
                nyx material <SUBCOMMAND>           Inspect, evaluate, or import materials\n\
@@ -136,60 +193,65 @@ fn main() -> eframe::Result {
                nyx --version | -VV | --help        Print version, verbose binary/workspace info, or this help message",
             env!("CARGO_PKG_VERSION")
         );
+        console::flush_std_files();
         return Ok(());
     }
     if matches!(
         args.first().map(String::as_str),
         Some("--calibrate" | "calibrate")
     ) {
-        std::process::exit(nyx_engine::cli_calibrate(&args[1..]));
+        exit_with(nyx_engine::cli_calibrate(&args[1..]));
     }
     // started by an engine as its worker (`--job FOLDER`, see `nyx_engine::worker`): solve, answer on stdout, never open a window
     if args.first().map(String::as_str) == Some("--job") {
         let _ = nyx_engine::init_thread_pool();
-        std::process::exit(nyx_engine::worker::serve(&args));
+        exit_with(nyx_engine::worker::serve(&args));
     }
     if args.first().map(String::as_str) == Some("--worker") {
         let _ = nyx_engine::init_thread_pool_for_role(Some(2));
-        std::process::exit(nyx_engine::worker::serve(&args));
+        exit_with(nyx_engine::worker::serve(&args));
     }
     if args.first().map(String::as_str) == Some("--worker-loop") {
         let _ = nyx_engine::init_thread_pool();
-        std::process::exit(nyx_engine::worker::serve_loop());
+        exit_with(nyx_engine::worker::serve_loop());
     }
     if args.first().map(String::as_str) == Some("queue") {
-        std::process::exit(nyx_engine::shared_queue::cli(&args[1..]));
+        exit_with(nyx_engine::shared_queue::cli(&args[1..]));
     }
     if args.first().map(String::as_str) == Some("rpc") {
-        std::process::exit(nyx_engine::rpc::cli(&args[1..]));
+        exit_with(nyx_engine::rpc::cli(&args[1..]));
     }
     if args.first().map(|a| a.as_str()) == Some("--batch") {
         let _ = nyx_engine::init_thread_pool();
         if let Err(e) = batch::run(&args[1..]) {
-            eprintln!("nyx: {e}");
-            std::process::exit(1);
+            errln!("nyx: {e}");
+            exit_with(1);
         }
+        console::flush_std_files();
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("api") {
         if let Err((code, msg)) = apicmd::run(&args[1..]) {
-            eprintln!("nyx: {msg}");
-            std::process::exit(code);
+            errln!("nyx: {msg}");
+            exit_with(code);
         }
+        console::flush_std_files();
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("material") {
         if let Err((code, msg)) = matcmd::run(&args[1..]) {
-            eprintln!("nyx: {msg}");
-            std::process::exit(code);
+            errln!("nyx: {msg}");
+            exit_with(code);
         }
+        console::flush_std_files();
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("store") {
         if let Err((code, msg)) = storecmd::run(&args[1..]) {
-            eprintln!("nyx: {msg}");
-            std::process::exit(code);
+            errln!("nyx: {msg}");
+            exit_with(code);
         }
+        console::flush_std_files();
         return Ok(());
     }
     if let Some(which) = args
@@ -204,9 +266,10 @@ fn main() -> eframe::Result {
             runfile::run(&args[1..])
         };
         if let Err((code, msg)) = done {
-            eprintln!("nyx: {msg}");
-            std::process::exit(code);
+            errln!("nyx: {msg}");
+            exit_with(code);
         }
+        console::flush_std_files();
         return Ok(());
     }
     let mut script = None;

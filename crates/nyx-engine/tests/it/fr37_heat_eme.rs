@@ -195,6 +195,8 @@ k = 0.0
                 "physics": "ems",
                 "h": 0.38e-6,
                 "active_domains": ["clad", "core"],
+                "exclude_domains": ["heater"],
+                "allow_inactive_materials": true,
                 "sweep": [{ "thickness": l, "n": 10 }]
             }),
         );

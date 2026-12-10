@@ -279,6 +279,12 @@
     "solver_diagnostics": {
       "additionalProperties": false,
       "properties": {
+        "active_regions": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "cholesky_fallbacks": {
           "minimum": 0,
           "type": "integer"
@@ -296,6 +302,12 @@
         "per_mode_residuals": {
           "items": {
             "type": "number"
+          },
+          "type": "array"
+        },
+        "pml_regions": {
+          "items": {
+            "type": "string"
           },
           "type": "array"
         },

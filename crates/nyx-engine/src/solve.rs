@@ -93,6 +93,32 @@ fn exported<'r>(
 
 /// A kernel knows the regions by number and names a scalar of one region `... domain <number> ...` (`share in domain 3 1`); the model knows
 /// the names, so the scalar becomes `share in disk 1` (ADR 80). A number that is not a region of the model is left as it is.
+/// Returns sorted `(active_regions, pml_regions)` present in `model` (`Mesh` cells if meshed, else `labels`).
+pub(crate) fn model_region_summary(model: &MeshedModel) -> (Vec<String>, Vec<String>) {
+    let cell_ids: std::collections::BTreeSet<i32> = match model.mesh().as_ref() {
+        nyx_physics::Mesh::D2(cm) => cm.label.iter().copied().collect(),
+        nyx_physics::Mesh::D3(cm) => cm.label.iter().copied().collect(),
+    };
+    let use_cells = !cell_ids.is_empty();
+    let mut active_regions = Vec::new();
+    let mut pml_regions = Vec::new();
+    for d in &model.labels().domains {
+        if use_cells && !cell_ids.contains(&d.id) {
+            continue;
+        }
+        match d.kind {
+            geom::model::RegionKind::Material => active_regions.push(d.name.clone()),
+            geom::model::RegionKind::Pml => pml_regions.push(d.name.clone()),
+            geom::model::RegionKind::Hole | geom::model::RegionKind::Void => {}
+        }
+    }
+    active_regions.sort();
+    active_regions.dedup();
+    pml_regions.sort();
+    pml_regions.dedup();
+    (active_regions, pml_regions)
+}
+
 pub(crate) fn name_domains(result: &mut SolveResult, model: &MeshedModel) {
     let regions = model.regions();
     for (name, _) in result.scalars.iter_mut() {
@@ -249,21 +275,60 @@ fn solve_spec_with_inputs_opts(
     }
     let mut resolved_spec = crate::project::resolve_spec_param_exprs(&project.geometry, spec)?;
     let p = physics_for(registry, &resolved_spec.physics)?;
+    let mesh_settings = project.mesh_for(&resolved_spec.physics);
     let mut pml_warnings: Vec<DiagnosticWarning> = Vec::new();
     let has_pml_feat =
         project.geometry.features.iter().any(|f| !f.suppressed && matches!(f.op, geom::model::Op::Pml { .. }));
     let has_wildcard_pml =
         resolved_spec.bcs.iter().any(|b| matches!(b.kind.as_str(), "pml" | "infinite_element") && b.on.contains('*'));
-    if has_pml_feat || has_wildcard_pml {
-        if let Ok(ev) = femcore::meshing::geomdrive::evaluate(&project.geometry) {
-            pml_warnings.extend(crate::pml::resolve_wildcard_pml_bcs(
-                p,
-                &project.geometry,
-                Some(library),
-                Some(&ev),
-                &mut resolved_spec,
-            )?);
-            pml_warnings.extend(crate::pml::audit_orphan_pml_regions(&ev, &resolved_spec, &resolved_spec.physics));
+    let needs_active_audit = mesh_settings.active_domains.is_some();
+    if has_pml_feat || has_wildcard_pml || needs_active_audit {
+        if let Ok(ev) = femcore::meshing::geomdrive::evaluate_with_assets(&project.geometry, &project.plc_assets) {
+            if needs_active_audit {
+                let labels = ev.label_map().map_err(|e| Error::invalid(e.to_string()))?;
+                let issues = crate::meshing::audit_active_domains(&ev, &labels, mesh_settings, &resolved_spec)?;
+                if let Some(first) = issues.into_iter().next() {
+                    return Err(Error::invalid(first.message));
+                }
+            }
+            if has_pml_feat || has_wildcard_pml {
+                pml_warnings.extend(crate::pml::resolve_wildcard_pml_bcs(
+                    p,
+                    &project.geometry,
+                    Some(library),
+                    Some(&ev),
+                    &mut resolved_spec,
+                )?);
+                if resolved_spec.auto_pml && !ev.pml_regions().is_empty() {
+                    let labels = ev.label_map().map_err(|e| Error::invalid(e.to_string()))?;
+                    let dim2 = project.geometry.dim == 2;
+                    let _ = crate::pml::apply_absorbing_conditions_to_spec(
+                        p,
+                        dim2,
+                        &ev,
+                        &labels,
+                        Some(library),
+                        &mut resolved_spec,
+                        mesh_settings.active_domains.as_deref(),
+                        None,
+                        None,
+                        Some(true),
+                        None,
+                        true,
+                    )?;
+                }
+                for w in crate::pml::audit_orphan_pml_regions_for_mesh(
+                    &ev,
+                    &resolved_spec,
+                    &resolved_spec.physics,
+                    mesh_settings.active_domains.as_deref(),
+                ) {
+                    if w.severity == DiagnosticSeverity::Error {
+                        return Err(Error::invalid(w.message));
+                    }
+                    pml_warnings.push(w);
+                }
+            }
         }
     }
     let spec = &resolved_spec;
@@ -384,7 +449,8 @@ fn solve_spec_with_inputs_opts(
     name_domains(&mut result, model);
     crate::material_warnings::finalize(&mut result, p, spec, &ctx, project.strict_material_range, pre_audit)?;
     append_mesh_warnings(&mut result, model);
-    if !pml_warnings.is_empty() {
+    let (active_regions, pml_regions) = model_region_summary(model);
+    if !pml_warnings.is_empty() || !active_regions.is_empty() || !pml_regions.is_empty() {
         let diag = result.diagnostics.get_or_insert_with(|| SolverDiagnostics {
             solver_kind: "direct".into(),
             converged: true,
@@ -394,6 +460,12 @@ fn solve_spec_with_inputs_opts(
             if !diag.warnings.iter().any(|e| e.code == w.code && e.message == w.message) {
                 diag.warnings.push(w);
             }
+        }
+        if diag.active_regions.is_empty() {
+            diag.active_regions = active_regions;
+        }
+        if diag.pml_regions.is_empty() {
+            diag.pml_regions = pml_regions;
         }
     }
     Ok(result)

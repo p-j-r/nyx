@@ -24,6 +24,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("nyx-analysis", &["nyx-physics", "femcore", "geom"]), // femcore & geom: mesh/CAD geometry and quadrature rules for analyses and figures
     ("nyx-store", &[]),
     ("nyx-storage", &[]),
+    ("nyx-materials", &[]),
     (
         "nyx-engine",
         &[
@@ -34,6 +35,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
             "nyx-analysis",
             "nyx-store",
             "nyx-storage",
+            "nyx-materials",
             "femcore",
             "geom",
         ],

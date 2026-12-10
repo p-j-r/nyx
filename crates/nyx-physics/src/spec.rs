@@ -224,6 +224,10 @@ fn current_format() -> u32 {
     FORMAT
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// A problem for one physics.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProblemSpec {
@@ -243,18 +247,49 @@ pub struct ProblemSpec {
     /// physics-level options (`ParamDesc`s of `Physics::params`)
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub params: Value,
+    /// domains explicitly excluded from `active_domains` without triggering `unintentional_inactive_hole`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_domains: Vec<String>,
+    /// opt-in to allow `materials` assignments on domains excluded by `active_domains`
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_inactive_materials: bool,
+    /// opt-in to allow topological holes when `active_domains` excludes interior/prefix-matched domains
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_inactive_holes: bool,
+    /// explicit opt-in to auto-attach calibrated PML / infinite_element BCs during pre-solve (`default false`)
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_pml: bool,
+    /// opt-in to bypass the pre-solve error when active wave physics PML domains lack absorbing BCs
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_orphan_pml: bool,
+}
+
+impl Default for ProblemSpec {
+    fn default() -> Self {
+        Self {
+            format: FORMAT,
+            physics: String::new(),
+            order: 1,
+            study: StudySpec { kind: String::new(), params: Value::Null },
+            materials: BTreeMap::new(),
+            bcs: vec![],
+            params: Value::Null,
+            exclude_domains: Vec::new(),
+            allow_inactive_materials: false,
+            allow_inactive_holes: false,
+            auto_pml: false,
+            allow_orphan_pml: false,
+        }
+    }
 }
 
 impl ProblemSpec {
     pub fn new(physics: &str, order: u8, study_kind: &str) -> ProblemSpec {
         ProblemSpec {
-            format: FORMAT,
             physics: physics.into(),
             order,
             study: StudySpec { kind: study_kind.into(), params: Value::Null },
-            materials: BTreeMap::new(),
-            bcs: vec![],
-            params: Value::Null,
+            ..Default::default()
         }
     }
 }

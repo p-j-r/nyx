@@ -9,7 +9,9 @@ fn main() {
         println!("cargo:rerun-if-changed=assets/nyx.rc");
         println!("cargo:rerun-if-changed=assets/nyx.manifest");
         println!("cargo:rerun-if-changed=assets/nyx.ico");
-        // an icon is a nicety: when the resource compiler is missing the build goes on without it
-        let _ = embed_resource::compile("assets/nyx.rc", embed_resource::NONE).manifest_optional();
+        // an icon is a nicety: when the resource compiler is missing the build goes on without it;
+        // restrict the ~48 KiB icon resource to `nyx` so `nyx_com` remains minimal.
+        let _ = embed_resource::compile_for("assets/nyx.rc", ["nyx"], embed_resource::NONE)
+            .manifest_optional();
     }
 }

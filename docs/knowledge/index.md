@@ -19,14 +19,14 @@ This directory uses Google's **Open Knowledge Format (OKF)** as the single machi
 
 ```mermaid
 flowchart LR
-  %% Leaves (&[]): geom, nyx-store, nyx-storage, nyx-connect
+  %% Leaves (&[]): geom, nyx-store, nyx-storage, nyx-materials, nyx-connect
   femcore --> geom
   nyx-physics --> femcore
   nyx-dfs --> nyx-physics & femcore
   nyx-sms --> nyx-physics & femcore
   nyx-ems --> nyx-physics & femcore
   nyx-analysis --> nyx-physics & femcore & geom
-  nyx-engine --> nyx-physics & nyx-dfs & nyx-sms & nyx-ems & nyx-analysis & nyx-store & nyx-storage & femcore & geom
+  nyx-engine --> nyx-physics & nyx-dfs & nyx-sms & nyx-ems & nyx-analysis & nyx-store & nyx-storage & nyx-materials & femcore & geom
   nyx-install --> nyx-connect & nyx-store
   nyx-mcp --> nyx-engine & nyx-script
   nyx-script --> nyx-engine

@@ -24,23 +24,8 @@ fn is_cargo_build_tree(exe_dirs: &[PathBuf]) -> bool {
     })
 }
 
-fn collect_default_dirs(exe_dirs: &[PathBuf], cwd: Option<&Path>, allow_ancestor_scan: bool) -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = vec![];
-    let mut push_unique = |p: PathBuf| {
-        if !v.contains(&p) {
-            v.push(p);
-        }
-    };
-    if let Some(p) = std::env::var_os("NYX_MATERIALS") {
-        for dir in std::env::split_paths(&p) {
-            push_unique(dir);
-        }
-    }
-    let has_files = |d: &Path| {
-        std::fs::read_dir(d)
-            .map(|r| r.filter_map(|e| e.ok()).any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("toml")))
-            .unwrap_or(false)
-    };
+fn sibling_candidate_dirs(exe_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
     for d in exe_dirs {
         for rel in [
             d.join("materials"),
@@ -48,26 +33,94 @@ fn collect_default_dirs(exe_dirs: &[PathBuf], cwd: Option<&Path>, allow_ancestor
             d.join("..").join("Resources").join("materials"),
             d.join("..").join("share").join("nyx").join("materials"),
         ] {
-            if has_files(&rel) {
-                push_unique(rel);
+            if !out.contains(&rel) {
+                out.push(rel);
             }
         }
     }
-    if allow_ancestor_scan {
-        let mut starts: Vec<PathBuf> = exe_dirs.to_vec();
-        if let Some(c) = cwd {
-            starts.push(c.to_path_buf());
-        }
-        for s in starts {
-            let mut d: Option<&Path> = Some(&s);
-            while let Some(dir) = d {
-                let m = dir.join("materials");
-                if has_files(&m) {
-                    push_unique(m);
-                    break;
-                }
-                d = dir.parent();
+    out
+}
+
+fn dir_has_toml_files(d: &Path) -> bool {
+    std::fs::read_dir(d)
+        .map(|r| r.filter_map(|e| e.ok()).any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("toml")))
+        .unwrap_or(false)
+}
+
+fn env_material_dirs() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(p) = std::env::var_os("NYX_MATERIALS") {
+        for dir in std::env::split_paths(&p) {
+            if !dir.as_os_str().is_empty() && !out.contains(&dir) {
+                out.push(dir);
             }
+        }
+    }
+    out
+}
+
+fn current_exe_dirs() -> (Option<PathBuf>, Vec<PathBuf>) {
+    let exe = std::env::current_exe().ok();
+    let mut exe_dirs: Vec<PathBuf> = vec![];
+    if let Some(exe_path) = &exe {
+        for cand in [Some(exe_path.clone()), exe_path.canonicalize().ok()] {
+            if let Some(d) = cand.as_deref().and_then(Path::parent) {
+                let dp = d.to_path_buf();
+                if !exe_dirs.contains(&dp) {
+                    exe_dirs.push(dp);
+                }
+            }
+        }
+    }
+    (exe, exe_dirs)
+}
+
+fn allow_ancestor_material_scan(exe_dirs: &[PathBuf]) -> bool {
+    cfg!(debug_assertions)
+        || std::env::var_os("NYX_DEV_MATERIALS").is_some_and(|v| !v.is_empty() && v != "0")
+        || is_cargo_build_tree(exe_dirs)
+}
+
+fn ancestor_material_dirs(exe_dirs: &[PathBuf], cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut starts: Vec<PathBuf> = exe_dirs.to_vec();
+    if let Some(c) = cwd {
+        starts.push(c.to_path_buf());
+    }
+    for s in starts {
+        let mut d: Option<&Path> = Some(&s);
+        while let Some(dir) = d {
+            let m = dir.join("materials");
+            if dir_has_toml_files(&m) {
+                if !out.contains(&m) {
+                    out.push(m);
+                }
+                break;
+            }
+            d = dir.parent();
+        }
+    }
+    out
+}
+
+fn collect_default_dirs(exe_dirs: &[PathBuf], cwd: Option<&Path>, allow_ancestor_scan: bool) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = vec![];
+    let mut push_unique = |p: PathBuf| {
+        if !v.contains(&p) {
+            v.push(p);
+        }
+    };
+    for dir in env_material_dirs() {
+        push_unique(dir);
+    }
+    for rel in sibling_candidate_dirs(exe_dirs) {
+        if dir_has_toml_files(&rel) {
+            push_unique(rel);
+        }
+    }
+    if allow_ancestor_scan {
+        for m in ancestor_material_dirs(exe_dirs, cwd) {
+            push_unique(m);
         }
     }
     v
@@ -77,20 +130,8 @@ fn collect_default_dirs(exe_dirs: &[PathBuf], cwd: Option<&Path>, allow_ancestor
 /// `NYX_MATERIALS` (a path list), split/bundle layouts near `current_exe()` (and its canonical target for symlinks),
 /// and — only in debug/Cargo dev trees or when `NYX_DEV_MATERIALS` is set — an ancestor `materials` folder of the program or current working directory.
 pub fn default_dirs() -> Vec<PathBuf> {
-    let mut exe_dirs: Vec<PathBuf> = vec![];
-    if let Ok(exe) = std::env::current_exe() {
-        for cand in [Some(exe.clone()), exe.canonicalize().ok()] {
-            if let Some(d) = cand.as_deref().and_then(Path::parent) {
-                let dp = d.to_path_buf();
-                if !exe_dirs.contains(&dp) {
-                    exe_dirs.push(dp);
-                }
-            }
-        }
-    }
-    let allow_ancestor_scan = cfg!(debug_assertions)
-        || std::env::var_os("NYX_DEV_MATERIALS").is_some_and(|v| !v.is_empty() && v != "0")
-        || is_cargo_build_tree(&exe_dirs);
+    let (_, exe_dirs) = current_exe_dirs();
+    let allow_ancestor_scan = allow_ancestor_material_scan(&exe_dirs);
     let cwd = if allow_ancestor_scan { std::env::current_dir().ok() } else { None };
     collect_default_dirs(&exe_dirs, cwd.as_deref(), allow_ancestor_scan)
 }
@@ -124,12 +165,113 @@ fn read_toml_map(dir: &Path, notes: &mut Vec<String>) -> std::collections::BTree
     texts
 }
 
-/// Loads all material folders in `dirs` (from lowest priority to highest priority so earlier entries such as
-/// `NYX_MATERIALS` overlay bundled materials rather than hiding them), then overlays any user `*.toml` files
-/// from [`user_materials_dir`] via `Library::with_texts_lossy` so user materials can `extends` bundled ones
-/// and broken files are reported in `notes` without hiding valid materials.
+/// One candidate directory in the material search chain.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct MaterialLayerInfo {
+    pub layer: &'static str,
+    pub path: PathBuf,
+    pub exists: bool,
+    pub active: bool,
+}
+
+/// Precedence and path diagnostics for the active material library layers.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct MaterialPathsReport {
+    pub executable: Option<PathBuf>,
+    pub embedded_count: usize,
+    pub precedence: &'static str,
+    pub active_dirs: Vec<PathBuf>,
+    pub searched_dirs: Vec<PathBuf>,
+    pub user_materials_dir: Option<PathBuf>,
+    pub layers: Vec<MaterialLayerInfo>,
+}
+
+/// Precedence chain from lowest-priority base to highest-priority user override.
+pub const MATERIAL_PRECEDENCE: &str =
+    "embedded < install_root/materials < NYX_MATERIALS < user_materials_dir (<workspace>/materials)";
+
+/// Returns the number of built-in materials embedded via `nyx-materials`.
+pub fn embedded_count() -> usize {
+    nyx_materials::EMBEDDED_MATERIALS.len()
+}
+
+/// Inspects the executable path, embedded material count, searched directories, and active overlay order.
+pub fn material_paths_report() -> MaterialPathsReport {
+    let (executable, exe_dirs) = current_exe_dirs();
+    let allow_ancestor = allow_ancestor_material_scan(&exe_dirs);
+    let cwd = if allow_ancestor { std::env::current_dir().ok() } else { None };
+    let sibling_candidates = sibling_candidate_dirs(&exe_dirs);
+    let env_dirs = env_material_dirs();
+    let ancestor_dirs = if allow_ancestor { ancestor_material_dirs(&exe_dirs, cwd.as_deref()) } else { Vec::new() };
+    let user_dir = user_materials_dir();
+
+    let mut layers = Vec::new();
+    let mut searched_dirs = Vec::new();
+    let mut active_dirs = Vec::new();
+    let mut seen_canon = Vec::new();
+
+    let mut push_layer = |layer: &'static str, path: PathBuf, require_toml: bool| {
+        if !searched_dirs.contains(&path) {
+            searched_dirs.push(path.clone());
+        }
+        let exists = path.is_dir();
+        let active_dir = exists && (!require_toml || dir_has_toml_files(&path));
+        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let active = active_dir && !seen_canon.contains(&canon);
+        if active {
+            seen_canon.push(canon);
+            active_dirs.push(path.clone());
+        }
+        layers.push(MaterialLayerInfo { layer, path, exists, active });
+    };
+
+    // Ordered lowest -> highest precedence among disk layers (all overlay on top of embedded).
+    for dir in ancestor_dirs.into_iter().rev() {
+        push_layer("dev_ancestor", dir, true);
+    }
+    for dir in sibling_candidates.into_iter().rev() {
+        push_layer("install", dir, true);
+    }
+    for dir in env_dirs.into_iter().rev() {
+        push_layer("NYX_MATERIALS", dir, false);
+    }
+    if let Some(ref ud) = user_dir {
+        if !searched_dirs.contains(ud) {
+            searched_dirs.push(ud.clone());
+        }
+        let exists = ud.is_dir();
+        let canon = ud.canonicalize().unwrap_or_else(|_| ud.clone());
+        if exists {
+            active_dirs.retain(|p| p.canonicalize().unwrap_or_else(|_| p.clone()) != canon);
+            active_dirs.push(ud.clone());
+        }
+        layers.push(MaterialLayerInfo { layer: "workspace", path: ud.clone(), exists, active: exists });
+    }
+
+    MaterialPathsReport {
+        executable,
+        embedded_count: embedded_count(),
+        precedence: MATERIAL_PRECEDENCE,
+        active_dirs,
+        searched_dirs,
+        user_materials_dir: user_dir,
+        layers,
+    }
+}
+
+/// Loads `nyx_materials::EMBEDDED_MATERIALS` as the lowest-priority base layer, overlaid in precedence order:
+/// `embedded < sibling/share (<install_root>/materials) < NYX_MATERIALS < user_materials_dir()` (`dirs[0]` beats `dirs[1]`).
+/// Broken files are reported in `notes` without hiding valid materials; missing folder notes are suppressed when embedded loads cleanly.
 pub fn load_library(dirs: &[PathBuf]) -> (Library, Vec<String>) {
     let mut notes = vec![];
+    let embedded_map: std::collections::BTreeMap<String, String> = nyx_materials::EMBEDDED_MATERIALS
+        .iter()
+        .map(|(stem, body)| ((*stem).to_string(), (*body).to_string()))
+        .collect();
+    let (mut lib, embedded_errs) = Library::default().with_texts_lossy(&embedded_map);
+    notes.extend(embedded_errs.iter().map(|e| format!("embedded materials: {e}")));
+    let embedded_ok = !lib.is_empty() && embedded_errs.is_empty();
+
     let mut dedup: Vec<PathBuf> = vec![];
     let mut seen_canon: Vec<PathBuf> = vec![];
     for d in dirs {
@@ -140,37 +282,34 @@ pub fn load_library(dirs: &[PathBuf]) -> (Library, Vec<String>) {
         }
     }
 
-    let mut lib = Library::default();
-    let mut has_base = false;
+    let user_dir = user_materials_dir().filter(|p| p.is_dir());
+    let user_canon = user_dir.as_ref().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()));
+
     for d in dedup.iter().rev() {
-        if !d.is_dir() {
-            notes.push(format!("{}: material folder does not exist", d.display()));
+        let canon = d.canonicalize().unwrap_or_else(|_| d.clone());
+        if user_canon.as_ref() == Some(&canon) {
             continue;
         }
-        if !has_base {
-            let (loaded, errs) = Library::load_dir_lossy(d);
-            notes.extend(errs.iter().map(|e| format!("{}: {e}", d.display())));
-            lib = loaded;
-            has_base = true;
-        } else {
-            let texts = read_toml_map(d, &mut notes);
-            if !texts.is_empty() {
-                let (merged, errs) = lib.with_texts_lossy(&texts);
-                lib = merged;
-                notes.extend(errs.iter().map(|e| format!("{}: {e}", d.display())));
+        if !d.is_dir() {
+            if !embedded_ok {
+                notes.push(format!("{}: material folder does not exist", d.display()));
             }
+            continue;
+        }
+        let texts = read_toml_map(d, &mut notes);
+        if !texts.is_empty() {
+            let (merged, errs) = lib.with_texts_lossy(&texts);
+            lib = merged;
+            notes.extend(errs.iter().map(|e| format!("{}: {e}", d.display())));
         }
     }
 
-    if let Some(user_dir) = user_materials_dir().filter(|p| p.is_dir()) {
-        let user_canon = user_dir.canonicalize().unwrap_or_else(|_| user_dir.clone());
-        if !seen_canon.contains(&user_canon) {
-            let texts = read_toml_map(&user_dir, &mut notes);
-            if !texts.is_empty() {
-                let (merged, errs) = lib.with_texts_lossy(&texts);
-                lib = merged;
-                notes.extend(errs.iter().map(|e| format!("{}: {e}", user_dir.display())));
-            }
+    if let Some(user_dir) = user_dir {
+        let texts = read_toml_map(&user_dir, &mut notes);
+        if !texts.is_empty() {
+            let (merged, errs) = lib.with_texts_lossy(&texts);
+            lib = merged;
+            notes.extend(errs.iter().map(|e| format!("{}: {e}", user_dir.display())));
         }
     }
 

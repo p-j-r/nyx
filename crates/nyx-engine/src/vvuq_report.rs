@@ -645,6 +645,14 @@ pub fn vvuq_report_schema() -> Value {
                     "warnings": {
                         "type": "array",
                         "items": { "$ref": "#/$defs/diagnostic_warning" }
+                    },
+                    "active_regions": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "pml_regions": {
+                        "type": "array",
+                        "items": { "type": "string" }
                     }
                 }
             },
@@ -822,6 +830,7 @@ pub fn vvuq_report_exemplar() -> VvuqReportV1 {
                     severity: DiagnosticSeverity::Warning,
                     message: "region 'bar' (material 'copper_4k' [thermal]): approximate RRR=100 copper fit".into(),
                 }],
+                ..Default::default()
             }),
             error_budget: Some(NumericalErrorBudget {
                 algebraic_rel: 1.25e-15,

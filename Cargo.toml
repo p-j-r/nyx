@@ -10,6 +10,7 @@ members = [
     "crates/nyx-analysis",
     "crates/nyx-store",
     "crates/nyx-storage",
+    "crates/nyx-materials",
     "crates/nyx-engine",
     "crates/nyx-mcp",
     "crates/nyx-script",

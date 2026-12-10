@@ -35,6 +35,10 @@ pub enum PhysicsLintCode {
     NonPlanarWavePort,
     PmlTooClose,
     LambdaPerH,
+    MaterialOnInactiveDomain,
+    UnintentionalInactiveHole,
+    InvalidActiveDomains,
+    OrphanPmlRegions,
 }
 
 impl PhysicsLintCode {
@@ -46,6 +50,10 @@ impl PhysicsLintCode {
             PhysicsLintCode::NonPlanarWavePort => "NON_PLANAR_WAVE_PORT",
             PhysicsLintCode::PmlTooClose => "PML_TOO_CLOSE",
             PhysicsLintCode::LambdaPerH => "LAMBDA_PER_H",
+            PhysicsLintCode::MaterialOnInactiveDomain => "MATERIAL_ON_INACTIVE_DOMAIN",
+            PhysicsLintCode::UnintentionalInactiveHole => "UNINTENTIONAL_INACTIVE_HOLE",
+            PhysicsLintCode::InvalidActiveDomains => "INVALID_ACTIVE_DOMAINS",
+            PhysicsLintCode::OrphanPmlRegions => "ORPHAN_PML_REGIONS",
         }
     }
 }
@@ -647,6 +655,69 @@ pub fn physics_lint(
         let phys_desc = registry.get(phys);
         let mesh = project.mesh_for(phys);
 
+        if mesh.active_domains.is_some() {
+            match crate::meshing::audit_active_domains(ev, &labels, mesh, spec) {
+                Ok(issues) => {
+                    for issue in issues {
+                        let code = match issue.kind {
+                            crate::meshing::ActiveDomainIssueKind::MaterialOnInactive => {
+                                PhysicsLintCode::MaterialOnInactiveDomain
+                            }
+                            crate::meshing::ActiveDomainIssueKind::UnintentionalHole => {
+                                PhysicsLintCode::UnintentionalInactiveHole
+                            }
+                        };
+                        findings.push(LintFinding {
+                            code: code.into(),
+                            severity: LintSeverity::Error,
+                            message: issue.message,
+                            entities: issue.entities,
+                            xyz: issue.xyz,
+                            measured: 1.0,
+                            threshold: 0.0,
+                            suggested_selector: None,
+                            suggested_fix: issue.suggested_fix,
+                        });
+                    }
+                }
+                Err(e) => {
+                    findings.push(LintFinding {
+                        code: PhysicsLintCode::InvalidActiveDomains.into(),
+                        severity: LintSeverity::Error,
+                        message: e.to_string(),
+                        entities: mesh.active_domains.clone().unwrap_or_default(),
+                        xyz: ev.bounds().center(),
+                        measured: 0.0,
+                        threshold: 1.0,
+                        suggested_selector: None,
+                        suggested_fix:
+                            "Check `geometry_names` for valid region names in `active_domains` and `exclude_domains`"
+                                .to_string(),
+                    });
+                }
+            }
+        }
+
+        if !ev.pml_regions().is_empty() && !spec.auto_pml {
+            for w in crate::pml::audit_orphan_pml_regions_for_mesh(ev, spec, phys, mesh.active_domains.as_deref()) {
+                if w.severity == nyx_physics::DiagnosticSeverity::Error {
+                    findings.push(LintFinding {
+                        code: PhysicsLintCode::OrphanPmlRegions.into(),
+                        severity: LintSeverity::Error,
+                        message: w.message,
+                        entities: vec![phys.to_string()],
+                        xyz: ev.bounds().center(),
+                        measured: 0.0,
+                        threshold: 1.0,
+                        suggested_selector: None,
+                        suggested_fix: format!(
+                            "Call `add_pml_conditions(physics=\"{phys}\", auto_scale=True)` or set `allow_orphan_pml = true`."
+                        ),
+                    });
+                }
+            }
+        }
+
         let mut resolved_bcs: Vec<(usize, &BcSpec, Applies, ResolvedBcTarget)> = Vec::with_capacity(spec.bcs.len());
         for (idx, bc) in spec.bcs.iter().enumerate() {
             let applies = phys_desc
@@ -795,6 +866,11 @@ pub fn physics_lint(
                     if !keep.contains(&d.id) {
                         excluded.insert(d.id);
                     }
+                }
+            }
+            for pat in mesh.exclude_domains.iter().chain(spec.exclude_domains.iter()) {
+                if let Ok(ids) = crate::meshing::resolve_domains(&labels, pat) {
+                    excluded.extend(ids);
                 }
             }
             for bc in spec.bcs.iter().filter(|b| b.kind == "conductor") {

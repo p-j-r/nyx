@@ -60,6 +60,7 @@ mod planar_v3_phase3;
 mod pr1_engine_fixes;
 mod pr2_capabilities_regression;
 mod pr2_engine_ext;
+mod pr_b_sos;
 mod preview;
 mod queue;
 mod reduce;

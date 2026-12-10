@@ -326,6 +326,37 @@ pub fn compute_standard_layout(
     }
 }
 
+/// Key filesystem paths surfaced in installer completion summaries (`cli` and `gui`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallSummaryPaths {
+    pub executable: PathBuf,
+    pub bundled_materials: PathBuf,
+    pub workspace_materials: Option<PathBuf>,
+}
+
+/// Computes the installed executable path, bundled `materials/` folder path, and `<workspace>/materials` overlay path.
+pub fn compute_install_summary_paths(
+    os: TargetOs,
+    install_root: &Path,
+    scope: InstallScope,
+    paths: &HostPaths,
+    workspace_dir: Option<&Path>,
+) -> InstallSummaryPaths {
+    let layout = compute_standard_layout(os, install_root, scope, paths);
+    let executable = layout.bin_dir.join(crate::bundle::exe_filename("nyx", os));
+    let bundled_materials = layout.resource_dir.join("materials");
+    let workspace_materials = workspace_dir.map(|ws| ws.join("materials")).or_else(|| {
+        let env = paths.workspace_config_env(os);
+        let (ws, _) = nyx_store::workspace::resolve_workspace_root_with(&env);
+        Some(ws.join("materials"))
+    });
+    InstallSummaryPaths {
+        executable,
+        bundled_materials,
+        workspace_materials,
+    }
+}
+
 /// Shared Unix atomic symlink replacement honoring foreign files unless `force`.
 pub fn create_symlink_atomic(
     target: &Path,

@@ -111,6 +111,10 @@ pub struct SolverDiagnostics {
     pub cholesky_fallbacks: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<DiagnosticWarning>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_regions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pml_regions: Vec<String>,
 }
 
 /// Spatial discretization uncertainty estimate (Prager–Synge bound, 3-grid Roache GCI, 2-grid delta, or indicator).

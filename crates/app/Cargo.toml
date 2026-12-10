@@ -7,6 +7,14 @@ rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "nyx"
+path = "src/main.rs"
+
+[[bin]]
+name = "nyx_com"
+path = "src/bin/nyx_com.rs"
+
 [dependencies]
 nyx-engine = { path = "../nyx-engine" }
 nyx-connect = { path = "../nyx-connect" }

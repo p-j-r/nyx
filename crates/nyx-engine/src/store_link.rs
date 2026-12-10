@@ -848,6 +848,7 @@ mod tests {
             materials: Default::default(),
             bcs: vec![],
             params: Default::default(),
+            ..Default::default()
         });
         let dfs_card = card_of(&serde_json::to_value(&p_dfs).unwrap());
         assert_eq!(dfs_card.summary, "2D · Electrostatics · 2 regions");
@@ -880,6 +881,7 @@ mod tests {
             materials: Default::default(),
             bcs: vec![],
             params: Default::default(),
+            ..Default::default()
         });
         let ems_card = card_of(&serde_json::to_value(&p_ems).unwrap());
         assert_eq!(ems_card.summary, "3D (swept) · EM waves (cavity) · 1 region");

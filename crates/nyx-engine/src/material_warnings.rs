@@ -154,13 +154,8 @@ pub(crate) fn finalize(
         let diag = result.diagnostics.get_or_insert_with(|| SolverDiagnostics {
             solver_kind: format!("{}.{}", spec.physics, spec.study.kind),
             converged: true,
-            iterations: None,
-            restarts: None,
             max_algebraic_residual: 0.0,
-            per_mode_residuals: Vec::new(),
-            rcond_estimate: None,
-            cholesky_fallbacks: 0,
-            warnings: Vec::new(),
+            ..Default::default()
         });
         let mut existing: BTreeSet<(String, String)> =
             diag.warnings.iter().map(|w| (w.code.clone(), w.message.clone())).collect();

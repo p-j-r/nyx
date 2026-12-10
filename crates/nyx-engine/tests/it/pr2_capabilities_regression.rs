@@ -707,7 +707,7 @@ fn v052_pr2_sheet2d_eval_fdtd_monitors_and_active_domains() {
         "set_material",
         json!({ "physics": "sms", "region": "prune", "material": { "E": 100e9, "nu": 0.3, "rho": 7800.0 } }),
     );
-    cmd(&mut ea, "set_mesh", json!({ "active_domains": ["keep"] }));
+    cmd(&mut ea, "set_mesh", json!({ "active_domains": ["keep"], "allow_inactive_materials": true }));
     cmd(
         &mut ea,
         "add_condition",

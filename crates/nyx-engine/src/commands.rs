@@ -720,7 +720,7 @@ impl Engine {
             cmd("set_condition", "Add or update a boundary or domain condition", "Updates an existing condition (by `index`, or matching `kind` and `on`) or appends a new one when no matching condition exists.", Edit,
                 schema(vec![("physics", phys()), ("on", text("selector, boundary or region")), ("kind", text("condition kind (see describe_physics)")), ("params", object("condition parameters")), ("index", int("optional 0-based condition index to replace directly"))], &["physics", "on", "kind"])),
             cmd("remove_condition", "Remove a condition", "By its position (from 0) in the physics' list, as project_info shows.", Edit, schema(vec![("physics", phys()), ("index", int("position from 0"))], &["physics", "index"])),
-            cmd("set_physics_params", "Set the options of a physics", "", Edit, schema(vec![("physics", phys()), ("params", object("physics options"))], &["physics", "params"])),
+            cmd("set_physics_params", "Set the options of a physics", "Sets physics solver options and optional policy flags (`auto_pml`, `allow_orphan_pml`, `allow_inactive_materials`, `allow_inactive_holes`, `exclude_domains`).", Edit, schema(vec![("physics", phys()), ("params", object("physics options"))], &["physics", "params"])),
             cmd("remove_physics", "Remove a physics from the project", "", Edit, schema(vec![("physics", phys())], &["physics"])),
             cmd("set_active", "Set the active physics", "The one solved by default.", Edit, schema(vec![("physics", phys())], &["physics"])),
             cmd(
@@ -865,6 +865,9 @@ impl Engine {
                     ("first_layer", json!({ "type": ["number", "null"], "exclusiveMinimum": 0, "description": "3D boundary-layer inflation: global first prism layer thickness in metres (> 0); null defaults to h / 20 when boundary_layers is set" })),
                     ("growth_ratio", json!({ "type": ["number", "null"], "minimum": 1.0, "description": "3D boundary-layer inflation: global layer thickness growth ratio (>= 1.0); null defaults to 1.2" })),
                     ("active_domains", json!({ "type": ["array", "null"], "items": { "type": "string" }, "description": "mesh only these regions (names or name* patterns); the other cells are dropped and the region names are kept, so fields still pair by region name across meshes; null meshes every region" })),
+                    ("exclude_domains", json!({ "type": ["array", "null"], "items": { "type": "string" }, "description": "regions explicitly excluded from active_domains without triggering unintentional_inactive_hole; null clears" })),
+                    ("allow_inactive_materials", json!({ "type": ["boolean", "null"], "description": "allow material assignments on regions excluded by active_domains (default false)" })),
+                    ("allow_inactive_holes", json!({ "type": ["boolean", "null"], "description": "allow topological holes when active_domains excludes interior/prefix-matched regions (default false)" })),
                     ("physics", text("edit the settings this physics is meshed with on its own (per-physics meshing; it starts from the project mesh settings); fields of physics on different meshes are transferred by region name")),
                     ("own", boolean("with physics: false drops the physics' own mesh settings so it uses the project mesh again")),
                     ("sweep", json!({ "type": ["array", "null"], "items": { "type": "object", "properties": { "thickness": { "type": "number", "description": "thickness of the layer along sweep_axis, metres" }, "n": { "type": "integer", "description": "cells across the thickness" }, "domain_offset": { "type": "integer", "description": "added to the domain numbers of the layer's cells" }, "fill": { "type": "string", "description": "region name: every cell of the layer belongs to it" }, "regions": { "type": "object", "description": "optional per-layer region remap { source_region: target_region } in this layer" } }, "required": ["thickness", "n"] }, "description": "layers to sweep a 2D cross-section or 3D geometry model along sweep_axis (default Y)" })),
@@ -1690,7 +1693,8 @@ impl Engine {
             }
             "set_physics_params" => {
                 let params = args.get("params").cloned().unwrap_or(Value::Null);
-                self.project.need_spec(get_str(args, "physics")?)?.params = params;
+                let spec = self.project.need_spec(get_str(args, "physics")?)?;
+                spec.params = crate::project::apply_problem_meta_params(spec, params)?;
                 ok()
             }
             "remove_physics" => {
@@ -3050,6 +3054,32 @@ impl Engine {
                         }
                     }
                 }
+                "exclude_domains" => {
+                    s.exclude_domains = if v.is_null() {
+                        Vec::new()
+                    } else {
+                        let names: Option<Vec<String>> =
+                            v.as_array().and_then(|xs| xs.iter().map(|x| x.as_str().map(|t| t.trim().to_string())).collect());
+                        match names {
+                            Some(n) if n.iter().all(|x| !x.is_empty()) => n,
+                            _ => return Err(Error::invalid("`exclude_domains` is a list of non-empty region names, or null")),
+                        }
+                    }
+                }
+                "allow_inactive_materials" => {
+                    s.allow_inactive_materials = if v.is_null() {
+                        false
+                    } else {
+                        v.as_bool().ok_or_else(|| Error::invalid("`allow_inactive_materials` is true, false, or null"))?
+                    }
+                }
+                "allow_inactive_holes" => {
+                    s.allow_inactive_holes = if v.is_null() {
+                        false
+                    } else {
+                        v.as_bool().ok_or_else(|| Error::invalid("`allow_inactive_holes` is true, false, or null"))?
+                    }
+                }
                 "h" => s.h = v.as_f64().ok_or_else(|| Error::invalid("`h` is a number in metres"))?,
                 "adapt_scale" => {
                     s.adapt_scale = if v.is_null() {
@@ -3346,7 +3376,7 @@ impl Engine {
                 }
                 other => {
                     return Err(Error::invalid(format!(
-                        "set_mesh has no field '{other}' (h, adapt_scale, adapt_grade, adapt_max_cells, physics_sizing, points_per_wavelength, pml_mode, structured_pml, max_dev, curved, gap_cells, z_coarsen, max_cells, dz_min, max_z_slabs, z_growth_ratio, max_steiner_multiplier, strict_mesh, singular_edges, quarter_point_xi, corner_grading, target_tol, adapt_passes, adapt_rel_tol, adapt_growth, retain_amr_data, adapt_goal, boundary_layers, first_layer, growth_ratio, sweep, sweep_axis, active_domains, physics, own)"
+                        "set_mesh has no field '{other}' (h, adapt_scale, adapt_grade, adapt_max_cells, physics_sizing, points_per_wavelength, pml_mode, structured_pml, max_dev, curved, gap_cells, z_coarsen, max_cells, dz_min, max_z_slabs, z_growth_ratio, max_steiner_multiplier, strict_mesh, singular_edges, quarter_point_xi, corner_grading, target_tol, adapt_passes, adapt_rel_tol, adapt_growth, retain_amr_data, adapt_goal, boundary_layers, first_layer, growth_ratio, sweep, sweep_axis, active_domains, exclude_domains, allow_inactive_materials, allow_inactive_holes, physics, own)"
                     )))
                 }
             }
@@ -3688,9 +3718,24 @@ impl Engine {
                     })
                 };
 
+                let (active_regions, pml_regions) = {
+                    let (mut ar, mut pr) = crate::solve::model_region_summary(&v.model);
+                    if let Some(d) = &r.diagnostics {
+                        if !d.active_regions.is_empty() {
+                            ar = d.active_regions.clone();
+                        }
+                        if !d.pml_regions.is_empty() {
+                            pr = d.pml_regions.clone();
+                        }
+                    }
+                    (ar, pr)
+                };
+
                 json!({
                     "physics": k, "study": r.study, "order": r.order, "dim": r.dim, "dofs": r.dofs, "seconds": r.seconds,
                     "time_convention": "exp(+j*omega*t)",
+                    "active_regions": active_regions,
+                    "pml_regions": pml_regions,
                     "stale": self.is_stale(k), "age_s": self.result_age(k), "validated": self.validated_json(k),
                     "diagnostics": r.diagnostics, "error_budget": r.error_budget,
                     "degeneracy_groups": degeneracy_groups,

@@ -1136,3 +1136,89 @@ fn compute_profile_persists_and_rolls_back_and_nonfatal_calibration_on_fake_bin(
         .iter()
         .any(|c| c.name == "compute_profile"));
 }
+
+#[test]
+fn install_summary_paths_and_cli_report_include_executable_and_materials_folders() {
+    let sb = TempSandbox::new("summary_paths");
+    let os = TargetOs::current();
+    let paths = HostPaths::sandboxed(&sb.root, os);
+    let prefix = if os == TargetOs::Macos {
+        sb.root.join("Apps/Nyx.app")
+    } else {
+        sb.root.join("install_root")
+    };
+    let ws = sb.root.join("my_workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let nyx_name = if os == TargetOs::Windows {
+        "nyx.exe"
+    } else {
+        "nyx"
+    };
+    let mut items: Vec<(&str, FileBase, FileRole, &[u8])> = vec![
+        (nyx_name, FileBase::Bin, FileRole::Binary, b"nyx-bin"),
+        (
+            "materials/silicon.toml",
+            FileBase::Resource,
+            FileRole::Asset,
+            b"name = \"silicon\"\n",
+        ),
+    ];
+    if os == TargetOs::Windows {
+        items.push(("nyx.com", FileBase::Bin, FileRole::Binary, b"nyx-com-bin"));
+    }
+    let pack = build_test_nyxpack(&sb.root, os, "0.8.0", &items);
+    let backend = FakePlatformBackend::new(os);
+    let inspector = FakeProcessInspector::default();
+    let mut opts = base_tx_opts(prefix.clone());
+    opts.workspace_dir = Some(ws.clone());
+    opts.calibrate = false;
+
+    let rep = run_install_or_upgrade(
+        "install",
+        &PayloadSource::NyxPack { path: pack },
+        &opts,
+        &backend,
+        &inspector,
+        &paths,
+        &mut |_| {},
+    )
+    .expect("hermetic install with materials + workspace");
+    assert!(rep.ok);
+
+    let summary_paths = nyx_install::platform::compute_install_summary_paths(
+        os,
+        &prefix,
+        InstallScope::User,
+        &paths,
+        Some(&ws),
+    );
+    assert!(
+        summary_paths.executable.ends_with(nyx_name),
+        "unexpected executable path: {:?}",
+        summary_paths.executable
+    );
+    assert!(
+        summary_paths.bundled_materials.ends_with("materials"),
+        "unexpected bundled materials path: {:?}",
+        summary_paths.bundled_materials
+    );
+    assert_eq!(
+        summary_paths.workspace_materials.as_deref(),
+        Some(ws.join("materials").as_path())
+    );
+
+    let summary_text = nyx_install::cli::format_human_report_summary(&rep, os, &paths, Some(&ws));
+    assert!(
+        summary_text.contains(&summary_paths.executable.display().to_string()),
+        "missing executable path in summary:\n{summary_text}"
+    );
+    assert!(
+        summary_text.contains(&summary_paths.bundled_materials.display().to_string()),
+        "missing bundled materials path in summary:\n{summary_text}"
+    );
+    assert!(
+        summary_text.contains(&ws.join("materials").display().to_string()),
+        "missing workspace materials path in summary:\n{summary_text}"
+    );
+}

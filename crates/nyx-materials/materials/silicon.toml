@@ -1,0 +1,91 @@
+# Single-crystal silicon at room temperature. Crystal axes along the cube edges (orientation is set in the project).
+# Every table carries its own source; a value that is only approximate says so in its source text.
+format = 2
+name = "silicon"
+description = "Single-crystal Si [100] at 293 K (Hopcroft 2010 cubic elastic + Li 1980 IR index 1.2-14 um, n=3.4757 at 1.55 um) — baseline vs silicon_salzberg, silicon_palik, silicon_mcskimin, silicon_4k."
+kind = "semiconductor"
+point_group = "m-3m"
+reference_temperature = "293.15 K"
+source = { cite = "Compiled from the per-table sources below. Density 2329 kg/m^3 (2.329 g/cm^3): El-Cat silicon properties page and Sydor/Ohara data sheet (2.33 g/cm^3), checked 2026-11-04", verified = "2026-11-04" }
+density = "2329 kg/m^3"
+
+[elastic]
+class = "cubic"
+unit = "GPa"
+c11 = 165.6
+c12 = 63.9
+c44 = 79.5
+source = { cite = "M. A. Hopcroft, W. D. Nix, T. W. Kenny, What is the Young's modulus of silicon?, J. Microelectromech. Syst. 19, 229-238 (2010), table of elastic constants (c11 165.6, c12 63.9, c44 79.5 GPa, rounded as in the paper)", url = "https://sites.engineering.ucsb.edu/~sumita/courses/Courses/ME141B/HopcroftJMEMS.pdf", verified = "2026-11-04" }
+
+[thermal]
+conductivity = 148.0
+conductivity_unit = "W/(m*K)"
+specific_heat = "700 J/(kg*K)"
+expansion = 2.6e-6
+expansion_unit = "1/K"
+source = [
+  { cite = "Thermal expansion 2.6e-6 1/K and specific heat 0.7 J/(g K): BYU cleanroom semiconductor constants; expansion also PVEducation general properties of silicon", url = "https://cleanroom.byu.edu/Semiconductor-Constants", verified = "2026-11-04" },
+  { cite = "APPROXIMATE thermal conductivity at 300 K: 148 W/(m K) (El-Cat silicon properties); other compilations give 130 (Ioffe NSM), 150 (PVEducation), 156; it depends on doping, isotopes and temperature", url = "https://www.el-cat.com/silicon-properties.htm", verified = "2026-11-04" },
+]
+
+[dielectric]
+eps_clamped = 11.7
+loss_tangent = 5.0e-6
+loss_ref_freq = "10 GHz"
+source = [
+  { cite = "APPROXIMATE static relative permittivity: 11.7 (PVEducation, Ioffe NSM); 11.9 is also quoted (El-Cat)", url = "https://www.pveducation.org/pvcdrom/materials/general-properties-of-silicon", verified = "2026-11-04" },
+  { cite = "APPROXIMATE room-temperature high-resistivity silicon microwave loss tangent (~5e-6 at 10 GHz)" },
+]
+
+[photoelastic]
+wavelength = "1.55 um"
+p11 = -0.094
+p12 = 0.017
+p44 = -0.051
+source = { cite = "APPROXIMATE crystalline Si photoelastic constants at 1.15-3.39 um (Biegelsen 1974 / Dixon 1967 / NumBAT library)" }
+
+[viscoelastic]
+unit = "mPa*s"
+eta11 = 5.9
+eta12 = 5.16
+eta44 = 0.62
+source = { cite = "APPROXIMATE room-temperature silicon Akhiezer phonon viscosity tensor (Mason & Bateman 1964 / NumBAT Si)" }
+
+[interfaces.sa]
+oxide = "SiO2"
+thickness = "2.0 nm"
+eps_r = 3.9
+tan_delta_tls_0 = 1.5e-3
+e_crit = "15 V/m"
+source = { cite = "APPROXIMATE native SiO2 substrate-air surface oxide thickness and TLS loss parameters" }
+
+[optical]
+wavelength_unit = "um"
+range = [1.2, 14.0]
+reference_temperature = "293.15 K"
+model = "tabulated"
+dn_dT = "1.87e-4 1/K"
+source = [
+  { cite = "H. H. Li, Refractive index of silicon and germanium and its wavelength and temperature derivatives, J. Phys. Chem. Ref. Data 9, 561 (1980); table for 293 K as in the refractiveindex.info database (Si, Li-293K, CC0)", url = "https://refractiveindex.info/?shelf=main&book=Si&page=Li-293K", doi = "10.1063/1.555624", verified = "2026-11-04" },
+  { cite = "dn_dT: 1.87e-4 1/K at 295 K and 1.55 um, D. B. Frey, D. B. Leviton, T. J. Madison, Temperature-dependent refractive index of silicon and germanium, Proc. SPIE 6273 (2006), arXiv:physics/0606168, as quoted in a secondary compilation (photonica.io); Komma et al., Appl. Phys. Lett. 101, 041905 (2012) measured it at 1550 nm. It varies with wavelength and temperature, so it is applied as a constant shift", url = "https://arxiv.org/abs/physics/0606168", verified = "2026-11-04" },
+]
+data = [
+  [1.20, 3.5167], [1.22, 3.5133], [1.24, 3.5102], [1.26, 3.5072], [1.28, 3.5043], [1.30, 3.5016],
+  [1.32, 3.4990], [1.34, 3.4965], [1.36, 3.4941], [1.38, 3.4918], [1.40, 3.4896], [1.45, 3.4845],
+  [1.50, 3.4799], [1.55, 3.4757], [1.60, 3.4719], [1.65, 3.4684], [1.70, 3.4653], [1.80, 3.4597],
+  [1.90, 3.4550], [2.00, 3.4510], [2.25, 3.4431], [2.50, 3.4375], [2.75, 3.4334], [3.00, 3.4302],
+  [4.00, 3.4229], [5.00, 3.4195], [6.00, 3.4177], [7.00, 3.4165], [8.00, 3.4158], [9.00, 3.4153],
+  [10.0, 3.4150], [11.0, 3.4147], [12.0, 3.4145], [13.0, 3.4144], [14.0, 3.4142],
+]
+
+[nonlinear]
+T_range = [10.0, 500.0]
+
+[nonlinear.chi3]
+wavelength = "1.55 um"
+n_2 = "4.5e-18 m^2/W"
+beta_tpa = "5.0e-12 m/W"
+sigma_fca = "1.45e-21 m^2"
+k_fcd = "-1.35e-27 m^3"
+tau_c = "1.0 ns"
+source = { cite = "APPROXIMATE crystalline Si at 1550 nm: Kerr n_2 ~ 4.5e-18 m^2/W and two-photon absorption beta_TPA ~ 5.0e-12 m/W (0.5 cm/GW, A. D. Bristow, N. Rotenberg, H. M. van Driel, Appl. Phys. Lett. 90, 191104 (2007); Q. Lin, O. J. Painter, G. P. Agrawal, Opt. Express 15, 16604-16644 (2007)), Soref & Bennett (IEEE J. Quantum Electron. 23, 123 (1987)) linearized free-carrier absorption sigma_FCA = 1.45e-21 m^2 and dispersion k_FCD ~ -1.35e-27 m^3, with representative SOI waveguide carrier lifetime tau_c ~ 1 ns", doi = "10.1063/1.2737359" }

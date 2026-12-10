@@ -261,43 +261,88 @@ fn has_gui_display(paths: &HostPaths) -> bool {
     }
 }
 
-fn print_human_report(r: &InstallReport, quiet: bool) {
-    if quiet {
-        return;
-    }
-    println!(
-        "nyx {} {}: {} ({})",
+pub fn format_human_report_summary(
+    r: &InstallReport,
+    os: crate::manifest::TargetOs,
+    paths: &HostPaths,
+    workspace_override: Option<&Path>,
+) -> String {
+    let mut out = format!(
+        "nyx {} {}: {} ({})\n",
         r.action,
         if r.dry_run { "preview" } else { "complete" },
         r.install_root,
         r.nyx_version.as_deref().unwrap_or("unknown")
     );
+    if !r.install_root.is_empty() && r.action != "uninstall" {
+        let summary = crate::platform::compute_install_summary_paths(
+            os,
+            Path::new(&r.install_root),
+            r.scope,
+            paths,
+            workspace_override,
+        );
+        out.push_str(&format!(
+            "  executable:      {}\n",
+            summary.executable.display()
+        ));
+        out.push_str(&format!(
+            "  materials (lib): {}\n",
+            summary.bundled_materials.display()
+        ));
+        if let Some(ref ws_mat) = summary.workspace_materials {
+            out.push_str(&format!("  materials (ws):  {}\n", ws_mat.display()));
+        }
+    }
     if r.files_written > 0 {
-        println!("  files installed: {}", r.files_written);
+        out.push_str(&format!("  files installed: {}\n", r.files_written));
     }
     if r.files_removed > 0 {
-        println!("  files removed:   {}", r.files_removed);
+        out.push_str(&format!("  files removed:   {}\n", r.files_removed));
     }
     if r.path_updated {
-        println!("  PATH updated:    yes");
+        out.push_str("  PATH updated:    yes\n");
     }
     if r.desktop_updated {
-        println!("  desktop entries: updated");
+        out.push_str("  desktop entries: updated\n");
     }
     if r.file_assoc_updated {
-        println!("  file assocs:     updated");
+        out.push_str("  file assocs:     updated\n");
     }
     for h in &r.ai_hosts {
-        println!("  AI host {:<15} {} ({})", h.id, h.action, h.status);
+        out.push_str(&format!(
+            "  AI host {:<15} {} ({})\n",
+            h.id, h.action, h.status
+        ));
     }
     for c in &r.doctor_checks {
-        println!("  check {:<20} [{}] {}", c.name, c.status, c.detail);
-    }
-    for w in &r.warnings {
-        eprintln!("warning: {w}");
+        out.push_str(&format!(
+            "  check {:<20} [{}] {}\n",
+            c.name, c.status, c.detail
+        ));
     }
     for n in &r.next_steps {
-        println!("next: {n}");
+        out.push_str(&format!("next: {n}\n"));
+    }
+    out
+}
+
+fn print_human_report(
+    r: &InstallReport,
+    os: crate::manifest::TargetOs,
+    paths: &HostPaths,
+    workspace_override: Option<&Path>,
+    quiet: bool,
+) {
+    if quiet {
+        return;
+    }
+    print!(
+        "{}",
+        format_human_report_summary(r, os, paths, workspace_override)
+    );
+    for w in &r.warnings {
+        eprintln!("warning: {w}");
     }
 }
 
@@ -746,7 +791,13 @@ pub fn entry() -> i32 {
                     serde_json::to_string_pretty(&report).unwrap_or_default()
                 );
             } else {
-                print_human_report(&report, parsed.quiet);
+                print_human_report(
+                    &report,
+                    backend.os(),
+                    &paths,
+                    parsed.tx.workspace_dir.as_deref(),
+                    parsed.quiet,
+                );
                 if resolved_action == Action::Status && !parsed.quiet {
                     println!("  workspace:       {}", resolved_workspace_display(&paths));
                     let cfg_env = paths.workspace_config_env(backend.os());

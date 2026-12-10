@@ -1,0 +1,45 @@
+# Silver: optical data (Lorentz-Drude fit of Rakic et al. 1998) + bulk room-temperature mechanical/thermal/electrical baseline.
+format = 2
+name = "silver"
+description = "Evaporated Ag wide-band Lorentz-Drude fit at 293 K (Rakic 1998, 0.25-12.4 um; E=83 GPa, sigma=6.30e7 S/m) — broadband analytical baseline vs sharper NIR experimental silver_johnson."
+kind = "metal"
+point_group = "isotropic"
+reference_temperature = "293.15 K"
+source = { cite = "APPROXIMATE bulk polycrystalline mechanics/thermal/electrical + verified Rakic et al. 1998 [optical] fit (0.248-12.4 um)", doi = "10.1364/AO.37.005271" }
+density = "10490 kg/m^3"
+
+[elastic]
+unit = "GPa"
+E = 83.0
+nu = 0.37
+source = { cite = "APPROXIMATE polycrystalline bulk silver handbook values at 293 K (thin-film modulus depends on grain size and deposition conditions)" }
+
+[thermal]
+conductivity = 429.0
+conductivity_unit = "W/(m*K)"
+specific_heat = "235 J/(kg*K)"
+expansion = 18.9e-6
+expansion_unit = "1/K"
+source = { cite = "APPROXIMATE standard bulk silver thermophysical handbook values at 300 K" }
+
+[electrical]
+conductivity = 6.30e7
+conductivity_unit = "S/m"
+source = { cite = "APPROXIMATE bulk pure silver DC conductivity at 293 K" }
+
+[optical]
+wavelength_unit = "um"
+range = [0.2480, 12.398]
+model = "drude_lorentz"
+frequency_unit = "eV"
+plasma_frequency = 9.01
+damping = 0.048
+drude_weight = 0.845
+oscillators = [
+  [0.065, 0.816, 3.886],
+  [0.124, 4.481, 0.452],
+  [0.011, 8.185, 0.065],
+  [0.840, 9.083, 0.916],
+  [5.646, 20.29, 2.419],
+]
+source = { cite = "A. D. Rakic, A. B. Djurisic, J. M. Elazar, M. L. Majewski, Optical properties of metallic films for vertical-cavity optoelectronic devices, Appl. Opt. 37, 5271-5283 (1998), Lorentz-Drude (LD) model; parameters in eV; compared with the n,k table the refractiveindex.info database computes from them", url = "https://refractiveindex.info/?shelf=main&book=Ag&page=Rakic-LD", doi = "10.1364/AO.37.005271", verified = "2026-11-04" }
