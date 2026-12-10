@@ -6560,7 +6560,7 @@
         "oneOf": [
           {
             "additionalProperties": false,
-            "description": "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k). Supports cylindrical conformal bending (`bend_radius`) and region-confined mode filtering/sorting (`guided_in`, `min_fraction`, `sort_by_neff`).",
+            "description": "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k). Supports cylindrical conformal bending (`bend_radius`), region-confined filtering (`guided_in`, `min_fraction`, `sort_by_neff`), effective-index windowing (`min_neff`, `max_neff`), and cutoff-aware guided filtering (`guided_only`, `cladding_domains`).",
             "properties": {
               "kind": {
                 "const": "modes"
@@ -6572,6 +6572,14 @@
                     "default": 0.0,
                     "description": "Cylindrical bend radius [m]. optional in-plane bend radius R_bend in metres along x (0 disables bending)",
                     "type": "number"
+                  },
+                  "cladding_domains": {
+                    "default": [],
+                    "description": "Cladding domains. optional region name(s) explicitly designating cladding domains for cladding_n_eff_cutoff",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
                   },
                   "evanescent": {
                     "default": false,
@@ -6589,11 +6597,26 @@
                     "description": "Guided region(s). optional region name or comma-separated region list to filter guided modes by power fraction",
                     "type": "string"
                   },
+                  "guided_only": {
+                    "default": false,
+                    "description": "Guided modes only. retain only guided core modes above cladding_n_eff_cutoff + 1e-4 (when min_neff is omitted) and auto-raise default n_target to n_max_core",
+                    "type": "boolean"
+                  },
+                  "max_neff": {
+                    "default": 0.0,
+                    "description": "Maximum Re(n_eff). optional upper bound on Re(n_eff) to retain modes",
+                    "type": "number"
+                  },
                   "min_fraction": {
                     "default": 0.0,
                     "description": "Minimum guided fraction. minimum electric-energy fraction in `guided_in` region(s) required to retain a mode (defaults to 0.2 when `guided_in` is set)",
                     "maximum": 1.0,
                     "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "min_neff": {
+                    "default": 0.0,
+                    "description": "Minimum Re(n_eff). optional lower bound on Re(n_eff) to retain modes; under guided_only defaults to cladding_n_eff_cutoff + 1e-4",
                     "type": "number"
                   },
                   "n_modes": {
@@ -7221,6 +7244,15 @@
                       "type": "number"
                     },
                     "type": "array"
+                  },
+                  "mode_selection": {
+                    "default": "nearest",
+                    "description": "Mode selection strategy. nearest: search modes closest to n_target; highest_guided: compute per-slice max core index n_max_domain and solve downward from n_max_domain + 0.05",
+                    "enum": [
+                      "nearest",
+                      "highest_guided"
+                    ],
+                    "type": "string"
                   },
                   "n_cells": {
                     "default": 10,
@@ -8126,7 +8158,7 @@
   "studies": [
     {
       "dims": "two",
-      "doc": "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k). Supports cylindrical conformal bending (`bend_radius`) and region-confined mode filtering/sorting (`guided_in`, `min_fraction`, `sort_by_neff`).",
+      "doc": "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k). Supports cylindrical conformal bending (`bend_radius`), region-confined filtering (`guided_in`, `min_fraction`, `sort_by_neff`), effective-index windowing (`min_neff`, `max_neff`), and cutoff-aware guided filtering (`guided_only`, `cladding_domains`).",
       "kind": "modes",
       "name": "Waveguide modes",
       "params": [
@@ -8177,6 +8209,54 @@
           },
           "label": "Number of modes",
           "name": "n_modes",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "optional lower bound on Re(n_eff) to retain modes; under guided_only defaults to cladding_n_eff_cutoff + 1e-4",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Minimum Re(n_eff)",
+          "name": "min_neff",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "optional upper bound on Re(n_eff) to retain modes",
+          "kind": {
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Maximum Re(n_eff)",
+          "name": "max_neff",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "retain only guided core modes above cladding_n_eff_cutoff + 1e-4 (when min_neff is omitted) and auto-raise default n_target to n_max_core",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Guided modes only",
+          "name": "guided_only",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "optional region name(s) explicitly designating cladding domains for cladding_n_eff_cutoff",
+          "kind": {
+            "default": [],
+            "type": "names"
+          },
+          "label": "Cladding domains",
+          "name": "cladding_domains",
           "required": false,
           "unit": ""
         },
@@ -9173,6 +9253,21 @@
           },
           "label": "Reconstruct 3D electric field",
           "name": "reconstruct_fields",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "nearest: search modes closest to n_target; highest_guided: compute per-slice max core index n_max_domain and solve downward from n_max_domain + 0.05",
+          "kind": {
+            "default": "nearest",
+            "options": [
+              "nearest",
+              "highest_guided"
+            ],
+            "type": "choice"
+          },
+          "label": "Mode selection strategy",
+          "name": "mode_selection",
           "required": false,
           "unit": ""
         },

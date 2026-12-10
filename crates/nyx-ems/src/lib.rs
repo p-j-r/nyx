@@ -126,10 +126,10 @@ pub use ports::{
     assemble_lumped_ports_3d, assemble_waveports_3d, validate_port_contacts_3d, AssembledLumpedPort, AssembledWavePort,
 };
 pub use problem::{
-    decode, symmetry_facet_flags, BlochBandsSpec, BlochKPoint, BranchTerminalGeom, DiffractionPortBc, LumpedElementBc,
-    LumpedElementTopology, LumpedJjBc, LumpedPortBc, LumpedPortSource, PlanarIeSpec, Problem, Sheet2dBc, Study,
-    SurfaceImpedanceBc, Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc, BLOCH_BANDS_POL_CHOICES,
-    CAVITY_SOLVER_CHOICES, DRIVEN_SOLVER_CHOICES, DRIVEN_SWEEP_MODE_CHOICES, IBC_MODE_CHOICES,
+    decode, symmetry_facet_flags, BlochBandsSpec, BlochKPoint, BranchTerminalGeom, DiffractionPortBc, EmeModeSelection,
+    LumpedElementBc, LumpedElementTopology, LumpedJjBc, LumpedPortBc, LumpedPortSource, PlanarIeSpec, Problem,
+    Sheet2dBc, Study, SurfaceImpedanceBc, Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc,
+    BLOCH_BANDS_POL_CHOICES, CAVITY_SOLVER_CHOICES, DRIVEN_SOLVER_CHOICES, DRIVEN_SWEEP_MODE_CHOICES, IBC_MODE_CHOICES,
     PLANAR_IE_SOLVER_CHOICES, PLANAR_IE_SWEEP_MODE_CHOICES, SYMMETRY_CHOICES, TD_BACKEND_CHOICES, TD_PRECISION_CHOICES,
 };
 pub use qnm::{
@@ -241,13 +241,38 @@ impl Physics for Ems {
             StudyDesc {
                 kind: "modes".into(),
                 name: "Waveguide modes".into(),
-                doc: "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k). Supports cylindrical conformal bending (`bend_radius`) and region-confined mode filtering/sorting (`guided_in`, `min_fraction`, `sort_by_neff`).".into(),
+                doc: "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k). Supports cylindrical conformal bending (`bend_radius`), region-confined filtering (`guided_in`, `min_fraction`, `sort_by_neff`), effective-index windowing (`min_neff`, `max_neff`), and cutoff-aware guided filtering (`guided_only`, `cladding_domains`).".into(),
                 dims: Dims::Two,
                 params: vec![
                     ParamDesc::number("freq", "Frequency", "Hz", 1.934e14, "").required().range(Some(f64::MIN_POSITIVE), None),
                     ParamDesc::number("n_target", "Effective index near", "", 1.0, "the modes are searched around this index"),
                     ParamDesc::boolean("evanescent", "Evanescent target", false, "search an imaginary effective index"),
                     ParamDesc::integer("n_modes", "Number of modes", 4, 1, ""),
+                    ParamDesc::number(
+                        "min_neff",
+                        "Minimum Re(n_eff)",
+                        "",
+                        0.0,
+                        "optional lower bound on Re(n_eff) to retain modes; under guided_only defaults to cladding_n_eff_cutoff + 1e-4",
+                    ),
+                    ParamDesc::number(
+                        "max_neff",
+                        "Maximum Re(n_eff)",
+                        "",
+                        0.0,
+                        "optional upper bound on Re(n_eff) to retain modes",
+                    ),
+                    ParamDesc::boolean(
+                        "guided_only",
+                        "Guided modes only",
+                        false,
+                        "retain only guided core modes above cladding_n_eff_cutoff + 1e-4 (when min_neff is omitted) and auto-raise default n_target to n_max_core",
+                    ),
+                    ParamDesc::names(
+                        "cladding_domains",
+                        "Cladding domains",
+                        "optional region name(s) explicitly designating cladding domains for cladding_n_eff_cutoff",
+                    ),
                     ParamDesc::number(
                         "bend_radius",
                         "Cylindrical bend radius",
@@ -487,6 +512,13 @@ impl Physics for Ems {
                         "Reconstruct 3D electric field",
                         true,
                         "reconstruct the 3D bidirectional modal superposition electric field on the mesh under port 1 excitation",
+                    ),
+                    ParamDesc::choice(
+                        "mode_selection",
+                        "Mode selection strategy",
+                        &["nearest", "highest_guided"],
+                        "nearest",
+                        "nearest: search modes closest to n_target; highest_guided: compute per-slice max core index n_max_domain and solve downward from n_max_domain + 0.05",
                     ),
                     sym_param(),
                 ],

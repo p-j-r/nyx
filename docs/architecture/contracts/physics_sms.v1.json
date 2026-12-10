@@ -2671,6 +2671,11 @@
               "params": {
                 "additionalProperties": false,
                 "properties": {
+                  "count_modes_in_window": {
+                    "default": false,
+                    "description": "Count modes in window. compute Sylvester inertia (lossless) or 2-LU physical-skeleton inertia (PML/damped) mode count in [min_freq_hz, max_freq_hz]; defaults to true when max_freq_hz is set",
+                    "type": "boolean"
+                  },
                   "damping": {
                     "default": "auto",
                     "description": "Damping mode. auto: real solve + Rayleigh cluster perturbation when weakly damped (falls back to full if Q < 100); perturbative: first-order Rayleigh perturbation; full: full complex/QEP solve; off: ignore material loss_factor/cryo_qm_floor/viscosity",
@@ -2686,6 +2691,11 @@
                     "default": 0.0,
                     "description": "Search around [Hz]. 0 finds the lowest modes",
                     "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "max_freq_hz": {
+                    "default": 0.0,
+                    "description": "Maximum frequency [Hz]. optional upper frequency cutoff (Hz) defining the window [min_freq_hz, max_freq_hz]; auto-enables count_modes_in_window when set",
                     "type": "number"
                   },
                   "min_freq_hz": {
@@ -2706,9 +2716,11 @@
                     "type": "boolean"
                   },
                   "solver": {
-                    "default": "auto",
-                    "description": "Eigensolver. eigensolver backend (amg_lobpcg: low-memory AMG-preconditioned LOBPCG; mixed_fp32: fp32-factored shift-invert GMRES-IR)",
+                    "default": "krylov",
+                    "description": "Eigensolver. eigensolver backend (krylov: shift-invert Krylov-Schur; contour: complex contour-integral filter in [min_freq_hz, max_freq_hz]; amg_lobpcg / mixed_fp32: specialized backends)",
                     "enum": [
+                      "krylov",
+                      "contour",
                       "auto",
                       "direct",
                       "iterative",
@@ -3162,10 +3174,36 @@
           "unit": "Hz"
         },
         {
-          "doc": "eigensolver backend (amg_lobpcg: low-memory AMG-preconditioned LOBPCG; mixed_fp32: fp32-factored shift-invert GMRES-IR)",
+          "doc": "optional upper frequency cutoff (Hz) defining the window [min_freq_hz, max_freq_hz]; auto-enables count_modes_in_window when set",
           "kind": {
-            "default": "auto",
+            "default": 0.0,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Maximum frequency",
+          "name": "max_freq_hz",
+          "required": false,
+          "unit": "Hz"
+        },
+        {
+          "doc": "compute Sylvester inertia (lossless) or 2-LU physical-skeleton inertia (PML/damped) mode count in [min_freq_hz, max_freq_hz]; defaults to true when max_freq_hz is set",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Count modes in window",
+          "name": "count_modes_in_window",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "eigensolver backend (krylov: shift-invert Krylov-Schur; contour: complex contour-integral filter in [min_freq_hz, max_freq_hz]; amg_lobpcg / mixed_fp32: specialized backends)",
+          "kind": {
+            "default": "krylov",
             "options": [
+              "krylov",
+              "contour",
               "auto",
               "direct",
               "iterative",

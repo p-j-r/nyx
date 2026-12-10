@@ -2918,6 +2918,15 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
     /// Supernodal/simplicial Hermitian `LBL^H` (`faer::intranode_lblt`) for real-symmetric or
     /// complex-Hermitian indefinite matrices, guarded by finiteness + IR-verified probe residual `<= 1e-8`.
     fn try_herm_lblt(&mut self, sigma: T, full_vals: &[T]) -> Result<bool, SolverError> {
+        self.try_herm_lblt_with_ir(sigma, full_vals, false)
+    }
+
+    fn try_herm_lblt_with_ir(
+        &mut self,
+        sigma: T,
+        full_vals: &[T],
+        allow_ir_rescue: bool,
+    ) -> Result<bool, SolverError> {
         let n = self.n;
         if n == 0 {
             return Ok(false);
@@ -2989,7 +2998,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             }
 
             let solve_par = self.threads.solve.par();
-            let probe = self.verify_probe_residual(full_vals, false, |x| {
+            let probe = self.verify_probe_residual(full_vals, allow_ir_rescue, |x| {
                 let mut smem = MemBuffer::new(sym.solve_in_place_scratch::<T::Elem>(1, solve_par));
                 let perm = PermRef::new_checked(&self.lblt_perm_fwd, &self.lblt_perm_inv, n);
                 let lblt = IntranodeLbltRef::new(
@@ -3383,42 +3392,44 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         }
     }
 
+    fn assemble_shifted_full(&self, sigma: T) -> Result<(Vec<T>, bool, bool), SolverError> {
+        let full = self.full.as_ref().ok_or(SolverError::InvalidArgument(
+            "full matrix pattern missing for LU",
+        ))?;
+        let mut vals = Vec::with_capacity(full.row_idx.len());
+        Self::shifted_values(full, sigma, &mut vals);
+
+        let tmap = self
+            .tmap
+            .as_ref()
+            .ok_or(SolverError::InvalidArgument("transpose map missing for LU"))?;
+        let is_struct_sym = tmap.structurally_symmetric;
+        let (is_herm, is_cplx_sym) = if is_struct_sym {
+            let max_v = vals.iter().map(|v| v.modulus()).fold(0.0f64, f64::max);
+            let tol = 1e-12 * max_v.max(1e-300);
+            let herm = vals
+                .iter()
+                .enumerate()
+                .all(|(k, &v)| (v - vals[tmap.t_map[k]].conj()).modulus() <= tol);
+            let sym = if !T::IS_COMPLEX {
+                herm
+            } else if herm {
+                false
+            } else {
+                vals.iter()
+                    .enumerate()
+                    .all(|(k, &v)| (v - vals[tmap.t_map[k]]).modulus() <= tol)
+            };
+            (herm, sym)
+        } else {
+            (false, false)
+        };
+        Ok((vals, is_herm, is_cplx_sym))
+    }
+
     fn do_lu(&mut self, sigma: T) -> Result<(), SolverError> {
         self.ensure_full()?;
-        let (vals, is_herm, is_cplx_sym) = {
-            let full = self.full.as_ref().ok_or(SolverError::InvalidArgument(
-                "full matrix pattern missing for LU",
-            ))?;
-            let mut vals = Vec::with_capacity(full.row_idx.len());
-            Self::shifted_values(full, sigma, &mut vals);
-
-            let tmap = self
-                .tmap
-                .as_ref()
-                .ok_or(SolverError::InvalidArgument("transpose map missing for LU"))?;
-            let is_struct_sym = tmap.structurally_symmetric;
-            let (is_herm, is_cplx_sym) = if is_struct_sym {
-                let max_v = vals.iter().map(|v| v.modulus()).fold(0.0f64, f64::max);
-                let tol = 1e-12 * max_v.max(1e-300);
-                let herm = vals
-                    .iter()
-                    .enumerate()
-                    .all(|(k, &v)| (v - vals[tmap.t_map[k]].conj()).modulus() <= tol);
-                let sym = if !T::IS_COMPLEX {
-                    herm
-                } else if herm {
-                    false
-                } else {
-                    vals.iter()
-                        .enumerate()
-                        .all(|(k, &v)| (v - vals[tmap.t_map[k]]).modulus() <= tol)
-                };
-                (herm, sym)
-            } else {
-                (false, false)
-            };
-            (vals, is_herm, is_cplx_sym)
-        };
+        let (vals, is_herm, is_cplx_sym) = self.assemble_shifted_full(sigma)?;
         let policy = if self.force_general_lu {
             BackendPolicy::ForceColamd
         } else {
@@ -4183,6 +4194,149 @@ impl<T: FaerScalar> ShiftedSolver<T> for ShiftedFactorization<T> {
             ..self.stats
         }
     }
+}
+
+impl<T: FaerScalar> ShiftedFactorization<T> {
+    /// Counts the Hermitian Sylvester inertia `(positive, zero, negative)` of `A - sigma B`
+    /// using symmetric/Hermitian `LBL^H` without falling back to COLAMD LU, reusing the cached
+    /// symbolic Cholesky ordering (`sym_llt`) across shifts and [`Self::replace_matrices`].
+    pub fn hermitian_inertia(&mut self, sigma: T) -> Result<(usize, usize, usize), SolverError> {
+        if self.n == 0 {
+            return Ok((0, 0, 0));
+        }
+        self.ensure_full()?;
+        self.diagnostics = FactorDiagnostics::default();
+        self.factor_sigma = sigma;
+        self.perturbed_active = false;
+        self.krylov_state = None;
+        let t_asm = Instant::now();
+        let (vals, is_herm, _) = self.assemble_shifted_full(sigma)?;
+        if !is_herm {
+            return Err(SolverError::InvalidArgument(
+                "hermitian_inertia requires a Hermitian A - sigma B matrix",
+            ));
+        }
+        let ok = self.try_herm_lblt_with_ir(sigma, &vals, true)?;
+        self.stats.assemble_secs_last =
+            (t_asm.elapsed().as_secs_f64() - self.stats.numeric_secs_last).max(0.0);
+        if !ok {
+            self.active = ActiveFactor::None;
+            self.have = Used::None;
+            return Err(SolverError::Singular);
+        }
+        self.stats.numeric_secs_total += self.stats.numeric_secs_last;
+        self.stats.numeric_count += 1;
+        Ok((
+            self.diagnostics.positive_inertia.unwrap_or(0),
+            self.diagnostics.zero_inertia.unwrap_or(0),
+            self.diagnostics.negative_inertia.unwrap_or(0),
+        ))
+    }
+}
+
+/// Summary of a Sylvester/Sturm generalized eigenvalue count on Hermitian `(A, B)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SturmWindowCount {
+    pub count: usize,
+    pub neg_lo: usize,
+    pub neg_hi: usize,
+    pub symbolic_count: usize,
+    pub numeric_count: usize,
+    pub shifted_endpoints: bool,
+}
+
+/// Computes Hermitian negative inertia `n_-(A - sigma B)` on an already-equilibrated
+/// [`ShiftedFactorization`], nudging `sigma` slightly outward along `dir_sign` (`-1` lower,
+/// `+1` upper) only if `sigma` coincides with an eigenvalue / singular pivot.
+pub fn sturm_negative_inertia<T: FaerScalar>(
+    fac: &mut ShiftedFactorization<T>,
+    sigma: f64,
+    dir_sign: f64,
+    scale_ref: f64,
+) -> Result<(usize, bool), SolverError> {
+    let base_step = sigma.abs().max(scale_ref).max(1e-12);
+    let mut shifts = [0.0_f64; 5];
+    shifts[0] = sigma;
+    for (idx, r) in [1e-9_f64, 1e-7, 1e-5, 1e-3].iter().enumerate() {
+        shifts[idx + 1] = sigma + dir_sign * r * base_step;
+    }
+    let mut last_err = SolverError::Singular;
+    for (attempt, &s) in shifts.iter().enumerate() {
+        match fac.hermitian_inertia(T::from_f64(s)) {
+            Ok((_pos, 0, neg)) => return Ok((neg, attempt > 0)),
+            Ok(_) => last_err = SolverError::Singular,
+            Err(e @ SolverError::Singular) => last_err = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err)
+}
+
+/// Counts exact generalized eigenvalues of Hermitian `A x = lambda B x` inside
+/// `[sigma_lo, sigma_hi]` via Sylvester's Law of Inertia (`n_-(sigma_hi) - n_-(sigma_lo)`),
+/// sharing one symbolic `LBL^H` ordering across both factorisations.
+pub fn sturm_count_hermitian<T: FaerScalar>(
+    a: &Csr<T>,
+    b: Option<&Csr<T>>,
+    sigma_lo: f64,
+    sigma_hi: f64,
+) -> Result<SturmWindowCount, SolverError> {
+    use crate::linalg::equilibrate::{
+        ruiz_symmetric_weighted, scale_symmetric, DEFAULT_RUIZ_PASSES,
+    };
+    let n = a.nrows();
+    if a.ncols() != n {
+        return Err(SolverError::InvalidArgument(
+            "sturm_count_hermitian requires square A",
+        ));
+    }
+    if let Some(bm) = b {
+        if bm.nrows() != n || bm.ncols() != n {
+            return Err(SolverError::InvalidArgument(
+                "sturm_count_hermitian matrix dimension mismatch",
+            ));
+        }
+    }
+    if !sigma_lo.is_finite() || !sigma_hi.is_finite() || sigma_lo > sigma_hi {
+        return Err(SolverError::InvalidArgument(
+            "sturm_count_hermitian requires finite sigma_lo <= sigma_hi",
+        ));
+    }
+    if n == 0 {
+        return Ok(SturmWindowCount {
+            count: 0,
+            neg_lo: 0,
+            neg_hi: 0,
+            symbolic_count: 0,
+            numeric_count: 0,
+            shifted_endpoints: false,
+        });
+    }
+    let b_weight = 0.5 * (sigma_lo.abs() + sigma_hi.abs()).max(1e-12);
+    let (a_hat, b_hat) = match b {
+        Some(bm) => {
+            let d = ruiz_symmetric_weighted(&[(a, 1.0), (bm, b_weight)], n, DEFAULT_RUIZ_PASSES);
+            (scale_symmetric(a, &d), scale_symmetric(bm, &d))
+        }
+        None => {
+            let d = ruiz_symmetric_weighted(&[(a, 1.0)], n, DEFAULT_RUIZ_PASSES);
+            let id = Csr::<T>::identity(n);
+            (scale_symmetric(a, &d), scale_symmetric(&id, &d))
+        }
+    };
+    let mut fac = ShiftedFactorization::new(&a_hat, Some(&b_hat), Definiteness::General)?;
+    let scale_ref = (sigma_hi - sigma_lo).abs().max(sigma_hi.abs()).max(1e-12);
+    let (neg_lo, nudged_lo) = sturm_negative_inertia(&mut fac, sigma_lo, -1.0, scale_ref)?;
+    let (neg_hi, nudged_hi) = sturm_negative_inertia(&mut fac, sigma_hi, 1.0, scale_ref)?;
+    let stats = fac.stats();
+    Ok(SturmWindowCount {
+        count: neg_hi.saturating_sub(neg_lo),
+        neg_lo,
+        neg_hi,
+        symbolic_count: stats.symbolic_count,
+        numeric_count: stats.numeric_count,
+        shifted_endpoints: nudged_lo || nudged_hi,
+    })
 }
 
 /// The spectral transformation `x ↦ (A − σB)⁻¹ B x` as a [`LinearOperator`], so that the
@@ -5311,5 +5465,67 @@ mod tests {
     fn clear_and_serialize_cache_test() -> std::sync::MutexGuard<'static, ()> {
         static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+    }
+
+    #[test]
+    fn sturm_count_hermitian_matches_exact_spectrum_and_reuses_symbolic() {
+        let n = 18;
+        let a = crate::linalg::csr::laplacian_1d(n);
+        let m = crate::linalg::csr::mass_1d(n, 1.0);
+        let ev: Vec<f64> = (1..=n)
+            .map(|k| {
+                let c = (k as f64 * std::f64::consts::PI / (n as f64 + 1.0)).cos();
+                6.0 * (1.0 - c) / (2.0 + c)
+            })
+            .collect();
+
+        // Window containing eigenvalues indices 4..=10 (7 modes)
+        let lo = 0.5 * (ev[3] + ev[4]);
+        let hi = 0.5 * (ev[10] + ev[11]);
+        let res = sturm_count_hermitian(&a, Some(&m), lo, hi).unwrap();
+        assert_eq!(res.count, 7);
+        assert_eq!(res.symbolic_count, 1);
+        assert_eq!(res.numeric_count, 2);
+
+        // Endpoint right on eigenvalue ev[5]: must nudge outward and capture cleanly
+        let a_c = a.to_complex();
+        let m_c = m.to_complex();
+        let res_hit = sturm_count_hermitian(&a_c, Some(&m_c), ev[5], hi).unwrap();
+        assert!(res_hit.shifted_endpoints);
+        assert_eq!(res_hit.count, 6);
+
+        // Hermitian complex pencil with off-diagonal imaginary terms (still Hermitian)
+        let mut htrips = Vec::new();
+        for i in 0..n {
+            htrips.push((i, i, C64::new(6.0 + 0.3 * i as f64, 0.0)));
+            if i + 1 < n {
+                htrips.push((i, i + 1, C64::new(-1.0, 0.4)));
+                htrips.push((i + 1, i, C64::new(-1.0, -0.4)));
+            }
+        }
+        let hc = Csr::from_triplets(n, n, &htrips).unwrap();
+        let mut fac = ShiftedFactorization::new(&hc, Some(&m_c), Definiteness::General).unwrap();
+        let (_p1, z1, neg1) = fac.hermitian_inertia(C64::new(7.0, 0.0)).unwrap();
+        assert_eq!(z1, 0);
+        // Update diagonal values using identical sparsity pattern via replace_matrices
+        let mut htrips2 = htrips;
+        for item in &mut htrips2 {
+            if item.0 == item.1 {
+                item.2 += C64::new(2.0, 0.0);
+            }
+        }
+        let hc2 = Csr::from_triplets(n, n, &htrips2).unwrap();
+        fac.replace_matrices(&hc2, Some(&m_c)).unwrap();
+        let (_p2, z2, neg2) = fac.hermitian_inertia(C64::new(7.0, 0.0)).unwrap();
+        assert_eq!(z2, 0);
+        assert!(
+            neg2 <= neg1,
+            "shifting matrix eigenvalues up reduces negative inertia"
+        );
+        assert_eq!(
+            fac.stats().symbolic_count,
+            1,
+            "replace_matrices must reuse symbolic LBL^H"
+        );
     }
 }

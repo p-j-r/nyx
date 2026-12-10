@@ -452,12 +452,22 @@ fn normalize_condition_sugar(physics: &str, kind: &mut String, params: &mut Valu
 }
 
 fn normalize_study_sugar(physics: &str, kind: &str, params: &mut Value) -> Result<(), Error> {
-    if physics != "ems" || kind != "driven" {
-        return Ok(());
-    }
     let Some(obj) = params.as_object_mut() else {
         return Ok(());
     };
+    if physics == "sms" && kind == "modes" {
+        if !obj.contains_key("min_freq_hz") {
+            if let Some(v) = obj.remove("f_min") {
+                obj.insert("min_freq_hz".into(), v);
+            }
+        } else {
+            obj.remove("f_min");
+        }
+        return Ok(());
+    }
+    if physics != "ems" || kind != "driven" {
+        return Ok(());
+    }
     let Some(fg) = obj.remove("freq_grid") else {
         return Ok(());
     };

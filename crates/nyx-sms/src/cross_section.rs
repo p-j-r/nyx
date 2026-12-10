@@ -15,9 +15,12 @@ use femcore::fem_mixed::{
     assemble_mass_mixed, lagrange_shape, lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace,
     MixedLagrangeDofMap,
 };
+use femcore::linalg::contour::{contour_eigs, ContourOptions, Ellipse};
 use femcore::linalg::csr::RCsr as Csr;
 use femcore::linalg::csr::{c, CCoo, CCsr, C};
+use femcore::linalg::direct::{sturm_count_hermitian, sturm_negative_inertia, Definiteness, ShiftedFactorization};
 use femcore::linalg::driver::{dense_eigh, eigs_complex, eigs_complex_projected_mixed};
+use femcore::linalg::equilibrate::{ruiz_symmetric_weighted, scale_symmetric, DEFAULT_RUIZ_PASSES};
 use femcore::material::M6;
 use femcore::mesh::mixed::MixedDiscretisation;
 use femcore::transfer::{SourceMesh, TransferIndex, TransferOptions};
@@ -329,6 +332,7 @@ pub fn solve_cross_section_mixed(
         }
         CrossSection::Waveguide(_) => (Vec::new(), 0),
     };
+    let fixed_non_pml_user = fixed_set.clone();
     let pml_clamped = resolved
         .as_ref()
         .map_or_else(Vec::new, |r| outer_clamped_dofs_mixed(mixed, &dof_map, spec, r, is_axisym, axis_tol));
@@ -469,6 +473,38 @@ pub fn solve_cross_section_mixed(
     };
 
     let has_loss = pml_cells.iter().any(|&p| p) || !lrb_labels.is_empty() || has_sloss || has_visc;
+    let phys_skel = if let CrossSection::Waveguide(q_wv) = kind {
+        if has_loss && spec.count_modes_in_window && spec.max_freq_hz.is_some() {
+            let mut phys_inactive = spec.inactive.clone();
+            phys_inactive.extend(pml_domains.iter().copied());
+            phys_inactive.sort_unstable();
+            phys_inactive.dedup();
+            let eta_z = vec![0.0; mixed.n_cells()];
+            let eta6_z = vec![[[0.0; 6]; 6]; mixed.n_cells()];
+            let (mut k0_raw, m0_raw, _) = crate::waveguide::assemble_waveguide_damped_mixed(
+                mixed,
+                &dof_map,
+                &c6,
+                &eta_z,
+                &eta6_z,
+                &rho,
+                q_wv,
+                None,
+                &phys_inactive,
+            )?;
+            if let Some((_, ref ks)) = prestress_mats {
+                k0_raw = CCsr::axpby(c(1.0, 0.0), &k0_raw, c(1.0, 0.0), ks);
+            }
+            let mut skel_fixed_set = fixed_non_pml_user;
+            skel_fixed_set.extend(crate::solid::mixed_untouched_dofs(mixed, &dof_map, 3, &phys_inactive));
+            let skel_fixed: Vec<usize> = skel_fixed_set.into_iter().collect();
+            reduce_physical_skeleton(n, &k0_raw, &m0_raw, &relations, &skel_fixed)?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let diagnostics = resolved.map_or_else(Vec::new, |r| r.diagnostics);
 
     let asm = CrossAssembly {
@@ -494,6 +530,9 @@ pub fn solve_cross_section_mixed(
         is_piezo: false,
         pml_domains,
         min_freq_hz: spec.min_freq_hz,
+        max_freq_hz: spec.max_freq_hz,
+        count_modes_in_window: spec.count_modes_in_window,
+        phys_skel,
         eigen_solver: spec.eigen_solver.clone(),
         has_intrinsic_loss,
         pert,
@@ -529,6 +568,29 @@ fn split_hermitian_loss(a: &CCsr) -> (CCsr, CCsr) {
     (re_coo.to_csr(), im_coo.to_csr())
 }
 
+fn reduce_physical_skeleton(
+    n: usize,
+    k0_raw: &CCsr,
+    m0_raw: &CCsr,
+    relations: &[(usize, usize, C)],
+    skel_fixed: &[usize],
+) -> Result<Option<(CCsr, CCsr)>, String> {
+    if !relations.is_empty() {
+        let red_skel = femcore::periodic::Reduction::try_build(n, relations, skel_fixed)?;
+        if red_skel.n_reduced() == 0 {
+            return Ok(None);
+        }
+        let pm = red_skel.prolong();
+        Ok(Some((femcore::periodic::congruence(&pm, k0_raw), femcore::periodic::congruence(&pm, m0_raw))))
+    } else {
+        let free_skel = free_dofs(n, skel_fixed);
+        if free_skel.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((k0_raw.submatrix(&free_skel, &free_skel), m0_raw.submatrix(&free_skel, &free_skel))))
+    }
+}
+
 /// Stage 1 of the cross-section solid kernels: stiffness, mass and (low-reflecting) damping on the free dofs, the
 /// constraints, and the material data the coupling integrals need.
 pub struct CrossAssembly {
@@ -554,6 +616,9 @@ pub struct CrossAssembly {
     pub is_piezo: bool,
     pub(crate) pml_domains: Vec<i32>,
     pub(crate) min_freq_hz: f64,
+    pub(crate) max_freq_hz: Option<f64>,
+    pub(crate) count_modes_in_window: bool,
+    pub(crate) phys_skel: Option<(CCsr, CCsr)>,
     pub(crate) eigen_solver: String,
     pub(crate) has_intrinsic_loss: bool,
     pub(crate) pert: Option<CrossPertInfo>,
@@ -640,6 +705,7 @@ pub fn assemble_cross_section(
         }
         CrossSection::Waveguide(_) => (Vec::new(), 0),
     };
+    let fixed_non_pml_user = fixed_set.clone();
     let pml_clamped = resolved
         .as_ref()
         .map_or_else(Vec::new, |r| outer_clamped_dofs_simplex(mesh, order, spec, r, is_axisym, axis_tol));
@@ -779,6 +845,38 @@ pub fn assemble_cross_section(
         (kf_raw, cf_complex_raw, None)
     };
     let has_loss = pml_cells.iter().any(|&p| p) || !lrb_labels.is_empty() || has_sloss || has_visc;
+    let phys_skel = if let CrossSection::Waveguide(q_wv) = kind {
+        if has_loss && spec.count_modes_in_window && spec.max_freq_hz.is_some() {
+            let mut phys_inactive = spec.inactive.clone();
+            phys_inactive.extend(pml_domains.iter().copied());
+            phys_inactive.sort_unstable();
+            phys_inactive.dedup();
+            let eta_z = vec![0.0; mesh.n_cells()];
+            let eta6_z = vec![[[0.0; 6]; 6]; mesh.n_cells()];
+            let (mut k0_raw, m0_raw, _) = crate::waveguide::assemble_waveguide_damped_simplex(
+                mesh,
+                &c6,
+                &eta_z,
+                &eta6_z,
+                &rho,
+                order,
+                q_wv,
+                None,
+                &phys_inactive,
+            )?;
+            if let Some((_, ref ks)) = prestress_mats {
+                k0_raw = CCsr::axpby(c(1.0, 0.0), &k0_raw, c(1.0, 0.0), ks);
+            }
+            let mut skel_fixed_set = fixed_non_pml_user;
+            skel_fixed_set.extend(untouched_dofs(mesh, order, 3, &phys_inactive));
+            let skel_fixed: Vec<usize> = skel_fixed_set.into_iter().collect();
+            reduce_physical_skeleton(n, &k0_raw, &m0_raw, &relations, &skel_fixed)?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let diagnostics = resolved.map_or_else(Vec::new, |r| r.diagnostics);
 
     Ok(CrossAssembly {
@@ -804,6 +902,9 @@ pub fn assemble_cross_section(
         is_piezo: false,
         pml_domains,
         min_freq_hz: spec.min_freq_hz,
+        max_freq_hz: spec.max_freq_hz,
+        count_modes_in_window: spec.count_modes_in_window,
+        phys_skel,
         eigen_solver: spec.eigen_solver.clone(),
         has_intrinsic_loss,
         pert,
@@ -812,12 +913,217 @@ pub fn assemble_cross_section(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrossWindowCountMethod {
+    SylvesterInertia,
+    PhysicalSkeletonInertia,
+    ContourEstimate,
+}
+
+#[derive(Clone, Debug)]
+pub struct CrossWindowCount {
+    pub method: CrossWindowCountMethod,
+    pub count: usize,
+    pub padded_count: Option<usize>,
+    pub est_count: Option<f64>,
+    pub f_lo: f64,
+    pub f_hi: f64,
+}
+
 pub struct CrossSolve {
     pub modes: CrossModes,
     pub dim: usize,
     pub solver_kind: &'static str,
     pub residuals: Vec<f64>,
     pub restarts: usize,
+    pub window_count: Option<CrossWindowCount>,
+}
+
+fn compute_sturm_count_hermitian(
+    k: &CCsr,
+    m: &CCsr,
+    f_lo: f64,
+    f_hi: f64,
+    include_padded: bool,
+) -> Result<(usize, Option<usize>), String> {
+    let two_pi = 2.0 * std::f64::consts::PI;
+    let sigma_lo = (two_pi * f_lo).powi(2);
+    let sigma_hi = (two_pi * f_hi).powi(2);
+    if !include_padded {
+        let res = sturm_count_hermitian(k, Some(m), sigma_lo, sigma_hi).map_err(|e| e.to_string())?;
+        return Ok((res.count, None));
+    }
+    let n = k.nrows();
+    if n == 0 {
+        return Ok((0, Some(0)));
+    }
+    let sigma_pad_lo = (two_pi * (0.95 * f_lo)).powi(2);
+    let sigma_pad_hi = (two_pi * (1.05 * f_hi)).powi(2);
+    let b_weight = 0.5 * (sigma_pad_lo.abs() + sigma_pad_hi.abs()).max(1e-12);
+    let d = ruiz_symmetric_weighted(&[(k, 1.0), (m, b_weight)], n, DEFAULT_RUIZ_PASSES);
+    let k_hat = scale_symmetric(k, &d);
+    let m_hat = scale_symmetric(m, &d);
+    let mut fac = ShiftedFactorization::new(&k_hat, Some(&m_hat), Definiteness::General).map_err(|e| e.to_string())?;
+    let scale_ref = (sigma_pad_hi - sigma_pad_lo).abs().max(sigma_pad_hi.abs()).max(1e-12);
+    let (neg_lo, _) = sturm_negative_inertia(&mut fac, sigma_lo, -1.0, scale_ref).map_err(|e| e.to_string())?;
+    let (neg_hi, _) = sturm_negative_inertia(&mut fac, sigma_hi, 1.0, scale_ref).map_err(|e| e.to_string())?;
+    let (neg_plo, _) = sturm_negative_inertia(&mut fac, sigma_pad_lo, -1.0, scale_ref).map_err(|e| e.to_string())?;
+    let (neg_phi, _) = sturm_negative_inertia(&mut fac, sigma_pad_hi, 1.0, scale_ref).map_err(|e| e.to_string())?;
+    Ok((neg_hi.saturating_sub(neg_lo), Some(neg_phi.saturating_sub(neg_plo))))
+}
+
+fn solve_cross_section_contour(
+    asm: &CrossAssembly,
+    k_use: &CCsr,
+    c_use: Option<&CCsr>,
+    f_lo: f64,
+    f_hi_in: f64,
+) -> Result<(Vec<(C, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize, f64), String> {
+    let mf = &asm.mf;
+    let n_sys = k_use.nrows();
+    if n_sys == 0 {
+        return Ok((Vec::new(), Vec::new(), "contour", Vec::new(), 0, true, 0, 0.0));
+    }
+    let f_hi = if f_hi_in > f_lo { f_hi_in } else { f_lo * 1.02 + 1.0 };
+    let two_pi = 2.0 * std::f64::consts::PI;
+    let f_mid = 0.5 * (f_lo + f_hi).max(1.0);
+    let f_pad_lo = (f_lo * 0.995).max(0.0);
+    let f_pad_hi = f_hi * 1.005;
+
+    if let Some(cf_c) = c_use {
+        let omega_ref = two_pi * f_mid;
+        let inv_w = 1.0 / omega_ref;
+        let inv_w2 = inv_w * inv_w;
+        let d = ruiz_symmetric_weighted(&[(k_use, inv_w2), (cf_c, inv_w), (mf, 1.0)], n_sys, DEFAULT_RUIZ_PASSES);
+        let k_hat = scale_symmetric(k_use, &d);
+        let c_hat = scale_symmetric(cf_c, &d);
+        let m_hat = scale_symmetric(mf, &d);
+
+        let n2 = 2 * n_sys;
+        let mut a_coo = CCoo::new(n2, n2);
+        let mut b_coo = CCoo::new(n2, n2);
+        for i in 0..n_sys {
+            a_coo.push(i, n_sys + i, c(1.0, 0.0));
+            b_coo.push(i, i, c(1.0, 0.0));
+        }
+        for r in 0..n_sys {
+            let (cols, vals) = k_hat.row(r);
+            for (&col, &val) in cols.iter().zip(vals) {
+                a_coo.push(n_sys + r, col as usize, val * inv_w2);
+            }
+            let (cols, vals) = c_hat.row(r);
+            for (&col, &val) in cols.iter().zip(vals) {
+                a_coo.push(n_sys + r, n_sys + col as usize, c(0.0, 1.0) * val * inv_w);
+            }
+            let (cols, vals) = m_hat.row(r);
+            for (&col, &val) in cols.iter().zip(vals) {
+                b_coo.push(n_sys + r, n_sys + col as usize, val);
+            }
+        }
+        let a_lin = a_coo.to_csr();
+        let b_lin = b_coo.to_csr();
+
+        let mu_lo = f_pad_lo / f_mid;
+        let mu_hi = f_pad_hi / f_mid;
+        let moments = 4usize.min(n2).max(1);
+        let max_blk = (n2 / moments).max(1);
+        let block = (asm.n_modes.max(8) + 4).min(max_blk).max(1);
+        let region = Ellipse::real_interval(mu_lo, mu_hi, 0.45);
+        let mut opts = ContourOptions::new(region);
+        opts.nodes = 32;
+        opts.block = block;
+        opts.moments = moments;
+        opts.residual_tol = 1e-6;
+        let cres = contour_eigs(&a_lin, Some(&b_lin), &opts).map_err(|e| e.to_string())?;
+
+        let mut vecs = Vec::with_capacity(cres.values.len());
+        let mut freqs = Vec::with_capacity(cres.values.len());
+        for (i, &mu) in cres.values.iter().enumerate() {
+            let col = cres.vectors.col(i);
+            let mut u: Vec<C> = (0..n_sys).map(|r| col[r] * d[r]).collect();
+            let nrm = u.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+            if nrm > 0.0 {
+                u.iter_mut().for_each(|z| *z /= nrm);
+            }
+            let mut f = mu * f_mid;
+            if f.re < 0.0 {
+                f = -f;
+            }
+            freqs.push(f);
+            vecs.push(u);
+        }
+        let mut items: Vec<(C, usize)> = freqs
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| {
+                cres.residuals.get(*i).is_none_or(|&r| r < 1e-5)
+                    && f.re >= f_lo * (1.0 - 1e-6)
+                    && f.re <= f_hi * (1.0 + 1e-6)
+            })
+            .map(|(i, f)| (*f, i))
+            .collect();
+        items.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
+        if items.len() > asm.n_modes {
+            items.truncate(asm.n_modes);
+        }
+        let dim = block * moments;
+        return Ok((items, vecs, "contour_qep", cres.residuals, opts.nodes, true, dim, cres.estimated_count));
+    }
+
+    let sigma_ref = (two_pi * f_mid).powi(2);
+    let mu_lo = (two_pi * f_pad_lo).powi(2) / sigma_ref;
+    let mu_hi = (two_pi * f_pad_hi).powi(2) / sigma_ref;
+    let d = ruiz_symmetric_weighted(&[(k_use, 1.0), (mf, sigma_ref)], n_sys, DEFAULT_RUIZ_PASSES);
+    let k_hat = scale_symmetric(k_use, &d);
+    let mut m_hat = scale_symmetric(mf, &d);
+    m_hat.values_mut().iter_mut().for_each(|v| *v *= sigma_ref);
+
+    let moments = 4usize.min(n_sys).max(1);
+    let max_blk = (n_sys / moments).max(1);
+    let block = (asm.n_modes.max(8) + 4).min(max_blk).max(1);
+    let region = Ellipse::real_interval(mu_lo, mu_hi, 0.45);
+    let mut opts = ContourOptions::new(region);
+    opts.nodes = 32;
+    opts.block = block;
+    opts.moments = moments;
+    opts.residual_tol = 1e-6;
+    let cres = contour_eigs(&k_hat, Some(&m_hat), &opts).map_err(|e| e.to_string())?;
+
+    let mut lambdas = Vec::with_capacity(cres.values.len());
+    let mut vecs = Vec::with_capacity(cres.values.len());
+    for (i, &mu) in cres.values.iter().enumerate() {
+        let col = cres.vectors.col(i);
+        let mut u: Vec<C> = (0..n_sys).map(|r| col[r] * d[r]).collect();
+        let nrm = u.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+        if nrm > 0.0 {
+            u.iter_mut().for_each(|z| *z /= nrm);
+        }
+        lambdas.push(mu * sigma_ref);
+        vecs.push(u);
+    }
+    let rg_res = crate::diag::rigal_gaches_complex_residuals(k_use, mf, &lambdas, &vecs);
+    let mut items: Vec<(C, usize)> = lambdas
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| rg_res.get(*i).is_none_or(|&r| r < 1e-5))
+        .filter_map(|(i, l)| {
+            let mut f = l.sqrt() / two_pi;
+            if f.re < 0.0 {
+                f = -f;
+            }
+            if f.re >= f_lo * (1.0 - 1e-6) && f.re <= f_hi * (1.0 + 1e-6) {
+                Some((f, i))
+            } else {
+                None
+            }
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
+    if items.len() > asm.n_modes {
+        items.truncate(asm.n_modes);
+    }
+    let dim = block * moments;
+    Ok((items, vecs, "contour", rg_res, opts.nodes, true, dim, cres.estimated_count))
 }
 
 pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, String> {
@@ -825,261 +1131,370 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
     let (n_modes, f_search, free, n) = (asm.n_modes, asm.f_search, &asm.free, asm.n);
     let (kf, mf) = (&asm.kf, &asm.mf);
     let n_sys = kf.nrows();
-    let n_ask = if asm.min_freq_hz > 0.0 { (n_modes + 6).min(n_sys.saturating_sub(1)).max(n_modes) } else { n_modes };
-    let use_mixed_fp32 = asm.eigen_solver == "mixed_fp32";
-
-    let run_full_solve =
-        |k_use: &CCsr,
-         c_use: Option<&CCsr>,
-         f_shift: f64|
-         -> Result<(Vec<(C, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize), String> {
-            let sigma = if f_shift > 0.0 {
-                (2.0 * std::f64::consts::PI * f_shift).powi(2)
-            } else {
-                crate::solid::zero_search_negative_shift_with(k_use, mf, |v| v.norm())
-            };
-            if let Some(cf_c) = c_use {
-                let q = crate::solid::solve_qep_normalized(k_use, cf_c, mf, f_shift, n_ask, 1e-10)?;
-                let mut items: Vec<(C, usize)> = q
-                    .omegas
-                    .iter()
-                    .enumerate()
-                    .map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i))
-                    .filter(|(f, _)| asm.min_freq_hz <= 0.0 || f.re >= asm.min_freq_hz)
-                    .collect();
-                crate::solid::sort_and_truncate_by_shift(&mut items, n_modes, f_shift, |x| x.0.re);
-                Ok((items, q.vectors, "shift_invert_qep", q.residuals, q.restarts, q.converged, q.dim))
-            } else {
-                let pairs = if use_mixed_fp32 {
-                    eigs_complex_projected_mixed(k_use, mf, c(sigma, 0.0), n_ask, 1e-9, None)?
-                } else {
-                    eigs_complex(k_use, mf, c(sigma, 0.0), n_ask, 1e-9, 400)?
-                };
-                let rg_res = crate::diag::rigal_gaches_complex_residuals(k_use, mf, &pairs.values, &pairs.vectors);
-                let mut items: Vec<(C, usize)> = pairs
-                    .values
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| rg_res.get(*i).is_none_or(|r| *r < 1e-6))
-                    .filter_map(|(i, l)| {
-                        let mut f = l.sqrt() / (2.0 * std::f64::consts::PI);
-                        if f.re < 0.0 {
-                            f = -f;
-                        }
-                        if asm.min_freq_hz > 0.0 && f.re < asm.min_freq_hz {
-                            None
-                        } else {
-                            Some((f, i))
-                        }
-                    })
-                    .collect();
-                crate::solid::sort_and_truncate_by_shift(&mut items, n_modes, f_shift, |x| x.0.re);
-                Ok((
-                    items,
-                    pairs.vectors.clone(),
-                    if use_mixed_fp32 { "mixed_fp32_complex" } else { "shift_invert_complex" },
-                    rg_res,
-                    pairs.restarts,
-                    pairs.converged,
-                    pairs.dim,
-                ))
-            }
-        };
-
-    type Found = (Vec<(C, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize);
-    let mut solved_tuple: Found = if let Some(cf_c) = asm.cf_complex.as_ref() {
-        run_full_solve(kf, Some(cf_c), f_search)?
-    } else if let Some(cf) = asm.cf.as_ref() {
-        let cf_c = to_complex(cf);
-        run_full_solve(kf, Some(&cf_c), f_search)?
+    let n_ask = if asm.min_freq_hz > 0.0 || asm.max_freq_hz.is_some() {
+        (n_modes + 8).min(n_sys.saturating_sub(1)).max(n_modes)
     } else {
-        run_full_solve(kf, None, f_search)?
+        n_modes
+    };
+    let use_mixed_fp32 = asm.eigen_solver == "mixed_fp32";
+    let use_contour = asm.eigen_solver == "contour";
+
+    let mut window_count = if matches!(asm.kind, CrossSection::Waveguide(_)) && asm.count_modes_in_window {
+        if let Some(f_hi) = asm.max_freq_hz {
+            let f_lo = asm.min_freq_hz;
+            if !asm.has_loss {
+                let (cnt, _) = compute_sturm_count_hermitian(kf, mf, f_lo, f_hi, false)?;
+                Some(CrossWindowCount {
+                    method: CrossWindowCountMethod::SylvesterInertia,
+                    count: cnt,
+                    padded_count: None,
+                    est_count: None,
+                    f_lo,
+                    f_hi,
+                })
+            } else if let Some((ref k0, ref m0)) = asm.phys_skel {
+                let (cnt, pad_cnt) = compute_sturm_count_hermitian(k0, m0, f_lo, f_hi, true)?;
+                Some(CrossWindowCount {
+                    method: CrossWindowCountMethod::PhysicalSkeletonInertia,
+                    count: cnt,
+                    padded_count: pad_cnt,
+                    est_count: None,
+                    f_lo,
+                    f_hi,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
-    if let Some(ref pert) = asm.pert {
-        if !solved_tuple.0.is_empty() {
-            let dot_c = |a: &[C], b: &[C]| -> C { a.iter().zip(b).map(|(x, y)| x.conj() * *y).sum() };
-            let kept = &solved_tuple.0;
-            let raw_vecs = &solved_tuple.1;
-            let raw_res = &solved_tuple.3;
-            let omegas: Vec<f64> = kept.iter().map(|(f, _)| 2.0 * std::f64::consts::PI * f.re.max(0.0)).collect();
+    let f_shift_eff = if f_search > 0.0 {
+        f_search
+    } else if let Some(f_max) = asm.max_freq_hz {
+        0.5 * (asm.min_freq_hz + f_max)
+    } else {
+        f_search
+    };
+    let mut contour_est: Option<f64> = None;
 
-            let mut pert_freqs: Vec<C> = Vec::with_capacity(kept.len());
-            let mut pert_vecs: Vec<Vec<C>> = Vec::with_capacity(kept.len());
-            let mut pert_res: Vec<f64> = Vec::with_capacity(kept.len());
-            let mut pos = 0usize;
-            while pos < kept.len() {
-                let w0 = omegas[pos];
-                let mut end = pos + 1;
-                while end < kept.len() {
-                    let wi = omegas[end];
-                    if (wi - w0).abs() / w0.max(wi).max(1.0) >= 1e-3 {
-                        break;
+    let run_full_solve = |k_use: &CCsr,
+                          c_use: Option<&CCsr>,
+                          f_shift: f64|
+     -> Result<
+        (Vec<(C, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize, Option<f64>),
+        String,
+    > {
+        if use_contour {
+            let (f_lo, f_hi) = if let Some(f_max) = asm.max_freq_hz {
+                (asm.min_freq_hz, f_max)
+            } else {
+                (asm.min_freq_hz.max(0.5 * f_shift), 1.5 * f_shift)
+            };
+            let (items, vecs, skind, res, nodes, conv, dim, est) =
+                solve_cross_section_contour(asm, k_use, c_use, f_lo, f_hi)?;
+            return Ok((items, vecs, skind, res, nodes, conv, dim, Some(est)));
+        }
+        let sigma = if f_shift > 0.0 {
+            (2.0 * std::f64::consts::PI * f_shift).powi(2)
+        } else {
+            crate::solid::zero_search_negative_shift_with(k_use, mf, |v| v.norm())
+        };
+        let max_f = if matches!(asm.kind, CrossSection::Waveguide(_)) { asm.max_freq_hz } else { None };
+        if let Some(cf_c) = c_use {
+            let q = crate::solid::solve_qep_normalized(k_use, cf_c, mf, f_shift, n_ask, 1e-10)?;
+            let mut items: Vec<(C, usize)> = q
+                .omegas
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i))
+                .filter(|(f, _)| {
+                    (asm.min_freq_hz <= 0.0 || f.re >= asm.min_freq_hz)
+                        && max_f.is_none_or(|mx| f.re <= mx * (1.0 + 1e-6))
+                })
+                .collect();
+            crate::solid::sort_and_truncate_by_shift(&mut items, n_modes, f_shift, |x| x.0.re);
+            Ok((items, q.vectors, "shift_invert_qep", q.residuals, q.restarts, q.converged, q.dim, None))
+        } else {
+            let pairs = if use_mixed_fp32 {
+                eigs_complex_projected_mixed(k_use, mf, c(sigma, 0.0), n_ask, 1e-9, None)?
+            } else {
+                eigs_complex(k_use, mf, c(sigma, 0.0), n_ask, 1e-9, 400)?
+            };
+            let rg_res = crate::diag::rigal_gaches_complex_residuals(k_use, mf, &pairs.values, &pairs.vectors);
+            let mut items: Vec<(C, usize)> = pairs
+                .values
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| rg_res.get(*i).is_none_or(|r| *r < 1e-6))
+                .filter_map(|(i, l)| {
+                    let mut f = l.sqrt() / (2.0 * std::f64::consts::PI);
+                    if f.re < 0.0 {
+                        f = -f;
                     }
-                    end += 1;
-                }
-                let r = end - pos;
-                let mut q_basis: Vec<Vec<C>> = Vec::with_capacity(r);
-                let mut mq_basis: Vec<Vec<C>> = Vec::with_capacity(r);
-                for &(_, vec_idx) in &kept[pos..end] {
-                    let mut v = raw_vecs[vec_idx].clone();
-                    for _pass in 0..2 {
-                        for (qb, mqb) in q_basis.iter().zip(&mq_basis) {
-                            let ov = mqb.iter().zip(&v).map(|(mqi, vi)| mqi.conj() * *vi).sum::<C>();
-                            for (x, qv) in v.iter_mut().zip(qb) {
-                                *x -= ov * *qv;
-                            }
-                        }
+                    if (asm.min_freq_hz > 0.0 && f.re < asm.min_freq_hz)
+                        || max_f.is_some_and(|mx| f.re > mx * (1.0 + 1e-6))
+                    {
+                        None
+                    } else {
+                        Some((f, i))
                     }
-                    let mut mv = mf.matvec(&v);
-                    let norm = dot_c(&v, &mv).re.max(0.0).sqrt();
-                    if norm > 1e-30 {
-                        let inv = 1.0 / norm;
-                        v.iter_mut().for_each(|x| *x *= inv);
-                        mv.iter_mut().for_each(|x| *x *= inv);
-                        q_basis.push(v);
-                        mq_basis.push(mv);
-                    }
-                }
-                let rc = q_basis.len();
-                if rc == 0 {
-                    pos = end;
-                    continue;
-                }
-                let kq: Vec<Vec<C>> = q_basis.iter().map(|q| kf.matvec(q)).collect();
-                let k_diag: Vec<f64> = q_basis.iter().zip(&kq).map(|(q, kqv)| dot_c(q, kqv).re).collect();
-                let omega_bar = omegas[pos..end].iter().sum::<f64>() / r as f64;
-                let ki_q: Option<Vec<Vec<C>>> =
-                    pert.k_im_f.as_ref().map(|a| q_basis.iter().map(|q| a.matvec(q)).collect());
-                let cv_q: Option<Vec<Vec<C>>> =
-                    pert.c_visc_f.as_ref().map(|a| q_basis.iter().map(|q| a.matvec(q)).collect());
+                })
+                .collect();
+            crate::solid::sort_and_truncate_by_shift(&mut items, n_modes, f_shift, |x| x.0.re);
+            Ok((
+                items,
+                pairs.vectors.clone(),
+                if use_mixed_fp32 { "mixed_fp32_complex" } else { "shift_invert_complex" },
+                rg_res,
+                pairs.restarts,
+                pairs.converged,
+                pairs.dim,
+                None,
+            ))
+        }
+    };
 
-                let mut d_mat = vec![c(0.0, 0.0); rc * rc];
-                for a in 0..rc {
-                    for b in 0..rc {
-                        let mut val = c(0.0, 0.0);
-                        if let Some(ref kqv) = ki_q {
-                            val += dot_c(&q_basis[a], &kqv[b]);
+    type Found = (Vec<(C, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize, Option<f64>);
+    let mut solved_tuple: Found = if use_contour {
+        if let Some(ref pert) = asm.pert {
+            let kf_full = if let Some(ref kim) = pert.k_im_f {
+                CCsr::axpby(c(1.0, 0.0), kf, c(0.0, 1.0), kim)
+            } else {
+                kf.clone()
+            };
+            run_full_solve(&kf_full, pert.c_visc_f.as_ref(), f_shift_eff)?
+        } else if let Some(cf_c) = asm.cf_complex.as_ref() {
+            run_full_solve(kf, Some(cf_c), f_shift_eff)?
+        } else if let Some(cf) = asm.cf.as_ref() {
+            let cf_c = to_complex(cf);
+            run_full_solve(kf, Some(&cf_c), f_shift_eff)?
+        } else {
+            run_full_solve(kf, None, f_shift_eff)?
+        }
+    } else if let Some(cf_c) = asm.cf_complex.as_ref() {
+        run_full_solve(kf, Some(cf_c), f_shift_eff)?
+    } else if let Some(cf) = asm.cf.as_ref() {
+        let cf_c = to_complex(cf);
+        run_full_solve(kf, Some(&cf_c), f_shift_eff)?
+    } else {
+        run_full_solve(kf, None, f_shift_eff)?
+    };
+
+    if !use_contour {
+        if let Some(ref pert) = asm.pert {
+            if !solved_tuple.0.is_empty() {
+                let dot_c = |a: &[C], b: &[C]| -> C { a.iter().zip(b).map(|(x, y)| x.conj() * *y).sum() };
+                let kept = &solved_tuple.0;
+                let raw_vecs = &solved_tuple.1;
+                let raw_res = &solved_tuple.3;
+                let omegas: Vec<f64> = kept.iter().map(|(f, _)| 2.0 * std::f64::consts::PI * f.re.max(0.0)).collect();
+
+                let mut pert_freqs: Vec<C> = Vec::with_capacity(kept.len());
+                let mut pert_vecs: Vec<Vec<C>> = Vec::with_capacity(kept.len());
+                let mut pert_res: Vec<f64> = Vec::with_capacity(kept.len());
+                let mut pos = 0usize;
+                while pos < kept.len() {
+                    let w0 = omegas[pos];
+                    let mut end = pos + 1;
+                    while end < kept.len() {
+                        let wi = omegas[end];
+                        if (wi - w0).abs() / w0.max(wi).max(1.0) >= 1e-3 {
+                            break;
                         }
-                        if let Some(ref cqv) = cv_q {
-                            val += dot_c(&q_basis[a], &cqv[b]) * omega_bar;
-                        }
-                        d_mat[a * rc + b] = val;
+                        end += 1;
                     }
-                }
-                for a in 0..rc {
-                    for b in 0..=a {
-                        let avg = (d_mat[a * rc + b] + d_mat[b * rc + a].conj()) * 0.5;
-                        d_mat[a * rc + b] = avg;
-                        d_mat[b * rc + a] = avg.conj();
-                    }
-                }
-                let k_mean = k_diag.iter().sum::<f64>() / rc as f64;
-                let k_spread = k_diag.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-                    - k_diag.iter().copied().fold(f64::INFINITY, f64::min);
-                let use_subspace_diag = rc > 1 && k_spread <= 1e-5 * k_mean.abs().max(1.0);
-                if use_subspace_diag {
-                    let mut lift = vec![0.0; 4 * rc * rc];
-                    for a in 0..rc {
-                        for b in 0..rc {
-                            let e = d_mat[a * rc + b];
-                            lift[a * (2 * rc) + b] = e.re;
-                            lift[a * (2 * rc) + (rc + b)] = -e.im;
-                            lift[(rc + a) * (2 * rc) + b] = e.im;
-                            lift[(rc + a) * (2 * rc) + (rc + b)] = e.re;
-                        }
-                    }
-                    let (evals_2, evecs_2) = dense_eigh(&lift, 2 * rc)?;
-                    let mut z_basis: Vec<Vec<C>> = Vec::with_capacity(rc);
-                    let mut z_deltas: Vec<f64> = Vec::with_capacity(rc);
-                    for (ev_i, &delta_val) in evals_2.iter().enumerate() {
-                        let v2 = &evecs_2[ev_i];
-                        let mut z: Vec<C> = (0..rc).map(|b| c(v2[b], v2[rc + b])).collect();
-                        for prev in &z_basis {
-                            let overlap = dot_c(prev, &z);
-                            for (za, pb) in z.iter_mut().zip(prev) {
-                                *za -= overlap * *pb;
-                            }
-                        }
-                        let znorm = z.iter().map(|a| a.norm_sqr()).sum::<f64>().sqrt();
-                        if znorm > 0.2 {
-                            let inv = 1.0 / znorm;
-                            z.iter_mut().for_each(|a| *a *= inv);
-                            z_basis.push(z);
-                            z_deltas.push(delta_val);
-                            if z_basis.len() == rc {
-                                break;
-                            }
-                        }
-                    }
-                    for a in 0..z_basis.len() {
-                        let mut rot = vec![c(0.0, 0.0); n_sys];
-                        for (b, qb) in q_basis.iter().enumerate() {
-                            let w = z_basis[a][b];
-                            if w != c(0.0, 0.0) {
-                                for i in 0..n_sys {
-                                    rot[i] += w * qb[i];
+                    let r = end - pos;
+                    let mut q_basis: Vec<Vec<C>> = Vec::with_capacity(r);
+                    let mut mq_basis: Vec<Vec<C>> = Vec::with_capacity(r);
+                    for &(_, vec_idx) in &kept[pos..end] {
+                        let mut v = raw_vecs[vec_idx].clone();
+                        for _pass in 0..2 {
+                            for (qb, mqb) in q_basis.iter().zip(&mq_basis) {
+                                let ov = mqb.iter().zip(&v).map(|(mqi, vi)| mqi.conj() * *vi).sum::<C>();
+                                for (x, qv) in v.iter_mut().zip(qb) {
+                                    *x -= ov * *qv;
                                 }
                             }
                         }
-                        let k_eff = dot_c(&rot, &kf.matvec(&rot)).re;
-                        let mut f = c(k_eff.max(0.0), z_deltas[a]).sqrt() / (2.0 * std::f64::consts::PI);
-                        if f.re < 0.0 {
-                            f = -f;
+                        let mut mv = mf.matvec(&v);
+                        let norm = dot_c(&v, &mv).re.max(0.0).sqrt();
+                        if norm > 1e-30 {
+                            let inv = 1.0 / norm;
+                            v.iter_mut().for_each(|x| *x *= inv);
+                            mv.iter_mut().for_each(|x| *x *= inv);
+                            q_basis.push(v);
+                            mq_basis.push(mv);
                         }
-                        pert_freqs.push(f);
-                        pert_vecs.push(rot);
-                        pert_res.push(raw_res.get(kept[pos + a].1).copied().unwrap_or(0.0));
                     }
-                } else {
-                    for a in 0..rc {
-                        let delta = d_mat[a * rc + a].re;
-                        let mut f = c(k_diag[a].max(0.0), delta).sqrt() / (2.0 * std::f64::consts::PI);
-                        if f.re < 0.0 {
-                            f = -f;
-                        }
-                        pert_freqs.push(f);
-                        pert_vecs.push(q_basis[a].clone());
-                        pert_res.push(raw_res.get(kept[pos + a].1).copied().unwrap_or(0.0));
+                    let rc = q_basis.len();
+                    if rc == 0 {
+                        pos = end;
+                        continue;
                     }
-                }
-                pos = end;
-            }
+                    let kq: Vec<Vec<C>> = q_basis.iter().map(|q| kf.matvec(q)).collect();
+                    let k_diag: Vec<f64> = q_basis.iter().zip(&kq).map(|(q, kqv)| dot_c(q, kqv).re).collect();
+                    let omega_bar = omegas[pos..end].iter().sum::<f64>() / r as f64;
+                    let ki_q: Option<Vec<Vec<C>>> =
+                        pert.k_im_f.as_ref().map(|a| q_basis.iter().map(|q| a.matvec(q)).collect());
+                    let cv_q: Option<Vec<Vec<C>>> =
+                        pert.c_visc_f.as_ref().map(|a| q_basis.iter().map(|q| a.matvec(q)).collect());
 
-            let min_q = pert_freqs
-                .iter()
-                .filter(|f| f.re > 0.0 && f.im.abs() > 0.0)
-                .map(|f| f.re / (2.0 * f.im.abs()))
-                .fold(f64::INFINITY, f64::min);
-            if pert.damping == DampingMode::Auto && min_q < 100.0 {
-                let kf_full = if let Some(ref kim) = pert.k_im_f {
-                    CCsr::axpby(c(1.0, 0.0), kf, c(0.0, 1.0), kim)
+                    let mut d_mat = vec![c(0.0, 0.0); rc * rc];
+                    for a in 0..rc {
+                        for b in 0..rc {
+                            let mut val = c(0.0, 0.0);
+                            if let Some(ref kqv) = ki_q {
+                                val += dot_c(&q_basis[a], &kqv[b]);
+                            }
+                            if let Some(ref cqv) = cv_q {
+                                val += dot_c(&q_basis[a], &cqv[b]) * omega_bar;
+                            }
+                            d_mat[a * rc + b] = val;
+                        }
+                    }
+                    for a in 0..rc {
+                        for b in 0..=a {
+                            let avg = (d_mat[a * rc + b] + d_mat[b * rc + a].conj()) * 0.5;
+                            d_mat[a * rc + b] = avg;
+                            d_mat[b * rc + a] = avg.conj();
+                        }
+                    }
+                    let k_mean = k_diag.iter().sum::<f64>() / rc as f64;
+                    let k_spread = k_diag.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+                        - k_diag.iter().copied().fold(f64::INFINITY, f64::min);
+                    let use_subspace_diag = rc > 1 && k_spread <= 1e-5 * k_mean.abs().max(1.0);
+                    if use_subspace_diag {
+                        let mut lift = vec![0.0; 4 * rc * rc];
+                        for a in 0..rc {
+                            for b in 0..rc {
+                                let e = d_mat[a * rc + b];
+                                lift[a * (2 * rc) + b] = e.re;
+                                lift[a * (2 * rc) + (rc + b)] = -e.im;
+                                lift[(rc + a) * (2 * rc) + b] = e.im;
+                                lift[(rc + a) * (2 * rc) + (rc + b)] = e.re;
+                            }
+                        }
+                        let (evals_2, evecs_2) = dense_eigh(&lift, 2 * rc)?;
+                        let mut z_basis: Vec<Vec<C>> = Vec::with_capacity(rc);
+                        let mut z_deltas: Vec<f64> = Vec::with_capacity(rc);
+                        for (ev_i, &delta_val) in evals_2.iter().enumerate() {
+                            let v2 = &evecs_2[ev_i];
+                            let mut z: Vec<C> = (0..rc).map(|b| c(v2[b], v2[rc + b])).collect();
+                            for prev in &z_basis {
+                                let overlap = dot_c(prev, &z);
+                                for (za, pb) in z.iter_mut().zip(prev) {
+                                    *za -= overlap * *pb;
+                                }
+                            }
+                            let znorm = z.iter().map(|a| a.norm_sqr()).sum::<f64>().sqrt();
+                            if znorm > 0.2 {
+                                let inv = 1.0 / znorm;
+                                z.iter_mut().for_each(|a| *a *= inv);
+                                z_basis.push(z);
+                                z_deltas.push(delta_val);
+                                if z_basis.len() == rc {
+                                    break;
+                                }
+                            }
+                        }
+                        for a in 0..z_basis.len() {
+                            let mut rot = vec![c(0.0, 0.0); n_sys];
+                            for (b, qb) in q_basis.iter().enumerate() {
+                                let w = z_basis[a][b];
+                                if w != c(0.0, 0.0) {
+                                    for i in 0..n_sys {
+                                        rot[i] += w * qb[i];
+                                    }
+                                }
+                            }
+                            let k_eff = dot_c(&rot, &kf.matvec(&rot)).re;
+                            let mut f = c(k_eff.max(0.0), z_deltas[a]).sqrt() / (2.0 * std::f64::consts::PI);
+                            if f.re < 0.0 {
+                                f = -f;
+                            }
+                            pert_freqs.push(f);
+                            pert_vecs.push(rot);
+                            pert_res.push(raw_res.get(kept[pos + a].1).copied().unwrap_or(0.0));
+                        }
+                    } else {
+                        for a in 0..rc {
+                            let delta = d_mat[a * rc + a].re;
+                            let mut f = c(k_diag[a].max(0.0), delta).sqrt() / (2.0 * std::f64::consts::PI);
+                            if f.re < 0.0 {
+                                f = -f;
+                            }
+                            pert_freqs.push(f);
+                            pert_vecs.push(q_basis[a].clone());
+                            pert_res.push(raw_res.get(kept[pos + a].1).copied().unwrap_or(0.0));
+                        }
+                    }
+                    pos = end;
+                }
+
+                let min_q = pert_freqs
+                    .iter()
+                    .filter(|f| f.re > 0.0 && f.im.abs() > 0.0)
+                    .map(|f| f.re / (2.0 * f.im.abs()))
+                    .fold(f64::INFINITY, f64::min);
+                if pert.damping == DampingMode::Auto && min_q < 100.0 {
+                    let kf_full = if let Some(ref kim) = pert.k_im_f {
+                        CCsr::axpby(c(1.0, 0.0), kf, c(0.0, 1.0), kim)
+                    } else {
+                        kf.clone()
+                    };
+                    let f_eff = if f_search > 0.0 {
+                        f_search
+                    } else {
+                        pert_freqs.iter().map(|f| f.re).filter(|&x| x > 0.0).fold(f64::INFINITY, f64::min).max(1.0)
+                    };
+                    solved_tuple = run_full_solve(&kf_full, pert.c_visc_f.as_ref(), f_eff)?;
                 } else {
-                    kf.clone()
-                };
-                let f_eff = if f_search > 0.0 {
-                    f_search
-                } else {
-                    pert_freqs.iter().map(|f| f.re).filter(|&x| x > 0.0).fold(f64::INFINITY, f64::min).max(1.0)
-                };
-                solved_tuple = run_full_solve(&kf_full, pert.c_visc_f.as_ref(), f_eff)?;
-            } else {
-                let mut pairs_idx: Vec<(C, usize)> = pert_freqs.into_iter().enumerate().map(|(i, f)| (f, i)).collect();
-                pairs_idx.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
-                solved_tuple = (
-                    pairs_idx,
-                    pert_vecs,
-                    if use_mixed_fp32 { "mixed_fp32_pert_rayleigh" } else { "pert_rayleigh" },
-                    pert_res,
-                    solved_tuple.4,
-                    solved_tuple.5,
-                    solved_tuple.6,
-                );
+                    let mut pairs_idx: Vec<(C, usize)> =
+                        pert_freqs.into_iter().enumerate().map(|(i, f)| (f, i)).collect();
+                    pairs_idx.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
+                    solved_tuple = (
+                        pairs_idx,
+                        pert_vecs,
+                        if use_mixed_fp32 { "mixed_fp32_pert_rayleigh" } else { "pert_rayleigh" },
+                        pert_res,
+                        solved_tuple.4,
+                        solved_tuple.5,
+                        solved_tuple.6,
+                        None,
+                    );
+                }
             }
         }
     }
 
-    let (mut modes, vectors, solver_kind, raw_res, restarts, converged, kdim) = solved_tuple;
+    let (mut modes, vectors, solver_kind, raw_res, restarts, converged, kdim, tuple_est) = solved_tuple;
+    if let Some(est) = tuple_est {
+        contour_est = Some(est);
+    }
+    if let Some(est) = contour_est {
+        match window_count.as_mut() {
+            Some(wc) => wc.est_count = Some(est),
+            None => {
+                let (f_lo, f_hi) = if let Some(f_max) = asm.max_freq_hz {
+                    (asm.min_freq_hz, f_max)
+                } else {
+                    (asm.min_freq_hz.max(0.5 * f_shift_eff), 1.5 * f_shift_eff)
+                };
+                window_count = Some(CrossWindowCount {
+                    method: CrossWindowCountMethod::ContourEstimate,
+                    count: est.round().max(0.0) as usize,
+                    padded_count: None,
+                    est_count: Some(est),
+                    f_lo,
+                    f_hi,
+                });
+            }
+        }
+    }
     modes.sort_by(|a, b| a.0.re.partial_cmp(&b.0.re).unwrap());
     let mut out_freqs: Vec<C> = vec![];
     let mut out_vectors: Vec<Vec<C>> = vec![];
@@ -1111,6 +1526,7 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
         solver_kind,
         residuals: out_residuals,
         restarts,
+        window_count,
     })
 }
 
@@ -2310,11 +2726,14 @@ pub fn cross_section_fields(
             crate::solid::push_prestress_energy_scalars(&mut scalars, &mut mode_scalars, j, e_el, e_geom);
         }
     }
-    if solutions.is_empty() {
+    if solutions.is_empty()
+        && !(asm.max_freq_hz.is_some() && solved.window_count.as_ref().is_some_and(|w| w.count == 0))
+    {
         return Err("no eigenfrequencies converged near the shift".into());
     }
-    let log = finish_cross_section_log(asm, solved, unstable_count, any_pml, has_interior, &mut scalars);
+    let mut log = finish_cross_section_log(asm, solved, unstable_count, any_pml, has_interior, &mut scalars);
     let mut diag = crate::diag::SmsDiag::new(solved.solver_kind);
+    push_window_count_scalars_and_diag(&solutions, asm, solved, &mut scalars, &mut log, &mut diag);
     if asm.prestress_vm.is_some() {
         let max_re = solved.modes.freqs.iter().map(|f| f.re.abs()).fold(0.0_f64, f64::max).max(1.0);
         let buckled = solved.modes.freqs.iter().filter(|f| f.re <= 1e-6 * max_re).count();
@@ -2644,11 +3063,14 @@ fn cross_section_fields_mixed(
             crate::solid::push_prestress_energy_scalars(&mut scalars, &mut mode_scalars, j, e_el, e_geom);
         }
     }
-    if solutions.is_empty() {
+    if solutions.is_empty()
+        && !(asm.max_freq_hz.is_some() && solved.window_count.as_ref().is_some_and(|w| w.count == 0))
+    {
         return Err("no eigenfrequencies converged near the shift".into());
     }
-    let log = finish_cross_section_log(asm, solved, unstable_count, any_pml, has_interior, &mut scalars);
+    let mut log = finish_cross_section_log(asm, solved, unstable_count, any_pml, has_interior, &mut scalars);
     let mut diag = crate::diag::SmsDiag::new(solved.solver_kind);
+    push_window_count_scalars_and_diag(&solutions, asm, solved, &mut scalars, &mut log, &mut diag);
     if asm.prestress_vm.is_some() {
         let max_re = solved.modes.freqs.iter().map(|f| f.re.abs()).fold(0.0_f64, f64::max).max(1.0);
         let buckled = solved.modes.freqs.iter().filter(|f| f.re <= 1e-6 * max_re).count();
@@ -2678,6 +3100,77 @@ fn cross_section_fields_mixed(
         error_budget: Some(error_budget),
         ..Default::default()
     })
+}
+
+fn push_window_count_scalars_and_diag(
+    solutions: &[Solution],
+    asm: &CrossAssembly,
+    solved: &CrossSolve,
+    scalars: &mut Vec<(String, Scalar)>,
+    log: &mut Vec<String>,
+    diag: &mut crate::diag::SmsDiag,
+) {
+    let Some(ref wc) = solved.window_count else {
+        return;
+    };
+    let confined_in_window = (0..solutions.len())
+        .filter(|&j| {
+            let f_re = solutions[j].eigenvalue.map_or(0.0, |ev| ev[0]);
+            let lf_key = format!("layer fraction {}", j + 1);
+            let lf = scalars
+                .iter()
+                .find_map(|(k, v)| match (k == &lf_key, v) {
+                    (true, Scalar::Num(x)) => Some(*x),
+                    _ => None,
+                })
+                .unwrap_or(0.0);
+            lf < 0.25 && f_re >= wc.f_lo * 0.95 && f_re <= wc.f_hi * 1.05
+        })
+        .count();
+
+    match wc.method {
+        CrossWindowCountMethod::SylvesterInertia => {
+            scalars.push(("window_mode_count".into(), Scalar::Num(wc.count as f64)));
+            scalars.push(("window_count_method".into(), Scalar::Text("sylvester_inertia".into())));
+            log.push(format!(
+                "window mode count in [{:.6e}, {:.6e}] Hz: {} (sylvester_inertia)",
+                wc.f_lo, wc.f_hi, wc.count
+            ));
+        }
+        CrossWindowCountMethod::PhysicalSkeletonInertia => {
+            scalars.push(("physical_reference_window_count".into(), Scalar::Num(wc.count as f64)));
+            if let Some(pc) = wc.padded_count {
+                scalars.push(("physical_reference_padded_window_count".into(), Scalar::Num(pc as f64)));
+            }
+            scalars.push(("window_count_method".into(), Scalar::Text("physical_skeleton_inertia".into())));
+            log.push(format!(
+                "physical-skeleton reference mode count in [{:.6e}, {:.6e}] Hz: {} (padded [0.95 f_min, 1.05 f_max]: {}, solved confined modes: {})",
+                wc.f_lo,
+                wc.f_hi,
+                wc.count,
+                wc.padded_count.unwrap_or(wc.count),
+                confined_in_window
+            ));
+            if confined_in_window < wc.count {
+                let msg = format!(
+                    "window_modes_truncated: physical skeleton has {} mode(s) in [{:.6e}, {:.6e}] Hz, but only {} confined mode(s) were solved (requested n_modes = {}); increase n_modes or use solver='contour'",
+                    wc.count, wc.f_lo, wc.f_hi, confined_in_window, asm.n_modes
+                );
+                log.push(format!("warning [{msg}]"));
+                diag.push_warning("window_modes_truncated", nyx_physics::DiagnosticSeverity::Warning, &msg);
+            }
+        }
+        CrossWindowCountMethod::ContourEstimate => {
+            scalars.push(("window_count_method".into(), Scalar::Text("contour_hutchinson".into())));
+        }
+    }
+    if let Some(est) = wc.est_count {
+        scalars.push(("window_mode_count_est".into(), Scalar::Num(est)));
+        log.push(format!(
+            "contour Hutchinson window count estimate in [{:.6e}, {:.6e}] Hz: {:.3}",
+            wc.f_lo, wc.f_hi, est
+        ));
+    }
 }
 
 fn finish_cross_section_log(
@@ -3070,6 +3563,9 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
         is_piezo: true,
         pml_domains: Vec::new(),
         min_freq_hz: spec.min_freq_hz,
+        max_freq_hz: spec.max_freq_hz,
+        count_modes_in_window: spec.count_modes_in_window,
+        phys_skel: None,
         eigen_solver: spec.eigen_solver.clone(),
         has_intrinsic_loss: false,
         pert: None,
@@ -3089,6 +3585,7 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
         solver_kind: solved.solver_kind,
         residuals: solved.residuals,
         restarts: solved.restarts,
+        window_count: None,
     };
     Ok((asm, csolve))
 }
@@ -3580,4 +4077,218 @@ fn solve_axisymmetric_piezo_mixed(
     let mut result = cross_section_fields_mixed(mixed, &dof_map, &asm, &solved)?;
     result.seconds = t0.elapsed().as_secs_f64();
     Ok(result)
+}
+
+#[cfg(test)]
+mod ws3_2_tests {
+    use super::*;
+    use femcore::linalg::dense::{hermitian_eig, Dense};
+    use femcore::meshing::pml_box::{build_pml, PmlSpec};
+    use femcore::props::{Pml, PmlCoord, PmlDir, PmlProfile};
+    use nyx_physics::discretise_mixed;
+
+    fn csr_to_dense(a: &CCsr) -> Dense<C> {
+        let n = a.nrows();
+        let mut d = Dense::zeros(n, n);
+        for r in 0..n {
+            let (cols, vals) = a.row(r);
+            for (&col, &val) in cols.iter().zip(vals) {
+                d[(r, col as usize)] = val;
+            }
+        }
+        d
+    }
+
+    fn exact_hermitian_freqs_hz(k: &CCsr, m: &CCsr) -> Vec<f64> {
+        let n = k.nrows();
+        let kd = csr_to_dense(k);
+        let md = csr_to_dense(m);
+        let (m_vals, m_vecs) = hermitian_eig(&md).expect("M dense eigh");
+        let mut m_inv_sqrt = Dense::<C>::zeros(n, n);
+        for k_i in 0..n {
+            let inv_s = 1.0 / m_vals[k_i].max(1e-30).sqrt();
+            for i in 0..n {
+                for j in 0..n {
+                    m_inv_sqrt[(i, j)] += m_vecs[(i, k_i)] * m_vecs[(j, k_i)].conj() * inv_s;
+                }
+            }
+        }
+        let a_whiten = m_inv_sqrt.matmul(&kd).matmul(&m_inv_sqrt);
+        let (lams, _) = hermitian_eig(&a_whiten).expect("whitened dense eigh");
+        let two_pi = 2.0 * std::f64::consts::PI;
+        let mut fs: Vec<f64> = lams.into_iter().map(|l| l.max(0.0).sqrt() / two_pi).collect();
+        fs.sort_by(|a, b| a.total_cmp(b));
+        fs
+    }
+
+    #[test]
+    fn ws3_2_lossless_window_mode_count_matches_dense_eigh_across_windows() {
+        let rect = femcore::testkit::rect(2.0e-6, 1.0e-6, 4, 2);
+        let mut base = Problem::new(Study::Modes { n_modes: 12, f_search: 0.0, wavevector: 2.0e6 }, 1);
+        base.materials.default.insert("E".into(), 169.0e9);
+        base.materials.default.insert("nu".into(), 0.22);
+        base.materials.default.insert("rho".into(), 2329.0);
+        base.bcs.push(Bc { labels: vec![3], kind: BcKind::Fixed { fixed: [true, true, true], values: [0.0; 3] } });
+
+        let asm_ref = assemble_cross_section(&rect, &base, CrossSection::Waveguide(2.0e6)).unwrap();
+        let exact_fs = exact_hermitian_freqs_hz(&asm_ref.kf, &asm_ref.mf);
+        assert!(exact_fs.len() >= 10, "expected >= 10 DOFs on coarse waveguide mesh");
+
+        let windows = [
+            (0.0, exact_fs[0] * 0.5),
+            (exact_fs[0] * 0.9, 0.5 * (exact_fs[2] + exact_fs[3])),
+            (0.5 * (exact_fs[1] + exact_fs[2]), 0.5 * (exact_fs[5] + exact_fs[6])),
+            (0.5 * (exact_fs[2] + exact_fs[3]), 0.5 * (exact_fs[7] + exact_fs[8])),
+        ];
+
+        for (f_lo, f_hi) in windows {
+            let expected_cnt = exact_fs.iter().filter(|&&f| f >= f_lo && f <= f_hi).count();
+            let mut prob = base.clone();
+            prob.min_freq_hz = f_lo;
+            prob.max_freq_hz = Some(f_hi);
+            prob.count_modes_in_window = true;
+            prob.eigen_solver = "krylov".into();
+
+            let res = solve_waveguide_modes(&rect, &prob).unwrap();
+            assert_eq!(
+                res.scalar("window_mode_count"),
+                Some(expected_cnt as f64),
+                "Sylvester window_mode_count mismatch on [{f_lo:.3e}, {f_hi:.3e}]"
+            );
+            let method = res.scalars.iter().find_map(|(k, v)| match (k == "window_count_method", v) {
+                (true, Scalar::Text(s)) => Some(s.as_str()),
+                _ => None,
+            });
+            assert_eq!(method, Some("sylvester_inertia"));
+            assert_eq!(res.solutions.len(), expected_cnt);
+        }
+    }
+
+    #[test]
+    fn ws3_2_pml_under_requested_warns_via_physical_skeleton_count() {
+        let mut rect = femcore::testkit::rect(4.0e-6, 2.0e-6, 8, 4);
+        for k in 0..rect.n_points() {
+            rect.points[k * 2] -= 2.0e-6;
+        }
+        let rect_work = femcore::adapt::work::SimplexMesh::<2> {
+            points: (0..rect.n_points())
+                .map(|i| {
+                    let p = rect.point(i);
+                    [p[0], p[1]]
+                })
+                .collect(),
+            cells: rect.cells.clone(),
+            cell_label: vec![1; rect.n_cells()],
+            facets: rect.facets.clone(),
+            facet_label: rect.facet_labels.clone(),
+        };
+        let mut pml_spec = PmlSpec::<2>::uniform(0.0, 0);
+        pml_spec.thickness = [[1.0e-6, 1.0e-6], [0.0, 0.0]];
+        pml_spec.layers = [[2, 2], [0, 0]];
+        pml_spec.outer_label = Some(20);
+        let built = build_pml(&rect_work, &pml_spec).unwrap();
+        let mesh = Mesh::D2(built.mesh);
+        let md = discretise_mixed(&mesh).unwrap();
+
+        let make_prob = |n_modes: usize, min_f: f64, max_f: f64| -> Problem {
+            let mut p = Problem::new(Study::Modes { n_modes, f_search: 0.5 * (min_f + max_f), wavevector: 1.5e6 }, 1);
+            p.materials.default.insert("E".into(), 169.0e9);
+            p.materials.default.insert("nu".into(), 0.22);
+            p.materials.default.insert("rho".into(), 2329.0);
+            p.min_freq_hz = min_f;
+            p.max_freq_hz = Some(max_f);
+            p.count_modes_in_window = true;
+            for dom in md.domain_labels() {
+                if let Some((code, _)) = pml_spec.decode(dom) {
+                    p.materials.pml.insert(
+                        dom,
+                        Pml {
+                            x: if code[0] < 0 {
+                                PmlDir::Minus
+                            } else if code[0] > 0 {
+                                PmlDir::Plus
+                            } else {
+                                PmlDir::Off
+                            },
+                            y: PmlDir::Off,
+                            z: PmlDir::Off,
+                            coord: PmlCoord::Cartesian,
+                            profile: PmlProfile::Rational { curvature: 0.85 },
+                            order: 2.0,
+                            strength: 2.5,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            p
+        };
+
+        // First probe physical-skeleton reference frequencies via physical core rect
+        let mut p_phys = Problem::new(Study::Modes { n_modes: 8, f_search: 0.0, wavevector: 1.5e6 }, 1);
+        p_phys.materials.default.insert("E".into(), 169.0e9);
+        p_phys.materials.default.insert("nu".into(), 0.22);
+        p_phys.materials.default.insert("rho".into(), 2329.0);
+        let r_phys = solve_waveguide_modes(&rect, &p_phys).unwrap();
+        let f_lo = r_phys.solutions[0].eigenvalue.unwrap()[0] * 0.85;
+        let f_hi = r_phys.solutions[5].eigenvalue.unwrap()[0] * 1.10;
+
+        // Deliberately under-request n_modes = 2 while physical skeleton holds >= 5 modes in [f_lo, f_hi]
+        let prob_under = make_prob(2, f_lo, f_hi);
+        let res = solve_waveguide_modes_mixed(&mesh, &md, &prob_under).unwrap();
+        assert!(res.solutions.len() <= 2);
+        let ref_cnt = res.scalar("physical_reference_window_count").unwrap();
+        let pad_cnt = res.scalar("physical_reference_padded_window_count").unwrap();
+        assert!(ref_cnt >= 5.0, "expected physical skeleton count >= 5, got {ref_cnt}");
+        assert!(pad_cnt >= ref_cnt);
+        let method = res.scalars.iter().find_map(|(k, v)| match (k == "window_count_method", v) {
+            (true, Scalar::Text(s)) => Some(s.as_str()),
+            _ => None,
+        });
+        assert_eq!(method, Some("physical_skeleton_inertia"));
+        assert!(
+            res.diagnostics.as_ref().is_some_and(|d| d.warnings.iter().any(|w| w.code == "window_modes_truncated")),
+            "expected window_modes_truncated warning when n_modes < physical_reference_window_count"
+        );
+        assert!(res.log.iter().any(|l| l.contains("window_modes_truncated")));
+    }
+
+    #[test]
+    fn ws3_2_opt_in_contour_solver_returns_modes_and_estimate() {
+        let rect = femcore::testkit::rect(2.0e-6, 1.0e-6, 4, 2);
+        let mut p_ref = Problem::new(Study::Modes { n_modes: 6, f_search: 0.0, wavevector: 2.0e6 }, 1);
+        p_ref.materials.default.insert("E".into(), 169.0e9);
+        p_ref.materials.default.insert("nu".into(), 0.22);
+        p_ref.materials.default.insert("rho".into(), 2329.0);
+        p_ref.bcs.push(Bc { labels: vec![3], kind: BcKind::Fixed { fixed: [true, true, true], values: [0.0; 3] } });
+        let r_ref = solve_waveguide_modes(&rect, &p_ref).unwrap();
+        let f_lo = r_ref.solutions[0].eigenvalue.unwrap()[0] * 0.85;
+        let f_hi = r_ref.solutions[3].eigenvalue.unwrap()[0] * 1.08;
+
+        let mut p_c = p_ref.clone();
+        p_c.min_freq_hz = f_lo;
+        p_c.max_freq_hz = Some(f_hi);
+        p_c.count_modes_in_window = true;
+        p_c.eigen_solver = "contour".into();
+        p_c.study = Study::Modes { n_modes: 8, f_search: 0.5 * (f_lo + f_hi), wavevector: 2.0e6 };
+        let res = solve_waveguide_modes(&rect, &p_c).unwrap();
+        assert_eq!(res.solutions.len(), 4, "contour solver should recover all 4 modes inside [f_lo, f_hi]");
+        for i in 0..4 {
+            let f_c = res.solutions[i].eigenvalue.unwrap()[0];
+            let f_k = r_ref.solutions[i].eigenvalue.unwrap()[0];
+            assert!((f_c - f_k).abs() / f_k < 1e-6, "contour f={f_c} vs krylov f={f_k}");
+        }
+        assert_eq!(res.scalar("window_mode_count"), Some(4.0));
+        let est = res.scalar("window_mode_count_est").unwrap();
+        assert!(est > 2.5 && est < 6.0, "unexpected Hutchinson estimate {est}");
+
+        // Also exercise complex contour with material loss_factor (`damping = Full`)
+        let mut p_loss = p_c.clone();
+        p_loss.materials.default.insert("loss_factor".into(), 0.01);
+        p_loss.damping = DampingMode::Full;
+        let res_loss = solve_waveguide_modes(&rect, &p_loss).unwrap();
+        assert_eq!(res_loss.solutions.len(), 4);
+        assert!(res_loss.solutions[0].eigenvalue.unwrap()[1] > 0.0, "damped contour mode must have Im(f) > 0");
+        assert!(res_loss.scalar("window_mode_count_est").is_some());
+    }
 }

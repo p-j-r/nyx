@@ -111,6 +111,58 @@ impl<T: Scalar> Basis<T> {
         self.data.copy_within(from * n..(from + count) * n, to * n);
     }
 
+    /// Grows allocated column capacity to at least `new_cap`, zero-filling new columns while
+    /// preserving all existing columns.
+    pub fn grow_cols(&mut self, new_cap: usize) {
+        if new_cap > self.cap {
+            self.data.resize(self.n * new_cap, T::ZERO);
+            self.cap = new_cap;
+        }
+    }
+
+    /// `dst[:, dst_first..dst_first+ncols_q] ← self[:, first..first+nrows_q] · Q` without
+    /// modifying `self`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mult_into(
+        &self,
+        first: usize,
+        nrows_q: usize,
+        ncols_q: usize,
+        q: &[T],
+        ldq: usize,
+        dst: &mut Basis<T>,
+        dst_first: usize,
+    ) {
+        assert_eq!(self.n, dst.n);
+        assert!(first + nrows_q <= self.cap);
+        assert!(dst_first + ncols_q <= dst.cap);
+        assert!(ldq >= nrows_q && q.len() >= ldq * ncols_q.max(1) - (ldq - nrows_q));
+        if nrows_q == 0 || ncols_q == 0 {
+            return;
+        }
+        let n = self.n;
+        let nblocks = n.div_ceil(TILE_ROWS);
+        let dst_cols = RawCols::new(&mut dst.data, n, dst.cap);
+        let work = |blk: usize| {
+            let s = blk * TILE_ROWS;
+            let e = (s + TILE_ROWS).min(n);
+            let len = e - s;
+            let mut src = vec![T::ZERO; len * nrows_q];
+            for j in 0..nrows_q {
+                src[j * len..(j + 1) * len]
+                    .copy_from_slice(&self.data[(first + j) * n + s..(first + j) * n + e]);
+            }
+            let mut out = vec![T::ZERO; len * ncols_q];
+            T::k_tile_mult(&src, len, nrows_q, q, ldq, ncols_q, &mut out);
+            for c in 0..ncols_q {
+                // SAFETY: Worker `blk` owns rows `s..e` exclusively and iterates `c` sequentially.
+                unsafe { dst_cols.chunk_mut(dst_first + c, s, e) }
+                    .copy_from_slice(&out[c * len..(c + 1) * len]);
+            }
+        };
+        par::chunk_map(nblocks, par::worth_parallel(n * nrows_q), work);
+    }
+
     /// `V[:, first..first+ncols_q] ← V[:, first..first+nrows_q] · Q` for a column-major `Q`
     /// with leading dimension `ldq` (`BVMultInPlace`). Done in cache-sized row tiles so the
     /// basis is traversed once and no second basis-sized buffer is needed.

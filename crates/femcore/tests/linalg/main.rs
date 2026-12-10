@@ -9,7 +9,6 @@ mod blr;
 #[cfg(feature = "extra-solvers")]
 mod chebfsi;
 mod common;
-#[cfg(feature = "extra-solvers")]
 mod contour;
 mod determinism;
 mod eps;

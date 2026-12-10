@@ -403,6 +403,10 @@
       "phase_S21_rad",
       "slice_1_neff1_re",
       "slice_1_neff1_im",
+      "slice_1_cladding_n_eff_cutoff",
+      "cladding_n_eff_cutoff",
+      "eme_cladding_modes_reached",
+      "modes_above_n_target",
       "field frame",
       "driven port matrix"
     ],
@@ -513,7 +517,10 @@
       "share in domain 1 2",
       "layer fraction 2",
       "freq (Hz)",
-      "field frame"
+      "field frame",
+      "cladding_n_eff_cutoff",
+      "confinement 1",
+      "confinement 2"
     ],
     "solutions": [
       {
@@ -671,7 +678,10 @@
       "share in domain 1 2",
       "layer fraction 2",
       "freq (Hz)",
-      "field frame"
+      "field frame",
+      "cladding_n_eff_cutoff",
+      "confinement 1",
+      "confinement 2"
     ],
     "solutions": [
       {

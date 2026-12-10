@@ -55,7 +55,15 @@ pub(crate) fn maybe_warn_fewer_modes(problem: &crate::problem::Problem, result: 
         return;
     }
     let diag = result.diagnostics.get_or_insert_with(SolverDiagnostics::default);
-    if diag.warnings.iter().any(|w| w.code == "fewer_modes_found" || w.code == "no_modes_found") {
+    if diag.warnings.iter().any(|w| {
+        matches!(
+            w.code.as_str(),
+            "fewer_modes_found"
+                | "no_modes_found"
+                | "fewer_guided_modes_than_requested"
+                | "no_guided_modes_above_cutoff"
+        )
+    }) {
         return;
     }
     let msg = format!("requested {requested} {} mode(s), found {found}", problem.study.kind());

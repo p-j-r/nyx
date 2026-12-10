@@ -31,7 +31,7 @@ pub use cross_section::{
 pub use problem::{
     decode, Bc, BcKind, ConductorRole, DampingMode, IeProfile, InfiniteElement, PiezoMode, Plane, Problem, Study,
     SymmetryParity, ThermalExpansion, ThermalSource, TractionComp, DAMPING_MODE_CHOICES, DRIVEN_SOLVER_CHOICES,
-    DRIVEN_SWEEP_MODE_CHOICES, EIGEN_SOLVER_CHOICES,
+    DRIVEN_SWEEP_MODE_CHOICES, EIGEN_SOLVER_CHOICES, MODES_EIGEN_SOLVER_CHOICES,
 };
 pub use solid::{assemble_geometric_stiffness, solve_solid, solve_solid_mixed, Setup};
 
@@ -302,7 +302,43 @@ impl Physics for Sms {
                             "include static Cauchy stress and material residual_stress via geometric stiffness K_sigma in (K + K_sigma) phi = omega^2 M phi",
                         ),
                     ];
-                    p.extend(eigen_common_params());
+                    p.push(ParamDesc::choice(
+                        "damping",
+                        "Damping mode",
+                        &DAMPING_MODE_CHOICES,
+                        "auto",
+                        "auto: real solve + Rayleigh cluster perturbation when weakly damped (falls back to full if Q < 100); perturbative: first-order Rayleigh perturbation; full: full complex/QEP solve; off: ignore material loss_factor/cryo_qm_floor/viscosity",
+                    ));
+                    p.push(
+                        ParamDesc::number(
+                            "min_freq_hz",
+                            "Minimum frequency",
+                            "Hz",
+                            0.0,
+                            "exclude modes below this frequency threshold (helps skip 0 Hz rigid-body modes)",
+                        )
+                        .range(Some(0.0), None),
+                    );
+                    p.push(ParamDesc::number(
+                        "max_freq_hz",
+                        "Maximum frequency",
+                        "Hz",
+                        0.0,
+                        "optional upper frequency cutoff (Hz) defining the window [min_freq_hz, max_freq_hz]; auto-enables count_modes_in_window when set",
+                    ));
+                    p.push(ParamDesc::boolean(
+                        "count_modes_in_window",
+                        "Count modes in window",
+                        false,
+                        "compute Sylvester inertia (lossless) or 2-LU physical-skeleton inertia (PML/damped) mode count in [min_freq_hz, max_freq_hz]; defaults to true when max_freq_hz is set",
+                    ));
+                    p.push(ParamDesc::choice(
+                        "solver",
+                        "Eigensolver",
+                        &MODES_EIGEN_SOLVER_CHOICES,
+                        "krylov",
+                        "eigensolver backend (krylov: shift-invert Krylov-Schur; contour: complex contour-integral filter in [min_freq_hz, max_freq_hz]; amg_lobpcg / mixed_fp32: specialized backends)",
+                    ));
                     p
                 },
             },

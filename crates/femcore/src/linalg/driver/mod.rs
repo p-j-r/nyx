@@ -32,7 +32,8 @@ pub use direct::{
 pub use eigs::{
     eigs_complex, eigs_complex_projected, eigs_complex_projected_mixed, eigs_general, eigs_near,
     eigs_near_mixed, eigs_quadratic_complex, eigs_real_general_near, eigs_sym, eigs_sym_indefinite,
-    eigs_sym_indefinite_mixed, lobpcg_guarded, CEigPairs, EigenOptions, Pairs, Projector, STALLED,
+    eigs_sym_indefinite_mixed, lobpcg_guarded, CEigPairs, ComplexEigsSession, EigenOptions, Pairs,
+    Projector, QuadraticComplexEigsSession, STALLED,
 };
 pub use p2_ams::{
     eigs_curl_curl_p2_jd, solve_curl_curl_p2_iterative, AmsP2, AmsP2Options, AmsP2Topology,
@@ -1138,6 +1139,76 @@ mod tests {
         assert!(
             dot01.abs() < 1e-7,
             "degenerate eigenvectors must be orthogonal, got dot={dot01:e}"
+        );
+    }
+
+    #[test]
+    fn complex_and_quadratic_sessions_expand_without_additional_lu_factorizations() {
+        // Use n = 300 (> SMALL_DENSE_EIGS_MAX_N = 256) so both initial and expanded solves run Krylov-Schur.
+        let n = 300usize;
+        let a_real = crate::linalg::csr::laplacian_1d(n);
+        let b_real = crate::linalg::csr::mass_1d(n, 1.0);
+        let a = CCsr::axpby(
+            C64::ONE,
+            &a_real.to_complex(),
+            C64::new(0.0, 0.05),
+            &CCsr::identity(n),
+        );
+        let b = b_real.to_complex();
+        let sigma = C64::new(0.5, 0.02);
+
+        let mut lin_sess = ComplexEigsSession::new(a, b, sigma, 1e-9, 0).unwrap();
+        let p1 = lin_sess.solve(6).unwrap();
+        assert_eq!(p1.values.len(), 6);
+        assert!(p1.residuals.iter().all(|&r| r <= 1e-6));
+        assert_eq!(lin_sess.factor_numeric_count(), 1);
+
+        let p2 = lin_sess.solve(12).unwrap();
+        assert!(p2.values.len() >= 12);
+        assert!(p2.residuals.iter().take(12).all(|&r| r <= 1e-6));
+        assert_eq!(
+            lin_sess.factor_numeric_count(),
+            1,
+            "2nd nev expansion must perform zero extra LU factorizations"
+        );
+
+        let p3 = lin_sess.solve(16).unwrap();
+        assert!(p3.values.len() >= 16);
+        assert!(p3.residuals.iter().take(16).all(|&r| r <= 1e-6));
+        assert_eq!(
+            lin_sess.factor_numeric_count(),
+            1,
+            "3rd nev expansion must perform zero extra LU factorizations"
+        );
+
+        // Quadratic pencil: (A0 + lambda A1 + lambda^2 A2) u = 0, n = 300 (2n = 600)
+        let qa0 = CCsr::axpby(
+            C64::new(3.0, 0.01),
+            &a_real.to_complex(),
+            C64::new(4.0, 0.0),
+            &CCsr::identity(n),
+        );
+        let mut t1 = Vec::new();
+        for i in 0..n {
+            t1.push((i, i, C64::new(0.15, 0.02)));
+        }
+        let qa1 = CCsr::from_triplets(n, n, &t1).unwrap();
+        let qa2 = b_real.to_complex();
+
+        let mut qep_sess =
+            QuadraticComplexEigsSession::new(qa0, qa1, qa2, C64::new(0.0, 2.2), 1e-9).unwrap();
+        let q1 = qep_sess.solve(4).unwrap();
+        assert!(q1.values.len() >= 4);
+        assert!(q1.residuals.iter().take(4).all(|&r| r <= 1e-6));
+        assert_eq!(qep_sess.factor_numeric_count(), 1);
+
+        let q2 = qep_sess.solve(10).unwrap();
+        assert!(q2.values.len() >= 10);
+        assert!(q2.residuals.iter().take(10).all(|&r| r <= 1e-6));
+        assert_eq!(
+            qep_sess.factor_numeric_count(),
+            1,
+            "QEP 2nd nev expansion must perform zero extra LU factorizations"
         );
     }
 }

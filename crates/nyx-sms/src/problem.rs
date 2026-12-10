@@ -128,6 +128,8 @@ pub const DAMPING_MODE_CHOICES: [&str; 4] = ["auto", "perturbative", "full", "of
 
 /// Allowed values for `solver` on eigenfrequency / axisymmetric / waveguide mode studies (`P8-2`).
 pub const EIGEN_SOLVER_CHOICES: [&str; 5] = ["auto", "direct", "iterative", "amg_lobpcg", "mixed_fp32"];
+pub const MODES_EIGEN_SOLVER_CHOICES: [&str; 7] =
+    ["krylov", "contour", "auto", "direct", "iterative", "amg_lobpcg", "mixed_fp32"];
 
 /// Material/viscous damping treatment in `sms` eigenfrequency and mode studies.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -473,7 +475,12 @@ pub struct Problem {
     pub damping: DampingMode,
     /// Minimum frequency threshold (Hz) for eigenfrequency / mode filtering (e.g. skipping rigid-body modes).
     pub min_freq_hz: f64,
-    /// Eigensolver backend for eigenfrequency / mode studies (`"auto"`, `"direct"`, `"iterative"`, `"amg_lobpcg"`, `"mixed_fp32"`).
+    /// Optional upper frequency cutoff (Hz) defining `[min_freq_hz, max_freq_hz]` for `modes` window counting / filtering.
+    pub max_freq_hz: Option<f64>,
+    /// Compute exact Sylvester / physical-skeleton window mode count in `[min_freq_hz, max_freq_hz]` for `modes`
+    /// (auto-enabled when `max_freq_hz` is set).
+    pub count_modes_in_window: bool,
+    /// Eigensolver backend for eigenfrequency / mode studies (`"auto"`, `"krylov"`, `"contour"`, `"direct"`, `"iterative"`, `"amg_lobpcg"`, `"mixed_fp32"`).
     pub eigen_solver: String,
     /// Active permittivity model provenance per library-backed region (`AX-8`).
     pub permittivity_provenance: Vec<nyx_physics::PermittivityChoice>,
@@ -506,6 +513,8 @@ impl Problem {
             temperature_cells: None,
             damping: DampingMode::Auto,
             min_freq_hz: 0.0,
+            max_freq_hz: None,
+            count_modes_in_window: false,
             eigen_solver: "auto".into(),
             permittivity_provenance: Vec::new(),
         }
@@ -973,9 +982,26 @@ impl Problem {
     pub fn check_modes(&self) -> Result<(), Error> {
         self.check_study_open_domains()?;
         self.check_electrical()?;
-        let Study::Modes { wavevector, .. } = self.study else {
+        if let Some(fmax) = self.max_freq_hz {
+            if !fmax.is_finite() || fmax <= 0.0 || fmax < self.min_freq_hz {
+                return Err(Error::invalid(format!(
+                    "modes: max_freq_hz must be finite, > 0, and >= min_freq_hz ({}) (got {fmax})",
+                    self.min_freq_hz
+                )));
+            }
+        }
+        if self.count_modes_in_window && self.max_freq_hz.is_none() {
+            return Err(Error::invalid("modes: count_modes_in_window = true requires max_freq_hz to be set"));
+        }
+        let Study::Modes { wavevector, f_search, .. } = self.study else {
+            if self.eigen_solver == "contour" {
+                return Err(Error::invalid("solver = 'contour' is only supported on sms 'modes'"));
+            }
             return Ok(());
         };
+        if self.eigen_solver == "contour" && self.max_freq_hz.is_none() && f_search <= 0.0 {
+            return Err(Error::invalid("modes: solver = 'contour' requires max_freq_hz or positive f_search"));
+        }
         if self.prestress && wavevector != 0.0 && self.plane == Plane::Stress {
             return Err(Error::invalid(
                 "prestressed waveguide modes with non-zero wavevector q != 0 require plane = 'strain' (plane stress zeros out-of-plane stress sigma_yy)",
@@ -1360,7 +1386,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         false
     };
     let rigid_body_removal = if sd.kind == "static" { sp.boolean("rigid_body_removal")? } else { false };
-    let (damping, min_freq_hz, eigen_solver) =
+    let (damping, min_freq_hz, max_freq_hz, count_modes_in_window, eigen_solver) =
         if matches!(sd.kind.as_str(), "eigenfrequency" | "axisymmetric_eigenfrequency" | "modes") {
             let dmp = match sp.text("damping")?.as_str() {
                 "auto" => DampingMode::Auto,
@@ -1378,16 +1404,37 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             if !min_f.is_finite() || min_f < 0.0 {
                 return Err(Error::invalid(format!("{}: min_freq_hz must be finite and >= 0 (got {min_f})", sd.kind)));
             }
+            let max_f = if sd.kind == "modes" && sp.has("max_freq_hz") {
+                let v = sp.number("max_freq_hz")?;
+                if !v.is_finite() || v <= 0.0 || v < min_f {
+                    return Err(Error::invalid(format!(
+                        "modes: max_freq_hz must be finite, > 0, and >= min_freq_hz ({min_f}) (got {v})"
+                    )));
+                }
+                Some(v)
+            } else {
+                None
+            };
+            let count_win = if sd.kind == "modes" {
+                if sp.has("count_modes_in_window") {
+                    sp.boolean("count_modes_in_window")?
+                } else {
+                    max_f.is_some()
+                }
+            } else {
+                false
+            };
             let es = sp.text("solver")?;
-            if !EIGEN_SOLVER_CHOICES.contains(&es.as_str()) {
+            let allowed = if sd.kind == "modes" { &MODES_EIGEN_SOLVER_CHOICES[..] } else { &EIGEN_SOLVER_CHOICES[..] };
+            if !allowed.contains(&es.as_str()) {
                 return Err(Error::invalid(format!(
-                    "{}: unknown solver '{es}' (expected one of {EIGEN_SOLVER_CHOICES:?})",
+                    "{}: unknown solver '{es}' (expected one of {allowed:?})",
                     sd.kind
                 )));
             }
-            (dmp, min_f, es)
+            (dmp, min_f, max_f, count_win, es)
         } else {
-            (DampingMode::Auto, 0.0, "auto".into())
+            (DampingMode::Auto, 0.0, None, false, "auto".into())
         };
     let params = sms.params();
     let pp = Params::new(&spec.params, &params);
@@ -1676,6 +1723,8 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         temperature_cells: None,
         damping,
         min_freq_hz,
+        max_freq_hz,
+        count_modes_in_window,
         eigen_solver,
         permittivity_provenance,
     };
