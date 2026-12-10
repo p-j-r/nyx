@@ -1143,7 +1143,7 @@ impl App {
                                     } else {
                                         arts.push(nyx_engine::facade::store::runs::Artifact {
                                             kind: "result".into(),
-                                            path: format!("runs/{rid}/results.h5"),
+                                            path: format!("blobs/{rid}.h5"),
                                             bytes,
                                         });
                                     }

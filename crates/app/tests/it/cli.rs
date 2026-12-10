@@ -573,3 +573,126 @@ fn broken_pipe_exits_zero_without_panic() {
     );
     assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
 }
+
+#[test]
+fn run_workflow_store_fields_final_mutual_exclusion_and_store_cli_e2e() {
+    let dir = tmp("store-v2-cli");
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let jobs_file = dir.join("two_solves.jsonl");
+    let cmds = "\
+{\"cmd\":\"project_open\",\"args\":{\"path\":\"examples/15_soi_wire.nyx.json\"}}\n\
+{\"cmd\":\"set_param\",\"args\":{\"name\":\"w\",\"value\":4.5e-7}}\n\
+{\"cmd\":\"solve_run\",\"args\":{}}\n\
+{\"cmd\":\"set_param\",\"args\":{\"name\":\"w\",\"value\":5.5e-7}}\n\
+{\"cmd\":\"solve_run\",\"args\":{}}\n";
+    std::fs::write(&jobs_file, cmds).unwrap();
+
+    // Mutual exclusion --no-store + --store-fields must exit 2
+    let conflict = nyx(&[
+        "run",
+        jobs_file.to_str().unwrap(),
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--no-store",
+        "--store-fields",
+        "none",
+    ]);
+    assert_eq!(
+        conflict.status.code(),
+        Some(2),
+        "{}",
+        text(&conflict.stderr)
+    );
+
+    // --workflow + --store-fields final keeps only newest run's blobs/<rid>.h5 at finish
+    let run_final = nyx(&[
+        "run",
+        jobs_file.to_str().unwrap(),
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--workflow",
+        "cap-study",
+        "--store-fields",
+        "final",
+    ]);
+    assert_eq!(
+        run_final.status.code(),
+        Some(0),
+        "{}",
+        text(&run_final.stderr)
+    );
+
+    let wf_dir = ws.join("workflows/cap-study");
+    assert!(wf_dir.join("workflow.json").is_file());
+    assert!(wf_dir.join("runs.jsonl").is_file());
+    let h5_count = std::fs::read_dir(wf_dir.join("blobs"))
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("h5"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(h5_count, usize::from(cfg!(feature = "hdf5")));
+
+    // Repeat with --store-fields fields -> 2 more solves -> total 3 .h5 blobs
+    let run_fields = nyx(&[
+        "run",
+        jobs_file.to_str().unwrap(),
+        "--workspace",
+        ws.to_str().unwrap(),
+        "--workflow",
+        "cap-study",
+        "--store-fields",
+        "fields",
+    ]);
+    assert_eq!(
+        run_fields.status.code(),
+        Some(0),
+        "{}",
+        text(&run_fields.stderr)
+    );
+
+    // `nyx store usage` reports exact workflow runs and HDF5 blobs
+    let usage = nyx(&["store", "usage", ws.to_str().unwrap(), "--json"]);
+    assert_eq!(usage.status.code(), Some(0), "{}", text(&usage.stderr));
+    let ujson: serde_json::Value =
+        serde_json::from_str(&text(&usage.stdout)).expect("store usage json");
+    assert_eq!(ujson["runs"].as_u64(), Some(4));
+    if cfg!(feature = "hdf5") {
+        assert_eq!(ujson["runs_with_h5"].as_u64(), Some(3));
+        assert!(ujson["blobs_h5_bytes"].as_u64().unwrap_or(0) > 0);
+    }
+
+    // `nyx store prune --strip-fields --keep-last 1` strips old blobs and preserves all 4 runs
+    let prune = nyx(&[
+        "store",
+        "prune",
+        ws.to_str().unwrap(),
+        "--strip-fields",
+        "--keep-last",
+        "1",
+        "--yes",
+        "--json",
+    ]);
+    assert_eq!(prune.status.code(), Some(0), "{}", text(&prune.stderr));
+    let pjson: serde_json::Value =
+        serde_json::from_str(&text(&prune.stdout)).expect("store prune json");
+    if cfg!(feature = "hdf5") {
+        assert_eq!(pjson["runs_affected"].as_u64(), Some(2));
+        assert!(pjson["bytes_reclaimed"].as_u64().unwrap_or(0) > 0);
+    }
+
+    let usage_after = nyx(&["store", "usage", ws.to_str().unwrap(), "--json"]);
+    assert_eq!(usage_after.status.code(), Some(0));
+    let ua_json: serde_json::Value =
+        serde_json::from_str(&text(&usage_after.stdout)).expect("usage after json");
+    assert_eq!(ua_json["runs"].as_u64(), Some(4));
+    assert_eq!(
+        ua_json["runs_with_h5"].as_u64(),
+        Some(u64::from(cfg!(feature = "hdf5")))
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

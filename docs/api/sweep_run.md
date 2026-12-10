@@ -10,6 +10,7 @@ Queues one solve per explicit point (`points` or `series`) or streams a determin
 |---|---|---|---|---|
 | `checkpoint_lzf` | true or false | no |  | compress checkpoint columns with Shuffle+LZF; default false |
 | `checkpoint_path` | text | no |  | optional .h5 file path for incremental HDF5 SweepCheckpoint streaming of solved points and skipped invalid geometries |
+| `exclude_pml_fields` | true or false | no |  | mask PML regions when persisting sweep HDF5 fields; default false |
 | `force` | true or false | no |  | start even when the memory estimate says this machine cannot hold the solve (an estimate exists once earlier solves of this kind ran in workers); without it such a solve is refused, and one that fits the machine but not the memory free now waits |
 | `hold` | true or false | no |  | queue the points held; release each with queue_release |
 | `isolate` | true or false | no |  | solve every point in a worker process, as for solve_run |
@@ -56,6 +57,9 @@ Queues one solve per explicit point (`points` or `series`) or streams a determin
 | `series.field` | text | yes |  | the argument that takes each value |
 | `series.values` | list of any | yes |  | the values, one point each |
 | `shared` | true or false | no |  | hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process |
+| `store_field_domains` | list of text or null | no |  | persistence-only domain whitelist for sweep HDF5 blobs |
+| `store_field_names` | list of text or null | no |  | persistence-only field/component whitelist for sweep HDF5 blobs |
+| `store_fields` | text or null: `none`, `scalars`, `fields`, `null` | no |  | HDF5 persistence policy for sweep points ('none' default, 'scalars', or 'fields') |
 
 Lengths are in metres and every unit is SI unless the argument says otherwise.
 

@@ -1128,13 +1128,6 @@ impl Engine {
                 .to_str()
                 .ok_or_else(|| Error::invalid("vvuq_export: companion results.h5 path is not valid UTF-8"))?;
             let companion = crate::path_guard::check_path(&self.path_roots, "vvuq_export", "path", companion_str)?;
-            if !self.path_roots.is_empty() {
-                let xdmf_raw = companion.with_extension("xdmf");
-                let xdmf_str = xdmf_raw
-                    .to_str()
-                    .ok_or_else(|| Error::invalid("vvuq_export: companion results.xdmf path is not valid UTF-8"))?;
-                crate::path_guard::check_path(&self.path_roots, "vvuq_export", "path", xdmf_str)?;
-            }
             let snapshot = self.results_snapshot()?;
             if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent).map_err(|e| Error::invalid(format!("{}: {e}", parent.display())))?;
@@ -1144,6 +1137,7 @@ impl Engine {
                 &companion.to_string_lossy(),
                 false,
                 true,
+                false,
                 &self.path_roots,
             )?;
             self.last_results_h5 = Some((self.stamp(), companion.clone()));

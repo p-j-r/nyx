@@ -8,6 +8,7 @@ Solves the active physics (or the named ones, in coupling order), meshing first 
 
 | Argument | Type | Required | Default | What it is |
 |---|---|---|---|---|
+| `exclude_pml_fields` | true or false | no |  | per-call persistence mask zeroing PML regions in HDF5 blobs without mutating RAM results |
 | `force` | true or false | no |  | start even when the memory estimate says this machine cannot hold the solve (an estimate exists once earlier solves of this kind ran in workers); without it such a solve is refused, and one that fits the machine but not the memory free now waits |
 | `isolate` | true or false | no |  | run the solve in a worker process: running out of memory or crashing fails this job and not the program, and a cancel stops it at once; the cost is a results round trip. Default: what the program was set up to do |
 | `memory_wait_timeout_s` | number | no |  | maximum seconds (>= 0) to wait when free RAM is below the solve estimate (overrides NYX_MEMORY_WAIT_TIMEOUT_S and engine default) |
@@ -22,6 +23,9 @@ Solves the active physics (or the named ones, in coupling order), meshing first 
 | `retain_amr_data` | true or false | no |  | retain transient cellwise ElectroAmrData indicators on SolveResult instead of stripping them after solve; default false |
 | `save_fields` | true or false | no |  | when false, omit mesh and nodal/cell field arrays from worker HDF5 I/O and stored results after running any post_analyses, keeping scalars and eigenvalues; default true |
 | `shared` | true or false | no |  | hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process |
+| `store_field_domains` | list of text or null | no |  | per-call persistence-only whitelist of domain names |
+| `store_field_names` | list of text or null | no |  | per-call persistence-only whitelist of field/component names |
+| `store_fields` | text or null: `none`, `scalars`, `fields`, `null` | no |  | per-call HDF5 persistence override ('none', 'scalars', or 'fields') without affecting solver RAM or in-memory analyse() chains |
 | `strict_material_range` | true or false | no |  | refuse out-of-range material temperature evaluations with an error instead of clamping and emitting a warning (default false; overrides project strict_material_range) |
 | `wait` | true or false | no |  | wait for the result, default true |
 

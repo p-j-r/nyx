@@ -23,8 +23,18 @@ fn every_path_like_argument_of_the_catalog_is_guarded() {
     for c in e.catalog() {
         let Some(props) = c.schema.get("properties").and_then(|p| p.as_object()) else { continue };
         for (key, def) in props {
-            // Primitive numbers and booleans cannot carry filesystem paths (e.g. `bcs_surface_impedance.mean_free_path`).
-            if matches!(def.get("type").and_then(|t| t.as_str()), Some("number" | "integer" | "boolean")) {
+            // Primitive numbers, booleans, and nullable primitives cannot carry filesystem paths (e.g. `bcs_surface_impedance.mean_free_path`, `set_output.max_workspace_gb`).
+            let is_primitive = match def.get("type") {
+                Some(serde_json::Value::String(s)) => {
+                    matches!(s.as_str(), "number" | "integer" | "boolean")
+                }
+                Some(serde_json::Value::Array(arr)) => {
+                    !arr.is_empty()
+                        && arr.iter().all(|v| matches!(v.as_str(), Some("number" | "integer" | "boolean" | "null")))
+                }
+                _ => false,
+            };
+            if is_primitive {
                 continue;
             }
             let doc = def.get("description").and_then(|d| d.as_str()).unwrap_or("").to_lowercase();
@@ -288,7 +298,7 @@ fn hostile_filenames_ads_reserved_stems_dangling_links_and_sidecar_escapes_are_r
             assert!(status.status.success());
         }
         assert!(
-            solve_e.call("export_results", &json!({ "path": "escaped.h5" })).is_err(),
+            solve_e.call("export_results", &json!({ "path": "escaped.h5", "write_xdmf": true })).is_err(),
             "export_results must refuse when .xdmf sidecar is a link"
         );
         assert!(!root.join("escaped.h5").exists(), "results.h5 must not be written when .xdmf sidecar is refused");

@@ -68,6 +68,7 @@ mod shared_queue;
 mod squadds_engine_smoke;
 mod squadds_fr_e2e;
 mod stale;
+mod store_v2;
 mod sweep;
 mod swept_cell;
 mod validated;

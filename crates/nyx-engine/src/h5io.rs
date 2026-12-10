@@ -703,6 +703,207 @@ pub fn write_results_mixed(
     )
 }
 
+fn domain_pattern_matches(domain_name: &str, pattern: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    if let Some(base) = pat.strip_suffix('*') {
+        if base.ends_with('.') {
+            domain_name.starts_with(base)
+        } else {
+            domain_name == base || domain_name.strip_prefix(base).is_some_and(|rest| rest.starts_with('.'))
+        }
+    } else {
+        domain_name == pat
+    }
+}
+
+/// Matches physical field/component filter tokens (e.g. `"E"` matches `"Ex"`, `"Re Ex"`, `"|E|"`;
+/// exact `"Ex"` matches only `"Ex"`).
+pub(crate) fn persistence_field_name_matches(candidate: &str, filter: &str) -> bool {
+    let f = filter.trim();
+    if f.is_empty() {
+        return false;
+    }
+    if candidate == f {
+        return true;
+    }
+    let no_ri = candidate.strip_prefix("Re ").or_else(|| candidate.strip_prefix("Im ")).unwrap_or(candidate);
+    if no_ri == f {
+        return true;
+    }
+    let mag_inner = no_ri.strip_prefix('|').and_then(|s| s.strip_suffix('|')).unwrap_or(no_ri);
+    if mag_inner == f {
+        return true;
+    }
+    if f == "E" {
+        return matches!(mag_inner, "Ex" | "Ey" | "Ez" | "Er" | "Ephi" | "Exz" | "E");
+    }
+    if f == "H" {
+        return matches!(mag_inner, "Hx" | "Hy" | "Hz" | "Hr" | "Hphi" | "Hxz" | "H");
+    }
+    if f == "u" {
+        return matches!(mag_inner, "ux" | "uy" | "uz" | "ur" | "uphi" | "u");
+    }
+    if f == "S" {
+        return matches!(mag_inner, "Sxx" | "Syy" | "Szz" | "Sxy" | "Syz" | "Sxz" | "S");
+    }
+    if f == "J" {
+        return matches!(mag_inner, "Jx" | "Jy" | "Jz" | "Jr" | "Jphi" | "J");
+    }
+    if f == "D" {
+        return matches!(mag_inner, "Dx" | "Dy" | "Dz" | "Dr" | "Dphi" | "D");
+    }
+    if f == "B" {
+        return matches!(mag_inner, "Bx" | "By" | "Bz" | "Br" | "Bphi" | "B");
+    }
+    if let Some(rest) = no_ri.strip_prefix(f) {
+        return rest.starts_with('_');
+    }
+    false
+}
+
+/// Returns non-mutating clones of `results` with persistence-only filters
+/// (`store_field_names`, `store_field_domains`, `exclude_pml_fields`) applied.
+/// Returns `None` when no filter is active so normal writes stay zero-copy.
+pub(crate) fn filter_results_for_persistence(
+    results: &[(String, &SolveResult)],
+    project: &Project,
+    model: Option<&crate::meshing::MeshedModel>,
+    own_models: &BTreeMap<String, &crate::meshing::MeshedModel>,
+    mesh: &MixedDiscretisation,
+    own_meshes: &BTreeMap<String, &MixedDiscretisation>,
+    output: &crate::project::ProjectOutputConfig,
+) -> Option<Vec<(String, SolveResult)>> {
+    if !output.has_persistence_mask() {
+        return None;
+    }
+    let labels_fallback = model
+        .is_none()
+        .then(|| {
+            geom::eval::Evaluator::new().eval(&project.geometry, geom::eval::Tier::Classify).ok().and_then(|ev| {
+                let lm = geom::labels::compile(&ev).ok()?;
+                Some((lm, ev))
+            })
+        })
+        .flatten();
+    let mut out = Vec::with_capacity(results.len());
+    for (code, res) in results {
+        let mut cloned = (*res).clone();
+        if let Some(ref wanted_names) = output.store_field_names {
+            for sol in &mut cloned.solutions {
+                sol.fields.retain(|f| wanted_names.iter().any(|w| persistence_field_name_matches(&f.name, w)));
+                sol.cell_fields.retain(|f| wanted_names.iter().any(|w| persistence_field_name_matches(&f.name, w)));
+            }
+        }
+        if output.exclude_pml_fields || output.store_field_domains.is_some() {
+            let phys_mesh = own_meshes.get(code).copied().unwrap_or(mesh);
+            let phys_model = own_models.get(code).copied().or(model);
+            let mut label_names: BTreeMap<i32, String> = BTreeMap::new();
+            let mut pml_ids: std::collections::HashSet<i32> = std::collections::HashSet::new();
+            let populate_from = |lm: &geom::labels::LabelMap,
+                                 ev: &geom::eval::Evaluated,
+                                 names: &mut BTreeMap<i32, String>,
+                                 pmls: &mut std::collections::HashSet<i32>| {
+                let pml_regions: std::collections::HashSet<u32> = ev.pml_regions().iter().map(|p| p.region).collect();
+                for d in &lm.domains {
+                    names.insert(d.id, d.name.clone());
+                    if d.kind == geom::model::RegionKind::Pml || pml_regions.contains(&d.region) {
+                        pmls.insert(d.id);
+                    }
+                }
+            };
+            if let Some(m) = phys_model {
+                populate_from(m.labels(), m.evaluated(), &mut label_names, &mut pml_ids);
+            } else if let Some((ref lm, ref ev)) = labels_fallback {
+                populate_from(lm, ev, &mut label_names, &mut pml_ids);
+            }
+            let n_cells = phys_mesh.n_cells();
+            let mut kept_cell = vec![true; n_cells];
+            for (c, keep) in kept_cell.iter_mut().enumerate().take(n_cells) {
+                let cid = phys_mesh.cell_labels.get(c).copied().unwrap_or(-1);
+                let dname = label_names.get(&cid).map(String::as_str).unwrap_or("");
+                let is_pml = pml_ids.contains(&cid) || dname.contains(".pml_") || dname.starts_with("pml_");
+                if output.exclude_pml_fields && is_pml {
+                    *keep = false;
+                    continue;
+                }
+                if let Some(ref allowed) = output.store_field_domains {
+                    if !allowed.iter().any(|pat| domain_pattern_matches(dname, pat)) {
+                        *keep = false;
+                    }
+                }
+            }
+            let any_excluded = kept_cell.iter().any(|&k| !k);
+            if any_excluded {
+                let build_kept_dof = |space: LagrangeSpace| -> Vec<bool> {
+                    let dm = MixedLagrangeDofMap::new(phys_mesh, space);
+                    let mut kept = vec![false; dm.n_dofs];
+                    for (c, &is_kept) in kept_cell.iter().enumerate() {
+                        if is_kept {
+                            for &dof in dm.cell_dofs(c) {
+                                if let Some(slot) = kept.get_mut(dof) {
+                                    *slot = true;
+                                }
+                            }
+                        }
+                    }
+                    kept
+                };
+                let mut kept_ord1: Option<Vec<bool>> = None;
+                let mut kept_ord2: Option<Vec<bool>> = None;
+                for sol in &mut cloned.solutions {
+                    for cf in &mut sol.cell_fields {
+                        if cf.nloc == 0 {
+                            continue;
+                        }
+                        for (c, &is_kept) in kept_cell.iter().enumerate() {
+                            if !is_kept {
+                                let lo = c * cf.nloc;
+                                let hi = lo + cf.nloc;
+                                if hi <= cf.re.len() {
+                                    cf.re[lo..hi].fill(0.0);
+                                }
+                                if hi <= cf.im.len() {
+                                    cf.im[lo..hi].fill(0.0);
+                                }
+                            }
+                        }
+                    }
+                    for f in &mut sol.fields {
+                        let n_comp = f.components.len().max(1);
+                        let n_vals = f.values.len() / n_comp;
+                        let ord = f.sample_order.unwrap_or(res.order.max(1));
+                        let k_ord1 = kept_ord1.get_or_insert_with(|| build_kept_dof(LagrangeSpace::Order1));
+                        let kept_dofs: &[bool] = if n_vals == k_ord1.len() {
+                            k_ord1.as_slice()
+                        } else {
+                            let k_ord2 =
+                                kept_ord2.get_or_insert_with(|| build_kept_dof(LagrangeSpace::Order2Serendipity));
+                            if n_vals == k_ord2.len() || ord >= 2 {
+                                k_ord2.as_slice()
+                            } else {
+                                k_ord1.as_slice()
+                            }
+                        };
+                        if kept_dofs.len() == n_vals {
+                            for (dof, &is_kept) in kept_dofs.iter().enumerate() {
+                                if !is_kept {
+                                    let lo = dof * n_comp;
+                                    f.values[lo..lo + n_comp].fill(0.0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push((code.clone(), cloned));
+    }
+    Some(out)
+}
+
 pub fn read_results_summary(path: &Path) -> Result<ResultsFileInfo, String> {
     let s = nyx_storage::read_results_v4_summary(path, ReadBudgetConfig::from_env()).map_err(s_err)?;
     let results = s
@@ -1005,4 +1206,50 @@ pub(crate) fn write_xdmf_mixed_confined(
 }
 pub fn file_bytes(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Losslessly rewrites an existing HDF5 results file through pure-Rust packed compression.
+/// Hook point for `PR A2`'s v5 `L4ShuffleDeflatePacked` repack upgrade.
+pub fn repack_h5_lossless(path: &Path) -> Result<(u64, u64), String> {
+    let before = file_bytes(path);
+    let stored = read_results(path)?;
+    let project = Project::from_json(&stored.project).map_err(s_err)?;
+    let empty_sm = SimplexMesh::new(
+        project.geometry.dim.max(2) as usize,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let empty_md = MixedDiscretisation::from_simplex_mesh(&empty_sm)?;
+    let primary_mixed = stored.mixed_mesh.as_ref().unwrap_or(&empty_md);
+    let own_mixed_refs: BTreeMap<String, &MixedDiscretisation> =
+        stored.mixed_meshes.iter().map(|(k, v)| (k.clone(), v)).collect();
+    let res_refs: Vec<(String, &SolveResult)> = stored.results.iter().map(|(k, r)| (k.clone(), r)).collect();
+    let checks = (!stored.validated_checks.is_empty()).then_some(&stored.validated_checks);
+    let materials = (!stored.materials.is_empty()).then_some(&stored.materials);
+    let tmp = path.with_extension("h5.repack");
+    let _ = std::fs::remove_file(&tmp);
+    let res = write_results_mixed(
+        &tmp,
+        &project,
+        primary_mixed,
+        &own_mixed_refs,
+        &res_refs,
+        FieldStorageLayout::L2ShuffleLzfPacked,
+        stored.fields_saved,
+        checks,
+        materials,
+    );
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let after = file_bytes(&tmp);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    Ok((before, after))
 }

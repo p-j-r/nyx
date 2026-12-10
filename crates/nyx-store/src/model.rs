@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -123,7 +123,7 @@ pub struct Experiment {
     pub parent: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<Link>,
-    /// hash of `experiment.nyx.json`
+    /// hash of `specs/<b3>.nyx.json`
     pub spec_hash: String,
     pub card: Card,
     pub runs: Digest,
@@ -200,5 +200,117 @@ impl Workflow {
             .last()
             .map(|e| e.card.summary.clone())
             .unwrap_or_default()
+    }
+}
+
+/// Optional workspace-level quota and retention policy (`<workspace>/nyx-workspace.toml`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkspacePolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_workspace_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_fields_last: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_store_fields: Option<String>,
+}
+
+impl WorkspacePolicy {
+    pub fn is_empty(&self) -> bool {
+        self.max_workspace_gb.is_none()
+            && self.quota_policy.is_none()
+            && self.keep_fields_last.is_none()
+            && self.default_store_fields.is_none()
+    }
+
+    /// Parses simple `key = value` pairs from `nyx-workspace.toml`.
+    pub fn parse_toml(text: &str) -> Result<Self, String> {
+        let mut p = Self::default();
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (k, v) = line
+                .split_once('=')
+                .ok_or_else(|| format!("nyx-workspace.toml:{}: expected key = value", idx + 1))?;
+            let key = k.trim();
+            let val = v.trim();
+            let unquoted = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(val);
+            match key {
+                "max_workspace_gb" => {
+                    let gb: f64 = unquoted.parse().map_err(|_| {
+                        format!(
+                            "nyx-workspace.toml:{}: invalid max_workspace_gb '{val}'",
+                            idx + 1
+                        )
+                    })?;
+                    if !gb.is_finite() || gb <= 0.0 {
+                        return Err(format!(
+                            "nyx-workspace.toml:{}: max_workspace_gb must be positive and finite",
+                            idx + 1
+                        ));
+                    }
+                    p.max_workspace_gb = Some(gb);
+                }
+                "quota_policy" => {
+                    if !matches!(unquoted, "downgrade" | "error") {
+                        return Err(format!(
+                            "nyx-workspace.toml:{}: quota_policy must be 'downgrade' or 'error'",
+                            idx + 1
+                        ));
+                    }
+                    p.quota_policy = Some(unquoted.to_string());
+                }
+                "keep_fields_last" => {
+                    let n: usize = unquoted.parse().map_err(|_| {
+                        format!(
+                            "nyx-workspace.toml:{}: invalid keep_fields_last '{val}'",
+                            idx + 1
+                        )
+                    })?;
+                    p.keep_fields_last = Some(n);
+                }
+                "default_store_fields" => {
+                    if !matches!(unquoted, "none" | "scalars" | "fields") {
+                        return Err(format!(
+                            "nyx-workspace.toml:{}: default_store_fields must be 'none', 'scalars', or 'fields'",
+                            idx + 1
+                        ));
+                    }
+                    p.default_store_fields = Some(unquoted.to_string());
+                }
+                other => {
+                    return Err(format!(
+                        "nyx-workspace.toml:{}: unknown key '{other}'",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+        Ok(p)
+    }
+
+    /// Renders `nyx-workspace.toml` cleanly.
+    pub fn to_toml(&self) -> String {
+        let mut out = String::new();
+        if let Some(gb) = self.max_workspace_gb {
+            out.push_str(&format!("max_workspace_gb = {gb}\n"));
+        }
+        if let Some(ref qp) = self.quota_policy {
+            out.push_str(&format!("quota_policy = \"{qp}\"\n"));
+        }
+        if let Some(n) = self.keep_fields_last {
+            out.push_str(&format!("keep_fields_last = {n}\n"));
+        }
+        if let Some(ref sf) = self.default_store_fields {
+            out.push_str(&format!("default_store_fields = \"{sf}\"\n"));
+        }
+        out
     }
 }

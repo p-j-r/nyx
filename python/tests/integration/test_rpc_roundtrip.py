@@ -226,11 +226,11 @@ class TestRpcRoundtrip(unittest.TestCase):
                 self.assertLess(neffs[1], neffs[2])
 
             # Check workspace workflow.json origin == "python" and runs.jsonl exists
-            wf_files = list(ws.glob("*/workflow.json"))
-            self.assertEqual(len(wf_files), 1, f"expected workflow.json in {ws}")
+            wf_files = list(ws.glob("workflows/*/workflow.json"))
+            self.assertEqual(len(wf_files), 1, f"expected workflows/*/workflow.json in {ws}")
             wf_data = json.loads(wf_files[0].read_text(encoding="utf-8"))
             self.assertEqual(wf_data["origin"], "python")
-            runs_files = list(ws.glob("*/*/runs.jsonl"))
+            runs_files = list(ws.glob("workflows/*/runs.jsonl"))
             self.assertTrue(runs_files and runs_files[0].read_text(encoding="utf-8").strip())
 
     def test_abrupt_stdin_close_exits_cleanly_without_orphans(self) -> None:

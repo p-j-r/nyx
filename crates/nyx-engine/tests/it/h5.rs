@@ -132,7 +132,10 @@ fn every_recorded_run_keeps_its_results_in_an_h5_file() {
     assert!(r["run"]["id"].is_string(), "{r}");
     let runs = e.call("store_runs", &json!({})).unwrap();
     let artifacts = runs[0]["artifacts"].as_array().unwrap();
-    assert!(artifacts.iter().any(|a| a["path"].as_str().unwrap().ends_with("results.h5")), "{runs}");
+    assert!(
+        artifacts.iter().any(|a| a["path"].as_str().is_some_and(|p| p.starts_with("blobs/") && p.ends_with(".h5"))),
+        "{runs}"
+    );
     assert!(
         !artifacts.iter().any(|a| a["path"].as_str().unwrap().ends_with(".json")),
         "no JSON copy of the fields: {runs}"
@@ -147,7 +150,7 @@ fn the_xdmf_file_names_only_datasets_that_exist_in_the_h5_file() {
         e.call("project_open", &json!({ "path": example(name) })).unwrap();
         e.call("solve_run", &json!({})).unwrap();
         let path = tmp(&format!("{name}-x.h5"));
-        let info = e.call("export_results", &json!({ "path": path.to_str().unwrap() })).unwrap();
+        let info = e.call("export_results", &json!({ "path": path.to_str().unwrap(), "write_xdmf": true })).unwrap();
         let xdmf = std::fs::read_to_string(info["xdmf"].as_str().unwrap()).unwrap();
         assert!(xdmf.contains("<Xdmf") && xdmf.contains("<Attribute"), "{name}");
         // the file says it is for nyx only and states the cell node order its connectivity is in

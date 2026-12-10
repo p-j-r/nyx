@@ -946,6 +946,107 @@
     "title": "Configure two-way Anderson coupled loop"
   },
   {
+    "access": "edit",
+    "name": "set_output",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "exclude_pml_fields": {
+          "type": "boolean"
+        },
+        "keep_fields_best_k": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "properties": {
+                "k": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "metric": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "metric",
+                "k"
+              ],
+              "type": "object"
+            },
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            }
+          ]
+        },
+        "keep_fields_last": {
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_workspace_gb": {
+          "exclusiveMinimum": 0.0,
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "quota_policy": {
+          "enum": [
+            "downgrade",
+            "error",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "store_field_domains": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "store_field_names": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "store_fields": {
+          "enum": [
+            "none",
+            "scalars",
+            "fields",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "verbose_log": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "title": "Configure HDF5 persistence and workspace quota policy"
+  },
+  {
     "access": "read",
     "name": "check_project",
     "schema": {
@@ -1594,6 +1695,9 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "exclude_pml_fields": {
+          "type": "boolean"
+        },
         "force": {
           "type": "boolean"
         },
@@ -1651,6 +1755,36 @@
         },
         "shared": {
           "type": "boolean"
+        },
+        "store_field_domains": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "store_field_names": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "store_fields": {
+          "enum": [
+            "none",
+            "scalars",
+            "fields",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "strict_material_range": {
           "type": "boolean"
@@ -1742,6 +1876,9 @@
           "type": "boolean"
         },
         "detached": {
+          "type": "boolean"
+        },
+        "exclude_pml_fields": {
           "type": "boolean"
         },
         "extrapolate": {
@@ -1846,6 +1983,36 @@
         },
         "shared": {
           "type": "boolean"
+        },
+        "store_field_domains": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "store_field_names": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "store_fields": {
+          "enum": [
+            "none",
+            "scalars",
+            "fields",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "strict_material_range": {
           "type": "boolean"
@@ -2029,6 +2196,9 @@
         },
         "checkpoint_path": {
           "type": "string"
+        },
+        "exclude_pml_fields": {
+          "type": "boolean"
         },
         "force": {
           "type": "boolean"
@@ -2237,6 +2407,36 @@
         },
         "shared": {
           "type": "boolean"
+        },
+        "store_field_domains": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "store_field_names": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "store_fields": {
+          "enum": [
+            "none",
+            "scalars",
+            "fields",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [],
@@ -4238,6 +4438,9 @@
         },
         "wait": {
           "type": "boolean"
+        },
+        "write_xdmf": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -5583,6 +5786,9 @@
     "schema": {
       "additionalProperties": false,
       "properties": {
+        "workflow": {
+          "type": "string"
+        },
         "workspace": {
           "type": "string"
         }

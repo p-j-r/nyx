@@ -422,6 +422,29 @@ class Session:
 
         source_scale: non-negative multiplier applied to exported heat_source before thermal assembly (e.g. input optical power in W), default 1.0"""
         ...
+    def set_output(self, *, exclude_pml_fields: Any = ..., keep_fields_best_k: Any = ..., keep_fields_last: Any = ..., max_workspace_gb: Any = ..., quota_policy: Any = ..., store_field_domains: Any = ..., store_field_names: Any = ..., store_fields: Any = ..., verbose_log: Any = ...) -> Any:
+        """Configure HDF5 persistence and workspace quota policy
+
+        Configures workspace persistence (`store_fields`: `"none" | "scalars" | "fields"`, optional component/domain/PML filters `store_field_names`, `store_field_domains`, `exclude_pml_fields`), rolling HDF5 retention (`keep_fields_last`, `keep_fields_best_k`), workspace disk quota (`max_workspace_gb`, `quota_policy`: `"downgrade" | "error"`), and verbose run logs (`verbose_log`). In-memory `SolveResult` and `save_fields` RAM behavior remain unaffected.
+
+        exclude_pml_fields: zero out PML regions when persisting HDF5 fields without mutating in-memory SolveResult; default false
+
+        keep_fields_best_k: KPI-aware retention protecting top-K runs on a metric from field eviction; null disables
+
+        keep_fields_last: retain blobs/<rid>.h5 for only the newest N runs across the workflow; null disables
+
+        max_workspace_gb: workspace disk cap in GB (10^9 bytes); null disables
+
+        quota_policy: action when workspace usage >= max_workspace_gb: 'downgrade' (default) or 'error'; null resets to 'downgrade'
+
+        store_field_domains: persistence-only whitelist of domain names whose DOFs/cells are saved (excluded domains masked to 0 on disk); null persists all
+
+        store_field_names: persistence-only whitelist of field/component names (e.g. ["E", "u"]); null persists all
+
+        store_fields: HDF5 persistence policy ('none', 'scalars', or 'fields'); null resets to context default
+
+        verbose_log: write blobs/<rid>.log on successful runs as well as failures; default false"""
+        ...
     def check_project(self) -> Any:
         """Check the project
 
@@ -662,10 +685,12 @@ class Session:
 
         wait: wait for the mesh, default true"""
         ...
-    def solve_run(self, *, force: Any = ..., isolate: Any = ..., memory_wait_timeout_s: Any = ..., physics: Any = ..., post_analyses: Any = ..., retain_amr_data: Any = ..., save_fields: Any = ..., shared: Any = ..., strict_material_range: Any = ..., wait: Any = ...) -> Any:
+    def solve_run(self, *, exclude_pml_fields: Any = ..., force: Any = ..., isolate: Any = ..., memory_wait_timeout_s: Any = ..., physics: Any = ..., post_analyses: Any = ..., retain_amr_data: Any = ..., save_fields: Any = ..., shared: Any = ..., store_field_domains: Any = ..., store_field_names: Any = ..., store_fields: Any = ..., strict_material_range: Any = ..., wait: Any = ...) -> Any:
         """Solve
 
         Solves the active physics (or the named ones, in coupling order), meshing first when needed. With wait false it starts a job. When the project is bound to a workflow the run is recorded.
+
+        exclude_pml_fields: per-call persistence mask zeroing PML regions in HDF5 blobs without mutating RAM results
 
         force: start even when the memory estimate says this machine cannot hold the solve (an estimate exists once earlier solves of this kind ran in workers); without it such a solve is refused, and one that fits the machine but not the memory free now waits
 
@@ -682,6 +707,12 @@ class Session:
         save_fields: when false, omit mesh and nodal/cell field arrays from worker HDF5 I/O and stored results after running any post_analyses, keeping scalars and eigenvalues; default true
 
         shared: hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process
+
+        store_field_domains: per-call persistence-only whitelist of domain names
+
+        store_field_names: per-call persistence-only whitelist of field/component names
+
+        store_fields: per-call HDF5 persistence override ('none', 'scalars', or 'fields') without affecting solver RAM or in-memory analyse() chains
 
         strict_material_range: refuse out-of-range material temperature evaluations with an error instead of clamping and emitting a warning (default false; overrides project strict_material_range)
 
@@ -713,7 +744,7 @@ class Session:
 
         timeout_s: longest wait in seconds; omit to wait until the job has finished"""
         ...
-    def queue_submit(self, *, apply_extrapolated: Any = ..., coarsen: Any = ..., detached: Any = ..., extrapolate: Any = ..., factor: Any = ..., force: Any = ..., grids: Any = ..., hold: Any = ..., isolate: Any = ..., kind: Any = ..., match: Any = ..., memory_wait_timeout_s: Any = ..., physics: Any = ..., post_analyses: Any = ..., priority: Any = ..., quantities: Any = ..., retain_amr_data: Any = ..., save_fields: Any = ..., shared: Any = ..., strict_material_range: Any = ..., supersede: Any = ..., tolerance: Any = ...) -> Any:
+    def queue_submit(self, *, apply_extrapolated: Any = ..., coarsen: Any = ..., detached: Any = ..., exclude_pml_fields: Any = ..., extrapolate: Any = ..., factor: Any = ..., force: Any = ..., grids: Any = ..., hold: Any = ..., isolate: Any = ..., kind: Any = ..., match: Any = ..., memory_wait_timeout_s: Any = ..., physics: Any = ..., post_analyses: Any = ..., priority: Any = ..., quantities: Any = ..., retain_amr_data: Any = ..., save_fields: Any = ..., shared: Any = ..., store_field_domains: Any = ..., store_field_names: Any = ..., store_fields: Any = ..., strict_material_range: Any = ..., supersede: Any = ..., tolerance: Any = ...) -> Any:
         """Submit work to the queue
 
         Queues a `solve` (default; `physics` is a code or a list), a `mesh` build or a mesh `convergence` check (`physics`, `factor`, `grids`, `tolerance`) and returns its entry at once. The heavy lane runs one job at a time in order of priority (1 a person's request, 2 an agent's, the default, 3 sweeps and batches; a waiting job rises one level after a minute), then in turns between owners, then in order of submission. The job carries a frozen copy of the project: later edits do not change it (`project_changed` says they happened). `supersede` replaces a queued request of the same kind and targets; `hold` keeps it from starting until `queue_release`. A job that comes after another of the same project reuses the mesh the first built.
@@ -723,6 +754,8 @@ class Session:
         coarsen: convergence: invert factor < 1 into a coarsening ladder relative to present mesh
 
         detached: solve only, with `shared`: write the item into the queue and return at once, with nothing of this session waiting for it; the answer is the item (`shared_id`, and `results`, the file that `open_results` reads once its state is `done`). Closing the program leaves it running
+
+        exclude_pml_fields: solve only: mask PML regions when persisting HDF5 fields
 
         extrapolate: convergence: optional Richardson extrapolation mode
 
@@ -755,6 +788,12 @@ class Session:
         save_fields: solve only: when false, omit mesh and nodal/cell field arrays from worker HDF5 I/O and stored results after running any post_analyses; default true
 
         shared: hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process
+
+        store_field_domains: solve only: persistence-only domain whitelist
+
+        store_field_names: solve only: persistence-only field/component whitelist
+
+        store_fields: solve only: per-call HDF5 persistence override ('none', 'scalars', or 'fields')
 
         strict_material_range: solve only: refuse out-of-range material temperature evaluations with an error instead of clamping and emitting a warning (default false; overrides project strict_material_range)
 
@@ -835,7 +874,7 @@ class Session:
 
         timeout_s: longest wait in seconds"""
         ...
-    def sweep_run(self, *, checkpoint_lzf: Any = ..., checkpoint_path: Any = ..., force: Any = ..., hold: Any = ..., isolate: Any = ..., memory_wait_timeout_s: Any = ..., name: Any = ..., physics: Any = ..., points: Any = ..., post_analyses: Any = ..., priority: Any = ..., reuse: Any = ..., sampling: Any = ..., save_fields: Any = ..., series: Any = ..., shared: Any = ...) -> Any:
+    def sweep_run(self, *, checkpoint_lzf: Any = ..., checkpoint_path: Any = ..., exclude_pml_fields: Any = ..., force: Any = ..., hold: Any = ..., isolate: Any = ..., memory_wait_timeout_s: Any = ..., name: Any = ..., physics: Any = ..., points: Any = ..., post_analyses: Any = ..., priority: Any = ..., reuse: Any = ..., sampling: Any = ..., save_fields: Any = ..., series: Any = ..., shared: Any = ..., store_field_domains: Any = ..., store_field_names: Any = ..., store_fields: Any = ...) -> Any:
         """Run a sweep: one recorded run per point
 
         Queues one solve per explicit point (`points` or `series`) or streams a deterministic LHS / Sobol QMC ensemble (`sampling`, checking geometry and `SimplexMesh::check()` per sample and recording invalid samples as `skipped_invalid_geometry` without aborting the ensemble). An explicit point is a list of edits (`{ "cmd": "set_param", "args": { "name": "w", "value": 4e-7 } }`) applied to a copy of the project on demand without upfront `Vec<Engine>` cloning. `physics` is the code or list solved at every point (default: what a solve would solve). Points run at priority 3 on the engine's mesh/solve stage caches; optionally pass `checkpoint_path` (`.h5`) to stream points and skipped metadata incrementally to HDF5 `SweepCheckpoint`. Read the table with `sweep_table`.
@@ -843,6 +882,8 @@ class Session:
         checkpoint_lzf: compress checkpoint columns with Shuffle+LZF; default false
 
         checkpoint_path: optional .h5 file path for incremental HDF5 SweepCheckpoint streaming of solved points and skipped invalid geometries
+
+        exclude_pml_fields: mask PML regions when persisting sweep HDF5 fields; default false
 
         force: start even when the memory estimate says this machine cannot hold the solve (an estimate exists once earlier solves of this kind ran in workers); without it such a solve is refused, and one that fits the machine but not the memory free now waits
 
@@ -870,7 +911,13 @@ class Session:
 
         series: one command repeated with `field` set to each value
 
-        shared: hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process"""
+        shared: hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process
+
+        store_field_domains: persistence-only domain whitelist for sweep HDF5 blobs
+
+        store_field_names: persistence-only field/component whitelist for sweep HDF5 blobs
+
+        store_fields: HDF5 persistence policy for sweep points ('none' default, 'scalars', or 'fields')"""
         ...
     def sweep_table(self, *, sweep: Any = ..., wait_s: Any = ...) -> Any:
         """The table of a sweep
@@ -1424,16 +1471,18 @@ class Session:
 
         wait: wait for the answer, default true; false starts a job that job_list, job_status and job_cancel see and job_wait answers"""
         ...
-    def export_results(self, *, path: Any, parallel: Any = ..., wait: Any = ...) -> Any:
+    def export_results(self, *, path: Any, parallel: Any = ..., wait: Any = ..., write_xdmf: Any = ...) -> Any:
         """Write the results to an HDF5 file
 
-        Writes the project, the mesh and the latest result of every solved physics (all fields, compressed, exact) into an HDF5 file and an XDMF index of the stored datasets next to it, for nyx and its tools only (not for ParaView or VisIt). Needs a build with HDF5 support; `parallel` also needs `phdf5`.
+        Writes the project, the mesh and the latest result of every solved physics (all fields, compressed, exact) into an HDF5 file (pass `write_xdmf: true` to also write a companion `.xdmf` index next to it), for nyx and its tools only (not for ParaView or VisIt). Needs a build with HDF5 support; `parallel` also needs `phdf5`.
 
         parallel: write with the MPI-IO driver; every process of an MPI run calls this with the same arguments and writes its own rows (needs a build with the `phdf5` feature)
 
         path: file path, .h5
 
-        wait: wait for the file, default true; false starts a job that writes what the engine holds now, under its name only when complete"""
+        wait: wait for the file, default true; false starts a job that writes what the engine holds now, under its name only when complete
+
+        write_xdmf: also write a companion .xdmf index next to the HDF5 file; default false"""
         ...
     def export_step(self, *, path: Any, product_name: Any = ..., schema: Any = ...) -> Any:
         """Export 3D CAD B-Rep geometry to STEP
@@ -1824,10 +1873,12 @@ class Session:
 
         wait_s: seconds to wait if the sweep is still running (default 300)"""
         ...
-    def store_save(self, *, workspace: Any = ...) -> Any:
+    def store_save(self, *, workflow: Any = ..., workspace: Any = ...) -> Any:
         """Save into a workspace
 
-        Binds the project to a workflow folder (created in `workspace` the first time) or stores a new version of it. Later solves are recorded in the run table.
+        Binds the project to a workflow folder (`<workspace>/workflows/<slug>`, created or reused when `workflow` is given) or stores a new version of it. Later solves are recorded in `runs.jsonl`.
+
+        workflow: optional workflow title/slug to reuse or create inside the workspace
 
         workspace: workspace folder, needed the first time"""
         ...

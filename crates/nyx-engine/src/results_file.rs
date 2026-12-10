@@ -19,24 +19,25 @@ pub struct Snapshot {
     pub materials: std::collections::BTreeMap<String, crate::provenance::MaterialProvenance>,
 }
 
-/// Writes `snapshot` into the HDF5 file `path` and its XDMF description. With `atomic` the file is written under a randomized exclusive
+/// Writes `snapshot` into the HDF5 file `path` (without automatic `.xdmf` creation). With `atomic` the file is written under a randomized exclusive
 /// temp name and renamed when complete, so an interrupted or failed write never leaves a file that looks finished.
 pub fn write_snapshot(snapshot: &Snapshot, path: &str, parallel: bool, atomic: bool) -> Result<Value, Error> {
-    write_snapshot_confined(snapshot, path, parallel, atomic, &[])
+    write_snapshot_confined(snapshot, path, parallel, atomic, false, &[])
 }
 
-/// Like [`write_snapshot`], additionally validating `path` and its derived `.xdmf` sidecar against `path_roots` when non-empty.
+/// Like [`write_snapshot`], additionally validating `path` (and its derived `.xdmf` sidecar when `write_xdmf` is true) against `path_roots` when non-empty.
 pub(crate) fn write_snapshot_confined(
     snapshot: &Snapshot,
     path: &str,
     parallel: bool,
     atomic: bool,
+    write_xdmf: bool,
     path_roots: &[std::path::PathBuf],
 ) -> Result<Value, Error> {
     #[cfg(feature = "hdf5")]
     {
         let confined = crate::path_guard::check_path(path_roots, "export_results", "path", path)?;
-        if !path_roots.is_empty() {
+        if write_xdmf && !path_roots.is_empty() {
             let xdmf_cand = confined.with_extension("xdmf");
             let xdmf_str = xdmf_cand
                 .to_str()
@@ -85,10 +86,12 @@ pub(crate) fn write_snapshot_confined(
                     json!({ "path": path_str, "writer": "parallel", "written_by_this_process": false, "physics": physics }),
                 );
             }
-            let xdmf = crate::h5io::write_xdmf_confined(p, &empty, &refs, path_roots).map_err(Error::invalid)?;
-            return Ok(
-                json!({ "path": path_str, "xdmf": xdmf, "bytes": crate::h5io::file_bytes(p), "physics": physics, "writer": if parallel { "parallel" } else { "serial" } }),
-            );
+            let mut reply = json!({ "path": path_str, "bytes": crate::h5io::file_bytes(p), "physics": physics, "writer": if parallel { "parallel" } else { "serial" } });
+            if write_xdmf {
+                let xdmf = crate::h5io::write_xdmf_confined(p, &empty, &refs, path_roots).map_err(Error::invalid)?;
+                reply["xdmf"] = json!(xdmf);
+            }
+            return Ok(reply);
         }
         let (mesh, own_mixed_meshes) =
             crate::meshing::snapshot_mixed_mesh(&snapshot.model, &refs, &snapshot.own_models);
@@ -111,14 +114,16 @@ pub(crate) fn write_snapshot_confined(
                 json!({ "path": path_str, "writer": "parallel", "written_by_this_process": false, "physics": physics }),
             );
         }
-        let xdmf = crate::h5io::write_xdmf_mixed_confined(p, &mesh, &refs, path_roots).map_err(Error::invalid)?;
-        Ok(
-            json!({ "path": path_str, "xdmf": xdmf, "bytes": crate::h5io::file_bytes(p), "physics": physics, "writer": if parallel { "parallel" } else { "serial" } }),
-        )
+        let mut reply = json!({ "path": path_str, "bytes": crate::h5io::file_bytes(p), "physics": physics, "writer": if parallel { "parallel" } else { "serial" } });
+        if write_xdmf {
+            let xdmf = crate::h5io::write_xdmf_mixed_confined(p, &mesh, &refs, path_roots).map_err(Error::invalid)?;
+            reply["xdmf"] = json!(xdmf);
+        }
+        Ok(reply)
     }
     #[cfg(not(feature = "hdf5"))]
     {
-        let _ = (snapshot, path, parallel, atomic, path_roots);
+        let _ = (snapshot, path, parallel, atomic, write_xdmf, path_roots);
         Err(Error::Unsupported(
             "this build of nyx was made without HDF5 support (rebuild nyx-engine with the `hdf5` feature)".into(),
         ))
@@ -231,14 +236,16 @@ pub(crate) fn read_and_mesh(
 }
 
 /// Immutable, read-only results loaded from an HDF5 results file without re-meshing or modifying the active project.
+/// `mesh` is `None` when the file recorded scalars/extensions only (`@fields_saved = 0`).
 pub struct ResultsPreview {
-    pub mesh: femcore::mesh::MixedDiscretisation,
+    pub mesh: Option<femcore::mesh::MixedDiscretisation>,
     pub results: Vec<(String, std::sync::Arc<nyx_physics::SolveResult>)>,
     pub project: crate::project::Project,
 }
 
 impl Engine {
-    /// Reads stored fields and mesh from `path` in read-only preview mode without re-meshing or mutating the active project.
+    /// Reads stored fields and mesh (or scalars/extensions only when `@fields_saved = 0`) from `path`
+    /// in read-only preview mode without re-meshing or mutating the active project.
     pub fn read_results_preview(&self, path: &std::path::Path) -> Result<ResultsPreview, Error> {
         let raw = path.to_str().ok_or_else(|| Error::invalid("results path is not valid UTF-8"))?;
         let confined = crate::path_guard::check_path(&self.path_roots, "read_results_preview", "path", raw)?;
@@ -266,19 +273,19 @@ impl Engine {
                 }
             }
             let stored = crate::h5io::read_results(&confined).map_err(Error::invalid)?;
-            if !stored.fields_saved {
-                return Err(Error::invalid(format!(
-                    "{} recorded scalars only (fields were not saved)",
-                    confined.display()
-                )));
-            }
             if stored.results.is_empty() {
                 return Err(Error::invalid(format!("{} contains no solved results", confined.display())));
             }
             let project = crate::project::Project::from_json(&stored.project)?;
-            let mesh = match stored.mixed_mesh {
-                Some(m) => m,
-                None => femcore::mesh::MixedDiscretisation::from_simplex_mesh(&stored.mesh).map_err(Error::invalid)?,
+            let mesh = if stored.fields_saved {
+                Some(match stored.mixed_mesh {
+                    Some(m) => m,
+                    None => {
+                        femcore::mesh::MixedDiscretisation::from_simplex_mesh(&stored.mesh).map_err(Error::invalid)?
+                    }
+                })
+            } else {
+                None
             };
             Ok(ResultsPreview {
                 mesh,
@@ -332,11 +339,10 @@ impl Engine {
 
     /// Writes the project, the mesh and the latest result of every solved physics into an HDF5 file, and waits for it. With `parallel` the file
     /// is written with the MPI-IO driver by all the processes of an MPI run, each calling this with the same arguments (each writes its own block
-    /// of rows; the XDMF file is written by process 0); only a build with the `phdf5` feature can, any other answers with what is missing.
-    /// A window or a host that must not wait uses `start_export_results`.
-    pub fn export_results(&self, path: &str, parallel: bool) -> Result<Value, Error> {
+    /// of rows; the XDMF file is written by process 0 when `write_xdmf` is true).
+    pub fn export_results_with_xdmf(&self, path: &str, parallel: bool, write_xdmf: bool) -> Result<Value, Error> {
         let confined = crate::path_guard::check_path(&self.path_roots, "export_results", "path", path)?;
-        if !self.path_roots.is_empty() {
+        if write_xdmf && !self.path_roots.is_empty() {
             let xdmf_cand = confined.with_extension("xdmf");
             let xdmf_str = xdmf_cand
                 .to_str()
@@ -348,8 +354,13 @@ impl Engine {
             &confined.to_string_lossy(),
             parallel,
             false,
+            write_xdmf,
             &self.path_roots,
         )
+    }
+
+    pub fn export_results(&self, path: &str, parallel: bool) -> Result<Value, Error> {
+        self.export_results_with_xdmf(path, parallel, false)
     }
 
     /// Opens a results file: its project becomes the project, the project is meshed again and the stored results become the latest results

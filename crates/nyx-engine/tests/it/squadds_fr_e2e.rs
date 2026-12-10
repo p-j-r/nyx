@@ -231,6 +231,7 @@ fn fr01_save_fields_false_post_analyses_isolated_worker_and_per_mode_h5_budget()
         json!({
             "isolate": true,
             "save_fields": false,
+            "store_fields": "scalars",
             "post_analyses": [
                 { "label": "cap", "analysis": "capacitance_matrix" }
             ]
@@ -244,16 +245,16 @@ fn fr01_save_fields_false_post_analyses_isolated_worker_and_per_mode_h5_budget()
     let c00 = pa[0]["maxwell_matrix_F"][0][0].as_f64().unwrap();
     assert!(c00 > 1.0e-16 && c00.is_finite(), "expected finite C00, got {c00}");
 
-    // Stored result stripped fields while run results.h5 stays < 256 KiB and skips results.xdmf
+    // Stored result stripped fields while run blobs/<rid>.h5 stays < 256 KiB and skips results.xdmf
     let (res, _) = e.result("dfs").unwrap();
     assert!(res.solutions.iter().all(|s| s.fields.is_empty() && s.cell_fields.is_empty()));
     let runs = call(&mut e, "store_runs", json!({}));
     let artifacts = runs[0]["artifacts"].as_array().unwrap();
-    assert!(!artifacts.iter().any(|a| a["path"].as_str().unwrap().ends_with("results.xdmf")));
+    assert!(!artifacts.iter().any(|a| a["path"].as_str().unwrap().ends_with(".xdmf")));
     let h5_bytes = artifacts
         .iter()
-        .find(|a| a["path"].as_str().unwrap().ends_with("results.h5"))
-        .expect("results.h5")
+        .find(|a| a["path"].as_str().is_some_and(|p| p.starts_with("blobs/") && p.ends_with(".h5")))
+        .expect("blobs/<rid>.h5")
         .get("bytes")
         .and_then(|v| v.as_u64())
         .unwrap();
