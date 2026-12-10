@@ -562,15 +562,16 @@ pub fn compute_ems_driven_dwr_indicator(
     } else {
         let in_port = 0usize;
         let out_port = if asm.ports.len() >= 2 { 1usize } else { 0usize };
-        let (zw_out, _, _, _) = asm.ports[out_port].excitation_coeffs(omega, &asm.waveports, &asm.floquet_ports);
-        let inv_sqrt_2z = crate::driven::inv_sqrt_2z(zw_out);
+        let (zw_out, _, _, _) =
+            asm.ports[out_port].excitation_coeffs_complex(omega, &asm.waveports, &asm.floquet_ports);
+        let inv_sqrt_2z = crate::driven::inv_sqrt_2z_c(zw_out);
         let delta = if out_port == in_port { c(1.0, 0.0) } else { c(0.0, 0.0) };
         let mut y_hat_sys = vec![c(0.0, 0.0); nsys];
         for (r, (&xr, &d)) in x_red_fem.iter().zip(&asm.d_ruiz[..nred]).enumerate() {
             y_hat_sys[r] = xr / d;
         }
         let s_pq = asm.ports[out_port].recv_dot(&y_hat_sys) * inv_sqrt_2z - delta;
-        let pre = s_pq.conj() * (2.0 * inv_sqrt_2z);
+        let pre = s_pq.conj() * (inv_sqrt_2z * 2.0);
         match &asm.ports[out_port].c_hat {
             Some((_, recv_v)) => {
                 for (r, &rk) in recv_v.iter().enumerate() {

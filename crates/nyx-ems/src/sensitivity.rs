@@ -1783,7 +1783,7 @@ fn driven_sensitivity(
     type FreqSolveRecord = (usize, f64, Vec<C>, Vec<C>, BTreeMap<usize, Vec<C>>);
     let mut freq_records: Vec<FreqSolveRecord> = Vec::with_capacity(active_freq_indices.len());
 
-    let use_prom = asm.prom_tol.is_some() && field_power_domain.is_none();
+    let use_prom = asm.prom_tol.is_some() && field_power_domain.is_none() && !asm.has_interior_waveports();
     if use_prom {
         let prom_tol = asm.prom_tol.unwrap_or(1e-4);
         let mut solver = PromSensSolver {
@@ -1809,10 +1809,11 @@ fn driven_sensitivity(
                     let xr_k = &xr_band[k_loc];
                     let x_red = prom.reconstruct_unscaled(&xr_k[in_port]);
                     let mut s_col = vec![c(0.0, 0.0); p_ports];
-                    let mut inv_sqrt_zw = vec![0.0; p_ports];
+                    let mut inv_sqrt_zw = vec![c(0.0, 0.0); p_ports];
                     for p in 0..p_ports {
-                        let (zw, _, _, _) = asm.ports[p].excitation_coeffs(w, &asm.waveports, &asm.floquet_ports);
-                        inv_sqrt_zw[p] = crate::driven::inv_sqrt_2z(zw);
+                        let (zw, _, _, _) =
+                            asm.ports[p].excitation_coeffs_complex(w, &asm.waveports, &asm.floquet_ports);
+                        inv_sqrt_zw[p] = crate::driven::inv_sqrt_2z_c(zw);
                         let mut v_pq = c(0.0, 0.0);
                         for i in 0..r {
                             v_pq += xr_k[in_port][i] * b_recv[i][p];
@@ -1884,20 +1885,18 @@ fn driven_sensitivity(
             let a_hat = asm.assemble_matrix_at(w);
             fwd_solver.update_matrix(&a_hat).map_err(Error::from_kernel)?;
 
-            let (_, g_in, _, _) = asm.ports[in_port].excitation_coeffs(w, &asm.waveports, &asm.floquet_ports);
-            let rhs_in: Vec<C> = asm.ports[in_port].drive_hat().into_iter().map(|b| g_in * b).collect();
+            let rhs_in =
+                asm.ports[in_port].build_rhs_hat(asm.n_sys(), w, c(1.0, 0.0), &asm.waveports, &asm.floquet_ports);
             let y_in_cols = fwd_solver.solve_many(&[rhs_in]).map_err(Error::from_kernel)?;
             let y_in = &y_in_cols[0];
             let x_red: Vec<C> = y_in.iter().zip(&asm.d_ruiz).map(|(&y, &d)| y * d).collect();
 
             let mut s_col = vec![c(0.0, 0.0); p_ports];
-            let mut inv_sqrt_zw = vec![0.0; p_ports];
+            let mut z_wave_vec = vec![c(0.0, 0.0); p_ports];
             for p in 0..p_ports {
-                let (zw, _, _, _) = asm.ports[p].excitation_coeffs(w, &asm.waveports, &asm.floquet_ports);
-                inv_sqrt_zw[p] = crate::driven::inv_sqrt_2z(zw);
-                let v_pq = asm.ports[p].recv_dot(y_in);
-                let delta = if p == in_port { c(1.0, 0.0) } else { c(0.0, 0.0) };
-                s_col[p] = v_pq * inv_sqrt_zw[p] - delta;
+                let (zw, _, _, _) = asm.ports[p].excitation_coeffs_complex(w, &asm.waveports, &asm.floquet_ports);
+                z_wave_vec[p] = zw;
+                s_col[p] = asm.ports[p].eval_s_entry(p == in_port, w, zw, y_in);
             }
 
             let mut adj_rhs_cols: Vec<Vec<C>> = Vec::new();
@@ -1914,12 +1913,7 @@ fn driven_sensitivity(
                 adj_rhs_cols.push(g_hat);
             } else {
                 for &p in &needed_out_ports {
-                    let sc = inv_sqrt_zw[p];
-                    let t_hat: Vec<C> = match &asm.ports[p].c_hat {
-                        Some((_, r)) => r.iter().map(|&ri| ri * sc).collect(),
-                        None => asm.ports[p].b_hat.iter().map(|&bi| c(bi * sc, 0.0)).collect(),
-                    };
-                    adj_rhs_cols.push(t_hat);
+                    adj_rhs_cols.push(asm.ports[p].build_recv_hat(asm.n_sys(), w, z_wave_vec[p]));
                 }
             }
 
@@ -2077,12 +2071,14 @@ fn driven_sensitivity(
             }
             // Add explicit port receive-functional derivative `d(z_wave_p^(-1/2) t_red_p^T)/dp x_red`
             for &(p, mu_pq) in &pair.port_weights {
-                let (zwp, _, _, _) = asm_p.ports[p].excitation_coeffs(w, &asm_p.waveports, &asm_p.floquet_ports);
-                let (zwm, _, _, _) = asm_m.ports[p].excitation_coeffs(w, &asm_m.waveports, &asm_m.floquet_ports);
+                let (zwp, _, _, _) =
+                    asm_p.ports[p].excitation_coeffs_complex(w, &asm_p.waveports, &asm_p.floquet_ports);
+                let (zwm, _, _, _) =
+                    asm_m.ports[p].excitation_coeffs_complex(w, &asm_m.waveports, &asm_m.floquet_ports);
                 let y_on_p: Vec<C> = pair.x_red.iter().zip(&asm_p.d_ruiz).map(|(&x, &d)| x / d).collect();
                 let y_on_m: Vec<C> = pair.x_red.iter().zip(&asm_m.d_ruiz).map(|(&x, &d)| x / d).collect();
-                let sp_exp = asm_p.ports[p].recv_dot(&y_on_p) * crate::driven::inv_sqrt_2z(zwp);
-                let sm_exp = asm_m.ports[p].recv_dot(&y_on_m) * crate::driven::inv_sqrt_2z(zwm);
+                let sp_exp = asm_p.ports[p].recv_dot(&y_on_p) * crate::driven::inv_sqrt_2z_c(zwp);
+                let sm_exp = asm_m.ports[p].recv_dot(&y_on_m) * crate::driven::inv_sqrt_2z_c(zwm);
                 inner += mu_pq * (sp_exp - sm_exp) * inv_2h;
             }
             total += 2.0 * inner.re;
@@ -2571,8 +2567,8 @@ fn nonlinear_driven_sensitivity(
             let alpha_p = if rd0.norm() > 1e-30 {
                 b_unit[*out_port] / rd0
             } else {
-                let (zw, _, _, _) = h.ports[*out_port].excitation_coeffs(w_h, &h.waveports, &h.floquet_ports);
-                c(crate::driven::inv_sqrt_2z(zw), 0.0)
+                let (zw, _, _, _) = h.ports[*out_port].excitation_coeffs_complex(w_h, &h.waveports, &h.floquet_ports);
+                crate::driven::inv_sqrt_2z_c(zw)
             };
             let pre = b_step[*out_port].conj() * alpha_p * (2.0 * sym_p * weight / p_in_ref);
             let base = offsets[h_idx];

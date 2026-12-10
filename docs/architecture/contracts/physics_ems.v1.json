@@ -1724,7 +1724,7 @@
     },
     {
       "applies": "boundary",
-      "doc": "2D boundary-mode waveguide or electrostatic TEM port on an exterior face in a 3D driven, EME, or DGTD study.",
+      "doc": "2D boundary-mode waveguide or electrostatic TEM port on an exterior face (or unilateral Huygens interior cross-section when interior=true) in a 3D driven, EME, or DGTD study.",
       "kind": "waveport",
       "name": "Waveguide boundary port",
       "params": [
@@ -1799,6 +1799,28 @@
           },
           "label": "TEM mode",
           "name": "tem",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "embed a unilateral Huygens surface equivalence port on an interior cross-section inside PML/domain boundaries (omits the exterior Robin DtN condition)",
+          "kind": {
+            "default": false,
+            "type": "bool"
+          },
+          "label": "Interior unilateral Huygens port",
+          "name": "interior",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "optional unit launch propagation vector [dx, dy, dz] pointing into the downstream DUT half-space (required when interior=true)",
+          "kind": {
+            "default": [],
+            "type": "numbers"
+          },
+          "label": "Propagation direction",
+          "name": "direction",
           "required": false,
           "unit": ""
         }
@@ -5280,7 +5302,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "2D boundary-mode waveguide or electrostatic TEM port on an exterior face in a 3D driven, EME, or DGTD study.",
+              "description": "2D boundary-mode waveguide or electrostatic TEM port on an exterior face (or unilateral Huygens interior cross-section when interior=true) in a 3D driven, EME, or DGTD study.",
               "properties": {
                 "kind": {
                   "const": "waveport"
@@ -5297,6 +5319,19 @@
                       "description": "Reference circuit impedance alias [Ohm]. optional alias for z0_ohm",
                       "minimum": 0.0,
                       "type": "number"
+                    },
+                    "direction": {
+                      "default": [],
+                      "description": "Propagation direction. optional unit launch propagation vector [dx, dy, dz] pointing into the downstream DUT half-space (required when interior=true)",
+                      "items": {
+                        "type": "number"
+                      },
+                      "type": "array"
+                    },
+                    "interior": {
+                      "default": false,
+                      "description": "Interior unilateral Huygens port. embed a unilateral Huygens surface equivalence port on an interior cross-section inside PML/domain boundaries (omits the exterior Robin DtN condition)",
+                      "type": "boolean"
                     },
                     "mode": {
                       "default": 1,

@@ -2376,6 +2376,12 @@ pub fn assemble_dgtd(mesh: &Mesh, problem: &Problem) -> Result<DgtdAssembly, Str
     // 6. Solve waveguide modal ports and lumped ports
     let mut solved_ports: Vec<SolvedPortProfile> = Vec::new();
     for wp in &problem.waveports {
+        if wp.interior {
+            return Err(format!(
+                "waveport '{}': interior=true unilateral Huygens ports are only supported in the 3D driven study, not DGTD",
+                wp.name
+            ));
+        }
         solved_ports.push(build_dgtd_port_profile(
             &mixed,
             problem,

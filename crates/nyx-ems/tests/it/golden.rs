@@ -302,6 +302,8 @@ fn golden_driven_3d_prom_v1() {
         n_eff_guess: None,
         z0_ohm: None,
         tem: false,
+        interior: false,
+        direction: None,
     });
     p.waveports.push(WavePortBc {
         labels: vec![5],
@@ -310,6 +312,8 @@ fn golden_driven_3d_prom_v1() {
         n_eff_guess: None,
         z0_ohm: None,
         tem: false,
+        interior: false,
+        direction: None,
     });
     let r = common::solve(&mesh, &p).unwrap();
     let data = DrivenPortData::of(&r).expect("DrivenPortData emitted");

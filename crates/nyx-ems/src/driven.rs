@@ -31,17 +31,17 @@ use crate::ibc::{
 use crate::mixed_ops::{
     assemble_ibc_and_jj_3d_mixed_driven, assemble_lumped_elements_3d_mixed, assemble_lumped_ports_3d_mixed,
     assemble_maxwell_mixed_ref, assemble_maxwell_mixed_split_ref, assemble_radiation_abc_3d_mixed,
-    assemble_waveports_3d_mixed, axes_of_3d_periodic_mixed, iso_mu_inv_c3, match_vertices_mixed, mixed_output_space,
-    sample_mixed_cell_nodes, symmetry_facet_flags_mixed, validate_port_contacts_3d_mixed, vertex_keys_mixed,
-    EmPmlTable, MixedCellMaterials,
+    assemble_waveports_3d_mixed_with_pml, axes_of_3d_periodic_mixed, iso_mu_inv_c3, match_vertices_mixed,
+    mixed_output_space, sample_mixed_cell_nodes, symmetry_facet_flags_mixed, validate_port_contacts_3d_mixed,
+    vertex_keys_mixed, EmPmlTable, MixedCellMaterials,
 };
 use crate::modes::C0;
 use crate::ports::{
     assemble_lumped_elements_3d, assemble_lumped_elements_driven_kcm, assemble_lumped_ports_3d,
-    assemble_radiation_abc_3d_ref, assemble_waveports_3d_ref, lumped_element_needs_series_border,
-    lumped_element_series_border_vec_red, lumped_element_series_params, lumped_element_single_pi_shunt_static,
-    single_pi_floating_shunt_y, validate_port_contacts_3d, AssembledLumpedElement, AssembledLumpedPort,
-    AssembledWavePort,
+    assemble_radiation_abc_3d_ref, assemble_waveports_3d_complex_ref, c_sqrt_fwd, eval_huygens_freq_scales,
+    lumped_element_needs_series_border, lumped_element_series_border_vec_red, lumped_element_series_params,
+    lumped_element_single_pi_shunt_static, single_pi_floating_shunt_y, validate_port_contacts_3d,
+    AssembledLumpedElement, AssembledLumpedPort, AssembledWavePort, InteriorHuygensPort,
 };
 use crate::problem::{
     symmetry_facet_flags, LumpedElementBc, LumpedElementTopology, LumpedPortSource, Problem, Study, SurfaceImpedanceBc,
@@ -156,15 +156,32 @@ pub enum DrivenPortKind {
     },
 }
 
+/// Equilibrated sparse frequency-dependent RHS & biorthogonal modal extraction data for an `interior = true` waveport.
+#[derive(Clone, Debug)]
+pub struct EquilibratedHuygensPort {
+    pub freq_mid_hz: f64,
+    pub beta_mid: C,
+    pub beta2_poly_c: [C; 3],
+    pub f_k_hat: Vec<(usize, C)>,
+    pub f_c_hat: Vec<(usize, C)>,
+    pub f_m_hat: Vec<(usize, C)>,
+    pub f_js_hat: Vec<(usize, C)>,
+    pub r_e_hat: Vec<(usize, C)>,
+    pub r_k_hat: Vec<(usize, C)>,
+    pub r_m_hat: Vec<(usize, C)>,
+}
+
 /// Unified metadata for one driven port $p \in \{0..P-1\}$.
 #[derive(Clone, Debug)]
 pub struct DrivenPortEntry {
     pub name: String,
     pub kind: DrivenPortKind,
-    /// Equilibrated reduced port functional $\hat{\mathbf{b}}_p = \mathbf{D} \mathbf{b}_{p,\text{red}}$ (`nred`; empty for Floquet channels).
+    /// Equilibrated reduced port functional $\hat{\mathbf{b}}_p = \mathbf{D} \mathbf{b}_{p,\text{red}}$ (`nred`; empty for Floquet/interior Huygens channels).
     pub b_hat: Vec<f64>,
     /// Complex drive / receive functionals `(D P^H c_h, D P^T conj(c_h))` of a Floquet channel.
     pub c_hat: Option<(Vec<C>, Vec<C>)>,
+    /// Unilateral TFSF excitation + biorthogonal extraction data for `interior = true` waveports.
+    pub huygens_hat: Option<EquilibratedHuygensPort>,
 }
 
 impl DrivenPortEntry {
@@ -184,6 +201,103 @@ impl DrivenPortEntry {
         }
     }
 
+    /// Assembles the equilibrated frequency-dependent RHS column vector for port excitation scaled by `scale`.
+    pub fn build_rhs_hat(
+        &self,
+        n_sys: usize,
+        omega: f64,
+        scale: C,
+        waveports: &[AssembledWavePort],
+        floquet: &[AssembledFloquetPort],
+    ) -> Vec<C> {
+        if let Some(ref h) = self.huygens_hat {
+            let (_, s_e, s_h) = eval_huygens_freq_scales(h.beta2_poly_c, h.freq_mid_hz, h.beta_mid, omega);
+            let k0 = omega / C0;
+            let omega_mid = (2.0 * PI * h.freq_mid_hz).max(1e-30);
+            let s_k = scale * s_e;
+            let s_c = scale * s_e * c(0.0, k0);
+            let s_m = scale * s_e * c(-k0 * k0, 0.0);
+            let s_js = scale * s_h * (omega / omega_mid);
+            let mut rhs = vec![c(0.0, 0.0); n_sys];
+            for &(idx, v) in &h.f_k_hat {
+                rhs[idx] += s_k * v;
+            }
+            for &(idx, v) in &h.f_c_hat {
+                rhs[idx] += s_c * v;
+            }
+            for &(idx, v) in &h.f_m_hat {
+                rhs[idx] += s_m * v;
+            }
+            for &(idx, v) in &h.f_js_hat {
+                rhs[idx] += s_js * v;
+            }
+            rhs
+        } else {
+            let (_, g0, _, _) = self.excitation_coeffs_complex(omega, waveports, floquet);
+            self.drive_hat().into_iter().map(|b| scale * g0 * b).collect()
+        }
+    }
+
+    /// Extracts scattering parameter entry `S_{pq}` from equilibrated solution `y_hat` at angular frequency `omega`.
+    pub fn eval_s_entry(&self, p_is_q: bool, omega: f64, z_wave_p: C, y_hat: &[C]) -> C {
+        if let Some(ref h) = self.huygens_hat {
+            let (_, s_e, s_h) = eval_huygens_freq_scales(h.beta2_poly_c, h.freq_mid_hz, h.beta_mid, omega);
+            let k0 = omega / C0;
+            let s_rk = s_e / omega.max(1e-300);
+            let s_rm = s_rk * (-k0 * k0);
+            let dot_e = h.r_e_hat.iter().fold(c(0.0, 0.0), |acc, &(idx, v)| acc + v * y_hat[idx]);
+            let dot_k = h.r_k_hat.iter().fold(c(0.0, 0.0), |acc, &(idx, v)| acc + v * y_hat[idx]);
+            let dot_m = h.r_m_hat.iter().fold(c(0.0, 0.0), |acc, &(idx, v)| acc + v * y_hat[idx]);
+            let term_e = s_h * dot_e;
+            let term_h = s_rk * dot_k + s_rm * dot_m;
+            if std::env::var_os("NYX_HUYGENS_DBG").is_some() {
+                eprintln!(
+                    "[HUYGENS_DBG port={} p_is_q={p_is_q} f={:.3e}] term_e=({:.4e},{:.4e}) term_h=({:.4e},{:.4e}) sum=({:.4e},{:.4e})",
+                    self.name,
+                    omega / (2.0 * PI),
+                    term_e.re,
+                    term_e.im,
+                    term_h.re,
+                    term_h.im,
+                    (term_e + term_h).re,
+                    (term_e + term_h).im
+                );
+            }
+            term_e + term_h
+        } else {
+            let v_pq = self.recv_dot(y_hat);
+            let delta = if p_is_q { c(1.0, 0.0) } else { c(0.0, 0.0) };
+            v_pq * inv_sqrt_2z_c(z_wave_p) - delta
+        }
+    }
+
+    /// Builds the linear output functional vector `t_hat(omega)` for adjoint solves (`t_hat^T y_hat = S_{pq} + delta_{pq}`).
+    pub fn build_recv_hat(&self, n_sys: usize, omega: f64, z_wave_p: C) -> Vec<C> {
+        if let Some(ref h) = self.huygens_hat {
+            let (_, s_e, s_h) = eval_huygens_freq_scales(h.beta2_poly_c, h.freq_mid_hz, h.beta_mid, omega);
+            let k0 = omega / C0;
+            let s_rk = s_e / omega.max(1e-300);
+            let s_rm = s_rk * (-k0 * k0);
+            let mut out = vec![c(0.0, 0.0); n_sys];
+            for &(idx, v) in &h.r_e_hat {
+                out[idx] += s_h * v;
+            }
+            for &(idx, v) in &h.r_k_hat {
+                out[idx] += s_rk * v;
+            }
+            for &(idx, v) in &h.r_m_hat {
+                out[idx] += s_rm * v;
+            }
+            out
+        } else {
+            let sc = inv_sqrt_2z_c(z_wave_p);
+            match &self.c_hat {
+                Some((_, r)) => r.iter().map(|&ri| ri * sc).collect(),
+                None => self.b_hat.iter().map(|&bi| sc * bi).collect(),
+            }
+        }
+    }
+
     /// Whether the port carries power at `omega` (Floquet channels below their cutoff do not).
     pub fn is_active(&self, omega: f64, floquet: &[AssembledFloquetPort]) -> bool {
         match self.kind {
@@ -200,9 +314,79 @@ pub(crate) fn inv_sqrt_2z(z_wave: f64) -> f64 {
     1.0 / (2.0 * z_wave.max(1e-30)).sqrt()
 }
 
+/// Complex extension of [`inv_sqrt_2z`] preserving exact real evaluation when `z_wave.im == 0.0`.
+#[inline]
+pub(crate) fn inv_sqrt_2z_c(z_wave: C) -> C {
+    if z_wave.im == 0.0 {
+        c(inv_sqrt_2z(z_wave.re), 0.0)
+    } else {
+        let z2 = z_wave * 2.0;
+        let z2_safe = if z2.norm() > 1e-30 { z2 } else { c(1e-30, 0.0) };
+        c(1.0, 0.0) / c_sqrt_fwd(z2_safe)
+    }
+}
+
+/// Unconjugated periodic reduction `P^T v` matching `reduce_real_vec` linearly for complex exterior port functionals.
+#[inline]
+fn reduce_complex_vec_t(red: &femcore::periodic::Reduction, v: &[C]) -> Vec<C> {
+    let mut out = vec![c(0.0, 0.0); red.n_reduced()];
+    for (i, &vi) in v.iter().enumerate() {
+        let p = red.index_of[i];
+        if p != usize::MAX {
+            out[p] += red.ratio[i] * vi;
+        }
+    }
+    out
+}
+
 impl DrivenPortEntry {
-    /// Port excitation multiplier and omega derivatives `(Z_wave_p, gamma_p, gamma_p', gamma_p'')`
+    /// Complex port excitation multiplier and omega derivatives `(Z_wave_p, gamma_p, gamma_p', gamma_p'')`
     /// under the unified 1 W peak-phasor convention: $\gamma_p(\omega) = 2 i \omega \mu_0 \sqrt{2 / Z_{w,p}(\omega)}$.
+    #[inline]
+    pub fn excitation_coeffs_complex(
+        &self,
+        omega: f64,
+        waveports: &[AssembledWavePort],
+        floquet: &[AssembledFloquetPort],
+    ) -> (C, C, C, C) {
+        match self.kind {
+            DrivenPortKind::Lumped { z0 } => {
+                let c_scale = 2.0 * MU0 * z0.max(1e-30).sqrt().recip();
+                let s2 = std::f64::consts::SQRT_2;
+                (c(z0, 0.0), c(0.0, s2 * omega * c_scale), c(0.0, s2 * c_scale), c(0.0, 0.0))
+            }
+            DrivenPortKind::Floquet { port, harmonic } => {
+                let (z0, g0, g1, g2) = floquet[port].excitation(harmonic, omega);
+                (c(z0, 0.0), g0, g1, g2)
+            }
+            DrivenPortKind::Wave { wave_index } => {
+                let wp = &waveports[wave_index];
+                let two_s2 = 2.0 * std::f64::consts::SQRT_2;
+                if wp.beta2_poly_c.is_some() {
+                    let (beta, dbeta, d2beta, z0) = wp.beta_and_derivs_complex(omega);
+                    let g = beta * (omega * MU0);
+                    let g_safe = if g.norm() > 1e-30 { g } else { c(1e-30, 0.0) };
+                    let dg = (beta + dbeta * omega) * MU0;
+                    let d2g = (dbeta * 2.0 + d2beta * omega) * MU0;
+                    let sqrt_g = c_sqrt_fwd(g_safe);
+                    let d_sqrt_g = (dg * 0.5) / sqrt_g;
+                    let d2_sqrt_g = (d2g * 0.5) / sqrt_g - (dg * dg * 0.25) / (g_safe * sqrt_g);
+                    (z0, c(0.0, two_s2) * sqrt_g, c(0.0, two_s2) * d_sqrt_g, c(0.0, two_s2) * d2_sqrt_g)
+                } else {
+                    let (beta, dbeta, d2beta, z0) = wp.beta_and_derivs(omega);
+                    let g = (omega * MU0 * beta).max(1e-30);
+                    let dg = MU0 * (beta + omega * dbeta);
+                    let d2g = MU0 * (2.0 * dbeta + omega * d2beta);
+                    let sqrt_g = g.sqrt();
+                    let d_sqrt_g = 0.5 * dg / sqrt_g;
+                    let d2_sqrt_g = 0.5 * d2g / sqrt_g - 0.25 * dg * dg / (g * sqrt_g);
+                    (c(z0, 0.0), c(0.0, two_s2 * sqrt_g), c(0.0, two_s2 * d_sqrt_g), c(0.0, two_s2 * d2_sqrt_g))
+                }
+            }
+        }
+    }
+
+    /// Port excitation multiplier and omega derivatives `(Re(Z_wave_p), gamma_p, gamma_p', gamma_p'')`.
     #[inline]
     pub fn excitation_coeffs(
         &self,
@@ -210,26 +394,8 @@ impl DrivenPortEntry {
         waveports: &[AssembledWavePort],
         floquet: &[AssembledFloquetPort],
     ) -> (f64, C, C, C) {
-        match self.kind {
-            DrivenPortKind::Lumped { z0 } => {
-                let c_scale = 2.0 * MU0 * z0.max(1e-30).sqrt().recip();
-                let s2 = std::f64::consts::SQRT_2;
-                (z0, c(0.0, s2 * omega * c_scale), c(0.0, s2 * c_scale), c(0.0, 0.0))
-            }
-            DrivenPortKind::Floquet { port, harmonic } => floquet[port].excitation(harmonic, omega),
-            DrivenPortKind::Wave { wave_index } => {
-                let (beta, dbeta, d2beta, z0) = waveports[wave_index].beta_and_derivs(omega);
-                // omega * mu_0 * sqrt(2 / Z_0) = sqrt(2 * omega * mu_0 * beta)
-                let g = (omega * MU0 * beta).max(1e-30);
-                let dg = MU0 * (beta + omega * dbeta);
-                let d2g = MU0 * (2.0 * dbeta + omega * d2beta);
-                let sqrt_g = g.sqrt();
-                let d_sqrt_g = 0.5 * dg / sqrt_g;
-                let d2_sqrt_g = 0.5 * d2g / sqrt_g - 0.25 * dg * dg / (g * sqrt_g);
-                let two_s2 = 2.0 * std::f64::consts::SQRT_2;
-                (z0, c(0.0, two_s2 * sqrt_g), c(0.0, two_s2 * d_sqrt_g), c(0.0, two_s2 * d2_sqrt_g))
-            }
-        }
+        let (zw, g0, g1, g2) = self.excitation_coeffs_complex(omega, waveports, floquet);
+        (zw.re, g0, g1, g2)
     }
     /// Returns the physical wave or line characteristic impedance `Z_phys` before user `z0_ohm` circuit renormalization.
     #[inline]
@@ -296,7 +462,55 @@ pub enum DrivenAmsTopology {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn restrict_equilibrate_sparse_c(
+    red: &femcore::periodic::Reduction,
+    n_full: usize,
+    d_nred: &[f64],
+    entries: &[(usize, C)],
+    is_receive: bool,
+) -> Vec<(usize, C)> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut dense = vec![c(0.0, 0.0); n_full];
+    for &(idx, v) in entries {
+        dense[idx] += if is_receive { v.conj() } else { v };
+    }
+    let red_v = red.restrict_rhs(&dense);
+    red_v
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, v)| {
+            let vr = if is_receive { v.conj() } else { v } * d_nred[i];
+            (vr.norm_sqr() > 0.0).then_some((i, vr))
+        })
+        .collect()
+}
+
+fn equilibrate_interior_huygens(
+    red: &femcore::periodic::Reduction,
+    n_full: usize,
+    d_nred: &[f64],
+    ih: &InteriorHuygensPort,
+) -> EquilibratedHuygensPort {
+    EquilibratedHuygensPort {
+        freq_mid_hz: ih.freq_mid_hz,
+        beta_mid: ih.beta_mid,
+        beta2_poly_c: ih.beta2_poly_c,
+        f_k_hat: restrict_equilibrate_sparse_c(red, n_full, d_nred, &ih.f_k_full, false),
+        f_c_hat: restrict_equilibrate_sparse_c(red, n_full, d_nred, &ih.f_c_full, false),
+        f_m_hat: restrict_equilibrate_sparse_c(red, n_full, d_nred, &ih.f_m_full, false),
+        f_js_hat: restrict_equilibrate_sparse_c(red, n_full, d_nred, &ih.f_js_full, false),
+        r_e_hat: restrict_equilibrate_sparse_c(red, n_full, d_nred, &ih.r_e_full, true),
+        r_k_hat: restrict_equilibrate_sparse_c(red, n_full, d_nred, &ih.r_k_full, true),
+        r_m_hat: restrict_equilibrate_sparse_c(red, n_full, d_nred, &ih.r_m_full, true),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn equilibrate_driven_system(
+    red: &femcore::periodic::Reduction,
+    n_full: usize,
     nred: usize,
     f0: f64,
     k_tot_red: &CCsr,
@@ -348,7 +562,8 @@ fn equilibrate_driven_system(
         .filter_map(|(i, el)| lumped_element_needs_series_border(&el.bc).then_some(i))
         .collect();
 
-    let n_aux = if allow_bordering { waveports.len() + series_aux_indices.len() } else { 0 };
+    let ext_waveports_count = waveports.iter().filter(|wp| wp.interior_huygens.is_none()).count();
+    let n_aux = if allow_bordering { ext_waveports_count + series_aux_indices.len() } else { 0 };
     let n_sys = nred + n_aux;
 
     let mut d_ruiz = Vec::with_capacity(n_sys);
@@ -371,35 +586,67 @@ fn equilibrate_driven_system(
     push_ccsr(&mut c_coo, &c_nred_hat);
     push_ccsr(&mut m_coo, &m_nred_hat);
 
-    let mut terms_hat = Vec::with_capacity(3 + waveports.len());
+    let mut terms_hat = Vec::with_capacity(3 + ext_waveports_count);
     // Reserve slots 0..3 for padded/series-augmented K, C, M
     terms_hat.push(CCsr::zeros(n_sys, n_sys));
     terms_hat.push(CCsr::zeros(n_sys, n_sys));
     terms_hat.push(CCsr::zeros(n_sys, n_sys));
 
-    for (w_idx, wp) in waveports.iter().enumerate() {
-        let bw_hat = scale_b(&wp.b_red);
+    let mut ext_aux_idx = 0usize;
+    for wp in waveports {
+        if wp.interior_huygens.is_some() {
+            continue;
+        }
         let mut w_coo = femcore::linalg::csr::CCoo::new(n_sys, n_sys);
-        if allow_bordering {
-            // 1-DOF bordered complex-symmetric modal DtN: (i, a) = (a, i) = b_w_hat[i], (a, a) = -1.
-            let a = nred + w_idx;
-            for (i, &bi) in bw_hat.iter().enumerate() {
-                if bi.abs() > 0.0 {
-                    w_coo.push(i, a, c(bi, 0.0));
-                    w_coo.push(a, i, c(bi, 0.0));
+        if let Some(ref b_c_red) = wp.b_complex_red {
+            let bc_hat: Vec<C> = if skip_ruiz {
+                b_c_red.clone()
+            } else {
+                b_c_red.iter().zip(&d_nred).map(|(&vi, &di)| vi * di).collect()
+            };
+            if allow_bordering {
+                let a = nred + ext_aux_idx;
+                for (i, &bi) in bc_hat.iter().enumerate() {
+                    if bi.norm_sqr() > 0.0 {
+                        w_coo.push(i, a, bi);
+                        w_coo.push(a, i, bi);
+                    }
+                }
+                w_coo.push(a, a, c(-1.0, 0.0));
+            } else {
+                let nz: Vec<(usize, C)> =
+                    bc_hat.iter().copied().enumerate().filter(|&(_, v)| v.norm_sqr() > 0.0).collect();
+                for &(r, br) in &nz {
+                    for &(col, bc) in &nz {
+                        w_coo.push(r, col, br * bc);
+                    }
                 }
             }
-            w_coo.push(a, a, c(-1.0, 0.0));
         } else {
-            // Explicit rank-1 b_w b_w^T on 0..nred for unbordered iterative solver (`ams_fgmres`):
-            let nz: Vec<(usize, f64)> = bw_hat.iter().copied().enumerate().filter(|&(_, v)| v.abs() > 0.0).collect();
-            for &(r, br) in &nz {
-                for &(col, bc) in &nz {
-                    w_coo.push(r, col, c(br * bc, 0.0));
+            let bw_hat = scale_b(&wp.b_red);
+            if allow_bordering {
+                // 1-DOF bordered complex-symmetric modal DtN: (i, a) = (a, i) = b_w_hat[i], (a, a) = -1.
+                let a = nred + ext_aux_idx;
+                for (i, &bi) in bw_hat.iter().enumerate() {
+                    if bi.abs() > 0.0 {
+                        w_coo.push(i, a, c(bi, 0.0));
+                        w_coo.push(a, i, c(bi, 0.0));
+                    }
+                }
+                w_coo.push(a, a, c(-1.0, 0.0));
+            } else {
+                // Explicit rank-1 b_w b_w^T on 0..nred for unbordered iterative solver (`ams_fgmres`):
+                let nz: Vec<(usize, f64)> =
+                    bw_hat.iter().copied().enumerate().filter(|&(_, v)| v.abs() > 0.0).collect();
+                for &(r, br) in &nz {
+                    for &(col, bc) in &nz {
+                        w_coo.push(r, col, c(br * bc, 0.0));
+                    }
                 }
             }
         }
         terms_hat.push(w_coo.to_csr());
+        ext_aux_idx += 1;
     }
 
     if allow_bordering && !series_aux_indices.is_empty() {
@@ -409,7 +656,7 @@ fn equilibrate_driven_system(
             let be_hat = scale_b(&lumped_element_series_border_vec_red(el));
             let b_norm = be_hat.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-12);
             let s_a = 1.0 / (k0_mid * sqrt_mu0 * b_norm).sqrt().max(1e-12);
-            let a = nred + waveports.len() + k_ser;
+            let a = nred + ext_waveports_count + k_ser;
             let (r_ser, l_ser, c_ser) = lumped_element_series_params(&el.bc);
             let vk = if c_ser > 0.0 { -1.0 / (c_ser * C0 * C0) } else { 0.0 };
             let vc = -r_ser / C0;
@@ -449,17 +696,43 @@ fn equilibrate_driven_system(
             kind: DrivenPortKind::Lumped { z0: lp.bc.z0 },
             b_hat,
             c_hat: None,
+            huygens_hat: None,
         });
     }
     for (wave_index, wp) in waveports.iter().enumerate() {
-        let mut b_hat = scale_b(&wp.b_red);
-        b_hat.resize(n_sys, 0.0);
-        ports.push(DrivenPortEntry {
-            name: wp.bc.name.clone(),
-            kind: DrivenPortKind::Wave { wave_index },
-            b_hat,
-            c_hat: None,
-        });
+        if let Some(ref ih) = wp.interior_huygens {
+            ports.push(DrivenPortEntry {
+                name: wp.bc.name.clone(),
+                kind: DrivenPortKind::Wave { wave_index },
+                b_hat: Vec::new(),
+                c_hat: None,
+                huygens_hat: Some(equilibrate_interior_huygens(red, n_full, &d_nred, ih)),
+            });
+        } else if let Some(ref b_c_red) = wp.b_complex_red {
+            let mut bc_hat: Vec<C> = if skip_ruiz {
+                b_c_red.clone()
+            } else {
+                b_c_red.iter().zip(&d_nred).map(|(&vi, &di)| vi * di).collect()
+            };
+            bc_hat.resize(n_sys, c(0.0, 0.0));
+            ports.push(DrivenPortEntry {
+                name: wp.bc.name.clone(),
+                kind: DrivenPortKind::Wave { wave_index },
+                b_hat: Vec::new(),
+                c_hat: Some((bc_hat.clone(), bc_hat)),
+                huygens_hat: None,
+            });
+        } else {
+            let mut b_hat = scale_b(&wp.b_red);
+            b_hat.resize(n_sys, 0.0);
+            ports.push(DrivenPortEntry {
+                name: wp.bc.name.clone(),
+                kind: DrivenPortKind::Wave { wave_index },
+                b_hat,
+                c_hat: None,
+                huygens_hat: None,
+            });
+        }
     }
 
     let c_series_aux_hat = (allow_bordering && !series_aux_indices.is_empty()).then(|| c_aux_coo.to_csr());
@@ -507,6 +780,7 @@ fn append_floquet_terms(
                     kind: DrivenPortKind::Floquet { port: pi, harmonic: hi },
                     b_hat: Vec::new(),
                     c_hat: Some((drive, recv)),
+                    huygens_hat: None,
                 });
             }
         }
@@ -949,13 +1223,20 @@ impl DrivenAssembly {
         Ok(Some(c_tot_hat))
     }
 
+    /// True when at least one waveport is an interior unilateral Huygens port.
+    #[inline]
+    pub fn has_interior_waveports(&self) -> bool {
+        self.waveports.iter().any(|wp| wp.interior_huygens.is_some())
+    }
+
     /// Evaluates the complex scalar coefficients $(\alpha_m(\omega), \alpha_m'(\omega), \alpha_m''(\omega))$
     /// for each term $\hat{\mathbf{A}}_m$, returning an error if a tabulated S-parameter conversion is singular.
     pub fn term_coeffs_checked(&self, omega: f64) -> Result<Vec<(C, C, C)>, String> {
         let k0 = omega / C0;
         let dk0 = 1.0 / C0;
+        let ext_wp_cnt = self.waveports.iter().filter(|wp| wp.interior_huygens.is_none()).count();
         let mut out = Vec::with_capacity(
-            3 + self.waveports.len()
+            3 + ext_wp_cnt
                 + self.floquet_terms.len()
                 + self.dispersive_ibc_terms.len()
                 + self.dispersive_domain_terms.len()
@@ -967,10 +1248,13 @@ impl DrivenAssembly {
         out.push((c(0.0, k0), c(0.0, dk0), c(0.0, 0.0)));
         // Term 2: M_tot * (-k_0^2)
         out.push((c(-k0 * k0, 0.0), c(-2.0 * k0 * dk0, 0.0), c(-2.0 * dk0 * dk0, 0.0)));
-        // Terms 3..: W_w * (i beta_w(omega))
+        // Terms 3..: W_w * (i beta_w(omega)) for exterior waveports (omitted when interior=true)
         for wp in &self.waveports {
-            let (beta, dbeta, d2beta, _) = wp.beta_and_derivs(omega);
-            out.push((c(0.0, beta), c(0.0, dbeta), c(0.0, d2beta)));
+            if wp.interior_huygens.is_some() {
+                continue;
+            }
+            let (beta, dbeta, d2beta, _) = wp.beta_and_derivs_complex(omega);
+            out.push((c(0.0, 1.0) * beta, c(0.0, 1.0) * dbeta, c(0.0, 1.0) * d2beta));
         }
         // Floquet DtN terms: c_h t_h^T * gamma_h(omega)
         for &(p, h) in &self.floquet_terms {
@@ -1160,7 +1444,7 @@ impl PromOperator for DrivenAssembly {
     }
 
     fn port_gamma(&self, port: usize, omega: f64) -> (C, C, C) {
-        let (_, g0, g1, g2) = self.ports[port].excitation_coeffs(omega, &self.waveports, &self.floquet_ports);
+        let (_, g0, g1, g2) = self.ports[port].excitation_coeffs_complex(omega, &self.waveports, &self.floquet_ports);
         (g0, g1, g2)
     }
 
@@ -1513,7 +1797,8 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         mats.eps_phys_re.as_ref(),
         mats.mur_phys.as_ref(),
     )?;
-    let mut waveports = assemble_waveports_3d_ref(
+    let fixed_bset: BTreeSet<usize> = fixed.iter().copied().collect();
+    let mut waveports = assemble_waveports_3d_complex_ref(
         mesh,
         &ned,
         &problem.pec,
@@ -1523,6 +1808,10 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         &problem.radiation,
         mats.eps_phys_re.as_ref(),
         mats.mur_phys.as_ref(),
+        mats.eps_0.as_ref(),
+        mats.mu_inv_0.as_ref(),
+        has_pml.then_some(&pml_table),
+        Some(&fixed_bset),
         f_min,
         f_max,
     )?;
@@ -1600,7 +1889,13 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         c_tot_r_full = c_tot_r_full.add_scaled(&c_rad_full, 1.0);
     }
     for wp in &mut waveports {
-        wp.b_red = reduce_real_vec(&red, &wp.b_full);
+        if wp.interior_huygens.is_none() {
+            if let Some(ref b_c_full) = wp.b_complex_full {
+                wp.b_complex_red = Some(reduce_complex_vec_t(&red, b_c_full));
+            } else {
+                wp.b_red = reduce_real_vec(&red, &wp.b_full);
+            }
+        }
     }
 
     let k_tot_red = femcore::periodic::congruence(&pmat, &k_tot_full);
@@ -1611,6 +1906,8 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     // Compute iterative symmetric Ruiz diagonal equilibration at midband omega_mid (skipped for `ams_fgmres`)
     let allow_bordering = solver != "ams_fgmres";
     let (mut n_aux, mut d_ruiz, mut terms_hat, mut ports, mut c_series_aux_hat) = equilibrate_driven_system(
+        &red,
+        n,
         nred,
         f0,
         &k_tot_red,
@@ -1796,6 +2093,8 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         solver = "auto".to_string();
         auto_ams_fallback = false;
         let (na_eq, d_eq, mut t_eq, mut p_eq, cs_eq) = equilibrate_driven_system(
+            &red,
+            n,
             nred,
             f0,
             &k_tot_red,
@@ -3208,7 +3507,9 @@ fn eval_driven_sweep_pass(
         UniformHdm,
     }
     let is_sheet2d_disp = asm.is_sheet2d_dispersive_multi(freqs_hz);
+    let has_interior_wp = asm.has_interior_waveports();
     let is_dispersive_multi = is_sheet2d_disp
+        || has_interior_wp
         || asm.has_tabulated_sparam
         || (asm.has_freq_dep_lumped && freqs_hz.windows(2).any(|w| (w[1] - w[0]).abs() > 1e-12 * w[0].abs().max(1.0)));
     let tier = match asm.sweep_mode.as_str() {
@@ -3264,7 +3565,7 @@ fn eval_driven_sweep_pass(
     for &w in &omegas {
         for (wi, wp) in asm.waveports.iter().enumerate() {
             if wp_cutoff_warn[wi].is_none() {
-                if let (_, Some(warn)) = wp.beta_and_derivs_checked(w) {
+                if let (_, Some(warn)) = wp.beta_and_derivs_complex_checked(w) {
                     wp_cutoff_warn[wi] = Some(warn);
                 }
             }
@@ -3326,9 +3627,10 @@ fn eval_driven_sweep_pass(
                             let mut z_circ_k = Vec::with_capacity(p_ports);
                             let mut z0_pairs_k = Vec::with_capacity(p_ports);
                             for port in &asm.ports {
-                                let (z_wave_p, _, _, _) = port.excitation_coeffs(w, &asm.waveports, &asm.floquet_ports);
-                                let z_phys_p = port.phys_z0(z_wave_p, &asm.waveports);
-                                let z_circ_p = port.circuit_z0(z_wave_p, &asm.waveports);
+                                let (z_wave_p, _, _, _) =
+                                    port.excitation_coeffs_complex(w, &asm.waveports, &asm.floquet_ports);
+                                let z_phys_p = port.phys_z0(z_wave_p.re, &asm.waveports);
+                                let z_circ_p = port.circuit_z0(z_wave_p.re, &asm.waveports);
                                 z_wave_k.push(z_wave_p);
                                 z_phys_k.push(z_phys_p);
                                 z_circ_k.push(z_circ_p);
@@ -3337,7 +3639,7 @@ fn eval_driven_sweep_pass(
                             let b_recv = prom.b_r_recv();
                             let mut s_k = vec![vec![c(0.0, 0.0); p_ports]; p_ports];
                             for p in 0..p_ports {
-                                let inv_sqrt_z_wave_p = inv_sqrt_2z(z_wave_k[p]);
+                                let inv_sqrt_z_wave_p = inv_sqrt_2z_c(z_wave_k[p]);
                                 for q in 0..p_ports {
                                     let mut v_pq = c(0.0, 0.0);
                                     for i in 0..b_dim {
@@ -3517,9 +3819,9 @@ fn eval_driven_sweep_pass(
             let mut z_wave_k = Vec::with_capacity(p_ports);
             let mut rhs_cols = Vec::with_capacity(p_ports);
             for port in &asm.ports {
-                let (z_wave_p, g0, _, _) = port.excitation_coeffs(omega, &asm.waveports, &asm.floquet_ports);
+                let (z_wave_p, _, _, _) = port.excitation_coeffs_complex(omega, &asm.waveports, &asm.floquet_ports);
                 z_wave_k.push(z_wave_p);
-                rhs_cols.push(port.drive_hat().into_iter().map(|b| g0 * b).collect::<Vec<C>>());
+                rhs_cols.push(port.build_rhs_hat(asm.n_sys(), omega, c(1.0, 0.0), &asm.waveports, &asm.floquet_ports));
             }
             let (y_cols, chk, it_opt) = DrivenLinearSolver::solve_many_checked_with_fallback(
                 &mut solver,
@@ -3538,11 +3840,8 @@ fn eval_driven_sweep_pass(
 
             let mut s_k = vec![vec![c(0.0, 0.0); p_ports]; p_ports];
             for p in 0..p_ports {
-                let inv_sqrt_z_wave_p = inv_sqrt_2z(z_wave_k[p]);
                 for q in 0..p_ports {
-                    let v_pq = asm.ports[p].recv_dot(&y_cols[q]);
-                    let delta = if p == q { c(1.0, 0.0) } else { c(0.0, 0.0) };
-                    s_k[p][q] = v_pq * inv_sqrt_z_wave_p - delta;
+                    s_k[p][q] = asm.ports[p].eval_s_entry(p == q, omega, z_wave_k[p], &y_cols[q]);
                 }
             }
             zero_inactive_channels(asm, omega, &mut s_k);
@@ -3619,8 +3918,7 @@ fn eval_driven_sweep_pass(
                 false,
                 &mut diag.warnings,
             )?;
-            let (_, g0, _, _) = asm.ports[0].excitation_coeffs(w, &asm.waveports, &asm.floquet_ports);
-            let rhs0 = asm.ports[0].drive_hat().into_iter().map(|b| g0 * b).collect::<Vec<C>>();
+            let rhs0 = asm.ports[0].build_rhs_hat(asm.n_sys(), w, c(1.0, 0.0), &asm.waveports, &asm.floquet_ports);
             let (y_cols, chk, it_opt) = DrivenLinearSolver::solve_many_checked_with_fallback(
                 &mut solver,
                 asm,
@@ -3727,14 +4025,14 @@ fn eval_driven_sweep_pass(
             let mut z0_pairs_k = Vec::with_capacity(p_ports);
             let mut rhs_cols = Vec::with_capacity(p_ports + n_exc);
             for port in &asm.ports {
-                let (z_wave_p, g0, _, _) = port.excitation_coeffs(w, &asm.waveports, &asm.floquet_ports);
-                let z_phys_p = port.phys_z0(z_wave_p, &asm.waveports);
-                let z_circ_p = port.circuit_z0(z_wave_p, &asm.waveports);
+                let (z_wave_p, _, _, _) = port.excitation_coeffs_complex(w, &asm.waveports, &asm.floquet_ports);
+                let z_phys_p = port.phys_z0(z_wave_p.re, &asm.waveports);
+                let z_circ_p = port.circuit_z0(z_wave_p.re, &asm.waveports);
                 z_wave_k.push(z_wave_p);
                 z_phys_k.push(z_phys_p);
                 z_circ_k.push(z_circ_p);
                 z0_pairs_k.push([z_circ_p, 0.0]);
-                rhs_cols.push(port.drive_hat().into_iter().map(|b| g0 * b).collect::<Vec<C>>());
+                rhs_cols.push(port.build_rhs_hat(asm.n_sys(), w, c(1.0, 0.0), &asm.waveports, &asm.floquet_ports));
             }
             z0_ohm.push(z0_pairs_k);
             let preps = if let Some(m) = exc_mesh {
@@ -3765,11 +4063,8 @@ fn eval_driven_sweep_pass(
 
             let mut s_k = vec![vec![c(0.0, 0.0); p_ports]; p_ports];
             for p in 0..p_ports {
-                let inv_sqrt_z_wave_p = inv_sqrt_2z(z_wave_k[p]);
                 for q in 0..p_ports {
-                    let v_pq = asm.ports[p].recv_dot(&y_cols[q]);
-                    let delta = if p == q { c(1.0, 0.0) } else { c(0.0, 0.0) };
-                    s_k[p][q] = v_pq * inv_sqrt_z_wave_p - delta;
+                    s_k[p][q] = asm.ports[p].eval_s_entry(p == q, w, z_wave_k[p], &y_cols[q]);
                 }
             }
             zero_inactive_channels(asm, w, &mut s_k);
@@ -4360,7 +4655,7 @@ fn waveport_modes_scalar(asm: &DrivenAssembly) -> (String, Scalar) {
             } else {
                 "wave_impedance"
             };
-            let beta_mid = wp.beta_and_derivs(omega_mid).0;
+            let beta_mid = wp.beta_and_derivs_complex(omega_mid).0.re;
             serde_json::json!({
                 "name": wp.bc.name,
                 "mode": wp.bc.mode,
@@ -4921,7 +5216,16 @@ pub fn assemble_emw_driven_mixed(
     let (mut lumped_elements, _) =
         assemble_lumped_elements_3d_mixed(mesh, &ned, &problem.pec, &problem.lumped_elements)?;
     let c_rad_full = assemble_radiation_abc_3d_mixed(mesh, &ned, &problem.pec, &problem.radiation, &mats)?;
-    let (mut waveports, _) = assemble_waveports_3d_mixed(mesh, &ned, problem, f_min, f_max)?;
+    let fixed_bset: BTreeSet<usize> = fixed.iter().copied().collect();
+    let (mut waveports, _) = assemble_waveports_3d_mixed_with_pml(
+        mesh,
+        &ned,
+        problem,
+        f_min,
+        f_max,
+        has_pml.then_some(&pml_table),
+        Some(&fixed_bset),
+    )?;
 
     let mut k_tot_full = k;
     let mut m_tot_full = m;
@@ -4977,8 +5281,14 @@ pub fn assemble_emw_driven_mixed(
         c_tot_r_full = c_tot_r_full.add_scaled(&c_rad_full, 1.0);
     }
     for wp in &mut waveports {
-        wp.b_red = reduce_real_vec(&red, &wp.b_full);
-        wp.w_red = reduce_real_csr(&red, &pmat, &wp.w_full);
+        if wp.interior_huygens.is_none() {
+            if let Some(ref b_c_full) = wp.b_complex_full {
+                wp.b_complex_red = Some(reduce_complex_vec_t(&red, b_c_full));
+            } else {
+                wp.b_red = reduce_real_vec(&red, &wp.b_full);
+                wp.w_red = reduce_real_csr(&red, &pmat, &wp.w_full);
+            }
+        }
     }
 
     let k_tot_red = femcore::periodic::congruence(&pmat, &k_tot_full);
@@ -4999,6 +5309,8 @@ pub fn assemble_emw_driven_mixed(
 
     let allow_bordering = solver != "ams_fgmres";
     let (mut n_aux, mut d_ruiz, mut terms_hat, mut ports, c_series_aux_hat) = equilibrate_driven_system(
+        &red,
+        n,
         nred,
         f0,
         &k_tot_red,
@@ -5063,6 +5375,8 @@ pub fn assemble_emw_driven_mixed(
         solver = "auto".to_string();
         auto_ams_fallback = false;
         let (na_eq, d_eq, mut t_eq, p_eq, cs_eq) = equilibrate_driven_system(
+            &red,
+            n,
             nred,
             f0,
             &k_tot_red,
@@ -5300,8 +5614,26 @@ mod tests {
         p.materials.default.insert("eps_r".into(), 1.0);
         p.materials.default.insert("mu_r".into(), 1.0);
         p.waveports = vec![
-            WavePortBc { labels: vec![2], name: "P1".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
-            WavePortBc { labels: vec![5], name: "P2".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
+            WavePortBc {
+                labels: vec![2],
+                name: "P1".into(),
+                mode: 1,
+                n_eff_guess: None,
+                z0_ohm: None,
+                tem: false,
+                interior: false,
+                direction: None,
+            },
+            WavePortBc {
+                labels: vec![5],
+                name: "P2".into(),
+                mode: 1,
+                n_eff_guess: None,
+                z0_ohm: None,
+                tem: false,
+                interior: false,
+                direction: None,
+            },
         ];
         p
     }

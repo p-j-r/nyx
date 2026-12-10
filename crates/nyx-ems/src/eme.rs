@@ -3145,6 +3145,12 @@ fn extract_eme_waveport_patches(
     let mut out = Vec::with_capacity(waveports.len());
 
     for wp in waveports {
+        if wp.interior {
+            return Err(format!(
+                "waveport '{}': interior=true unilateral Huygens ports are only supported in the 3D driven study, not EME",
+                wp.name
+            ));
+        }
         let mut tris = Vec::new();
         let mut on_y0 = true;
         let mut on_y1 = true;

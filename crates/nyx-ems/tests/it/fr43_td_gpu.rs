@@ -258,8 +258,26 @@ fn build_dgtd_problem(backend: TdBackend, stepper: DgtdTimeStepper, flux: DgtdFl
     problem.pec = vec![1, 2];
     problem.pmc = vec![5, 6];
     problem.waveports = vec![
-        WavePortBc { name: "p1".into(), labels: vec![3], mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
-        WavePortBc { name: "p2".into(), labels: vec![4], mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc {
+            name: "p1".into(),
+            labels: vec![3],
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
+        WavePortBc {
+            name: "p2".into(),
+            labels: vec![4],
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
     ];
     (mesh, problem)
 }

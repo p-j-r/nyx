@@ -1196,11 +1196,9 @@ pub(crate) fn build_harmonic_drive_rhs(
             a_in[p] = phase_c * pw.sqrt();
             // Ports are unified on 1 W peak-phasor convention (E_peak for 1 W at a_in = 1)
             let amp_peak = phase_c * pw.sqrt();
-            let (_, gamma_p, _, _) = h.ports[p].excitation_coeffs(omega, &h.waveports, &h.floquet_ports);
-            let scale = amp_peak * gamma_p;
-            let b_vec = h.ports[p].drive_hat();
-            for (ri, &bi) in rhs_hat.iter_mut().zip(&b_vec) {
-                *ri += scale * bi;
+            let port_rhs = h.ports[p].build_rhs_hat(h.n_sys(), omega, amp_peak, &h.waveports, &h.floquet_ports);
+            for (ri, bi) in rhs_hat.iter_mut().zip(port_rhs) {
+                *ri += bi;
             }
         }
     }
@@ -1214,9 +1212,13 @@ pub(crate) fn compute_port_outputs(h: &DrivenAssembly, omega: f64, y_hat: &[C], 
     let mut b_out = Vec::with_capacity(n_ports);
     let mut p_out = Vec::with_capacity(n_ports);
     for p in 0..n_ports {
-        let (z0_wave, _, _, _) = h.ports[p].excitation_coeffs(omega, &h.waveports, &h.floquet_ports);
-        let v_peak = h.ports[p].recv_dot(y_hat);
-        let b_p = v_peak * crate::driven::inv_sqrt_2z(z0_wave) - a_in[p];
+        let (z0_wave, _, _, _) = h.ports[p].excitation_coeffs_complex(omega, &h.waveports, &h.floquet_ports);
+        let b_p = if h.ports[p].huygens_hat.is_some() {
+            h.ports[p].eval_s_entry(false, omega, z0_wave, y_hat)
+        } else {
+            let v_peak = h.ports[p].recv_dot(y_hat);
+            v_peak * crate::driven::inv_sqrt_2z_c(z0_wave) - a_in[p]
+        };
         p_out.push(b_p.norm_sqr());
         b_out.push(b_p);
     }

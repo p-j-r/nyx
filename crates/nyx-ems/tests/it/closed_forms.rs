@@ -370,6 +370,8 @@ fn lossy_wr90_driven_waveport_s21_attenuation_and_phase() {
         n_eff_guess: None,
         z0_ohm: None,
         tem: false,
+        interior: false,
+        direction: None,
     });
     p.waveports.push(WavePortBc {
         labels: vec![5],
@@ -378,6 +380,8 @@ fn lossy_wr90_driven_waveport_s21_attenuation_and_phase() {
         n_eff_guess: None,
         z0_ohm: None,
         tem: false,
+        interior: false,
+        direction: None,
     });
 
     let res = solve_problem(&mesh, &p);

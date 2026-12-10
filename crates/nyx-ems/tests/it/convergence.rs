@@ -289,6 +289,8 @@ fn driven_waveport_sparameter_h_and_p_convergence() {
             n_eff_guess: None,
             z0_ohm: None,
             tem: false,
+            interior: false,
+            direction: None,
         });
         p.waveports.push(WavePortBc {
             labels: vec![5],
@@ -297,6 +299,8 @@ fn driven_waveport_sparameter_h_and_p_convergence() {
             n_eff_guess: None,
             z0_ohm: None,
             tem: false,
+            interior: false,
+            direction: None,
         });
         let res = common::solve(&mesh, &p).unwrap();
         let data = DrivenPortData::of(&res).unwrap();

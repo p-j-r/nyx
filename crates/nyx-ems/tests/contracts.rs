@@ -329,6 +329,8 @@ fn result_shape_exemplar_is_stable() {
             n_eff_guess: None,
             z0_ohm: None,
             tem: false,
+            interior: false,
+            direction: None,
         },
         nyx_ems::WavePortBc {
             labels: vec![5],
@@ -337,6 +339,8 @@ fn result_shape_exemplar_is_stable() {
             n_eff_guess: None,
             z0_ohm: None,
             tem: false,
+            interior: false,
+            direction: None,
         },
     ];
     let dgtd_cfg = nyx_ems::DgtdConfig { t_final: 1.0e-12, freqs_hz: vec![10.0e9], ..Default::default() };

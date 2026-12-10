@@ -1408,8 +1408,26 @@ fn mixed_port_validation_and_waveport_symmetry_parity() {
     );
     p_wp.materials.default.insert("eps_r".into(), 1.0);
     p_wp.waveports = vec![
-        WavePortBc { labels: vec![2], name: "wp_in".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
-        WavePortBc { labels: vec![5], name: "wp_out".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
+        WavePortBc {
+            labels: vec![2],
+            name: "wp_in".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: None,
+            tem: false,
+            interior: false,
+            direction: None,
+        },
+        WavePortBc {
+            labels: vec![5],
+            name: "wp_out".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: None,
+            tem: false,
+            interior: false,
+            direction: None,
+        },
     ];
     let res_s = solve_driven(&wg_mesh, &p_wp).unwrap();
     let res_m = solve_driven_mixed(&wg_ex, &wg_mixed, &p_wp).unwrap();
@@ -1434,6 +1452,8 @@ fn mixed_port_validation_and_waveport_symmetry_parity() {
         n_eff_guess: None,
         z0_ohm: None,
         tem: false,
+        interior: false,
+        direction: None,
     }];
     let ned_wg = femcore::edge_mixed::NedMixed::new(&wg_mixed, 1);
     let err_copl = assemble_waveports_3d_mixed(&wg_mixed, &ned_wg, &p_wp, 10e9, 10e9).unwrap_err();
@@ -1779,8 +1799,26 @@ fn driven_mixed_lu_and_monotonic_ams_gcrodr_match_direct() {
         );
         prob.materials.set(1, "eps_r", 1.0);
         prob.waveports = vec![
-            WavePortBc { labels: vec![2], name: "wp_in".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
-            WavePortBc { labels: vec![5], name: "wp_out".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
+            WavePortBc {
+                labels: vec![2],
+                name: "wp_in".into(),
+                mode: 1,
+                n_eff_guess: None,
+                z0_ohm: None,
+                tem: false,
+                interior: false,
+                direction: None,
+            },
+            WavePortBc {
+                labels: vec![5],
+                name: "wp_out".into(),
+                mode: 1,
+                n_eff_guess: None,
+                z0_ohm: None,
+                tem: false,
+                interior: false,
+                direction: None,
+            },
         ];
         solve_driven(&mesh, &prob).expect(solver_name)
     };
@@ -1849,8 +1887,26 @@ fn driven_retains_port_fields_up_to_8_freqs_mixed_and_caps_above_8() {
         );
         prob.materials.set(1, "eps_r", 1.0);
         prob.waveports = vec![
-            WavePortBc { labels: vec![2], name: "wp_in".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
-            WavePortBc { labels: vec![5], name: "wp_out".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
+            WavePortBc {
+                labels: vec![2],
+                name: "wp_in".into(),
+                mode: 1,
+                n_eff_guess: None,
+                z0_ohm: None,
+                tem: false,
+                interior: false,
+                direction: None,
+            },
+            WavePortBc {
+                labels: vec![5],
+                name: "wp_out".into(),
+                mode: 1,
+                n_eff_guess: None,
+                z0_ohm: None,
+                tem: false,
+                interior: false,
+                direction: None,
+            },
         ];
         prob
     };
@@ -1974,6 +2030,8 @@ fn pr1_microstrip_lossless_conservation_and_waveport_z0_renormalization() {
             n_eff_guess: None,
             z0_ohm: z0_override,
             tem: true,
+            interior: false,
+            direction: None,
         });
         p.waveports.push(WavePortBc {
             labels: b2.clone(),
@@ -1982,6 +2040,8 @@ fn pr1_microstrip_lossless_conservation_and_waveport_z0_renormalization() {
             n_eff_guess: None,
             z0_ohm: z0_override,
             tem: true,
+            interior: false,
+            direction: None,
         });
         p
     };
