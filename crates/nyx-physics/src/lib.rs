@@ -24,6 +24,7 @@ pub mod cqed;
 pub mod decode;
 pub mod desc;
 pub mod diag;
+pub mod eme_basis;
 pub mod error;
 pub mod extensions;
 pub mod frame;
@@ -53,6 +54,7 @@ pub use decode::{
 };
 pub use desc::*;
 pub use diag::DiagBuilder;
+pub use eme_basis::{EmeBasisSegment, EmeBasisSlice, EmeFieldBasis, EmeFieldEvaluator};
 pub use error::Error;
 pub use extensions::{
     DgtdData, DgtdFluxSpectrum, DgtdTimeSeries, EmeCascadeNode, EmeData, EmeInterfaceOverlap, EmeUniqueSliceSummary,

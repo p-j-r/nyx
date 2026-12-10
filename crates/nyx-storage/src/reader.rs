@@ -3,9 +3,10 @@
 //! Bounded-memory streaming HDF5 reader (`File::open_streaming`), mode slicer, and untrusted fuzz walker.
 
 use crate::{
-    assert_f64_bits_eq, cell_type_n_verts, CellFieldRecord, FieldRecord, MeshData, ModeHeader, PackedComponentMeta,
-    PhysicsResultRecord, PhysicsSummaryRecord, ProvenanceRecord, ReadBudgetConfig, ResultsFileRecord,
-    ResultsSummaryRecord, ScalarRecord, SolutionRecord,
+    assert_f64_bits_eq, cell_type_n_verts, CellFieldRecord, EmeBasisRecord, EmeBasisSegmentRecord, EmeBasisSliceRecord,
+    FieldRecord, MeshData, ModeHeader, OmittedDerivedField, PackedComponentMeta, PackedNodalMeta, PhysicsResultRecord,
+    PhysicsSummaryRecord, ProvenanceRecord, ReadBudgetConfig, ResultsFileRecord, ResultsSummaryRecord, ScalarRecord,
+    SolutionRecord, SolutionVizGauge,
 };
 use anyhow::{anyhow, bail, Result};
 use hdf5_pure::{AttrValue, Dataset, File, Group};
@@ -1368,8 +1369,8 @@ fn check_nyx_v3_or_v4_header(file: &File) -> Result<()> {
     if opt_attr_str(&root_attrs, "format").as_deref() != Some("nyx-results") {
         bail!("this HDF5 file was not written by nyx (no format attribute)");
     }
-    if !matches!(opt_attr_i64(&root_attrs, "version"), 3 | 4) {
-        bail!("this results file has another version than this nyx reads (3 and 4)");
+    if !matches!(opt_attr_i64(&root_attrs, "version"), 3..=5) {
+        bail!("this results file has another version than this nyx reads (3, 4, and 5)");
     }
     Ok(())
 }
@@ -1400,17 +1401,18 @@ fn parse_scalar_records(text: &str) -> Vec<(String, ScalarRecord)> {
     out
 }
 
-/// Reads the lightweight metadata summary of a `nyx-results` v3/v4 file without loading mesh or field arrays.
-pub fn read_results_v4_summary(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsSummaryRecord> {
+/// Reads the lightweight metadata summary of a `nyx-results` v3/v4/v5 file without loading mesh or field arrays.
+pub fn read_results_v5_summary(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsSummaryRecord> {
     let mut total_bytes = 0u64;
     let file = File::open_streaming(path).map_err(|x| anyhow!("HDF5 open file: {x}"))?;
     check_nyx_v3_or_v4_header(&file)?;
     let root_grp = file.root();
     let root_attrs = root_grp.attrs().map_err(|x| anyhow!("HDF5 root attributes: {x}"))?;
     let fields_saved = opt_attr_bool(&root_attrs, "fields_saved").unwrap_or(true);
+    let mesh_saved = opt_attr_bool(&root_attrs, "mesh_saved").unwrap_or(fields_saved);
     let project = read_v4_text(&root_grp, "project", &budget, &mut total_bytes)?;
 
-    let (dim, points, cells) = if fields_saved {
+    let (dim, points, cells) = if mesh_saved {
         let m = file.group("mesh").map_err(|x| anyhow!("HDF5 mesh group: {x}"))?;
         let pts_shape = m.dataset("points")?.shape()?;
         let cells = if let Ok(ds_cells) = m.dataset("cells") {
@@ -1468,6 +1470,11 @@ pub fn read_results_v4_summary(path: &Path, budget: ReadBudgetConfig) -> Result<
         None
     };
     Ok(ResultsSummaryRecord { project, dim, points, cells, results, materials_json })
+}
+
+/// Legacy alias for [`read_results_v5_summary`].
+pub fn read_results_v4_summary(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsSummaryRecord> {
+    read_results_v5_summary(path, budget)
 }
 
 type CurvedEdges = (Vec<[u32; 2]>, Vec<[f64; 3]>, Vec<[u32; 2]>, Vec<[u32; 4]>, Vec<[f64; 3]>);
@@ -1673,18 +1680,171 @@ fn read_v4_mesh_group(
     Ok((mesh, dim, n_pts, n_c))
 }
 
-/// Reads a `nyx-results` v3/v4 file back in streaming mode with [`ReadBudgetConfig`] bounds.
-pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsFileRecord> {
+#[derive(Deserialize)]
+struct EmeBasisSegMetaJsonReader {
+    y_mesh_lo: f64,
+    y_mesh_hi: f64,
+    length_m: f64,
+    unique_slice: usize,
+    n_modes: usize,
+}
+
+fn pairs_from_flat_checked(flat: &[f64], expected_pairs: usize, name: &str) -> Result<Vec<[f64; 2]>> {
+    let expected = expected_pairs.checked_mul(2).ok_or_else(|| anyhow!("HDF5 {name}: length overflow"))?;
+    if flat.len() != expected {
+        bail!("HDF5 {name}: length {} != expected {expected}", flat.len());
+    }
+    Ok(flat.as_chunks::<2>().0.to_vec())
+}
+
+fn read_eme_basis_group(bg: &Group, budget: &ReadBudgetConfig, total_read_bytes: &mut u64) -> Result<EmeBasisRecord> {
+    let attrs = bg.attrs().map_err(|x| anyhow!("HDF5 eme_basis attrs: {x}"))?;
+    let freq_hz = attr_f64(&attrs, "freq_hz")?;
+    let order = attr_nonneg_usize(&attrs, "order")?;
+    let n_slices = attr_nonneg_usize(&attrs, "n_slices")?;
+    let n_segments = attr_nonneg_usize(&attrs, "n_segments")?;
+    if n_slices > budget.max_solutions.max(4096) {
+        bail!("HDF5 eme_basis: n_slices {n_slices} exceeds budget");
+    }
+    if n_segments > budget.max_solutions.max(100_000) {
+        bail!("HDF5 eme_basis: n_segments {n_segments} exceeds budget");
+    }
+
+    let read_f64_checked = |grp: &Group, name: &str, total: &mut u64| -> Result<(Vec<u64>, Vec<f64>)> {
+        let ds = grp.dataset(name).map_err(|x| anyhow!("HDF5 eme_basis/{name}: {x}"))?;
+        let sh = check_v4_budget(&ds, 8, budget, name)?;
+        let vals = ds.read_f64().map_err(|x| anyhow!("HDF5 eme_basis/{name}: {x}"))?;
+        add_v4_total_bytes(total, (vals.len() as u64).saturating_mul(8), budget, name)?;
+        Ok((sh, vals))
+    };
+
+    let mut slices = Vec::with_capacity(n_slices.min(1024));
+    for idx in 0..n_slices {
+        let sg = bg.group(&format!("slice_{idx}")).map_err(|x| anyhow!("HDF5 eme_basis/slice_{idx}: {x}"))?;
+        let sg_attrs = sg.attrs().map_err(|x| anyhow!("HDF5 eme_basis/slice_{idx} attrs: {x}"))?;
+        let s_order = attr_nonneg_usize(&sg_attrs, "order")?;
+        let n_modes = attr_nonneg_usize(&sg_attrs, "n_modes")?;
+        let n_edge_dofs = attr_nonneg_usize(&sg_attrs, "n_edge_dofs")?;
+        let n_scalar_dofs = attr_nonneg_usize(&sg_attrs, "n_scalar_dofs")?;
+        if n_modes > budget.max_solutions {
+            bail!("HDF5 eme_basis/slice_{idx}: n_modes {n_modes} exceeds read budget {}", budget.max_solutions);
+        }
+
+        let (_, points) = read_f64_checked(&sg, "points", total_read_bytes)?;
+        let n_pts = points.len() / 2;
+
+        let ds_cells = sg.dataset("cells").map_err(|x| anyhow!("HDF5 eme_basis cells: {x}"))?;
+        check_v4_budget(&ds_cells, 4, budget, "eme_basis/cells")?;
+        let cells = ds_cells.read_u32().map_err(|x| anyhow!("HDF5 eme_basis cells: {x}"))?;
+        add_v4_total_bytes(total_read_bytes, (cells.len() as u64).saturating_mul(4), budget, "eme_basis/cells")?;
+        if cells.iter().any(|&vi| vi as usize >= n_pts) {
+            bail!("HDF5 eme_basis/slice_{idx}: vertex index out of bounds (n_pts = {n_pts})");
+        }
+
+        let ds_labels = sg.dataset("cell_labels").map_err(|x| anyhow!("HDF5 eme_basis cell_labels: {x}"))?;
+        check_v4_budget(&ds_labels, 4, budget, "eme_basis/cell_labels")?;
+        let cell_labels = ds_labels.read_i32().map_err(|x| anyhow!("HDF5 eme_basis cell_labels: {x}"))?;
+        add_v4_total_bytes(
+            total_read_bytes,
+            (cell_labels.len() as u64).saturating_mul(4),
+            budget,
+            "eme_basis/cell_labels",
+        )?;
+
+        let (_, nf_f) = read_f64_checked(&sg, "neff_fwd", total_read_bytes)?;
+        let (_, nf_b) = read_f64_checked(&sg, "neff_bwd", total_read_bytes)?;
+        let (_, bf_f) = read_f64_checked(&sg, "beta_fwd", total_read_bytes)?;
+        let (_, bf_b) = read_f64_checked(&sg, "beta_bwd", total_read_bytes)?;
+        let (_, et) = read_f64_checked(&sg, "et", total_read_bytes)?;
+        let (_, phi) = read_f64_checked(&sg, "phi", total_read_bytes)?;
+        let mui_wafer = if sg.dataset("mui_wafer").is_ok() {
+            read_f64_checked(&sg, "mui_wafer", total_read_bytes)?.1
+        } else {
+            Vec::new()
+        };
+
+        let expected_et = n_modes
+            .checked_mul(n_edge_dofs)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| anyhow!("HDF5 eme_basis et overflow"))?;
+        if et.len() != expected_et {
+            bail!("HDF5 eme_basis/slice_{idx}/et len {} != expected {expected_et}", et.len());
+        }
+        let expected_phi = n_modes
+            .checked_mul(n_scalar_dofs)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| anyhow!("HDF5 eme_basis phi overflow"))?;
+        if phi.len() != expected_phi {
+            bail!("HDF5 eme_basis/slice_{idx}/phi len {} != expected {expected_phi}", phi.len());
+        }
+
+        slices.push(EmeBasisSliceRecord {
+            order: s_order,
+            n_modes,
+            n_edge_dofs,
+            n_scalar_dofs,
+            points,
+            cells,
+            cell_labels,
+            neff_fwd: pairs_from_flat_checked(&nf_f, n_modes, "neff_fwd")?,
+            neff_bwd: pairs_from_flat_checked(&nf_b, n_modes, "neff_bwd")?,
+            beta_fwd: pairs_from_flat_checked(&bf_f, n_modes, "beta_fwd")?,
+            beta_bwd: pairs_from_flat_checked(&bf_b, n_modes, "beta_bwd")?,
+            et,
+            phi,
+            mui_wafer,
+        });
+    }
+
+    let seg_grp = bg.group("segments").map_err(|x| anyhow!("HDF5 eme_basis/segments: {x}"))?;
+    let seg_meta_json = read_v4_text(&seg_grp, "meta_json", budget, total_read_bytes)?;
+    let seg_metas: Vec<EmeBasisSegMetaJsonReader> =
+        serde_json::from_str(&seg_meta_json).map_err(|x| anyhow!("HDF5 eme_basis segments meta_json: {x}"))?;
+    if seg_metas.len() != n_segments {
+        bail!("HDF5 eme_basis segments len {} != attr {n_segments}", seg_metas.len());
+    }
+    let (_, a_flat) = read_f64_checked(&seg_grp, "a_seg", total_read_bytes)?;
+    let (_, b_flat) = read_f64_checked(&seg_grp, "b_seg", total_read_bytes)?;
+    let mut offset = 0usize;
+    let mut segments = Vec::with_capacity(n_segments.min(1024));
+    for sm in seg_metas {
+        if sm.unique_slice >= n_slices {
+            bail!("HDF5 eme_basis segment unique_slice {} >= n_slices {n_slices}", sm.unique_slice);
+        }
+        let end = offset
+            .checked_add(sm.n_modes.checked_mul(2).ok_or_else(|| anyhow!("HDF5 eme_basis segment overflow"))?)
+            .ok_or_else(|| anyhow!("HDF5 eme_basis segment offset overflow"))?;
+        if end > a_flat.len() || end > b_flat.len() {
+            bail!("HDF5 eme_basis segment amplitude slice {offset}..{end} out of bounds");
+        }
+        segments.push(EmeBasisSegmentRecord {
+            y_mesh_lo: sm.y_mesh_lo,
+            y_mesh_hi: sm.y_mesh_hi,
+            length_m: sm.length_m,
+            unique_slice: sm.unique_slice,
+            n_modes: sm.n_modes,
+            a_seg: pairs_from_flat_checked(&a_flat[offset..end], sm.n_modes, "a_seg")?,
+            b_seg: pairs_from_flat_checked(&b_flat[offset..end], sm.n_modes, "b_seg")?,
+        });
+        offset = end;
+    }
+
+    Ok(EmeBasisRecord { freq_hz, order, slices, segments })
+}
+
+/// Reads a `nyx-results` v3/v4/v5 file back in streaming mode with [`ReadBudgetConfig`] bounds.
+pub fn read_results_v5(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsFileRecord> {
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let file = File::open_streaming(path).map_err(|x| anyhow!("HDF5 open file: {x}"))?;
     check_nyx_v3_or_v4_header(&file)?;
     let root_grp = file.root();
     let root_attrs = root_grp.attrs().map_err(|x| anyhow!("HDF5 root attributes: {x}"))?;
     let fields_saved = opt_attr_bool(&root_attrs, "fields_saved").unwrap_or(true);
+    let mesh_saved = opt_attr_bool(&root_attrs, "mesh_saved").unwrap_or(fields_saved);
     let mut total_read_bytes = 0u64;
     let project_json = read_v4_text(&root_grp, "project", &budget, &mut total_read_bytes)?;
 
-    let (mesh, mesh_dim, mesh_points_count, mesh_cells_count) = if fields_saved {
+    let (mesh, mesh_dim, mesh_points_count, mesh_cells_count) = if mesh_saved {
         let m = file.group("mesh").map_err(|x| anyhow!("HDF5 mesh group: {x}"))?;
         read_v4_mesh_group(&m, &budget, &mut total_read_bytes)?
     } else {
@@ -1753,13 +1913,88 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
             dof_cells: Vec::new(),
             cell_nloc: 0,
             mesh: None,
+            eme_basis: None,
             solutions: Vec::with_capacity(sol_cap),
         };
         if g_fields_saved {
             if let Ok(pm_grp) = g.group("mesh") {
                 r.mesh = Some(read_v4_mesh_group(&pm_grp, &budget, &mut total_read_bytes)?.0);
             }
+            if let Ok(ds_pts) = g.dataset("points") {
+                check_v4_budget(&ds_pts, 8, &budget, "dof_points")?;
+                let pts = ds_pts.read_f64().map_err(|x| anyhow!("HDF5 dof_points: {x}"))?;
+                add_v4_total_bytes(&mut total_read_bytes, (pts.len() as u64).saturating_mul(8), &budget, "dof_points")?;
+                r.dof_points = pts;
+            }
+            if let Some(ds_dc) = g.dataset("dof_cells").ok().or_else(|| g.dataset("cells").ok()) {
+                let dc_shape = check_v4_budget(&ds_dc, 4, &budget, "dof_cells")?;
+                let (dc_rows, dc_cols) = if dc_shape.len() == 2 {
+                    (dc_shape[0] as usize, dc_shape[1] as usize)
+                } else if dc_shape == [0] {
+                    (0, 0)
+                } else {
+                    bail!("HDF5 dof_cells: bad shape {dc_shape:?}");
+                };
+                let dc = ds_dc.read_u32().map_err(|x| anyhow!("HDF5 dof_cells: {x}"))?;
+                add_v4_total_bytes(&mut total_read_bytes, (dc.len() as u64).saturating_mul(4), &budget, "dof_cells")?;
+                let expected_dc = dc_rows.checked_mul(dc_cols).ok_or_else(|| anyhow!("HDF5 dof_cells overflow"))?;
+                if dc.len() != expected_dc {
+                    bail!("HDF5 dof_cells length {} != shape {}x{}", dc.len(), dc_rows, dc_cols);
+                }
+                r.dof_cells = dc;
+                r.cell_nloc = dc_cols;
+            }
+            if let Ok(bg) = g.group("eme_basis") {
+                r.eme_basis = Some(read_eme_basis_group(&bg, &budget, &mut total_read_bytes)?);
+            }
         }
+
+        let packed_nodal = if g_fields_saved {
+            if let Ok(ds_nodal) = g.dataset("nodal_fields_packed") {
+                let n_shape = check_v4_packed_budget(&ds_nodal, 8, &budget, "nodal_fields_packed")?;
+                if n_shape.len() != 4 || n_shape[0] as usize != n_solutions || n_shape[2] != 2 {
+                    bail!("HDF5 nodal_fields_packed: bad shape {n_shape:?} for {n_solutions} solutions");
+                }
+                if n_solutions > 0 {
+                    crate::budget_core::packed_4d_slice_bytes_core(
+                        [n_shape[0], n_shape[1], n_shape[2], n_shape[3]],
+                        0,
+                        budget.max_dataset_bytes,
+                    )
+                    .map_err(|e| anyhow!("HDF5 nodal_fields_packed slice budget: {e:?}"))?;
+                }
+                let nodal_total = n_shape
+                    .iter()
+                    .try_fold(8u64, |acc, &d| acc.checked_mul(d))
+                    .ok_or_else(|| anyhow!("HDF5 nodal_fields_packed: byte size overflow"))?;
+                add_v4_total_bytes(&mut total_read_bytes, nodal_total, &budget, "nodal_fields_packed")?;
+                let c_nodal = n_shape[1] as usize;
+                let n_dof = n_shape[3] as usize;
+                let meta_json = read_v4_text(&g, "nodal_fields_meta", &budget, &mut total_read_bytes)?;
+                let n_meta: Vec<PackedNodalMeta> =
+                    serde_json::from_str(&meta_json).map_err(|x| anyhow!("HDF5 nodal_fields_meta: {x}"))?;
+                if n_meta.len() != c_nodal {
+                    bail!("HDF5 nodal_fields_meta: {} components, packed shape has {c_nodal}", n_meta.len());
+                }
+                if r.cell_nloc == 0 || r.dof_cells.is_empty() || !r.dof_cells.len().is_multiple_of(r.cell_nloc) {
+                    bail!("HDF5 nodal_fields_packed requires valid dof_cells connectivity");
+                }
+                for &d in &r.dof_cells {
+                    if d != u32::MAX && (d as usize) >= n_dof {
+                        bail!("HDF5 dof_cells index {d} >= nodal N_dof {n_dof}");
+                    }
+                }
+                let mode_elems = c_nodal
+                    .checked_mul(2)
+                    .and_then(|v| v.checked_mul(n_dof))
+                    .ok_or_else(|| anyhow!("HDF5 nodal_fields_packed mode_elems overflow"))?;
+                Some((ds_nodal, n_meta, n_dof, mode_elems))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let packed_cf = if g_fields_saved {
             if let Ok(ds_packed) = g.dataset("cell_fields_packed") {
@@ -1852,12 +2087,23 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
         for k in 0..n_solutions {
             let sg = g.group(&format!("solution_{k}")).map_err(|x| anyhow!("HDF5 solution: {x}"))?;
             let sg_attrs = sg.attrs().map_err(|x| anyhow!("HDF5 solution attributes: {x}"))?;
+            let viz_gauge = match (attr_f64(&sg_attrs, "rot_re"), attr_f64(&sg_attrs, "rot_im")) {
+                (Ok(rot_re), Ok(rot_im)) => {
+                    let y_is_quadrature = opt_attr_bool(&sg_attrs, "y_is_quadrature").unwrap_or(false);
+                    let omitted: Vec<OmittedDerivedField> = opt_attr_str(&sg_attrs, "viz_omitted_json")
+                        .and_then(|t| serde_json::from_str(&t).ok())
+                        .unwrap_or_default();
+                    Some(SolutionVizGauge { rot_re, rot_im, y_is_quadrature, omitted })
+                }
+                _ => None,
+            };
             let mut s = SolutionRecord {
                 label: opt_attr_str(&sg_attrs, "label").unwrap_or_default(),
                 value: attr_f64(&sg_attrs, "value").ok(),
                 eigenvalue: None,
                 fields: Vec::new(),
                 cell_fields: Vec::new(),
+                viz_gauge,
             };
             if let (Ok(re), Ok(im)) = (attr_f64(&sg_attrs, "eig_re"), attr_f64(&sg_attrs, "eig_im")) {
                 s.eigenvalue = Some([re, im]);
@@ -1892,6 +2138,52 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
                     });
                 }
 
+                let mut nodal_cfs: Vec<(Option<usize>, CellFieldRecord)> = Vec::new();
+                if let Some((ref ds_nodal, ref n_meta, n_dof, mode_elems)) = packed_nodal {
+                    let row = if mode_elems == 0 {
+                        Vec::new()
+                    } else {
+                        ds_nodal.read_f64_rows(k as u64, 1).map_err(|x| anyhow!("HDF5 nodal_fields_packed: {x}"))?
+                    };
+                    if row.len() != mode_elems {
+                        bail!("HDF5 nodal_fields_packed row {k} len {} != expected {mode_elems}", row.len());
+                    }
+                    let slot_len = r.dof_cells.len();
+                    for (c_idx, nm) in n_meta.iter().enumerate() {
+                        let base = c_idx * 2 * n_dof;
+                        let re_dof = &row[base..base + n_dof];
+                        let im_dof = &row[base + n_dof..base + 2 * n_dof];
+                        let mut re = Vec::with_capacity(slot_len);
+                        let mut im = if nm.has_im { Vec::with_capacity(slot_len) } else { Vec::new() };
+                        for &d_raw in &r.dof_cells {
+                            if d_raw == u32::MAX {
+                                re.push(0.0);
+                                if nm.has_im {
+                                    im.push(0.0);
+                                }
+                            } else {
+                                let d = d_raw as usize;
+                                re.push(re_dof[d]);
+                                if nm.has_im {
+                                    im.push(im_dof[d]);
+                                }
+                            }
+                        }
+                        nodal_cfs.push((
+                            nm.cell_field_order,
+                            CellFieldRecord {
+                                name: nm.name.clone(),
+                                unit: nm.unit.clone(),
+                                nloc: r.cell_nloc,
+                                re,
+                                im,
+                                sample_order: nm.sample_order,
+                            },
+                        ));
+                    }
+                }
+
+                let mut cell_cfs: Vec<CellFieldRecord> = Vec::new();
                 if let Some((ref ds_packed, ref meta, field_len, ri, packed_is_1d, mode_elems)) = packed_cf {
                     let row = if packed_is_1d {
                         if mode_elems == 0 {
@@ -1924,7 +2216,7 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
                             }
                             (re, im)
                         };
-                        s.cell_fields.push(CellFieldRecord {
+                        cell_cfs.push(CellFieldRecord {
                             name: cm.name.clone(),
                             unit: cm.unit.clone(),
                             nloc: cm.nloc,
@@ -1954,7 +2246,7 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
                         };
                         let sample_order =
                             fgp_attrs.get("sample_order").and_then(|v| v.as_i64()).filter(|&o| o > 0).map(|o| o as u8);
-                        s.cell_fields.push(CellFieldRecord {
+                        cell_cfs.push(CellFieldRecord {
                             name: opt_attr_str(&fgp_attrs, "name").unwrap_or_else(|| n.clone()),
                             unit: opt_attr_str(&fgp_attrs, "unit").unwrap_or_default(),
                             nloc: opt_attr_i64(&fgp_attrs, "nloc"),
@@ -1964,6 +2256,24 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
                         });
                     }
                 }
+
+                let total_cf = nodal_cfs.len() + cell_cfs.len();
+                let mut slots: Vec<Option<CellFieldRecord>> = vec![None; total_cf];
+                let mut deferred_nodal = Vec::new();
+                for (ord, cf) in nodal_cfs {
+                    if let Some(pos) = ord.filter(|&p| p < total_cf && slots[p].is_none()) {
+                        slots[pos] = Some(cf);
+                    } else {
+                        deferred_nodal.push(cf);
+                    }
+                }
+                let mut cell_iter = deferred_nodal.into_iter().chain(cell_cfs);
+                for slot in &mut slots {
+                    if slot.is_none() {
+                        *slot = cell_iter.next();
+                    }
+                }
+                s.cell_fields = slots.into_iter().flatten().collect();
             }
             r.solutions.push(s);
         }
@@ -1999,6 +2309,11 @@ pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsF
         provenance,
         results,
     })
+}
+
+/// Legacy alias for [`read_results_v5`].
+pub fn read_results_v4(path: &Path, budget: ReadBudgetConfig) -> Result<ResultsFileRecord> {
+    read_results_v5(path, budget)
 }
 
 #[cfg(test)]

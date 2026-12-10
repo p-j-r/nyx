@@ -429,9 +429,11 @@ pub fn beam_overlap(
     }
 }
 
-/// Whether `result` carries 3D per-cell `E` fields (and so the beam overlap applies).
+/// Whether `result` carries 3D per-cell `E` fields or [`nyx_physics::EmeFieldBasis`] (and so the beam overlap applies).
 pub fn overlap_beam_applies(result: &SolveResult) -> bool {
-    result.dim == 3 && result.solutions.iter().any(|s| s.cell_fields.iter().any(|f| f.name == "Ex" || f.name == "Esx"))
+    result.dim == 3
+        && (nyx_physics::EmeFieldBasis::of(result).is_some()
+            || result.solutions.iter().any(|s| s.cell_fields.iter().any(|f| f.name == "Ex" || f.name == "Esx")))
 }
 
 /// The beam-overlap analysis with JSON parameters (see [`BeamOverlapAnalysis`]).
@@ -455,7 +457,7 @@ pub fn overlap_beam_with_params(mesh: &Mesh, result: &SolveResult, params: &Valu
     let pos = f64_param(&pl, "position", 0.0)?;
     let sign = if f64_param(&pl, "normal_sign", 1.0)? < 0.0 { -1.0 } else { 1.0 };
     let (iu, iv) = uv_axes(axis);
-    let (blo, bhi) = sampler.disc().bbox();
+    let (blo, bhi) = sampler.bbox();
     let lo = vec2_param(&pl, "lo")?.unwrap_or([blo[iu], blo[iv]]);
     let hi = vec2_param(&pl, "hi")?.unwrap_or([bhi[iu], bhi[iv]]);
     if !(hi[0] > lo[0] && hi[1] > lo[1]) {

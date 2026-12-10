@@ -716,7 +716,7 @@ impl StoreLink {
                                 mesh,
                                 own_meshes,
                                 write_refs,
-                                crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
+                                crate::h5io::FieldStorageLayout::L4ShuffleDeflatePacked,
                                 persist_fields,
                                 None,
                                 Some(&materials_prov),

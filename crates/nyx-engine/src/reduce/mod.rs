@@ -50,6 +50,7 @@ use femcore::linalg::csr::C;
 use femcore::mesh::cells::CellType;
 use femcore::mesh::mixed::FacetType;
 use femcore::mesh::MixedDiscretisation;
+use nyx_physics::eme_basis::EmeFieldEvaluator;
 use nyx_physics::{Error, LabelResolver, SolveResult};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -134,9 +135,70 @@ pub(crate) struct Defaults {
     batch_solutions: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmeFieldComp {
+    Ex,
+    Ey,
+    Ez,
+    Hx,
+    Hy,
+    Hz,
+    MagE,
+    MagH,
+    ReEx,
+    ReEy,
+    ReEz,
+    ReHx,
+    ReHy,
+    ReHz,
+}
+
+impl EmeFieldComp {
+    fn from_name(name: &str) -> Option<(Self, bool, &'static str)> {
+        match name {
+            "Ex" => Some((Self::Ex, true, "a.u.")),
+            "Ey" => Some((Self::Ey, true, "a.u.")),
+            "Ez" => Some((Self::Ez, true, "a.u.")),
+            "Hx" => Some((Self::Hx, true, "A/m")),
+            "Hy" => Some((Self::Hy, true, "A/m")),
+            "Hz" => Some((Self::Hz, true, "A/m")),
+            "|E|" => Some((Self::MagE, false, "a.u.")),
+            "|H|" => Some((Self::MagH, false, "A/m")),
+            "Re Ex" => Some((Self::ReEx, false, "a.u.")),
+            "Re Ey" => Some((Self::ReEy, false, "a.u.")),
+            "Re Ez" => Some((Self::ReEz, false, "a.u.")),
+            "Re Hx" => Some((Self::ReHx, false, "A/m")),
+            "Re Hy" => Some((Self::ReHy, false, "A/m")),
+            "Re Hz" => Some((Self::ReHz, false, "A/m")),
+            _ => None,
+        }
+    }
+
+    fn eval(self, e: [C; 3], h: [C; 3]) -> C {
+        match self {
+            Self::Ex => e[0],
+            Self::Ey => e[1],
+            Self::Ez => e[2],
+            Self::Hx => h[0],
+            Self::Hy => h[1],
+            Self::Hz => h[2],
+            Self::MagE => C::new((e[0].norm_sqr() + e[1].norm_sqr() + e[2].norm_sqr()).sqrt(), 0.0),
+            Self::MagH => C::new((h[0].norm_sqr() + h[1].norm_sqr() + h[2].norm_sqr()).sqrt(), 0.0),
+            Self::ReEx => C::new(e[0].re, 0.0),
+            Self::ReEy => C::new(e[1].re, 0.0),
+            Self::ReEz => C::new(e[2].re, 0.0),
+            Self::ReHx => C::new(h[0].re, 0.0),
+            Self::ReHy => C::new(h[1].re, 0.0),
+            Self::ReHz => C::new(h[2].re, 0.0),
+        }
+    }
+}
+
 enum Kind {
     /// index into `Solution::cell_fields`
     Cell(usize),
+    /// analytically evaluated on an [`EmeFieldBasis`] without 3D volumetric cell fields
+    EmeBasis(EmeFieldComp),
     /// the node-averaged values of the field, one per dof
     Dof(Vec<f64>),
     /// a wafer coordinate (0 x, 1 y, 2 z), interpolated from the coordinates of the nodes
@@ -233,7 +295,7 @@ fn transfer_leaf(
 ) -> Result<Kind, Error> {
     use femcore::transfer::{canonical_name, SourceField, SourceMesh, TransferIndex, TransferOptions};
     let err = |e: femcore::transfer::TransferError| Error::invalid(e.to_string());
-    if matches!(kind, Kind::Coord(_) | Kind::Normal(_) | Kind::Transferred { .. }) {
+    if matches!(kind, Kind::Coord(_) | Kind::Normal(_) | Kind::EmeBasis(_) | Kind::Transferred { .. }) {
         return Ok(kind);
     }
     let src_names = src_model.domain_name_map();
@@ -611,10 +673,12 @@ impl Engine {
             !s.chars().any(|c| "+-*/^()<>=!,[]\"'`.:".contains(c)) && !s.contains(" and ") && !s.contains(" or ")
         };
         if let Some(p) = d.physics.as_deref() {
-            let named = self
-                .stored_result(p)
-                .and_then(|st| st.result.solutions.get(d.solution))
-                .is_some_and(|sol| Self::field_names(sol).iter().any(|n| n == text));
+            let named = self.stored_result(p).is_some_and(|st| {
+                st.result
+                    .solutions
+                    .get(d.solution)
+                    .is_some_and(|sol| Self::field_names(&st.result, sol, d.solution).iter().any(|n| n == text))
+            });
             if named {
                 return Ok(Tree::Leaf(slot(
                     specs,
@@ -714,12 +778,24 @@ impl Engine {
         Ok((v, desc.unit.clone()))
     }
 
-    /// The names a solution offers: its cell fields and its flat fields.
-    fn field_names(sol: &nyx_physics::Solution) -> Vec<String> {
+    /// The names a solution offers: its cell fields, flat fields, and on-demand EME basis fields.
+    fn field_names(res: &SolveResult, sol: &nyx_physics::Solution, sol_idx: usize) -> Vec<String> {
         let mut v: Vec<String> = sol.cell_fields.iter().map(|f| f.name.clone()).collect();
         for (n, _, _) in sol.flat_fields() {
             if !v.contains(&n) {
                 v.push(n);
+            }
+        }
+        if sol_idx == 0
+            && sol.cell_fields.is_empty()
+            && res.extensions.as_ref().and_then(|e| e.eme_basis.as_ref()).is_some()
+        {
+            for n in
+                ["Ex", "Ey", "Ez", "Hx", "Hy", "Hz", "|E|", "Re Ex", "Re Ey", "Re Ez", "|H|", "Re Hx", "Re Hy", "Re Hz"]
+            {
+                if !v.iter().any(|x| x == n) {
+                    v.push(n.to_string());
+                }
             }
         }
         v
@@ -824,13 +900,36 @@ impl Engine {
                             ));
                         }
                         (Kind::Dof(vals), sp, false, unit)
+                    } else if s.solution == 0 {
+                        if let Some(basis) = res.extensions.as_ref().and_then(|e| e.eme_basis.as_ref()) {
+                            if let Some((comp, is_cx, unit)) = EmeFieldComp::from_name(&s.name) {
+                                let _ = EmeFieldEvaluator::new(basis)?;
+                                (Kind::EmeBasis(comp), infer_default_space(), is_cx, unit.to_string())
+                            } else {
+                                return invalid(format!(
+                                    "'{}' has no field '{}' in solution {} (the fields are: {})",
+                                    s.physics,
+                                    s.name,
+                                    s.solution,
+                                    Self::field_names(res, sol, s.solution).join(", ")
+                                ));
+                            }
+                        } else {
+                            return invalid(format!(
+                                "'{}' has no field '{}' in solution {} (the fields are: {})",
+                                s.physics,
+                                s.name,
+                                s.solution,
+                                Self::field_names(res, sol, s.solution).join(", ")
+                            ));
+                        }
                     } else {
                         return invalid(format!(
                             "'{}' has no field '{}' in solution {} (the fields are: {})",
                             s.physics,
                             s.name,
                             s.solution,
-                            Self::field_names(sol).join(", ")
+                            Self::field_names(res, sol, s.solution).join(", ")
                         ));
                     }
                 }
@@ -1033,7 +1132,12 @@ impl Engine {
             let l = &p.leaves[0];
             Ok(json!({
                 "handle": handle(n), "name": n, "unit": l.unit, "complex": l.complex,
-                "source": match l.kind { Kind::Cell(_) => "cell", Kind::Dof(_) => "dof", _ => "formula" },
+                "source": match l.kind {
+                    Kind::Cell(_) => "cell",
+                    Kind::Dof(_) => "dof",
+                    Kind::EmeBasis(_) => "eme_basis",
+                    _ => "formula",
+                },
                 "order": p.order, "cells": p.mesh.n_cells(), "nodes_per_cell": p.nloc,
             }))
         };
@@ -1045,14 +1149,14 @@ impl Engine {
                 d.solution
             ))
         })?;
-        let names = Self::field_names(sol);
+        let names = Self::field_names(&stored.result, sol, d.solution);
         let mut out = if names.iter().any(|n| n == name) {
             describe(name)?
         } else {
             let comps: Vec<(String, String)> = ["x", "y", "z"]
                 .iter()
                 .map(|c| (c.to_string(), format!("{name}{c}")))
-                .filter(|(_, n)| sol.cell_fields.iter().any(|f| f.name == *n))
+                .filter(|(_, n)| names.iter().any(|f| f == n))
                 .collect();
             if comps.len() < 2 {
                 return invalid(format!(
@@ -1505,11 +1609,54 @@ impl Engine {
 
     /// Sample points on `p.mesh` once, optionally averaging overlapping hits; outside points store `NaN`.
     fn sample_raw_with_average(&self, p: &Prep, tree: &Tree, points: &[Vec<f64>], average: bool) -> SampledPoints {
-        let loc = Locator::new(&p.mesh);
-        let nloc = p.nloc;
         let flags = p.complex_flags();
         let complex = !tree.is_real_valued(&flags);
         let n = points.len();
+        if let Some(basis) = p.eme_basis() {
+            if p.leaves.iter().all(|l| matches!(l.kind, Kind::EmeBasis(_) | Kind::Coord(_))) {
+                let eval = EmeFieldEvaluator::new(basis).ok();
+                let mut re = Vec::with_capacity(n);
+                let mut im = if complex { Some(Vec::with_capacity(n)) } else { None };
+                let mut inside = Vec::with_capacity(n);
+                let cells = vec![None; n];
+                let cell_counts = average.then(|| vec![0usize; n]);
+                let mut work = Vec::with_capacity(p.leaves.len());
+                for pt in points {
+                    let hit = (pt.len() >= 3)
+                        .then(|| eval.as_ref().and_then(|ev| ev.eval_eh([pt[0], pt[1], pt[2]])))
+                        .flatten();
+                    match hit {
+                        Some((e, h)) => {
+                            work.clear();
+                            for l in &p.leaves {
+                                work.push(match &l.kind {
+                                    Kind::EmeBasis(comp) => comp.eval(e, h),
+                                    Kind::Coord(a) => C::new(pt[*a], 0.0),
+                                    _ => C::new(0.0, 0.0),
+                                });
+                            }
+                            let v = tree.eval(&work);
+                            re.push(v.re);
+                            if let Some(ref mut imv) = im {
+                                imv.push(v.im);
+                            }
+                            inside.push(true);
+                        }
+                        None => {
+                            re.push(f64::NAN);
+                            if let Some(ref mut imv) = im {
+                                imv.push(f64::NAN);
+                            }
+                            inside.push(false);
+                        }
+                    }
+                }
+                return SampledPoints { re, im, inside, cells, cell_counts, complex };
+            }
+        }
+        let loc = Locator::new(&p.mesh);
+        let nloc = p.nloc;
+        let eme_eval = p.eme_basis().and_then(|b| EmeFieldEvaluator::new(b).ok());
         let mut re = Vec::with_capacity(n);
         let mut im = if complex { Some(Vec::with_capacity(n)) } else { None };
         let mut inside = Vec::with_capacity(n);
@@ -1557,7 +1704,16 @@ impl Engine {
                     Some(l) => {
                         p.gather(l.cell, &mut local);
                         lagrange_shape_into(p.mesh.cell_type(l.cell), p.space, &l.xi, &mut sh, &mut dxi);
-                        let v = p.at_point(tree, &local, &sh, None, &mut work);
+                        let eh = if pt.len() >= 3 {
+                            eme_eval.as_ref().and_then(|ev| ev.eval_eh([pt[0], pt[1], pt[2]]))
+                        } else {
+                            None
+                        };
+                        let v = if let Some((e, h)) = eh {
+                            p.at_point_with_eme(tree, &local, &sh, None, Some((e, h)), &mut work)
+                        } else {
+                            p.at_point(tree, &local, &sh, None, &mut work)
+                        };
                         re.push(v.re);
                         if let Some(ref mut imv) = im {
                             imv.push(v.im);
@@ -1608,7 +1764,7 @@ impl Engine {
     pub(crate) fn cmd_probe(&self, args: &Value) -> R {
         let (tree, p) = self.one_expr(args, "expr")?;
         p.reject_normal()?;
-        let dim = p.mesh.dim;
+        let dim = p.dim();
         let average = match args.get("average") {
             None | Some(Value::Null) => false,
             Some(v) => v.as_bool().ok_or_else(|| Error::invalid("`average` must be true or false"))?,
@@ -1631,7 +1787,7 @@ impl Engine {
     pub(crate) fn cmd_line_cut(&self, args: &Value) -> R {
         let (tree, p) = self.one_expr(args, "expr")?;
         p.reject_normal()?;
-        let dim = p.mesh.dim;
+        let dim = p.dim();
         let from = number_array(args.get("from").unwrap_or(&Value::Null), "from", dim)?;
         let to = number_array(args.get("to").unwrap_or(&Value::Null), "to", dim)?;
         let n = args.get("n").and_then(Value::as_u64).unwrap_or(101) as usize;
@@ -1677,8 +1833,8 @@ impl Engine {
 
         let (tree, p) = self.one_expr(args, "expr")?;
         p.reject_normal()?;
-        let dim = p.mesh.dim;
-        let (lo, hi) = p.mesh.bbox();
+        let dim = p.dim();
+        let (lo, hi) = p.bbox();
 
         let has_origin = args.get("origin").is_some_and(|v| !v.is_null());
         let has_u = args.get("u").is_some_and(|v| !v.is_null());

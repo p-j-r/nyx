@@ -5,9 +5,12 @@ use crate::project::Project;
 use crate::provenance::{resolved_nyx_factor_threads, resolved_nyx_threads, MaterialProvenance};
 use crate::validated::Check;
 use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+use femcore::fields::{mixed_lagrange_space_for_stride, node_average_mixed};
 use femcore::mesh::cells::{canonical_quad_face, CellMesh, CellType};
 use femcore::mesh::{MixedDiscretisation, SimplexMesh};
-use nyx_physics::{CellField, Field, NumericalErrorBudget, Scalar, Solution, SolveResult, SolverDiagnostics};
+use nyx_physics::{
+    CellField, EmeFieldBasis, Field, NumericalErrorBudget, Scalar, Solution, SolveResult, SolverDiagnostics,
+};
 use nyx_storage::*;
 pub use nyx_storage::{cell_order_text, link_name, FieldStorageLayout, PackedComponentMeta, ReadBudgetConfig};
 use std::collections::BTreeMap;
@@ -335,7 +338,7 @@ fn pod_to_simplex_mesh(d: MeshData) -> SimplexMesh {
 }
 
 pub fn write_results(p: &Path, pr: &Project, m: &SimplexMesh, r: &[(String, &SolveResult)]) -> Result<(), String> {
-    write_results_with_full_provenance(p, pr, m, r, FieldStorageLayout::L2ShuffleLzfPacked, true, None, None)
+    write_results_with_full_provenance(p, pr, m, r, FieldStorageLayout::L4ShuffleDeflatePacked, true, None, None)
 }
 pub fn write_results_mode(
     p: &Path,
@@ -379,10 +382,37 @@ pub fn write_results_mode_mixed(
     ch: Option<&Checks>,
     mt: Option<&Mats>,
 ) -> Result<bool, String> {
+    write_results_mode_mixed_with_options(p, md, pr, m, own_meshes, r, true, ch, mt)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_results_mode_mixed_with_options(
+    p: &Path,
+    md: H5Mode,
+    pr: &Project,
+    m: &MixedDiscretisation,
+    own_meshes: &BTreeMap<String, &MixedDiscretisation>,
+    r: &[(String, &SolveResult)],
+    omit_derived: bool,
+    ch: Option<&Checks>,
+    mt: Option<&Mats>,
+) -> Result<bool, String> {
     if md == H5Mode::Parallel {
         return Err(NO_PARALLEL.into());
     }
-    write_results_mixed(p, pr, m, own_meshes, r, FieldStorageLayout::L2ShuffleLzfPacked, true, ch, mt).map(|()| true)
+    write_results_mixed_with_options(
+        p,
+        pr,
+        m,
+        own_meshes,
+        r,
+        FieldStorageLayout::L4ShuffleDeflatePacked,
+        true,
+        omit_derived,
+        ch,
+        mt,
+    )
+    .map(|()| true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -396,11 +426,37 @@ pub fn write_results_mode_with_physics_meshes(
     ch: Option<&Checks>,
     mt: Option<&Mats>,
 ) -> Result<bool, String> {
+    write_results_mode_with_physics_meshes_options(p, md, pr, m, own_meshes, r, true, ch, mt)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_results_mode_with_physics_meshes_options(
+    p: &Path,
+    md: H5Mode,
+    pr: &Project,
+    m: &SimplexMesh,
+    own_meshes: &BTreeMap<String, &SimplexMesh>,
+    r: &[(String, &SolveResult)],
+    omit_derived: bool,
+    ch: Option<&Checks>,
+    mt: Option<&Mats>,
+) -> Result<bool, String> {
     if md == H5Mode::Parallel {
         return Err(NO_PARALLEL.into());
     }
-    write_results_with_physics_meshes(p, pr, m, own_meshes, r, FieldStorageLayout::L2ShuffleLzfPacked, true, ch, mt)
-        .map(|()| true)
+    write_results_with_physics_meshes_options(
+        p,
+        pr,
+        m,
+        own_meshes,
+        r,
+        FieldStorageLayout::L4ShuffleDeflatePacked,
+        true,
+        omit_derived,
+        ch,
+        mt,
+    )
+    .map(|()| true)
 }
 pub fn write_results_with_layout(
     p: &Path,
@@ -448,30 +504,432 @@ pub fn write_results_with_full_provenance(
     write_results_with_physics_meshes(path, project, mesh, &empty, results, layout, save_fields, checks, materials)
 }
 
+fn eme_basis_to_storage(b: &EmeFieldBasis) -> nyx_storage::EmeBasisRecord {
+    nyx_storage::EmeBasisRecord {
+        freq_hz: b.freq_hz,
+        order: b.order,
+        slices: b
+            .slices
+            .iter()
+            .map(|sl| nyx_storage::EmeBasisSliceRecord {
+                order: sl.order,
+                n_modes: sl.n_modes,
+                n_edge_dofs: sl.n_edge_dofs,
+                n_scalar_dofs: sl.n_scalar_dofs,
+                points: sl.points.clone(),
+                cells: sl.cells.clone(),
+                cell_labels: sl.cell_labels.clone(),
+                neff_fwd: sl.neff_fwd.clone(),
+                neff_bwd: sl.neff_bwd.clone(),
+                beta_fwd: sl.beta_fwd.clone(),
+                beta_bwd: sl.beta_bwd.clone(),
+                et: sl.et.clone(),
+                phi: sl.phi.clone(),
+                mui_wafer: sl.mui_wafer.clone(),
+            })
+            .collect(),
+        segments: b
+            .segments
+            .iter()
+            .map(|seg| nyx_storage::EmeBasisSegmentRecord {
+                y_mesh_lo: seg.y_mesh_lo,
+                y_mesh_hi: seg.y_mesh_hi,
+                length_m: seg.length_m,
+                unique_slice: seg.unique_slice,
+                n_modes: seg.n_modes,
+                a_seg: seg.a_seg.clone(),
+                b_seg: seg.b_seg.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn eme_basis_from_storage(b: nyx_storage::EmeBasisRecord) -> EmeFieldBasis {
+    EmeFieldBasis {
+        freq_hz: b.freq_hz,
+        order: b.order,
+        slices: b
+            .slices
+            .into_iter()
+            .map(|sl| nyx_physics::EmeBasisSlice {
+                order: sl.order,
+                n_modes: sl.n_modes,
+                n_edge_dofs: sl.n_edge_dofs,
+                n_scalar_dofs: sl.n_scalar_dofs,
+                points: sl.points,
+                cells: sl.cells,
+                cell_labels: sl.cell_labels,
+                neff_fwd: sl.neff_fwd,
+                neff_bwd: sl.neff_bwd,
+                beta_fwd: sl.beta_fwd,
+                beta_bwd: sl.beta_bwd,
+                et: sl.et,
+                phi: sl.phi,
+                mui_wafer: sl.mui_wafer,
+            })
+            .collect(),
+        segments: b
+            .segments
+            .into_iter()
+            .map(|seg| nyx_physics::EmeBasisSegment {
+                y_mesh_lo: seg.y_mesh_lo,
+                y_mesh_hi: seg.y_mesh_hi,
+                length_m: seg.length_m,
+                unique_slice: seg.unique_slice,
+                n_modes: seg.n_modes,
+                a_seg: seg.a_seg,
+                b_seg: seg.b_seg,
+            })
+            .collect(),
+    }
+}
+
+#[inline]
+fn result_has_volumetric_fields(r: &SolveResult) -> bool {
+    r.solutions.iter().any(|s| !s.fields.is_empty() || !s.cell_fields.is_empty())
+}
+
+fn find_cf<'a>(cell_fields: &'a [CellField], name: &str) -> Option<&'a CellField> {
+    cell_fields.iter().find(|f| f.name == name)
+}
+
+#[inline]
+fn cf_val(cf: &CellField, i: usize) -> (f64, f64) {
+    let re = cf.re.get(i).copied().unwrap_or(0.0);
+    let im = cf.im.get(i).copied().unwrap_or(0.0);
+    (re, im)
+}
+
+#[inline]
+fn cf_mag2(cf: &CellField, i: usize) -> f64 {
+    let (re, im) = cf_val(cf, i);
+    re * re + im * im
+}
+
+fn reconstruct_derived_nodal_unscaled(
+    phys_mesh: &MixedDiscretisation,
+    result_order: u8,
+    cell_fields: &[CellField],
+    kind: &str,
+    rot_re: f64,
+    rot_im: f64,
+) -> Option<Vec<f64>> {
+    let nc = phys_mesh.n_cells();
+    if nc == 0 {
+        return None;
+    }
+    let avg_cf = |cf: &CellField, vals: &[f64]| -> Option<Vec<f64>> {
+        let ord = cf.effective_order(result_order);
+        let sp = mixed_lagrange_space_for_stride(phys_mesh, ord, cf.nloc);
+        if cf.nloc == 0 || cf.nloc != phys_mesh.max_lagrange_nloc(sp) || vals.len() != nc * cf.nloc {
+            return None;
+        }
+        Some(node_average_mixed(phys_mesh, vals, 1, sp))
+    };
+    let cf_space = |cf: &CellField| -> Option<(femcore::fem_mixed::LagrangeSpace, usize)> {
+        let ord = cf.effective_order(result_order);
+        let sp = mixed_lagrange_space_for_stride(phys_mesh, ord, cf.nloc);
+        let nloc = phys_mesh.max_lagrange_nloc(sp);
+        if cf.nloc == 0 || cf.nloc != nloc || cf.re.len() != nc * nloc {
+            return None;
+        }
+        Some((sp, nloc))
+    };
+
+    match kind {
+        "sms_mag_u" => {
+            let ux = find_cf(cell_fields, "ux")?;
+            let uy = find_cf(cell_fields, "uy")?;
+            let uz = find_cf(cell_fields, "uz")?;
+            let (_, nloc) = cf_space(ux)?;
+            if ux.nloc != uy.nloc || ux.nloc != uz.nloc {
+                return None;
+            }
+            let len = nc * nloc;
+            let cell_vals: Vec<f64> =
+                (0..len).map(|i| (cf_mag2(ux, i) + cf_mag2(uy, i) + cf_mag2(uz, i)).sqrt()).collect();
+            avg_cf(ux, &cell_vals)
+        }
+        "sms_mag_uy" => {
+            let uy = find_cf(cell_fields, "uy")?;
+            let (_, nloc) = cf_space(uy)?;
+            let cell_vals: Vec<f64> = (0..nc * nloc).map(|i| cf_mag2(uy, i).sqrt()).collect();
+            avg_cf(uy, &cell_vals)
+        }
+        "sms_mag_phi" => {
+            let phi = find_cf(cell_fields, "phi")?;
+            let (_, nloc) = cf_space(phi)?;
+            let cell_vals: Vec<f64> = (0..nc * nloc).map(|i| cf_mag2(phi, i).sqrt()).collect();
+            avg_cf(phi, &cell_vals)
+        }
+        "sms_re_ux" | "sms_re_uy" | "sms_re_uz" | "sms_re_phi" => {
+            let cname = match kind {
+                "sms_re_ux" => "ux",
+                "sms_re_uy" => "uy",
+                "sms_re_uz" => "uz",
+                _ => "phi",
+            };
+            let cf = find_cf(cell_fields, cname)?;
+            let (_, nloc) = cf_space(cf)?;
+            let cell_vals: Vec<f64> = (0..nc * nloc)
+                .map(|i| {
+                    let (re, im) = cf_val(cf, i);
+                    re * rot_re - im * rot_im
+                })
+                .collect();
+            avg_cf(cf, &cell_vals)
+        }
+        "ems_mag_e_cell" => {
+            let ex = find_cf(cell_fields, "Ex")?;
+            let ey = find_cf(cell_fields, "Ey")?;
+            let ez = find_cf(cell_fields, "Ez")?;
+            let (_, nloc) = cf_space(ex)?;
+            if ex.nloc != ey.nloc || ex.nloc != ez.nloc {
+                return None;
+            }
+            let cell_vals: Vec<f64> =
+                (0..nc * nloc).map(|i| (cf_mag2(ex, i) + cf_mag2(ey, i) + cf_mag2(ez, i)).sqrt()).collect();
+            avg_cf(ex, &cell_vals)
+        }
+        "ems_mag_e_split" => {
+            let ex = find_cf(cell_fields, "Ex")?;
+            let ey = find_cf(cell_fields, "Ey")?;
+            let ez = find_cf(cell_fields, "Ez")?;
+            let (_, nloc) = cf_space(ex)?;
+            if ex.nloc != ey.nloc || ex.nloc != ez.nloc {
+                return None;
+            }
+            let xz_cell: Vec<f64> = (0..nc * nloc).map(|i| (cf_mag2(ex, i) + cf_mag2(ez, i)).sqrt()).collect();
+            let y_cell: Vec<f64> = (0..nc * nloc).map(|i| cf_mag2(ey, i).sqrt()).collect();
+            let xz_n = avg_cf(ex, &xz_cell)?;
+            let y_n = avg_cf(ey, &y_cell)?;
+            Some(xz_n.iter().zip(&y_n).map(|(&a, &b)| a.hypot(b)).collect())
+        }
+        "ems_mag_exz" => {
+            let ex = find_cf(cell_fields, "Ex")?;
+            let ez = find_cf(cell_fields, "Ez")?;
+            let (_, nloc) = cf_space(ex)?;
+            if ex.nloc != ez.nloc {
+                return None;
+            }
+            let cell_vals: Vec<f64> = (0..nc * nloc).map(|i| (cf_mag2(ex, i) + cf_mag2(ez, i)).sqrt()).collect();
+            avg_cf(ex, &cell_vals)
+        }
+        "ems_mag_ey" => {
+            let ey = find_cf(cell_fields, "Ey")?;
+            let (_, nloc) = cf_space(ey)?;
+            let cell_vals: Vec<f64> = (0..nc * nloc).map(|i| cf_mag2(ey, i).sqrt()).collect();
+            avg_cf(ey, &cell_vals)
+        }
+        "ems_re_ex" | "ems_re_ey" | "ems_re_ez" | "ems_re_hx" | "ems_re_hy" | "ems_re_hz" => {
+            let cname = match kind {
+                "ems_re_ex" => "Ex",
+                "ems_re_ey" => "Ey",
+                "ems_re_ez" => "Ez",
+                "ems_re_hx" => "Hx",
+                "ems_re_hy" => "Hy",
+                _ => "Hz",
+            };
+            let cf = find_cf(cell_fields, cname)?;
+            let (_, nloc) = cf_space(cf)?;
+            let cell_vals: Vec<f64> = (0..nc * nloc)
+                .map(|i| {
+                    let (re, im) = cf_val(cf, i);
+                    re * rot_re - im * rot_im
+                })
+                .collect();
+            avg_cf(cf, &cell_vals)
+        }
+        "ems_mag_h_cell" => {
+            let hx = find_cf(cell_fields, "Hx")?;
+            let hy = find_cf(cell_fields, "Hy")?;
+            let hz = find_cf(cell_fields, "Hz")?;
+            let (_, nloc) = cf_space(hx)?;
+            if hx.nloc != hy.nloc || hx.nloc != hz.nloc {
+                return None;
+            }
+            let cell_vals: Vec<f64> =
+                (0..nc * nloc).map(|i| (cf_mag2(hx, i) + cf_mag2(hy, i) + cf_mag2(hz, i)).sqrt()).collect();
+            avg_cf(hx, &cell_vals)
+        }
+        _ => None,
+    }
+}
+
+fn infer_matched_scale(target: &[f64], raw: &[f64]) -> Option<f64> {
+    if target.len() != raw.len() || target.is_empty() {
+        return None;
+    }
+    let check_scale = |scale: f64| -> bool {
+        if !scale.is_finite() {
+            return false;
+        }
+        let peak = target.iter().copied().filter(|x| x.is_finite()).fold(0.0_f64, |m, x| m.max(x.abs()));
+        let tol = 1e-12 * peak.max(1.0);
+        for (&t, &r) in target.iter().zip(raw) {
+            if t.is_nan() && r.is_nan() {
+                continue;
+            }
+            if !t.is_finite() || !r.is_finite() {
+                return false;
+            }
+            if (r * scale - t).abs() > tol {
+                return false;
+            }
+        }
+        true
+    };
+    if check_scale(1.0) {
+        return Some(1.0);
+    }
+    let (idx, max_r) = raw
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| x.is_finite())
+        .fold((0usize, 0.0_f64), |best, (i, &x)| if x.abs() > best.1 { (i, x.abs()) } else { best });
+    if max_r <= 0.0 || !target[idx].is_finite() {
+        return None;
+    }
+    let scale = target[idx] / raw[idx];
+    if check_scale(scale) {
+        Some(scale)
+    } else {
+        None
+    }
+}
+
+fn candidate_kinds_for_field(physics: &str, name: &str) -> &'static [&'static str] {
+    match (physics, name) {
+        ("sms", "|u|") => &["sms_mag_u"],
+        ("sms", "|uy|") => &["sms_mag_uy"],
+        ("sms", "|phi|") => &["sms_mag_phi"],
+        ("sms", "Re ux") | ("sms", "ux") => &["sms_re_ux"],
+        ("sms", "Re uy") | ("sms", "uy") => &["sms_re_uy"],
+        ("sms", "Re uz") | ("sms", "uz") => &["sms_re_uz"],
+        ("sms", "Re phi") | ("sms", "phi") => &["sms_re_phi"],
+        ("ems", "|E|") => &["ems_mag_e_cell", "ems_mag_e_split"],
+        ("ems", "|Exz|") => &["ems_mag_exz"],
+        ("ems", "|Ey|") => &["ems_mag_ey"],
+        ("ems", "Re Ex") | ("ems", "Ex") => &["ems_re_ex"],
+        ("ems", "Re Ey") | ("ems", "Ey") => &["ems_re_ey"],
+        ("ems", "Re Ez") | ("ems", "Ez") => &["ems_re_ez"],
+        ("ems", "|H|") => &["ems_mag_h_cell"],
+        ("ems", "Re Hx") | ("ems", "Hx") => &["ems_re_hx"],
+        ("ems", "Re Hy") | ("ems", "Hy") => &["ems_re_hy"],
+        ("ems", "Re Hz") | ("ems", "Hz") => &["ems_re_hz"],
+        _ => &[],
+    }
+}
+
+struct PreparedSolutionMeta {
+    kept_field_indices: Vec<usize>,
+    viz_gauge: Option<SolutionVizGauge>,
+}
+
 struct PreparedPhysicsMeta {
     diag: Vec<u8>,
     eb: Vec<u8>,
     ms_json: Option<Vec<u8>>,
     ext_json: Option<Vec<u8>>,
+    eme_basis: Option<nyx_storage::EmeBasisRecord>,
     ord: usize,
     dof_points: Vec<f64>,
     dof_cells: Vec<u32>,
     cell_nloc: usize,
+    solutions: Vec<PreparedSolutionMeta>,
 }
 
 impl PreparedPhysicsMeta {
-    fn new(r: &SolveResult, dof_points: Vec<f64>, dof_cells: Vec<u32>, cell_nloc: usize) -> Result<Self, String> {
+    fn new(
+        r: &SolveResult,
+        phys_mesh: &MixedDiscretisation,
+        save_fields: bool,
+        omit_derived: bool,
+        dof_points: Vec<f64>,
+        dof_cells: Vec<u32>,
+        cell_nloc: usize,
+    ) -> Result<Self, String> {
         let diag = serde_json::to_vec(&r.diagnostics).map_err(s_err)?;
         let eb = serde_json::to_vec(&r.error_budget).map_err(s_err)?;
         let ms_json =
             (!r.mode_scalars.is_empty()).then(|| serde_json::to_vec(&r.mode_scalars).map_err(s_err)).transpose()?;
-        let ext_json = r
-            .extensions
-            .as_ref()
-            .filter(|ext| !ext.is_empty())
-            .map(|ext| serde_json::to_vec(ext).map_err(s_err))
-            .transpose()?;
-        Ok(Self { diag, eb, ms_json, ext_json, ord: r.field_sample_order(), dof_points, dof_cells, cell_nloc })
+        let (ext_json, eme_basis) = match &r.extensions {
+            None => (None, None),
+            Some(ext) => {
+                let basis = ext.eme_basis.as_ref().map(eme_basis_to_storage);
+                let mut stripped = ext.clone();
+                stripped.eme_basis = None;
+                let ej = (!stripped.is_empty()).then(|| serde_json::to_vec(&stripped).map_err(s_err)).transpose()?;
+                (ej, basis)
+            }
+        };
+        let mut solutions = Vec::with_capacity(r.solutions.len());
+        for s in &r.solutions {
+            let rot_re = 1.0_f64;
+            let rot_im = 0.0_f64;
+            let y_is_quadrature = r.physics == "ems"
+                && r.study == "modes"
+                && find_cf(&s.cell_fields, "Ex").is_some_and(|f| f.im.is_empty())
+                && find_cf(&s.cell_fields, "Ey").is_some_and(|f| f.im.is_empty())
+                && find_cf(&s.cell_fields, "Ez").is_some_and(|f| f.im.is_empty());
+            let mut kept_field_indices = Vec::new();
+            let mut omitted = Vec::new();
+            if save_fields && omit_derived && phys_mesh.n_cells() > 0 && !s.cell_fields.is_empty() {
+                for (orig_index, f) in s.fields.iter().enumerate() {
+                    let cands = candidate_kinds_for_field(&r.physics, &f.name);
+                    let mut matched = None;
+                    if !cands.is_empty() && f.components.len() <= 1 {
+                        for &kind in cands {
+                            if let Some(raw) = reconstruct_derived_nodal_unscaled(
+                                phys_mesh,
+                                r.order,
+                                &s.cell_fields,
+                                kind,
+                                rot_re,
+                                rot_im,
+                            ) {
+                                if let Some(scale) = infer_matched_scale(&f.values, &raw) {
+                                    matched = Some((kind, scale));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((kind, scale)) = matched {
+                        omitted.push(OmittedDerivedField {
+                            name: f.name.clone(),
+                            unit: f.unit.clone(),
+                            kind: kind.to_string(),
+                            scale,
+                            orig_index,
+                            sample_order: f.sample_order,
+                        });
+                    } else {
+                        kept_field_indices.push(orig_index);
+                    }
+                }
+            } else {
+                kept_field_indices.extend(0..s.fields.len());
+            }
+            let viz_gauge = if !omitted.is_empty() || y_is_quadrature {
+                Some(SolutionVizGauge { rot_re, rot_im, y_is_quadrature, omitted })
+            } else {
+                None
+            };
+            solutions.push(PreparedSolutionMeta { kept_field_indices, viz_gauge });
+        }
+        Ok(Self {
+            diag,
+            eb,
+            ms_json,
+            ext_json,
+            eme_basis,
+            ord: r.field_sample_order(),
+            dof_points,
+            dof_cells,
+            cell_nloc,
+            solutions,
+        })
     }
 }
 
@@ -507,16 +965,20 @@ fn write_v4_with_prepared<'a>(
             let solutions = r
                 .solutions
                 .iter()
-                .map(|s| {
-                    let fields = s
-                        .fields
+                .zip(&prep.solutions)
+                .map(|(s, s_prep)| {
+                    let fields = s_prep
+                        .kept_field_indices
                         .iter()
-                        .map(|f| FieldView {
-                            name: &f.name,
-                            unit: &f.unit,
-                            components: &f.components,
-                            values: &f.values,
-                            sample_order: f.sample_order,
+                        .map(|&fi| {
+                            let f = &s.fields[fi];
+                            FieldView {
+                                name: &f.name,
+                                unit: &f.unit,
+                                components: &f.components,
+                                values: &f.values,
+                                sample_order: f.sample_order,
+                            }
                         })
                         .collect();
                     let cell_fields = s
@@ -531,7 +993,14 @@ fn write_v4_with_prepared<'a>(
                             sample_order: f.sample_order,
                         })
                         .collect();
-                    SolutionView { label: &s.label, value: s.value, eigenvalue: s.eigenvalue, fields, cell_fields }
+                    SolutionView {
+                        label: &s.label,
+                        value: s.value,
+                        eigenvalue: s.eigenvalue,
+                        fields,
+                        cell_fields,
+                        viz_gauge: s_prep.viz_gauge.as_ref(),
+                    }
                 })
                 .collect();
             let scalars = r.scalars.iter().map(sc_to_view).collect();
@@ -555,6 +1024,7 @@ fn write_v4_with_prepared<'a>(
                     dof_cells: &prep.dof_cells,
                     cell_nloc: prep.cell_nloc,
                     mesh: own_mesh,
+                    eme_basis: prep.eme_basis.as_ref(),
                     solutions,
                 },
             )
@@ -587,7 +1057,7 @@ fn write_v4_with_prepared<'a>(
         provenance,
         results: rec_results,
     };
-    nyx_storage::write_results_v4_view(path, &rec, layout).map_err(s_err)
+    nyx_storage::write_results_v5_view(path, &rec, layout).map_err(s_err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -602,13 +1072,47 @@ pub fn write_results_with_physics_meshes(
     checks: Option<&Checks>,
     materials: Option<&Mats>,
 ) -> Result<(), String> {
+    write_results_with_physics_meshes_options(
+        path,
+        project,
+        mesh,
+        own_meshes,
+        results,
+        layout,
+        save_fields,
+        true,
+        checks,
+        materials,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_results_with_physics_meshes_options(
+    path: &Path,
+    project: &Project,
+    mesh: &SimplexMesh,
+    own_meshes: &BTreeMap<String, &SimplexMesh>,
+    results: &[(String, &SolveResult)],
+    layout: FieldStorageLayout,
+    save_fields: bool,
+    omit_derived: bool,
+    checks: Option<&Checks>,
+    materials: Option<&Mats>,
+) -> Result<(), String> {
     let mut prepared = Vec::with_capacity(results.len());
     let mut own_curved = Vec::with_capacity(results.len());
+    let base_mixed = (save_fields && omit_derived && mesh.n_cells() > 0)
+        .then(|| MixedDiscretisation::from_simplex_mesh(mesh))
+        .transpose()?;
+    let empty_md = MixedDiscretisation::empty(mesh.dim.max(2));
+    let mut own_mixed_cache = BTreeMap::new();
+    let should_omit_mesh = |r: &SolveResult| r.study == "eme" && !result_has_volumetric_fields(r);
     for (code, r) in results {
         let phys_mesh = own_meshes.get(code).copied().unwrap_or(mesh);
+        let has_vol = result_has_volumetric_fields(r);
         let pnc = phys_mesh.n_cells();
         let ord = r.field_sample_order();
-        let (dof_points, dof_cells, cell_nloc) = if !save_fields {
+        let (dof_points, dof_cells, cell_nloc) = if !save_fields || !has_vol || pnc == 0 {
             (Vec::new(), Vec::new(), 0)
         } else {
             let (nloc, mut conn, mut dofs) =
@@ -619,19 +1123,38 @@ pub fn write_results_with_physics_meshes(
             }
             (phys_mesh.dof_coordinates(ord), conn, nloc)
         };
-        prepared.push(PreparedPhysicsMeta::new(r, dof_points, dof_cells, cell_nloc)?);
-        own_curved.push(if save_fields {
+        let own_md_opt = if save_fields && omit_derived && own_meshes.contains_key(code) && pnc > 0 {
+            let md = MixedDiscretisation::from_simplex_mesh(phys_mesh)?;
+            own_mixed_cache.insert(code.clone(), md);
+            own_mixed_cache.get(code)
+        } else {
+            None
+        };
+        let eval_md = own_md_opt.or(base_mixed.as_ref()).unwrap_or(&empty_md);
+        prepared.push(PreparedPhysicsMeta::new(
+            r,
+            eval_md,
+            save_fields,
+            omit_derived,
+            dof_points,
+            dof_cells,
+            cell_nloc,
+        )?);
+        own_curved.push(if save_fields && !should_omit_mesh(r) {
             own_meshes.get(code).copied().map(|pm| (pm, curved_edges_for_mesh(pm, true)))
         } else {
             None
         });
     }
+    let save_root_mesh = save_fields
+        && mesh.n_cells() > 0
+        && (results.is_empty() || results.iter().any(|(c, r)| !own_meshes.contains_key(c) && !should_omit_mesh(r)));
     let own_views = own_curved.iter().map(|o| o.as_ref().map(|(pm, c)| mesh_to_view(pm, true, c))).collect();
-    let mesh_curved = curved_edges_for_mesh(mesh, save_fields);
+    let mesh_curved = curved_edges_for_mesh(mesh, save_root_mesh);
     write_v4_with_prepared(
         path,
         project,
-        mesh_to_view(mesh, save_fields, &mesh_curved),
+        mesh_to_view(mesh, save_root_mesh, &mesh_curved),
         mesh.dim,
         mesh.n_points(),
         mesh.n_cells(),
@@ -645,7 +1168,30 @@ pub fn write_results_with_physics_meshes(
     )
 }
 
-/// Writes a v4 results HDF5 file natively from [`MixedDiscretisation`] without simplex splitting.
+fn infer_mixed_write_space(phys_mesh: &MixedDiscretisation, r: &SolveResult) -> LagrangeSpace {
+    let ord = r.field_sample_order();
+    if ord <= 1 {
+        return LagrangeSpace::Order1;
+    }
+    let ser_nloc = phys_mesh.max_lagrange_nloc(LagrangeSpace::Order2Serendipity);
+    let ten_nloc = phys_mesh.max_lagrange_nloc(LagrangeSpace::Order2Tensor);
+    if ten_nloc != ser_nloc && r.solutions.iter().flat_map(|s| s.cell_fields.iter()).any(|cf| cf.nloc == ten_nloc) {
+        return LagrangeSpace::Order2Tensor;
+    }
+    let n_ser = MixedLagrangeDofMap::new(phys_mesh, LagrangeSpace::Order2Serendipity).n_dofs;
+    let n_ten = MixedLagrangeDofMap::new(phys_mesh, LagrangeSpace::Order2Tensor).n_dofs;
+    if n_ten != n_ser
+        && r.solutions.iter().flat_map(|s| s.fields.iter()).any(|f| {
+            let n_comp = f.components.len().max(1);
+            f.values.len() / n_comp == n_ten
+        })
+    {
+        return LagrangeSpace::Order2Tensor;
+    }
+    LagrangeSpace::Order2Serendipity
+}
+
+/// Writes a v5 results HDF5 file natively from [`MixedDiscretisation`] without simplex splitting.
 #[allow(clippy::too_many_arguments)]
 pub fn write_results_mixed(
     path: &Path,
@@ -658,33 +1204,77 @@ pub fn write_results_mixed(
     checks: Option<&Checks>,
     materials: Option<&Mats>,
 ) -> Result<(), String> {
+    write_results_mixed_with_options(
+        path,
+        project,
+        mesh,
+        own_meshes,
+        results,
+        layout,
+        save_fields,
+        true,
+        checks,
+        materials,
+    )
+}
+
+/// Like [`write_results_mixed`], with explicit `omit_derived` toggle (set `false` when companion `.xdmf` is written).
+#[allow(clippy::too_many_arguments)]
+pub fn write_results_mixed_with_options(
+    path: &Path,
+    project: &Project,
+    mesh: &MixedDiscretisation,
+    own_meshes: &BTreeMap<String, &MixedDiscretisation>,
+    results: &[(String, &SolveResult)],
+    layout: FieldStorageLayout,
+    save_fields: bool,
+    omit_derived: bool,
+    checks: Option<&Checks>,
+    materials: Option<&Mats>,
+) -> Result<(), String> {
     let mut prepared = Vec::with_capacity(results.len());
     let mut own_pods = Vec::with_capacity(results.len());
+    let should_omit_mesh = |r: &SolveResult| r.study == "eme" && !result_has_volumetric_fields(r);
     for (code, r) in results {
         let phys_mesh = own_meshes.get(code).copied().unwrap_or(mesh);
-        let ord = r.field_sample_order();
-        let space = if ord <= 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
-        let (dof_points, dof_cells, cell_nloc) = if !save_fields {
+        let has_vol = result_has_volumetric_fields(r);
+        let (dof_points, dof_cells, cell_nloc) = if !save_fields || !has_vol || phys_mesh.n_cells() == 0 {
             (Vec::new(), Vec::new(), 0)
         } else {
+            let space = infer_mixed_write_space(phys_mesh, r);
             let dm = MixedLagrangeDofMap::new(phys_mesh, space);
             let pts = dm.dof_coordinates(phys_mesh);
-            if phys_mesh.is_pure_simplex() {
-                let nloc = phys_mesh.max_lagrange_nloc(space);
-                let mut conn = Vec::with_capacity(phys_mesh.n_cells() * nloc);
-                for c in 0..phys_mesh.n_cells() {
-                    conn.extend(dm.cell_dofs(c).iter().take(nloc).map(|&i| i as u32));
+            let nloc = phys_mesh.max_lagrange_nloc(space);
+            let mut conn = vec![u32::MAX; phys_mesh.n_cells() * nloc];
+            for c in 0..phys_mesh.n_cells() {
+                let ds = dm.cell_dofs(c);
+                let row = &mut conn[c * nloc..c * nloc + ds.len().min(nloc)];
+                for (dst, &d) in row.iter_mut().zip(ds) {
+                    *dst = d as u32;
                 }
-                (pts, conn, nloc)
-            } else {
-                (pts, Vec::new(), 0)
             }
+            (pts, conn, nloc)
         };
-        prepared.push(PreparedPhysicsMeta::new(r, dof_points, dof_cells, cell_nloc)?);
-        own_pods.push(save_fields.then(|| own_meshes.get(code).copied().map(mesh_data_from_mixed)).flatten());
+        prepared.push(PreparedPhysicsMeta::new(
+            r,
+            phys_mesh,
+            save_fields,
+            omit_derived,
+            dof_points,
+            dof_cells,
+            cell_nloc,
+        )?);
+        own_pods.push(
+            (save_fields && !should_omit_mesh(r))
+                .then(|| own_meshes.get(code).copied().map(mesh_data_from_mixed))
+                .flatten(),
+        );
     }
+    let save_root_mesh = save_fields
+        && mesh.n_cells() > 0
+        && (results.is_empty() || results.iter().any(|(c, r)| !own_meshes.contains_key(c) && !should_omit_mesh(r)));
     let own_views = own_pods.iter().map(|o| o.as_ref().map(MeshData::as_view)).collect();
-    let mesh_pod = save_fields.then(|| mesh_data_from_mixed(mesh));
+    let mesh_pod = save_root_mesh.then(|| mesh_data_from_mixed(mesh));
     let mesh_view = mesh_pod.as_ref().map_or_else(|| empty_mesh_view(mesh.dim), MeshData::as_view);
     write_v4_with_prepared(
         path,
@@ -905,7 +1495,7 @@ pub(crate) fn filter_results_for_persistence(
 }
 
 pub fn read_results_summary(path: &Path) -> Result<ResultsFileInfo, String> {
-    let s = nyx_storage::read_results_v4_summary(path, ReadBudgetConfig::from_env()).map_err(s_err)?;
+    let s = nyx_storage::read_results_v5_summary(path, ReadBudgetConfig::from_env()).map_err(s_err)?;
     let results = s
         .results
         .into_iter()
@@ -941,7 +1531,7 @@ pub fn read_results(path: &Path) -> Result<Stored, String> {
     read_results_with_budget(path, ReadBudgetConfig::from_env())
 }
 pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result<Stored, String> {
-    let rec = nyx_storage::read_results_v4(path, budget).map_err(s_err)?;
+    let rec = nyx_storage::read_results_v5(path, budget).map_err(s_err)?;
     let (mesh, mixed_mesh) = if rec.mesh.is_mixed() {
         let md = mixed_mesh_from_data(&rec.mesh)?;
         let sm = SimplexMesh::new(md.dim, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -973,11 +1563,12 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
                     meshes.insert(k.clone(), sm);
                 }
             }
+            let phys_mixed = mixed_meshes.get(&k).or(mixed_mesh.as_ref());
             let solutions = r
                 .solutions
                 .into_iter()
                 .map(|s| {
-                    let fields = s
+                    let mut fields: Vec<Field> = s
                         .fields
                         .into_iter()
                         .map(|f| Field {
@@ -988,7 +1579,7 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
                             sample_order: f.sample_order,
                         })
                         .collect();
-                    let cell_fields = s
+                    let cell_fields: Vec<CellField> = s
                         .cell_fields
                         .into_iter()
                         .map(|f| CellField {
@@ -1000,6 +1591,32 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
                             sample_order: f.sample_order,
                         })
                         .collect();
+                    if let (Some(gauge), Some(pm)) = (s.viz_gauge.as_ref(), phys_mixed) {
+                        if !gauge.omitted.is_empty() && !cell_fields.is_empty() {
+                            let mut omitted = gauge.omitted.clone();
+                            omitted.sort_by_key(|o| o.orig_index);
+                            for o in omitted {
+                                if let Some(mut values) = reconstruct_derived_nodal_unscaled(
+                                    pm,
+                                    r.order,
+                                    &cell_fields,
+                                    &o.kind,
+                                    gauge.rot_re,
+                                    gauge.rot_im,
+                                ) {
+                                    if o.scale != 1.0 {
+                                        for v in &mut values {
+                                            *v *= o.scale;
+                                        }
+                                    }
+                                    let mut f = Field::scalar(&o.name, &o.unit, values);
+                                    f.sample_order = o.sample_order;
+                                    let pos = o.orig_index.min(fields.len());
+                                    fields.insert(pos, f);
+                                }
+                            }
+                        }
+                    }
                     Solution { label: s.label, value: s.value, eigenvalue: s.eigenvalue, fields, cell_fields }
                 })
                 .collect();
@@ -1010,7 +1627,10 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
                 .map(|b| serde_json::from_slice(b).map_err(s_err))
                 .transpose()?
                 .unwrap_or_default();
-            let extensions = opt_json(&r.extensions_json)?;
+            let mut extensions: Option<nyx_physics::SolveExtensions> = opt_json(&r.extensions_json)?;
+            if let Some(basis_rec) = r.eme_basis {
+                extensions.get_or_insert_with(Default::default).eme_basis = Some(eme_basis_from_storage(basis_rec));
+            }
             Ok((
                 k,
                 SolveResult {
@@ -1161,8 +1781,8 @@ pub(crate) fn write_xdmf_mixed_confined(
     let grids: Vec<XdmfPhysicsGrid> = results
         .iter()
         .map(|(code, r)| {
+            let space = infer_mixed_write_space(mesh, r);
             let ord = r.field_sample_order();
-            let space = if ord <= 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
             let solutions = r
                 .solutions
                 .iter()
@@ -1181,7 +1801,7 @@ pub(crate) fn write_xdmf_mixed_confined(
                 dim: mesh.dim,
                 order: ord,
                 n_cells: mesh.n_cells(),
-                n_dofs: mesh.n_dofs_lagrange(ord),
+                n_dofs: MixedLagrangeDofMap::new(mesh, space).n_dofs,
                 cell_nloc: mesh.max_lagrange_nloc(space),
                 solutions,
             }
@@ -1214,15 +1834,7 @@ pub fn repack_h5_lossless(path: &Path) -> Result<(u64, u64), String> {
     let before = file_bytes(path);
     let stored = read_results(path)?;
     let project = Project::from_json(&stored.project).map_err(s_err)?;
-    let empty_sm = SimplexMesh::new(
-        project.geometry.dim.max(2) as usize,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    );
-    let empty_md = MixedDiscretisation::from_simplex_mesh(&empty_sm)?;
+    let empty_md = MixedDiscretisation::empty(project.geometry.dim.max(2) as usize);
     let primary_mixed = stored.mixed_mesh.as_ref().unwrap_or(&empty_md);
     let own_mixed_refs: BTreeMap<String, &MixedDiscretisation> =
         stored.mixed_meshes.iter().map(|(k, v)| (k.clone(), v)).collect();
@@ -1237,7 +1849,7 @@ pub fn repack_h5_lossless(path: &Path) -> Result<(u64, u64), String> {
         primary_mixed,
         &own_mixed_refs,
         &res_refs,
-        FieldStorageLayout::L2ShuffleLzfPacked,
+        FieldStorageLayout::L4ShuffleDeflatePacked,
         stored.fields_saved,
         checks,
         materials,
