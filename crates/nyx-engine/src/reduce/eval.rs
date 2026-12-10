@@ -13,10 +13,38 @@ use femcore::fieldexpr::Tree;
 use femcore::linalg::csr::C;
 use femcore::mesh::cells::CellType;
 use femcore::mesh::mixed::{cell_local_edges, cell_local_quad_faces, cell_local_tri_faces, FacetType};
+use nyx_physics::eme_basis::{EmeFieldBasis, EmeFieldEvaluator};
 use nyx_physics::{Error, LabelResolver};
 use rayon::prelude::*;
 
 impl Prep {
+    pub(super) fn eme_basis(&self) -> Option<&EmeFieldBasis> {
+        self.leaves.iter().find_map(|l| {
+            if matches!(l.kind, Kind::EmeBasis(_)) {
+                l.res.extensions.as_ref().and_then(|e| e.eme_basis.as_ref())
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(super) fn bbox(&self) -> ([f64; 3], [f64; 3]) {
+        if self.mesh.n_cells() > 0 {
+            return self.mesh.bbox();
+        }
+        self.eme_basis().and_then(EmeFieldBasis::bbox).unwrap_or_else(|| self.mesh.bbox())
+    }
+
+    pub(super) fn dim(&self) -> usize {
+        if self.mesh.dim > 0 {
+            self.mesh.dim
+        } else if self.eme_basis().is_some() {
+            3
+        } else {
+            self.mesh.dim
+        }
+    }
+
     pub(super) fn region(&self, region: Option<&str>) -> Result<Region, Error> {
         let n = self.mesh.n_cells();
         let Some(text) = region.filter(|r| !r.trim().is_empty()) else {
@@ -84,7 +112,7 @@ impl Prep {
         let ct = self.mesh.cell_type(c);
         let cloc = lagrange_nloc(ct, self.space);
         let dofs = self.dof_map.as_ref().map(|dm| dm.cell_dofs(c));
-        let need_coords = self.leaves.iter().any(|l| matches!(l.kind, Kind::Coord(_)));
+        let need_coords = self.leaves.iter().any(|l| matches!(l.kind, Kind::Coord(_) | Kind::EmeBasis(_)));
         let coord_nodes: Option<Vec<[f64; 3]>> = need_coords.then(|| {
             let iso = IsoparametricCell::from_mesh(&self.mesh, c);
             let refs = lagrange_ref_nodes(ct, self.space);
@@ -96,6 +124,14 @@ impl Prep {
                     femcore::section::wafer_point(&x[..dim], dim)
                 })
                 .collect()
+        });
+        let eme_eval = if self.leaves.iter().any(|l| matches!(l.kind, Kind::EmeBasis(_))) {
+            self.eme_basis().and_then(|b| EmeFieldEvaluator::new(b).ok())
+        } else {
+            None
+        };
+        let eme_eh_nodes = eme_eval.as_ref().map(|ev| {
+            coord_nodes.as_ref().expect("coord_nodes present").iter().map(|pt| ev.eval_eh(*pt)).collect::<Vec<_>>()
         });
         for (i, l) in self.leaves.iter().enumerate() {
             let out = &mut loc[i * nloc..(i + 1) * nloc];
@@ -142,6 +178,18 @@ impl Prep {
                 Kind::Const(vals) => {
                     out[..cloc].fill(C::new(vals[c], 0.0));
                 }
+                Kind::EmeBasis(comp) => {
+                    if let Some(ehs) = eme_eh_nodes.as_ref() {
+                        for a in 0..cloc {
+                            out[a] = match ehs[a] {
+                                Some((e, h)) => comp.eval(e, h),
+                                None => C::new(0.0, 0.0),
+                            };
+                        }
+                    } else {
+                        out[..cloc].fill(C::new(0.0, 0.0));
+                    }
+                }
                 Kind::Normal(_) => out[..cloc].fill(C::new(0.0, 0.0)),
             }
             out[cloc..nloc].fill(C::new(0.0, 0.0));
@@ -157,6 +205,18 @@ impl Prep {
         normal: Option<&[f64; 3]>,
         work: &mut Vec<C>,
     ) -> C {
+        self.at_point_with_eme(tree, loc, n, normal, None, work)
+    }
+
+    pub(super) fn at_point_with_eme(
+        &self,
+        tree: &Tree,
+        loc: &[C],
+        n: &[f64],
+        normal: Option<&[f64; 3]>,
+        eme_eh: Option<([C; 3], [C; 3])>,
+        work: &mut Vec<C>,
+    ) -> C {
         work.clear();
         let cloc = n.len();
         for (i, l) in self.leaves.iter().enumerate() {
@@ -164,6 +224,10 @@ impl Prep {
             work.push(match &l.kind {
                 Kind::Const(_) => nodes[0],
                 Kind::Normal(a) => C::new(normal.map_or(f64::NAN, |v| v[*a]), 0.0),
+                Kind::EmeBasis(comp) => match eme_eh {
+                    Some((e, h)) => comp.eval(e, h),
+                    None => interp(n, nodes),
+                },
                 _ => interp(n, nodes),
             });
         }

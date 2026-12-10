@@ -272,6 +272,38 @@ pub struct MixedDiscretisation {
 }
 
 impl MixedDiscretisation {
+    /// Creates an empty [`MixedDiscretisation`] with dimension `dim` (0 points, 0 cells).
+    pub fn empty(dim: usize) -> Self {
+        Self {
+            dim,
+            points: Vec::new(),
+            cell_types: Vec::new(),
+            cell_offsets: vec![0],
+            cell_conn: Vec::new(),
+            cell_labels: Vec::new(),
+            facet_types: Vec::new(),
+            facet_offsets: vec![0],
+            facet_conn: Vec::new(),
+            facet_labels: Vec::new(),
+            exterior_facets: Vec::new(),
+            edges: Vec::new(),
+            cell_edge_offsets: vec![0],
+            cell_edges: Vec::new(),
+            cell_edge_signs: Vec::new(),
+            tri_faces: Vec::new(),
+            cell_tri_offsets: vec![0],
+            cell_tri_faces: Vec::new(),
+            cell_tri_perms: Vec::new(),
+            quad_faces: Vec::new(),
+            cell_quad_offsets: vec![0],
+            cell_quad_faces: Vec::new(),
+            cell_quad_dihedrals: Vec::new(),
+            edge_nodes: Vec::new(),
+            quad_face_nodes: Vec::new(),
+            qp_edges: Vec::new(),
+        }
+    }
+
     /// Builds a [`MixedDiscretisation`] directly from a [`CellMesh<D>`] without splitting any cells.
     pub fn from_cell_mesh<const D: usize>(cm: &CellMesh<D>) -> Result<Self, String> {
         if D != 2 && D != 3 {

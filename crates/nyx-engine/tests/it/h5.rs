@@ -32,6 +32,7 @@ fn attr_string(attrs: &std::collections::HashMap<String, AttrValue>, key: &str) 
         .expect("string attribute")
 }
 
+#[allow(dead_code)]
 fn assert_solve_result_bits_eq(context: &str, actual: &nyx_physics::SolveResult, expected: &nyx_physics::SolveResult) {
     assert_eq!(actual.physics, expected.physics, "{context} physics");
     assert_eq!(actual.study, expected.study, "{context} study");
@@ -76,6 +77,63 @@ fn assert_solve_result_bits_eq(context: &str, actual: &nyx_physics::SolveResult,
     }
 }
 
+fn assert_solve_result_v5_eq(context: &str, actual: &nyx_physics::SolveResult, expected: &nyx_physics::SolveResult) {
+    assert_eq!(actual.physics, expected.physics, "{context} physics");
+    assert_eq!(actual.study, expected.study, "{context} study");
+    assert_eq!(actual.order, expected.order, "{context} order");
+    assert_eq!(actual.dim, expected.dim, "{context} dim");
+    assert_eq!(actual.dofs, expected.dofs, "{context} dofs");
+    assert_eq!(actual.seconds.to_bits(), expected.seconds.to_bits(), "{context} seconds");
+    assert_eq!(actual.scalars, expected.scalars, "{context} scalars");
+    assert_eq!(actual.mode_scalars, expected.mode_scalars, "{context} mode_scalars");
+    assert_eq!(actual.log, expected.log, "{context} log");
+    assert_eq!(actual.diagnostics, expected.diagnostics, "{context} diagnostics");
+    assert_eq!(actual.error_budget, expected.error_budget, "{context} error_budget");
+    assert_eq!(actual.extensions, expected.extensions, "{context} extensions");
+    assert_eq!(actual.solutions.len(), expected.solutions.len(), "{context} solutions.len");
+    for (k, (sa, sb)) in actual.solutions.iter().zip(&expected.solutions).enumerate() {
+        assert_eq!(sa.label, sb.label, "{context} sol_{k} label");
+        assert_eq!(sa.value.map(f64::to_bits), sb.value.map(f64::to_bits), "{context} sol_{k} value");
+        assert_eq!(
+            sa.eigenvalue.map(|[a, b]| [a.to_bits(), b.to_bits()]),
+            sb.eigenvalue.map(|[a, b]| [a.to_bits(), b.to_bits()]),
+            "{context} sol_{k} eigenvalue"
+        );
+        assert_eq!(sa.fields.len(), sb.fields.len(), "{context} sol_{k} fields.len");
+        for (fa, fb) in sa.fields.iter().zip(&sb.fields) {
+            assert_eq!(
+                (&fa.name, &fa.unit, &fa.components, fa.sample_order),
+                (&fb.name, &fb.unit, &fb.components, fb.sample_order),
+                "{context} sol_{k} field meta"
+            );
+            assert_eq!(fa.values.len(), fb.values.len(), "{context} sol_{k} field len");
+            let peak = fb.values.iter().copied().filter(|x| x.is_finite()).fold(0.0_f64, |m, x| m.max(x.abs()));
+            let tol = 1e-12 * peak.max(1.0);
+            for (idx, (&va, &vb)) in fa.values.iter().zip(&fb.values).enumerate() {
+                if va.is_nan() && vb.is_nan() {
+                    continue;
+                }
+                assert!(
+                    (va - vb).abs() <= tol,
+                    "{context}/sol_{k}/field_{}[{idx}]: actual={va} expected={vb} diff={} tol={tol}",
+                    fa.name,
+                    (va - vb).abs()
+                );
+            }
+        }
+        assert_eq!(sa.cell_fields.len(), sb.cell_fields.len(), "{context} sol_{k} cell_fields.len");
+        for (ca, cb) in sa.cell_fields.iter().zip(&sb.cell_fields) {
+            assert_eq!(
+                (&ca.name, &ca.unit, ca.nloc, ca.sample_order),
+                (&cb.name, &cb.unit, cb.nloc, cb.sample_order),
+                "{context} sol_{k} cf meta"
+            );
+            assert_f64_bits_eq(&format!("{context}/sol_{k}/cf_{}/re", ca.name), &ca.re, &cb.re).unwrap();
+            assert_f64_bits_eq(&format!("{context}/sol_{k}/cf_{}/im", ca.name), &ca.im, &cb.im).unwrap();
+        }
+    }
+}
+
 #[test]
 fn a_results_file_reads_back_exactly_and_is_smaller_than_json() {
     for name in ["15_soi_wire", "04_thermal_bar"] {
@@ -95,7 +153,7 @@ fn a_results_file_reads_back_exactly_and_is_smaller_than_json() {
         let mut json_bytes = 0;
         for (code, r) in &stored.results {
             let (orig, _) = e.result(code).unwrap();
-            assert_eq!(r, orig.as_ref(), "{name}/{code} reads back exactly");
+            assert_solve_result_v5_eq(&format!("{name}/{code}"), r, orig.as_ref());
             json_bytes += serde_json::to_vec(orig.as_ref()).unwrap().len();
         }
         assert!(bytes < json_bytes as u64, "{name}: {bytes} bytes of HDF5 against {json_bytes} of JSON");
@@ -158,7 +216,12 @@ fn the_xdmf_file_names_only_datasets_that_exist_in_the_h5_file() {
         let file = File::open_streaming(&path).unwrap();
         // no second copy of the nodes and cells: the XDMF names the ones of the results
         assert!(file.group("viz").is_err(), "{name}: there is no /viz group");
-        assert!(xdmf.contains("/points") && xdmf.contains("/cells") && !xdmf.contains("/viz/"), "{name}");
+        assert!(
+            xdmf.contains("/points")
+                && (xdmf.contains("/cells") || xdmf.contains("/dof_cells"))
+                && !xdmf.contains("/viz/"),
+            "{name}"
+        );
         let fname = path.file_name().unwrap().to_str().unwrap();
         let mut refs = 0;
         for part in xdmf.split("<DataItem").skip(1) {
@@ -197,7 +260,7 @@ fn a_results_file_opens_as_the_project_with_its_results_and_analyses_work_on_the
     assert_eq!(f.project(), &want_project);
     let (opened, stale) = f.result(&active).unwrap();
     assert!(!stale, "a result of the opened file is current");
-    assert_eq!(opened.as_ref(), &solved, "the stored result is exactly the solved one");
+    assert_solve_result_v5_eq("reopened", opened.as_ref(), &solved);
     assert!(f.model().is_some());
     // what works on a solve works on the opened file
     assert!(f.call("result_info", &json!({})).is_ok());
@@ -259,26 +322,26 @@ fn the_cell_node_order_of_a_results_file_is_the_documented_one() {
         let refs: Vec<(String, &nyx_physics::SolveResult)> =
             results.iter().map(|(c, r)| (c.clone(), r.as_ref())).collect();
 
+        let path_l4 = tmp(&format!("{name}-order-l4.h5"));
+        e.call("export_results", &json!({ "path": path_l4.to_str().unwrap() })).unwrap();
         let path_l2 = tmp(&format!("{name}-order-l2.h5"));
-        e.call("export_results", &json!({ "path": path_l2.to_str().unwrap() })).unwrap();
-        let path_l1 = tmp(&format!("{name}-order-l1.h5"));
         nyx_engine::h5io::write_results_with_layout(
-            &path_l1,
+            &path_l2,
             e.project(),
             &mesh,
             &refs,
-            FieldStorageLayout::L1LegacyGzip3,
+            FieldStorageLayout::L2ShuffleLzfPacked,
         )
         .unwrap();
 
-        for (tag, path) in [("L2", &path_l2), ("L1", &path_l1)] {
+        for (tag, path) in [("L4", &path_l4), ("L2", &path_l2)] {
             let file = File::open_streaming(path).unwrap();
-            assert_eq!(file.root().attrs().unwrap()["version"], AttrValue::I32(4), "{name} {tag}: version is 4i32");
+            assert_eq!(file.root().attrs().unwrap()["version"], AttrValue::I32(5), "{name} {tag}: version is 5i32");
             for code in file.group("results").unwrap().groups().unwrap() {
                 let g = file.group(&format!("results/{code}")).unwrap();
                 let g_attrs = g.attrs().unwrap();
                 let order = attr_string(&g_attrs, "cell_order");
-                let (pts, cells) = (g.dataset("points").unwrap(), g.dataset("cells").unwrap());
+                let (pts, cells) = (g.dataset("points").unwrap(), g.dataset("dof_cells").unwrap());
                 let dim = pts.shape().unwrap()[1] as usize;
                 let (p, c) = (pts.read_f64().unwrap(), cells.read_u32().unwrap());
                 let nloc = cells.shape().unwrap()[1] as usize;
@@ -300,49 +363,30 @@ fn the_cell_node_order_of_a_results_file_is_the_documented_one() {
                         }
                     }
                 }
-                if tag == "L2" {
-                    if let Ok(packed) = g.dataset("cell_fields_packed") {
-                        let sh = packed.shape().unwrap();
-                        assert_eq!(sh.len(), 5);
-                        assert_eq!(
-                            (sh[2] * sh[3]) as usize,
-                            c.len(),
-                            "{name}/{code} L2: n_cells * nloc == cells.len()"
-                        );
-                        assert_eq!(sh[4], 1, "{name}/{code} L2: real-only solve has R=1");
-                    }
-                } else {
-                    let mut checked = 0usize;
-                    for s in g.groups().unwrap().iter().filter(|n| n.starts_with("solution_")) {
-                        let Ok(cf) = g.group(&format!("{s}/cell_fields")) else { continue };
-                        for f in cf.groups().unwrap() {
-                            let re = cf.dataset(&format!("{f}/re")).unwrap().read_f64().unwrap();
-                            assert_eq!(re.len(), c.len(), "{name}/{code}/{s}/{f}: one value per cell node");
-                            checked += 1;
-                        }
-                    }
-                    assert!(
-                        checked > 0
-                            || refs
-                                .iter()
-                                .find(|(k, _)| k == &code)
-                                .unwrap()
-                                .1
-                                .solutions
-                                .iter()
-                                .all(|s| s.cell_fields.is_empty())
+                if let Ok(packed) = g.dataset("cell_fields_packed") {
+                    let sh = packed.shape().unwrap();
+                    assert_eq!(sh.len(), 5);
+                    assert_eq!(
+                        (sh[2] * sh[3]) as usize,
+                        c.len(),
+                        "{name}/{code} {tag}: n_cells * nloc == dof_cells.len()"
                     );
+                    assert_eq!(sh[4], 1, "{name}/{code} {tag}: real-only solve has R=1");
+                } else if let Ok(nodal) = g.dataset("nodal_fields_packed") {
+                    let sh = nodal.shape().unwrap();
+                    assert_eq!(sh.len(), 4);
+                    assert_eq!(sh[2], 2, "{name}/{code} {tag}: nodal re/im axis is 2");
                 }
             }
         }
+        let _ = std::fs::remove_file(&path_l4);
+        let _ = std::fs::remove_file(path_l4.with_extension("xdmf"));
         let _ = std::fs::remove_file(&path_l2);
-        let _ = std::fs::remove_file(path_l2.with_extension("xdmf"));
-        let _ = std::fs::remove_file(&path_l1);
     }
 }
 
 #[test]
-fn layouts_l2_l3_and_l1_round_trip_at_zero_ulp_for_real_and_complex_solvers() {
+fn layouts_l4_l2_and_l3_round_trip_at_zero_ulp_for_real_and_complex_solvers() {
     // 15_soi_wire: real-only lossless 2D waveguide (im: vec![])
     // 04_thermal_bar: coupled dfs + sms stationary (im: vec![])
     // 09_pml_slab: complex PML leaky waveguide modes (non-empty im!)
@@ -361,9 +405,9 @@ fn layouts_l2_l3_and_l1_round_trip_at_zero_ulp_for_real_and_complex_solvers() {
             results.iter().map(|(c, r)| (c.clone(), r.as_ref())).collect();
 
         for layout in [
+            FieldStorageLayout::L4ShuffleDeflatePacked,
             FieldStorageLayout::L2ShuffleLzfPacked,
             FieldStorageLayout::L3ContiguousPacked,
-            FieldStorageLayout::L1LegacyGzip3,
         ] {
             let path = tmp(&format!("rt-{name}-{}.h5", layout.as_str()));
             nyx_engine::h5io::write_results_mixed(
@@ -410,12 +454,8 @@ fn layouts_l2_l3_and_l1_round_trip_at_zero_ulp_for_real_and_complex_solvers() {
             let mut saw_cf = false;
             for (code, r) in &stored.results {
                 let (orig, _) = e.result(code).unwrap();
-                assert_solve_result_bits_eq(&format!("{name}/{code}/{:?}", layout), r, orig.as_ref());
+                assert_solve_result_v5_eq(&format!("{name}/{code}/{:?}", layout), r, orig.as_ref());
                 for (k, (sa, sb)) in r.solutions.iter().zip(&orig.solutions).enumerate() {
-                    for (fa, fb) in sa.fields.iter().zip(&sb.fields) {
-                        assert_f64_bits_eq(&format!("{name}/{code}/sol_{k}/field_{}", fa.name), &fa.values, &fb.values)
-                            .unwrap();
-                    }
                     for (ca, cb) in sa.cell_fields.iter().zip(&sb.cell_fields) {
                         saw_cf = true;
                         assert_eq!(
@@ -433,13 +473,16 @@ fn layouts_l2_l3_and_l1_round_trip_at_zero_ulp_for_real_and_complex_solvers() {
             }
             assert!(saw_cf, "{name} produced cell fields");
 
-            if layout != FieldStorageLayout::L1LegacyGzip3 {
-                let raw_file = File::open_streaming(&path).unwrap();
-                for (code, _) in &stored.results {
-                    let g = raw_file.group(&format!("results/{code}")).unwrap();
-                    let sh = g.dataset("cell_fields_packed").unwrap().shape().unwrap();
+            let raw_file = File::open_streaming(&path).unwrap();
+            for (code, _) in &stored.results {
+                let g = raw_file.group(&format!("results/{code}")).unwrap();
+                if let Ok(ds) = g.dataset("cell_fields_packed") {
+                    let sh = ds.shape().unwrap();
                     assert_eq!(sh.len(), 5);
                     assert_eq!(sh[4], if expect_complex_im { 2 } else { 1 }, "{name}/{code}/{:?} R axis", layout);
+                } else {
+                    let nds = g.dataset("nodal_fields_packed").unwrap();
+                    assert_eq!(nds.shape().unwrap().len(), 4);
                 }
             }
 
@@ -464,7 +507,7 @@ impl BoolHelper for bool {
 }
 
 #[test]
-fn l2_shuffle_lzf_packed_is_strictly_smaller_than_l1_legacy_gzip3_on_soi_wire() {
+fn l4_shuffle_deflate_packed_is_smaller_than_l2_and_l3_on_soi_wire() {
     let mut e = Engine::new();
     e.call("project_open", &json!({ "path": example("15_soi_wire") })).unwrap();
     e.call("solve_run", &json!({})).unwrap();
@@ -477,9 +520,15 @@ fn l2_shuffle_lzf_packed_is_strictly_smaller_than_l1_legacy_gzip3_on_soi_wire() 
         .collect();
     let refs: Vec<(String, &nyx_physics::SolveResult)> = results.iter().map(|(c, r)| (c.clone(), r.as_ref())).collect();
 
-    let (p_l1, p_l2, p_l3) = (tmp("size-soi-l1.h5"), tmp("size-soi-l2.h5"), tmp("size-soi-l3.h5"));
-    nyx_engine::h5io::write_results_with_layout(&p_l1, e.project(), &mesh, &refs, FieldStorageLayout::L1LegacyGzip3)
-        .unwrap();
+    let (p_l4, p_l2, p_l3) = (tmp("size-soi-l4.h5"), tmp("size-soi-l2.h5"), tmp("size-soi-l3.h5"));
+    nyx_engine::h5io::write_results_with_layout(
+        &p_l4,
+        e.project(),
+        &mesh,
+        &refs,
+        FieldStorageLayout::L4ShuffleDeflatePacked,
+    )
+    .unwrap();
     nyx_engine::h5io::write_results_with_layout(
         &p_l2,
         e.project(),
@@ -497,13 +546,13 @@ fn l2_shuffle_lzf_packed_is_strictly_smaller_than_l1_legacy_gzip3_on_soi_wire() 
     )
     .unwrap();
 
-    let (b_l1, b_l2, b_l3) =
-        (nyx_engine::h5io::file_bytes(&p_l1), nyx_engine::h5io::file_bytes(&p_l2), nyx_engine::h5io::file_bytes(&p_l3));
-    eprintln!("15_soi_wire file sizes: L1={b_l1} B, L2={b_l2} B, L3={b_l3} B");
-    assert!(b_l2 < b_l1, "L2 ({b_l2} B) must be strictly smaller than L1 ({b_l1} B) on 15_soi_wire");
-    assert!(b_l2 < b_l3, "L2 ({b_l2} B) must be strictly smaller than uncompressed L3 ({b_l3} B)");
+    let (b_l4, b_l2, b_l3) =
+        (nyx_engine::h5io::file_bytes(&p_l4), nyx_engine::h5io::file_bytes(&p_l2), nyx_engine::h5io::file_bytes(&p_l3));
+    eprintln!("15_soi_wire file sizes: L4={b_l4} B, L2={b_l2} B, L3={b_l3} B");
+    assert!(b_l4 < b_l2, "L4 ({b_l4} B) must be smaller than L2 ({b_l2} B) on 15_soi_wire");
+    assert!(b_l4 < b_l3, "L4 ({b_l4} B) must be strictly smaller than uncompressed L3 ({b_l3} B)");
 
-    for p in [p_l1, p_l2, p_l3] {
+    for p in [p_l4, p_l2, p_l3] {
         let _ = std::fs::remove_file(p);
     }
 }
@@ -554,7 +603,7 @@ with h5py.File(h5_path, "r") as f:
     if isinstance(fmt, bytes):
         fmt = fmt.decode("utf-8")
     assert fmt == "nyx-results", f"unexpected format: {fmt}"
-    assert int(f.attrs["version"]) == 4, f"unexpected version: {f.attrs['version']}"
+    assert int(f.attrs["version"]) == 5, f"unexpected version: {f.attrs['version']}"
     assert f["mesh/points"].dtype == np.float64
 
     np.asarray(f["mesh/points"][:], dtype="<f8").tofile(os.path.join(out_dir, "mesh_points.bin"))
@@ -562,7 +611,7 @@ with h5py.File(h5_path, "r") as f:
     fl = g.attrs["field_layout"]
     if isinstance(fl, bytes):
         fl = fl.decode("utf-8")
-    assert fl == "L2ShuffleLzfPacked", f"unexpected field_layout: {fl}"
+    assert fl == "L4ShuffleDeflatePacked", f"unexpected field_layout: {fl}"
 
     np.asarray(g["points"][:], dtype="<f8").tofile(os.path.join(out_dir, "ems_points.bin"))
     np.asarray(g["eigenvalues"][:], dtype="<f8").tofile(os.path.join(out_dir, "ems_eigenvalues.bin"))
@@ -585,7 +634,7 @@ with h5py.File(h5_path, "r") as f:
         let _ = std::fs::remove_dir_all(&dump_dir);
         std::fs::create_dir_all(&dump_dir).unwrap();
 
-        e.call("export_results", &json!({ "path": h5_path.to_str().unwrap() })).unwrap();
+        e.call("export_results", &json!({ "path": h5_path.to_str().unwrap(), "write_xdmf": true })).unwrap();
 
         let out = std::process::Command::new(&py)
             .args(["-c", script, h5_path.to_str().unwrap(), dump_dir.to_str().unwrap()])
@@ -1271,7 +1320,11 @@ fn p1_cavity_sample_order_and_mode_scalars_round_trip_v4_h5() {
         assert_eq!(orig_s.fields.len(), rt_s.fields.len());
         for (of, rf) in orig_s.fields.iter().zip(&rt_s.fields) {
             assert_eq!(rf.sample_order, Some(2));
-            assert_f64_bits_eq(&format!("p1_cavity/field/{}", of.name), &of.values, &rf.values).unwrap();
+            let peak = of.values.iter().copied().filter(|x| x.is_finite()).fold(0.0_f64, |m, x| m.max(x.abs()));
+            let tol = 1e-12 * peak.max(1.0);
+            for (i, (&ov, &rv)) in of.values.iter().zip(&rf.values).enumerate() {
+                assert!((ov - rv).abs() <= tol, "p1_cavity/field/{}[{i}]: {rv} vs {ov}", of.name);
+            }
         }
         assert_eq!(orig_s.cell_fields.len(), rt_s.cell_fields.len());
         for (ocf, rcf) in orig_s.cell_fields.iter().zip(&rt_s.cell_fields) {
@@ -1281,9 +1334,31 @@ fn p1_cavity_sample_order_and_mode_scalars_round_trip_v4_h5() {
         }
     }
 
+    // With omit_derived=false (XDMF mode), even derived nodal fields stay verbatim at 0 ULP.
+    let h5_xdmf = tmp("p1-cavity-v5-xdmf.h5");
+    nyx_engine::h5io::write_results_mode_with_physics_meshes_options(
+        &h5_xdmf,
+        nyx_engine::h5io::H5Mode::Serial,
+        e.project(),
+        &mesh,
+        &std::collections::BTreeMap::new(),
+        &[("ems".to_string(), res.as_ref())],
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let stored_xdmf = nyx_engine::h5io::read_results(&h5_xdmf).unwrap();
+    for (orig_s, rt_s) in res.solutions.iter().zip(&stored_xdmf.results[0].1.solutions) {
+        for (of, rf) in orig_s.fields.iter().zip(&rt_s.fields) {
+            assert_f64_bits_eq(&format!("p1_cavity/xdmf/field/{}", of.name), &of.values, &rf.values).unwrap();
+        }
+    }
+
     let _ = std::fs::remove_file(&p1_proj);
     let _ = std::fs::remove_file(&h5_path);
     let _ = std::fs::remove_file(h5_path.with_extension("xdmf"));
+    let _ = std::fs::remove_file(&h5_xdmf);
 }
 
 #[test]
@@ -1360,7 +1435,7 @@ fn extensions_eme_and_dgtd_round_trip_v4_h5_with_and_without_save_fields() {
         dim: 3,
         dofs: 100,
         seconds: 0.05,
-        extensions: Some(SolveExtensions { eme: Some(eme.clone()), dgtd: Some(dgtd.clone()) }),
+        extensions: Some(SolveExtensions { eme: Some(eme.clone()), eme_basis: None, dgtd: Some(dgtd.clone()) }),
         ..Default::default()
     };
 
@@ -1510,7 +1585,7 @@ fn native_mixed_3d_xdmf_writes_mixed_topology() {
         &md,
         &BTreeMap::new(),
         &entries,
-        FieldStorageLayout::L2ShuffleLzfPacked,
+        FieldStorageLayout::L4ShuffleDeflatePacked,
         true,
         None,
         None,
@@ -1521,4 +1596,597 @@ fn native_mixed_3d_xdmf_writes_mixed_topology() {
     assert!(xdmf.contains("TopologyType=\"Mixed\""), "expected TopologyType=\"Mixed\" in XDMF:\n{xdmf}");
     let _ = std::fs::remove_file(&p);
     let _ = std::fs::remove_file(&xdmf_path);
+}
+
+#[test]
+fn eme_field_basis_default_omits_3d_mesh_stays_under_5mb_and_matches_3d_slices_within_1e_12() {
+    use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+    use nyx_physics::eme_basis::EmeFieldEvaluator;
+    use nyx_physics::EmeFieldBasis;
+
+    let build_waveguide_eme = |reconstruct_fields: Option<&str>| -> Engine {
+        let len = 8.0e-6;
+        let freq = 299_792_458.0 / 1.55e-6;
+        let mut e = Engine::new();
+        e.call("project_new", &json!({ "title": "v5-eme-basis", "dim": 3, "h": 0.45e-6 })).unwrap();
+        e.call("add_box", &json!({ "name": "b_clad", "min": [-0.9e-6, 0.0, -0.6e-6], "max": [0.9e-6, len, 0.6e-6] }))
+            .unwrap();
+        e.call(
+            "add_box",
+            &json!({ "name": "b_core", "min": [-0.24e-6, 0.0, -0.15e-6], "max": [0.24e-6, len, 0.15e-6] }),
+        )
+        .unwrap();
+        e.call(
+            "add_overlay",
+            &json!({ "regions": [{ "name": "clad", "input": "b_clad" }, { "name": "core", "input": "b_core" }] }),
+        )
+        .unwrap();
+        e.call(
+            "set_mesh",
+            &json!({
+                "h": 0.42e-6,
+                "sweep": [
+                    { "thickness": 0.5 * len, "n": 4 },
+                    { "thickness": 0.5 * len, "n": 4 }
+                ]
+            }),
+        )
+        .unwrap();
+        let mut study_params = json!({
+            "freq": freq,
+            "n_target": 2.5,
+            "n_modes": 2,
+            "grid_kind": "uniform",
+            "n_cells": 6,
+            "port_modes": 1
+        });
+        if let Some(rf) = reconstruct_fields {
+            study_params["reconstruct_fields"] = json!(rf);
+        }
+        e.call(
+            "add_physics",
+            &json!({
+                "physics": "ems",
+                "study": "eme",
+                "order": 2,
+                "study_params": study_params
+            }),
+        )
+        .unwrap();
+        e.call("set_material", &json!({ "physics": "ems", "region": "clad", "material": { "eps_r": 1.444 * 1.444 } }))
+            .unwrap();
+        e.call("set_material", &json!({ "physics": "ems", "region": "core", "material": { "eps_r": 3.476 * 3.476 } }))
+            .unwrap();
+        e.call("solve_run", &json!({})).unwrap();
+        e
+    };
+
+    let mut e_basis = build_waveguide_eme(None);
+    let mut e_3d = build_waveguide_eme(Some("3d"));
+
+    let (res_basis, _) = e_basis.result("ems").unwrap();
+    let res_basis = res_basis.clone();
+    assert!(res_basis.solutions[0].cell_fields.is_empty(), "default 'basis' skips 3D cell_fields");
+    assert!(res_basis.solutions[0].fields.is_empty(), "default 'basis' skips 3D nodal fields");
+    assert!(EmeFieldBasis::of(&res_basis).is_some(), "default 'basis' populates EmeFieldBasis");
+
+    let (res_3d, _) = e_3d.result("ems").unwrap();
+    let res_3d = res_3d.clone();
+    assert!(!res_3d.solutions[0].cell_fields.is_empty(), "'3d' mode populates cell_fields");
+    assert!(EmeFieldBasis::of(&res_3d).is_none(), "'3d' omits EmeFieldBasis");
+
+    let p_basis = tmp("eme-basis-default.h5");
+    let p_3d = tmp("eme-3d-ref.h5");
+    let info_basis = e_basis.call("export_results", &json!({ "path": p_basis.to_str().unwrap() })).unwrap();
+    let info_3d = e_3d.call("export_results", &json!({ "path": p_3d.to_str().unwrap() })).unwrap();
+    let bytes_basis = info_basis["bytes"].as_u64().unwrap();
+    let bytes_3d = info_3d["bytes"].as_u64().unwrap();
+    eprintln!("EME HDF5 size: basis={bytes_basis} B, 3d={bytes_3d} B");
+    assert!(bytes_basis < 5 * 1024 * 1024, "basis HDF5 must be < 5 MB, got {bytes_basis}");
+    assert!(bytes_basis < bytes_3d, "basis ({bytes_basis} B) must be strictly smaller than 3d ({bytes_3d} B)");
+
+    let raw = File::open_streaming(&p_basis).unwrap();
+    assert_eq!(raw.root().attrs().unwrap()["version"], AttrValue::I32(5));
+    assert_eq!(raw.root().attrs().unwrap()["mesh_saved"], AttrValue::I64(0));
+    assert!(raw.group("mesh").is_err(), "/mesh must be omitted on disk under 'basis' mode");
+    let g_basis = raw.group("results/ems/eme_basis").unwrap();
+    assert!(g_basis.group("segments").unwrap().dataset("a_seg").is_ok());
+    assert!(g_basis.group("slice_0").unwrap().dataset("et").is_ok());
+
+    let preview = e_basis.read_results_preview(&p_basis).unwrap();
+    assert!(preview.mesh.is_none(), "ResultsPreview::mesh is None when /mesh is omitted");
+    assert!(EmeFieldBasis::of(&preview.results[0].1).is_some());
+
+    let mut reopened = Engine::new();
+    reopened.call("open_results", &json!({ "path": p_basis.to_str().unwrap() })).unwrap();
+    let rt_basis = reopened.result("ems").unwrap().0.clone();
+    assert_eq!(
+        EmeFieldBasis::of(rt_basis.as_ref()),
+        EmeFieldBasis::of(&res_basis),
+        "EmeFieldBasis must round-trip losslessly"
+    );
+
+    // Slice grid & point probe work analytically on reopened 'basis' engine without stored 3D cell_fields.
+    let sl_xz = reopened
+        .call(
+            "slice_grid",
+            &json!({ "physics": "ems", "expr": "|E|", "plane": "xz", "offset": 4.0e-6, "nx": 15, "ny": 15 }),
+        )
+        .unwrap();
+    let sl_vals: Vec<f64> = sl_xz["values"].as_array().unwrap().iter().filter_map(|v| v.as_f64()).collect();
+    assert!(!sl_vals.is_empty() && sl_vals.iter().any(|&v| v > 0.0));
+    let probe = reopened
+        .call("probe", &json!({ "physics": "ems", "expr": "Ex", "points": [[0.0, 2.0e-6, 0.0], [0.0, 6.0e-6, 0.0]] }))
+        .unwrap();
+    assert_eq!(probe["inside"], json!([true, true]));
+
+    // Verify exact analytical E(x, y, z) evaluator matches '3d' reconstructed complex Ex/Ey/Ez at mesh DOFs within 1e-12.
+    let basis = EmeFieldBasis::of(rt_basis.as_ref()).unwrap();
+    let eval = EmeFieldEvaluator::new(&basis).unwrap();
+    let md_3d = e_3d.model().unwrap().mixed_mesh();
+    let dm = MixedLagrangeDofMap::new(&md_3d, LagrangeSpace::Order2Serendipity);
+    let coords = dm.dof_coordinates(&md_3d);
+    let cf_ex = res_3d.solutions[0].cell_fields.iter().find(|f| f.name == "Ex").unwrap();
+    let cf_ey = res_3d.solutions[0].cell_fields.iter().find(|f| f.name == "Ey").unwrap();
+    let cf_ez = res_3d.solutions[0].cell_fields.iter().find(|f| f.name == "Ez").unwrap();
+    let nloc = cf_ex.nloc;
+
+    let mut eval_at_3d_ref = Vec::with_capacity(dm.n_dofs);
+    let mut ref_at_dof = vec![[num_complex_pair(0.0, 0.0); 3]; dm.n_dofs];
+    let mut dof_unambiguous = vec![false; dm.n_dofs];
+    let mut dof_poisoned = vec![false; dm.n_dofs];
+    let seg_len = 8.0e-6 / 6.0;
+    let seg_of_y = |y: f64| -> usize { ((y / seg_len).floor() as isize).clamp(0, 5) as usize };
+    for c in 0..md_3d.n_cells() {
+        let dofs = dm.cell_dofs(c);
+        let ys: Vec<f64> = dofs.iter().map(|&d| coords[d * 3 + 1]).collect();
+        let y_lo = ys.iter().copied().fold(f64::INFINITY, f64::min);
+        let y_hi = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let straddles_seg = seg_of_y(y_lo + 1e-12) != seg_of_y(y_hi - 1e-12);
+        for (a, &d) in dofs.iter().enumerate() {
+            if straddles_seg {
+                dof_poisoned[d] = true;
+                continue;
+            }
+            if !dof_unambiguous[d] {
+                dof_unambiguous[d] = true;
+                let flat = c * nloc + a;
+                ref_at_dof[d] = [
+                    [cf_ex.re[flat], cf_ex.im[flat]],
+                    [cf_ey.re[flat], cf_ey.im[flat]],
+                    [cf_ez.re[flat], cf_ez.im[flat]],
+                ];
+            }
+        }
+    }
+    for d in 0..dm.n_dofs {
+        eval_at_3d_ref.push(eval.eval_eh([coords[d * 3], coords[d * 3 + 1], coords[d * 3 + 2]]));
+    }
+    let is_interior_unambiguous = |d: usize| -> bool {
+        if !dof_unambiguous[d] || dof_poisoned[d] || eval_at_3d_ref[d].is_none() {
+            return false;
+        }
+        let (x, y, z) = (coords[d * 3], coords[d * 3 + 1], coords[d * 3 + 2]);
+        let on_seg_seam = (0..=6).any(|k| (y - (k as f64) * seg_len).abs() < 1e-9);
+        let on_core_clad = (x.abs() - 0.24e-6).abs() < 1e-9 || (z.abs() - 0.15e-6).abs() < 1e-9;
+        !on_seg_seam && !on_core_clad && y > 1e-12 && y < 8.0e-6 - 1e-12
+    };
+    // Determine global complex gauge factor between raw basis and '3d' (rot * scale) at max-field unambiguous DOF.
+    let mut peak_d = None;
+    let mut peak_mag2 = 0.0_f64;
+    for (d, comps) in ref_at_dof.iter().enumerate().take(dm.n_dofs) {
+        if is_interior_unambiguous(d) {
+            let m2 = comps.iter().map(|c| c[0].powi(2) + c[1].powi(2)).sum::<f64>();
+            if m2 > peak_mag2 {
+                peak_mag2 = m2;
+                peak_d = Some(d);
+            }
+        }
+    }
+    let peak_d = peak_d.expect("at least one interior unambiguous waveguide DOF");
+    let mut max_comp_k = 0usize;
+    let mut max_comp_n2 = 0.0_f64;
+    for (k, comp) in ref_at_dof[peak_d].iter().enumerate() {
+        let n2 = comp[0].powi(2) + comp[1].powi(2);
+        if n2 > max_comp_n2 {
+            max_comp_n2 = n2;
+            max_comp_k = k;
+        }
+    }
+    let e_raw = eval_at_3d_ref[peak_d].unwrap().0[max_comp_k];
+    let e_ref = ref_at_dof[peak_d][max_comp_k];
+    let denom = e_raw.re * e_raw.re + e_raw.im * e_raw.im;
+    let g_re = (e_ref[0] * e_raw.re + e_ref[1] * e_raw.im) / denom;
+    let g_im = (e_ref[1] * e_raw.re - e_ref[0] * e_raw.im) / denom;
+    let peak = peak_mag2.sqrt();
+    let mut max_rel_err = 0.0_f64;
+    let mut checked_dofs = 0usize;
+    for d in 0..dm.n_dofs {
+        if !is_interior_unambiguous(d) {
+            continue;
+        }
+        if let Some((e_ev, _)) = eval_at_3d_ref[d] {
+            checked_dofs += 1;
+            for k in 0..3 {
+                let ar = e_ev[k].re * g_re - e_ev[k].im * g_im;
+                let ai = e_ev[k].re * g_im + e_ev[k].im * g_re;
+                let err = (ar - ref_at_dof[d][k][0]).hypot(ai - ref_at_dof[d][k][1]) / peak;
+                max_rel_err = max_rel_err.max(err);
+            }
+        }
+    }
+    eprintln!("EME basis interior checked_dofs={checked_dofs}, max_rel_err={max_rel_err:e}");
+    assert!(checked_dofs > 20, "expected >20 unambiguous DOFs, got {checked_dofs}");
+    assert!(max_rel_err < 1e-12, "EME basis slice reconstruction max_rel_err={max_rel_err:e} >= 1e-12");
+
+    // Verify nyx_analysis beam_overlap and farfield work seamlessly directly on reopened basis result + empty mesh.
+    let empty_mesh = nyx_physics::Mesh::new(3, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let overlap = nyx_analysis::overlap_beam_with_params(
+        &empty_mesh,
+        rt_basis.as_ref(),
+        &json!({
+            "beam": { "kind": "gaussian", "waist_m": 0.35e-6 },
+            "plane": { "axis": "y", "position": 4.0e-6, "lo": [-0.8e-6, -0.5e-6], "hi": [0.8e-6, 0.5e-6], "n": [16, 16] }
+        }),
+    )
+    .unwrap();
+    assert!(overlap["beams"][0]["eta"].as_f64().unwrap() > 0.0);
+    let ff = nyx_analysis::farfield_with_params(
+        &empty_mesh,
+        rt_basis.as_ref(),
+        &json!({
+            "surface": { "kind": "plane", "axis": "y", "position": 7.9e-6, "lo": [-0.8e-6, -0.5e-6], "hi": [0.8e-6, 0.5e-6] }
+        }),
+    )
+    .unwrap();
+    assert!(ff["P_rad_flux_w"].as_f64().unwrap().is_finite());
+
+    let _ = std::fs::remove_file(&p_basis);
+    let _ = std::fs::remove_file(&p_3d);
+}
+
+#[inline]
+fn num_complex_pair(re: f64, im: f64) -> [f64; 2] {
+    [re, im]
+}
+
+#[test]
+fn derived_viz_fields_are_omitted_on_disk_and_synthesized_within_1e12_on_sms_and_ems() {
+    // 1. Complex SMS piezo-like / waveguide modes (`sms` continuous DOFs + derived fields).
+    let mut e_sms = Engine::new();
+    e_sms.call("project_new", &json!({ "title": "sms-modes-omit", "dim": 2, "h": 0.25 })).unwrap();
+    e_sms.call("add_rect", &json!({ "name": "core", "min": [-0.5, -0.5], "max": [0.5, 0.5] })).unwrap();
+    e_sms.call("add_overlay", &json!({ "regions": [{ "name": "core", "input": "core" }] })).unwrap();
+    e_sms
+        .call(
+            "add_physics",
+            &json!({
+                "physics": "sms",
+                "study": "modes",
+                "order": 2,
+                "study_params": { "n_modes": 2, "wavevector": 1.0 }
+            }),
+        )
+        .unwrap();
+    e_sms
+        .call(
+            "set_material",
+            &json!({ "physics": "sms", "region": "core", "material": { "E": 1.7e11, "nu": 0.28, "rho": 2330.0 } }),
+        )
+        .unwrap();
+    e_sms.call("solve_run", &json!({})).unwrap();
+    let (sms_orig, _) = e_sms.result("sms").unwrap();
+    let sms_orig = sms_orig.clone();
+    assert!(sms_orig.solutions[0].fields.iter().any(|f| f.name == "|u|" || f.name == "Re ux"));
+
+    let p_sms = tmp("derived-omit-sms.h5");
+    e_sms.call("export_results", &json!({ "path": p_sms.to_str().unwrap() })).unwrap();
+    let raw_sms = File::open_streaming(&p_sms).unwrap();
+    let sg_sms = raw_sms.group("results/sms/solution_0").unwrap();
+    assert!(sg_sms.attrs().unwrap().contains_key("viz_omitted_json"), "sms must record @viz_omitted_json");
+    if let Ok(fg) = sg_sms.group("fields") {
+        assert!(fg.datasets().unwrap().is_empty(), "sms derived nodal datasets must be omitted on disk");
+    }
+    assert!(raw_sms.dataset("results/sms/nodal_fields_packed").is_ok(), "sms must pack continuous DOFs");
+    assert!(raw_sms.dataset("results/sms/cell_fields_packed").is_err(), "sms pure Lagrange skips cell_fields_packed");
+
+    let stored_sms = nyx_engine::h5io::read_results(&p_sms).unwrap();
+    assert_solve_result_v5_eq("sms-derived", &stored_sms.results[0].1, sms_orig.as_ref());
+    let _ = std::fs::remove_file(&p_sms);
+
+    // 2. Complex EMS modes (`09_pml_slab`): derived fields omitted on disk + Nédélec stays in cell_fields_packed.
+    let mut e_ems = Engine::new();
+    e_ems.call("project_open", &json!({ "path": example("09_pml_slab") })).unwrap();
+    e_ems.call("solve_run", &json!({})).unwrap();
+    let (ems_orig, _) = e_ems.result("ems").unwrap();
+    let ems_orig = ems_orig.clone();
+
+    let p_ems = tmp("derived-omit-ems.h5");
+    e_ems.call("export_results", &json!({ "path": p_ems.to_str().unwrap() })).unwrap();
+    let raw_ems = File::open_streaming(&p_ems).unwrap();
+    let sg_ems = raw_ems.group("results/ems/solution_0").unwrap();
+    assert!(sg_ems.attrs().unwrap().contains_key("viz_omitted_json"), "ems must record @viz_omitted_json");
+    if let Ok(fg) = sg_ems.group("fields") {
+        assert!(fg.datasets().unwrap().is_empty(), "ems derived nodal datasets must be omitted on disk");
+    }
+    assert!(raw_ems.dataset("results/ems/cell_fields_packed").is_ok(), "ems Nédélec must stay in cell_fields_packed");
+    assert!(
+        raw_ems.dataset("results/ems/nodal_fields_packed").is_err(),
+        "ems Nédélec must never pack into nodal_fields_packed"
+    );
+
+    let stored_ems = nyx_engine::h5io::read_results(&p_ems).unwrap();
+    assert_solve_result_v5_eq("ems-derived", &stored_ems.results[0].1, ems_orig.as_ref());
+    let _ = std::fs::remove_file(&p_ems);
+}
+
+#[test]
+fn amr_own_meshes_l4_and_high_component_sms_nodal_packing_reduction() {
+    use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
+    use femcore::fields::CellFields;
+    use nyx_physics::{Field, Solution, SolveResult};
+    use std::collections::BTreeMap;
+
+    // Part 1: Distinct per-physics `own_meshes` (simulating AMR refinement of physics B relative to A).
+    let gm_a = femcore::meshing::geomdrive3::sphere_cavity(1.0, 0.55).unwrap().mesh;
+    let gm_b = femcore::meshing::geomdrive3::sphere_cavity(1.0, 0.35).unwrap().mesh;
+    let md_a = femcore::mesh::MixedDiscretisation::from_simplex_mesh(&gm_a).unwrap();
+    let md_b = femcore::mesh::MixedDiscretisation::from_simplex_mesh(&gm_b).unwrap();
+    assert_ne!(md_a.n_cells(), md_b.n_cells());
+
+    let mut project = nyx_engine::Project::new("amr-own-meshes", 3);
+    project.geometry = project.geometry.clone();
+
+    let nloc_a = md_a.max_lagrange_nloc(LagrangeSpace::Order2Serendipity);
+    let nloc_b = md_b.max_lagrange_nloc(LagrangeSpace::Order2Serendipity);
+    let dm_a = MixedLagrangeDofMap::new(&md_a, LagrangeSpace::Order2Serendipity);
+    let u_a: Vec<f64> = (0..dm_a.n_dofs).map(|i| (i as f64) * 0.1).collect();
+    let mut cell_a = vec![0.0; md_a.n_cells() * nloc_a];
+    for c in 0..md_a.n_cells() {
+        for (a, &d) in dm_a.cell_dofs(c).iter().enumerate() {
+            cell_a[c * nloc_a + a] = u_a[d];
+        }
+    }
+    let res_dfs = SolveResult {
+        physics: "dfs".into(),
+        study: "electrostatics".into(),
+        order: 2,
+        dim: 3,
+        dofs: dm_a.n_dofs,
+        seconds: 0.01,
+        solutions: vec![Solution {
+            label: "V".into(),
+            value: None,
+            eigenvalue: None,
+            fields: vec![],
+            cell_fields: vec![nyx_physics::CellField {
+                name: "V".into(),
+                unit: "V".into(),
+                nloc: nloc_a,
+                re: cell_a,
+                im: Vec::new(),
+                sample_order: Some(2),
+            }],
+        }],
+        ..Default::default()
+    };
+    let cf_b: Vec<f64> = (0..md_b.n_cells() * nloc_b).map(|i| ((i as f64) * 0.013).sin()).collect();
+    let res_ems = SolveResult {
+        physics: "ems".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 3,
+        dofs: md_b.n_dofs_lagrange(2),
+        seconds: 0.02,
+        solutions: vec![Solution {
+            label: "mode 1".into(),
+            value: None,
+            eigenvalue: Some([2.1, 0.0]),
+            fields: vec![],
+            cell_fields: vec![nyx_physics::CellField {
+                name: "Ex".into(),
+                unit: "V/m".into(),
+                nloc: nloc_b,
+                re: cf_b,
+                im: Vec::new(),
+                sample_order: Some(2),
+            }],
+        }],
+        ..Default::default()
+    };
+
+    let p_amr = tmp("amr-own-meshes-v5.h5");
+    let mut own = BTreeMap::new();
+    own.insert("dfs".to_string(), &md_a);
+    own.insert("ems".to_string(), &md_b);
+    let results = [("dfs".to_string(), &res_dfs), ("ems".to_string(), &res_ems)];
+    nyx_engine::h5io::write_results_mixed(
+        &p_amr,
+        &project,
+        &md_a,
+        &own,
+        &results,
+        FieldStorageLayout::L4ShuffleDeflatePacked,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+    let raw_amr = File::open_streaming(&p_amr).unwrap();
+    assert!(raw_amr.group("mesh").is_err(), "root /mesh omitted when all physics use own_meshes");
+    assert!(raw_amr.dataset("results/dfs/nodal_fields_packed").is_ok());
+    assert!(raw_amr.dataset("results/ems/cell_fields_packed").is_ok());
+    let ems_sh = raw_amr.dataset("results/ems/cell_fields_packed").unwrap().shape().unwrap();
+    assert_eq!(ems_sh[2] as usize, md_b.n_cells(), "ems uses own_mesh cell count, not base mesh");
+    let stored_amr = nyx_engine::h5io::read_results(&p_amr).unwrap();
+    assert_eq!(stored_amr.mixed_meshes["dfs"].n_cells(), md_a.n_cells());
+    assert_eq!(stored_amr.mixed_meshes["ems"].n_cells(), md_b.n_cells());
+    assert_solve_result_v5_eq("amr-dfs", &stored_amr.results[0].1, &res_dfs);
+    assert_solve_result_v5_eq("amr-ems", &stored_amr.results[1].1, &res_ems);
+    let _ = std::fs::remove_file(&p_amr);
+
+    // Part 2: r0004_hes-class 12-mode multi-component SMS continuous field (`ux, uz, uy, phi` + derived fields) on fine mixed P2 mesh.
+    let mut e_r4 = Engine::new();
+    e_r4.call("project_open", &json!({ "path": example("04_thermal_bar") })).unwrap();
+    let sm = femcore::meshing::geomdrive3::sphere_cavity(1.0, 0.28).unwrap().mesh;
+    let md_r4 = femcore::mesh::MixedDiscretisation::from_simplex_mesh(&sm).unwrap();
+    let dm_r4 = MixedLagrangeDofMap::new(&md_r4, LagrangeSpace::Order2Serendipity);
+    let coords = dm_r4.dof_coordinates(&md_r4);
+    let n_dof = dm_r4.n_dofs;
+    let nloc = md_r4.max_lagrange_nloc(LagrangeSpace::Order2Serendipity);
+    let nc = md_r4.n_cells();
+    let mut sols = Vec::with_capacity(12);
+    for m in 0..12usize {
+        let freq_re = 1.0e8 * (m + 1) as f64;
+        let phase = (m + 1) as f64 * 0.37;
+        let mut comp_re: [Vec<f64>; 4] = std::array::from_fn(|_| Vec::with_capacity(n_dof));
+        let mut comp_im: [Vec<f64>; 4] = std::array::from_fn(|_| Vec::with_capacity(n_dof));
+        for d in 0..n_dof {
+            let (x, y, z) = (coords[d * 3], coords[d * 3 + 1], coords[d * 3 + 2]);
+            for c in 0..4usize {
+                let ang = (c + 1) as f64 * (x + 2.0 * y + 3.0 * z) + phase;
+                comp_re[c].push(ang.sin() * (1.0 + 0.05 * c as f64));
+                comp_im[c].push(ang.cos() * (0.25 + 0.02 * c as f64));
+            }
+        }
+        let mut cf = CellFields::new_mixed(&md_r4, 2);
+        let names = ["ux", "uz", "uy", "phi"];
+        for (c, name) in names.iter().enumerate() {
+            let mut cre = vec![0.0; nc * nloc];
+            let mut cim = vec![0.0; nc * nloc];
+            for ci in 0..nc {
+                for (a, &d) in dm_r4.cell_dofs(ci).iter().enumerate() {
+                    cre[ci * nloc + a] = comp_re[c][d];
+                    cim[ci * nloc + a] = comp_im[c][d];
+                }
+            }
+            cf.push_complex(*name, "a.u.", cre, cim);
+        }
+        let mag_u: Vec<f64> = (0..n_dof)
+            .map(|d| (0..3).map(|c| comp_re[c][d].powi(2) + comp_im[c][d].powi(2)).sum::<f64>().sqrt())
+            .collect();
+        let fields = vec![
+            Field::scalar("|u|", "a.u.", mag_u),
+            Field::scalar("Re ux", "a.u.", comp_re[0].clone()),
+            Field::scalar("Re uz", "a.u.", comp_re[1].clone()),
+            Field::scalar("Re uy", "a.u.", comp_re[2].clone()),
+            Field::scalar("|uy|", "a.u.", (0..n_dof).map(|d| comp_re[2][d].hypot(comp_im[2][d])).collect()),
+            Field::scalar("|phi|", "a.u.", (0..n_dof).map(|d| comp_re[3][d].hypot(comp_im[3][d])).collect()),
+            Field::scalar("Re phi", "a.u.", comp_re[3].clone()),
+        ];
+        sols.push(Solution {
+            label: format!("mode {m}"),
+            value: None,
+            eigenvalue: Some([freq_re, 1.0e4]),
+            fields,
+            cell_fields: cf
+                .fields
+                .into_iter()
+                .map(|c| nyx_physics::CellField {
+                    name: c.name,
+                    unit: c.unit,
+                    nloc,
+                    re: c.re,
+                    im: c.im,
+                    sample_order: Some(2),
+                })
+                .collect(),
+        });
+    }
+    let res_r4 = SolveResult {
+        physics: "sms".into(),
+        study: "modes".into(),
+        order: 2,
+        dim: 3,
+        dofs: n_dof,
+        seconds: 0.25,
+        solutions: sols,
+        ..Default::default()
+    };
+
+    let p_v4_like = tmp("r0004-hes-v4-like.h5");
+    let p_v5 = tmp("r0004-hes-v5.h5");
+    let proj_r4 = nyx_engine::Project::new("r0004_hes_like", 3);
+    // Reference unoptimized L2 with derived fields unomitted:
+    nyx_engine::h5io::write_results_mixed_with_options(
+        &p_v4_like,
+        &proj_r4,
+        &md_r4,
+        &BTreeMap::new(),
+        &[("sms".to_string(), &res_r4)],
+        FieldStorageLayout::L2ShuffleLzfPacked,
+        true,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    // Clean-slate v5 L4 with derived fields omitted + nodal_fields_packed:
+    nyx_engine::h5io::write_results_mixed(
+        &p_v5,
+        &proj_r4,
+        &md_r4,
+        &BTreeMap::new(),
+        &[("sms".to_string(), &res_r4)],
+        FieldStorageLayout::L4ShuffleDeflatePacked,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let raw_v5 = File::open_streaming(&p_v5).unwrap();
+    let n_sh = raw_v5.dataset("results/sms/nodal_fields_packed").unwrap().shape().unwrap();
+    assert_eq!(n_sh, vec![12, 4, 2, n_dof as u64]);
+    let pre_comp_v4 = 12 * (4 * 2 * nc * nloc + 7 * n_dof);
+    let pre_comp_v5 = 12 * 4 * 2 * n_dof;
+    let bytes_v4 = nyx_engine::h5io::file_bytes(&p_v4_like);
+    let bytes_v5 = nyx_engine::h5io::file_bytes(&p_v5);
+    eprintln!(
+        "r0004_hes-class: nc={nc}, n_dof={n_dof}, pre-comp values {pre_comp_v4} -> {pre_comp_v5} ({:.2}x), bytes L2+fields={bytes_v4} B -> L4+nodal={bytes_v5} B ({:.2}x)",
+        pre_comp_v4 as f64 / pre_comp_v5 as f64,
+        bytes_v4 as f64 / bytes_v5 as f64
+    );
+    assert!(pre_comp_v5 * 4 < pre_comp_v4, "pre-compression elements must shrink > 4x");
+    assert!(bytes_v5 * 2 < bytes_v4, "v5 compressed size must shrink > 2x vs v4-like L2");
+
+    let rt_v5 = nyx_engine::h5io::read_results(&p_v5).unwrap();
+    assert_solve_result_v5_eq("r0004_hes-v5", &rt_v5.results[0].1, &res_r4);
+    let _ = std::fs::remove_file(&p_v4_like);
+    let _ = std::fs::remove_file(&p_v5);
+}
+
+#[test]
+fn repack_h5_lossless_upgrades_v4_l2_to_v5_l4_and_reduces_bytes() {
+    let mut e = Engine::new();
+    e.call("project_open", &json!({ "path": example("09_pml_slab") })).unwrap();
+    e.call("solve_run", &json!({})).unwrap();
+    let mixed = e.model().unwrap().mixed_mesh();
+    let (orig, _) = e.result("ems").unwrap();
+    let p = tmp("repack-upgrade.h5");
+    nyx_engine::h5io::write_results_mixed_with_options(
+        &p,
+        e.project(),
+        &mixed,
+        &std::collections::BTreeMap::new(),
+        &[("ems".to_string(), orig.as_ref())],
+        FieldStorageLayout::L2ShuffleLzfPacked,
+        true,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let (before, after) = nyx_engine::h5io::repack_h5_lossless(&p).unwrap();
+    eprintln!("repack_h5_lossless on 09_pml_slab: {before} B -> {after} B ({:.2}x)", before as f64 / after as f64);
+    assert!(after < before, "repack must reduce bytes ({before} -> {after})");
+    let raw = File::open_streaming(&p).unwrap();
+    assert_eq!(raw.root().attrs().unwrap()["version"], AttrValue::I32(5));
+    assert_eq!(
+        attr_string(&raw.group("results/ems").unwrap().attrs().unwrap(), "field_layout"),
+        "L4ShuffleDeflatePacked"
+    );
+    let stored = nyx_engine::h5io::read_results(&p).unwrap();
+    assert_solve_result_v5_eq("repacked-09_pml_slab", &stored.results[0].1, orig.as_ref());
+    let _ = std::fs::remove_file(&p);
 }

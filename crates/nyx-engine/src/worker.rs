@@ -499,14 +499,15 @@ fn write_snapshot_h5(
             Vec::new(),
         );
         let own_empty = BTreeMap::new();
-        crate::h5io::write_results_with_physics_meshes(
+        crate::h5io::write_results_with_physics_meshes_options(
             &h5_path,
             &s.project,
             &empty,
             &own_empty,
             &refs,
-            crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
+            crate::h5io::FieldStorageLayout::L4ShuffleDeflatePacked,
             save_fields,
+            false,
             Some(&s.checks),
             Some(&s.materials),
         )?;
@@ -514,14 +515,15 @@ fn write_snapshot_h5(
         let (primary_mesh, own_mixed_meshes) = crate::meshing::snapshot_mixed_mesh(&s.model, &refs, &s.own_models);
         let own_mesh_refs: BTreeMap<String, &femcore::mesh::MixedDiscretisation> =
             own_mixed_meshes.iter().map(|(c, m)| (c.clone(), m.as_ref())).collect();
-        crate::h5io::write_results_mixed(
+        crate::h5io::write_results_mixed_with_options(
             &h5_path,
             &s.project,
             &primary_mesh,
             &own_mesh_refs,
             &refs,
-            crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
+            crate::h5io::FieldStorageLayout::L4ShuffleDeflatePacked,
             save_fields,
+            false,
             Some(&s.checks),
             Some(&s.materials),
         )?;
@@ -824,14 +826,15 @@ fn write_job_files_kind(
             seed.own_meshes.iter().map(|(c, m)| (c.clone(), m)).collect();
         let refs: Vec<(String, &SolveResult)> = seed.results.iter().map(|(c, r)| (c.clone(), r)).collect();
         let seed_path = dir.join("seed_results.h5");
-        crate::h5io::write_results_mixed(
+        crate::h5io::write_results_mixed_with_options(
             &seed_path,
             &seed.project,
             &seed.primary_mesh,
             &own_refs,
             &refs,
-            crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
+            crate::h5io::FieldStorageLayout::L4ShuffleDeflatePacked,
             true,
+            false,
             None,
             None,
         )

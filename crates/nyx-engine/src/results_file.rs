@@ -70,13 +70,14 @@ pub(crate) fn write_snapshot_confined(
                 Vec::new(),
             );
             let own_empty = std::collections::BTreeMap::new();
-            let root = crate::h5io::write_results_mode_with_physics_meshes(
+            let root = crate::h5io::write_results_mode_with_physics_meshes_options(
                 p,
                 mode,
                 &snapshot.project,
                 &empty,
                 &own_empty,
                 &refs,
+                !write_xdmf,
                 Some(&snapshot.checks),
                 Some(&snapshot.materials),
             )
@@ -97,13 +98,14 @@ pub(crate) fn write_snapshot_confined(
             crate::meshing::snapshot_mixed_mesh(&snapshot.model, &refs, &snapshot.own_models);
         let own_mesh_refs: std::collections::BTreeMap<String, &femcore::mesh::MixedDiscretisation> =
             own_mixed_meshes.iter().map(|(c, m)| (c.clone(), m.as_ref())).collect();
-        let root = crate::h5io::write_results_mode_mixed(
+        let root = crate::h5io::write_results_mode_mixed_with_options(
             p,
             mode,
             &snapshot.project,
             &mesh,
             &own_mesh_refs,
             &refs,
+            !write_xdmf,
             Some(&snapshot.checks),
             Some(&snapshot.materials),
         )
@@ -174,7 +176,16 @@ pub(crate) fn read_and_mesh(
                 sizing.as_ref(),
             )?)
         };
-        let model = if !stored.fields_saved {
+        let has_volumetric = stored
+            .results
+            .iter()
+            .any(|(_, r)| r.solutions.iter().any(|s| !s.fields.is_empty() || !s.cell_fields.is_empty()));
+        let all_volumetric_own = stored.results.iter().all(|(code, r)| {
+            stored.mixed_meshes.contains_key(code)
+                || r.solutions.iter().all(|s| s.fields.is_empty() && s.cell_fields.is_empty())
+        });
+        let model = if !stored.fields_saved || (stored.mixed_mesh.is_none() && (!has_volumetric || all_volumetric_own))
+        {
             model
         } else {
             let made = model.mixed_mesh();
@@ -278,12 +289,13 @@ impl Engine {
             }
             let project = crate::project::Project::from_json(&stored.project)?;
             let mesh = if stored.fields_saved {
-                Some(match stored.mixed_mesh {
-                    Some(m) => m,
-                    None => {
-                        femcore::mesh::MixedDiscretisation::from_simplex_mesh(&stored.mesh).map_err(Error::invalid)?
-                    }
-                })
+                match stored.mixed_mesh {
+                    Some(m) => Some(m),
+                    None if stored.mesh.n_cells() > 0 => Some(
+                        femcore::mesh::MixedDiscretisation::from_simplex_mesh(&stored.mesh).map_err(Error::invalid)?,
+                    ),
+                    None => None,
+                }
             } else {
                 None
             };

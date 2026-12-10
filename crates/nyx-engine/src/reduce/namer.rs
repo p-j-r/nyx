@@ -113,11 +113,13 @@ pub(super) fn tensor_component(name: &str) -> Option<(&str, usize, usize)> {
 impl Names for Namer<'_> {
     fn name(&mut self, text: &str) -> Result<Option<Named>, String> {
         let (physics, solution, name) = self.target(text)?;
-        let sol = &self.engine.stored_result(&physics).expect("checked in target").result.solutions[solution];
+        let res = &self.engine.stored_result(&physics).expect("checked in target").result;
+        let sol = &res.solutions[solution];
+        let available = Engine::field_names(res, sol, solution);
         if let Some(axis) = ["x", "y", "z"].iter().position(|a| *a == name) {
             return Ok(Some(Named::Scalar(self.slot(&physics, solution, &name, What::Coord(axis)))));
         }
-        if Engine::field_names(sol).contains(&name) {
+        if available.contains(&name) {
             return Ok(Some(Named::Scalar(self.slot(&physics, solution, &name, What::Field))));
         }
         if let Some(axis) = ["nx", "ny", "nz"].iter().position(|a| *a == name) {
@@ -132,7 +134,7 @@ impl Names for Namer<'_> {
             .iter()
             .enumerate()
             .map(|(a, c)| (a, format!("{name}{c}")))
-            .filter(|(_, n)| sol.cell_fields.iter().any(|f| f.name == *n))
+            .filter(|(_, n)| available.iter().any(|f| f == n))
             .collect();
         if comps.len() >= 2 {
             return Ok(Some(Named::Vector(
@@ -170,14 +172,10 @@ impl Names for Namer<'_> {
 
     fn known(&self) -> String {
         let mut v = vec!["x".to_string(), "y".to_string(), "z".to_string()];
-        if let Some(sol) = self
-            .d
-            .physics
-            .as_deref()
-            .and_then(|p| self.engine.stored_result(p))
-            .and_then(|s| s.result.solutions.get(self.d.solution))
-        {
-            v.extend(Engine::field_names(sol));
+        if let Some(stored) = self.d.physics.as_deref().and_then(|p| self.engine.stored_result(p)) {
+            if let Some(sol) = stored.result.solutions.get(self.d.solution) {
+                v.extend(Engine::field_names(&stored.result, sol, self.d.solution));
+            }
         }
         if let Some(p) = self.d.physics.as_deref() {
             for n in self.props_of(p) {

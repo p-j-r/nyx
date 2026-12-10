@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
-//! Pure-Rust HDF5 writers for packed 5D (`L2 Shuffle+LZF`, `L3 Contiguous`, `L1 Deflate-3`),
+//! Pure-Rust HDF5 writers for packed v5 (`L4 Shuffle+Deflate-3`, `L2 Shuffle+LZF`, `L3 Contiguous`),
+//! continuous nodal DOF packing (`[M, C, 2, N_dof]`), `EmeBasisRecord`,
 //! incremental mode-by-mode streaming (`File::open_rw` + `append_staged`), and legacy `nyx-results` v3.
 
 use crate::reader::{attr_i64, attr_str, NyxV3Summary};
 use crate::sweep::write_file_builder_atomic;
 use crate::xdmf::viz_link_name;
 use crate::{
-    cell_order_text, cell_type_n_verts, link_name, FieldStorageLayout, MeshData, MeshView, ModeHeader,
-    PackedComponentMeta, PhysicsResultView, ResultsFileRecord, ResultsFileView, ScalarView,
+    cell_order_text, cell_type_n_verts, link_name, CellFieldView, EmeBasisRecord, FieldStorageLayout, MeshData,
+    MeshView, ModeHeader, PackedComponentMeta, PackedNodalMeta, PhysicsResultView, ResultsFileRecord, ResultsFileView,
+    ScalarView,
 };
 use anyhow::{anyhow, bail, Result};
 use hdf5_pure::{
@@ -154,7 +156,7 @@ pub fn write_nyx_packed(
 
     let mut fb = FileBuilder::new();
     fb.set_attr("format", AttrValue::VarLenString("nyx-results".into()));
-    fb.set_attr("version", AttrValue::I32(4));
+    fb.set_attr("version", AttrValue::I32(5));
     fb.set_attr("writer", AttrValue::VarLenString("nyx".into()));
     fb.set_attr("processes", AttrValue::I64(1));
     fb.create_dataset("project").with_u8_data(project_json);
@@ -197,15 +199,7 @@ pub fn write_nyx_packed(
     } else {
         ds_cf.with_f64_data(packed_cell_fields).with_shape(&shape_5d);
         let chunk_5d = [1, c as u64, n_c as u64, n_v as u64, 2];
-        match layout {
-            FieldStorageLayout::L2ShuffleLzfPacked => {
-                ds_cf.with_chunks(&chunk_5d).with_shuffle().with_lzf();
-            }
-            FieldStorageLayout::L1LegacyGzip3 => {
-                ds_cf.with_chunks(&chunk_5d).with_shuffle().with_deflate(DeflateLevel::Three);
-            }
-            FieldStorageLayout::L3ContiguousPacked => {}
-        }
+        apply_packed_chunk_filter(ds_cf, &chunk_5d, expected_len, 1, true, layout);
     }
 
     res.add_group(pg.finish());
@@ -239,7 +233,7 @@ pub fn init_nyx_packed_streaming(
 
     let mut fb = FileBuilder::new();
     fb.set_attr("format", AttrValue::VarLenString("nyx-results".into()));
-    fb.set_attr("version", AttrValue::I32(4));
+    fb.set_attr("version", AttrValue::I32(5));
     fb.set_attr("writer", AttrValue::VarLenString("nyx".into()));
     fb.set_attr("processes", AttrValue::I64(1));
     fb.create_dataset("project").with_u8_data(project_json);
@@ -277,15 +271,7 @@ pub fn init_nyx_packed_streaming(
         .with_chunks(&[mode_elems.max(1)])
         .set_attr("logical_shape_tail", AttrValue::I64Array(vec![c as i64, n_c as i64, n_v as i64, 2]));
 
-    match layout {
-        FieldStorageLayout::L2ShuffleLzfPacked => {
-            ds_cf.with_shuffle().with_lzf();
-        }
-        FieldStorageLayout::L1LegacyGzip3 => {
-            ds_cf.with_shuffle().with_deflate(DeflateLevel::Three);
-        }
-        FieldStorageLayout::L3ContiguousPacked => {}
-    }
+    apply_streaming_filter(ds_cf, layout);
 
     res.add_group(pg.finish());
     fb.add_group(res.finish());
@@ -483,21 +469,50 @@ fn v4_chunk_dims(rows: usize, cols: usize) -> Vec<u64> {
     }
 }
 
+fn apply_packed_chunk_filter<'a>(
+    ds: &'a mut DatasetBuilder,
+    chunks: &[u64],
+    len: usize,
+    min_len: usize,
+    shuffle: bool,
+    layout: FieldStorageLayout,
+) -> &'a mut DatasetBuilder {
+    if len < min_len {
+        return ds;
+    }
+    match layout {
+        FieldStorageLayout::L4ShuffleDeflatePacked => {
+            ds.with_chunks(chunks);
+            if shuffle {
+                ds.with_shuffle();
+            }
+            ds.with_deflate(DeflateLevel::Three)
+        }
+        FieldStorageLayout::L2ShuffleLzfPacked => {
+            ds.with_chunks(chunks);
+            if shuffle {
+                ds.with_shuffle();
+            }
+            ds.with_lzf()
+        }
+        FieldStorageLayout::L3ContiguousPacked => ds,
+    }
+}
+
+fn apply_streaming_filter(ds: &mut DatasetBuilder, layout: FieldStorageLayout) -> &mut DatasetBuilder {
+    match layout {
+        FieldStorageLayout::L4ShuffleDeflatePacked => ds.with_shuffle().with_deflate(DeflateLevel::Three),
+        FieldStorageLayout::L2ShuffleLzfPacked => ds.with_shuffle().with_lzf(),
+        FieldStorageLayout::L3ContiguousPacked => ds,
+    }
+}
+
 fn apply_v4_numeric_filter(ds: &mut DatasetBuilder, len: usize, rows: usize, cols: usize, layout: FieldStorageLayout) {
     if rows == 0 {
         return;
     }
-    match layout {
-        FieldStorageLayout::L1LegacyGzip3 if len >= 4096 => {
-            let chunks = v4_chunk_dims(rows, cols);
-            ds.with_chunks(&chunks).with_deflate(DeflateLevel::Three);
-        }
-        FieldStorageLayout::L2ShuffleLzfPacked if len >= 128 => {
-            let chunks = v4_chunk_dims(rows, cols);
-            ds.with_chunks(&chunks).with_shuffle().with_lzf();
-        }
-        _ => {}
-    }
+    let chunks = v4_chunk_dims(rows, cols);
+    apply_packed_chunk_filter(ds, &chunks, len, 128, true, layout);
 }
 
 fn fill_v4_f64<'a>(
@@ -583,13 +598,82 @@ fn fill_v4_u8<'a>(ds: &'a mut DatasetBuilder, data: &[u8], layout: FieldStorageL
         return ds.with_dtype(make_u8_type()).with_shape(&[0]);
     }
     ds.with_u8_data(data).with_shape(&[data.len() as u64]);
-    if data.len() >= 4096 && layout != FieldStorageLayout::L3ContiguousPacked {
-        ds.with_chunks(&[data.len().min(32768) as u64]).with_deflate(DeflateLevel::Three);
-    }
+    let chunks = [data.len().min(32768) as u64];
+    apply_packed_chunk_filter(ds, &chunks, data.len(), 4096, false, layout);
     ds
 }
 
-fn packable_view_cell_fields(r: &PhysicsResultView<'_>, n_cells: usize) -> Option<(usize, Vec<PackedComponentMeta>)> {
+struct PartitionedFields {
+    nodal_indices: Vec<usize>,
+    nodal_meta: Vec<PackedNodalMeta>,
+    n_dof: usize,
+    cell_indices: Vec<usize>,
+    cell_meta: Option<(usize, Vec<PackedComponentMeta>)>,
+}
+
+struct ContinuousNodalCheck<'a> {
+    n_cells: usize,
+    dof_cells: &'a [u32],
+    cell_nloc: usize,
+    n_dof: usize,
+    seen_epoch: Vec<usize>,
+    re_bits: Vec<u64>,
+    im_bits: Vec<u64>,
+}
+
+impl ContinuousNodalCheck<'_> {
+    fn is_continuous(&mut self, r: &PhysicsResultView<'_>, comp_idx: usize, has_im: bool) -> bool {
+        let Some(expected_len) = self.n_cells.checked_mul(self.cell_nloc) else {
+            return false;
+        };
+        if self.dof_cells.len() != expected_len || self.n_dof == 0 {
+            return false;
+        }
+        for (s_idx, s) in r.solutions.iter().enumerate() {
+            let cf = &s.cell_fields[comp_idx];
+            if cf.nloc != self.cell_nloc || cf.re.len() != expected_len {
+                return false;
+            }
+            if has_im {
+                if cf.im.len() != expected_len {
+                    return false;
+                }
+            } else if !cf.im.is_empty() {
+                return false;
+            }
+            for (slot, &d_raw) in self.dof_cells.iter().enumerate() {
+                let rb = cf.re[slot].to_bits();
+                let ib = if has_im { cf.im[slot].to_bits() } else { 0 };
+                if d_raw == u32::MAX {
+                    if rb != 0 || ib != 0 {
+                        return false;
+                    }
+                    continue;
+                }
+                let d = d_raw as usize;
+                if d >= self.n_dof {
+                    return false;
+                }
+                if self.seen_epoch[d] == s_idx {
+                    if self.re_bits[d] != rb || self.im_bits[d] != ib {
+                        return false;
+                    }
+                } else {
+                    self.seen_epoch[d] = s_idx;
+                    self.re_bits[d] = rb;
+                    self.im_bits[d] = ib;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn partition_view_fields_for_packing(
+    r: &PhysicsResultView<'_>,
+    n_cells: usize,
+    allow_nodal: bool,
+) -> Option<PartitionedFields> {
     if r.solutions.is_empty() || n_cells == 0 {
         return None;
     }
@@ -597,48 +681,149 @@ fn packable_view_cell_fields(r: &PhysicsResultView<'_>, n_cells: usize) -> Optio
     if first.is_empty() {
         return None;
     }
-    let nloc = first[0].nloc;
-    if nloc == 0 {
-        return None;
-    }
-    let field_len = n_cells.checked_mul(nloc)?;
-    let meta: Vec<PackedComponentMeta> = first
-        .iter()
-        .map(|f| PackedComponentMeta {
-            name: f.name.to_string(),
-            unit: f.unit.to_string(),
-            nloc: f.nloc,
-            has_im: !f.im.is_empty(),
-            sample_order: f.sample_order,
-        })
-        .collect();
-    for s in &r.solutions {
-        if s.cell_fields.len() != meta.len() {
+    // Require matching component names, units, sample_orders, has_im across all solutions
+    for s in &r.solutions[1..] {
+        if s.cell_fields.len() != first.len() {
             return None;
         }
-        for (f, m) in s.cell_fields.iter().zip(&meta) {
-            if f.name != m.name
-                || f.unit != m.unit
-                || f.nloc != nloc
-                || f.sample_order != m.sample_order
-                || f.re.len() != field_len
+        for (f0, fk) in first.iter().zip(&s.cell_fields) {
+            if f0.name != fk.name
+                || f0.unit != fk.unit
+                || f0.nloc != fk.nloc
+                || f0.im.is_empty() != fk.im.is_empty()
+                || f0.sample_order != fk.sample_order
             {
                 return None;
             }
-            if m.has_im {
-                if f.im.len() != field_len {
-                    return None;
+        }
+    }
+
+    let dim = (r.dim as usize).max(1);
+    let n_dof = (r.dof_points.len() / dim).max(r.dofs);
+    let can_try_nodal = allow_nodal
+        && r.cell_nloc > 0
+        && !r.dof_cells.is_empty()
+        && n_dof > 0
+        && n_cells.checked_mul(r.cell_nloc) == Some(r.dof_cells.len());
+
+    let mut nodal_indices = Vec::new();
+    let mut nodal_meta = Vec::new();
+    let mut cell_indices = Vec::new();
+
+    if can_try_nodal {
+        let mut checker = ContinuousNodalCheck {
+            n_cells,
+            dof_cells: r.dof_cells,
+            cell_nloc: r.cell_nloc,
+            n_dof,
+            seen_epoch: vec![usize::MAX; n_dof],
+            re_bits: vec![0u64; n_dof],
+            im_bits: vec![0u64; n_dof],
+        };
+        for (idx, f0) in first.iter().enumerate() {
+            let has_im = !f0.im.is_empty();
+            if f0.nloc == r.cell_nloc && checker.is_continuous(r, idx, has_im) {
+                nodal_indices.push(idx);
+                nodal_meta.push(PackedNodalMeta {
+                    name: f0.name.to_string(),
+                    unit: f0.unit.to_string(),
+                    has_im,
+                    sample_order: f0.sample_order,
+                    cell_field_order: Some(idx),
+                });
+            } else {
+                cell_indices.push(idx);
+            }
+        }
+        // Only record cell_field_order if both nodal and cell partitions coexist; keeps metadata clean otherwise
+        if cell_indices.is_empty() {
+            for m in &mut nodal_meta {
+                m.cell_field_order = None;
+            }
+        }
+    } else {
+        cell_indices.extend(0..first.len());
+    }
+
+    let cell_meta = if cell_indices.is_empty() {
+        None
+    } else {
+        let nloc = first[cell_indices[0]].nloc;
+        let field_len = nloc.checked_mul(n_cells).filter(|_| nloc > 0)?;
+        let valid_cell = cell_indices.iter().all(|&idx| {
+            let f0 = &first[idx];
+            f0.nloc == nloc
+                && r.solutions.iter().all(|s| {
+                    let f = &s.cell_fields[idx];
+                    f.re.len() == field_len && (f.im.is_empty() || f.im.len() == field_len)
+                })
+        });
+        if valid_cell {
+            let meta = cell_indices
+                .iter()
+                .map(|&idx| {
+                    let f = &first[idx];
+                    PackedComponentMeta {
+                        name: f.name.to_string(),
+                        unit: f.unit.to_string(),
+                        nloc: f.nloc,
+                        has_im: !f.im.is_empty(),
+                        sample_order: f.sample_order,
+                    }
+                })
+                .collect();
+            Some((nloc, meta))
+        } else {
+            None
+        }
+    };
+
+    Some(PartitionedFields {
+        nodal_indices,
+        nodal_meta,
+        n_dof: if can_try_nodal { n_dof } else { 0 },
+        cell_indices,
+        cell_meta,
+    })
+}
+
+fn build_view_packed_nodal_le(
+    r: &PhysicsResultView<'_>,
+    nodal_indices: &[usize],
+    dof_cells: &[u32],
+    n_dof: usize,
+) -> (u64, Vec<u8>) {
+    let m_sol = r.solutions.len();
+    let c_nodal = nodal_indices.len();
+    let total_elems = m_sol * c_nodal * 2 * n_dof;
+    let mut raw = vec![0u8; total_elems * 8];
+    for (s_idx, s) in r.solutions.iter().enumerate() {
+        for (c_pos, &orig_idx) in nodal_indices.iter().enumerate() {
+            let cf: &CellFieldView<'_> = &s.cell_fields[orig_idx];
+            let has_im = !cf.im.is_empty();
+            let comp_base = (s_idx * c_nodal + c_pos) * 2 * n_dof;
+            let re_off = comp_base * 8;
+            let im_off = (comp_base + n_dof) * 8;
+            for (slot, &d_raw) in dof_cells.iter().enumerate() {
+                if d_raw == u32::MAX {
+                    continue;
                 }
-            } else if !f.im.is_empty() {
-                return None;
+                let d = d_raw as usize;
+                let r_bytes = cf.re[slot].to_le_bytes();
+                raw[re_off + d * 8..re_off + d * 8 + 8].copy_from_slice(&r_bytes);
+                if has_im {
+                    let i_bytes = cf.im[slot].to_le_bytes();
+                    raw[im_off + d * 8..im_off + d * 8 + 8].copy_from_slice(&i_bytes);
+                }
             }
         }
     }
-    Some((nloc, meta))
+    (total_elems as u64, raw)
 }
 
-fn build_view_packed_cell_fields_le(
+fn build_view_packed_cell_fields_subset_le(
     r: &PhysicsResultView<'_>,
+    indices: &[usize],
     meta: &[PackedComponentMeta],
     field_len: usize,
 ) -> (usize, u64, Vec<u8>) {
@@ -648,7 +833,8 @@ fn build_view_packed_cell_fields_le(
     let mut raw = Vec::with_capacity(total_elems * 8);
     if any_im {
         for s in &r.solutions {
-            for (f, m) in s.cell_fields.iter().zip(meta) {
+            for (&orig_idx, m) in indices.iter().zip(meta) {
+                let f = &s.cell_fields[orig_idx];
                 if m.has_im {
                     for (&re, &im) in f.re.iter().zip(f.im) {
                         raw.extend_from_slice(&re.to_le_bytes());
@@ -664,7 +850,8 @@ fn build_view_packed_cell_fields_le(
         }
     } else {
         for s in &r.solutions {
-            for f in &s.cell_fields {
+            for &orig_idx in indices {
+                let f = &s.cell_fields[orig_idx];
                 for &re in f.re {
                     raw.extend_from_slice(&re.to_le_bytes());
                 }
@@ -776,29 +963,126 @@ fn write_v4_mesh_datasets(
     Ok(())
 }
 
-/// Writes a full `nyx-results` v4 HDF5 file (`I32(4)` version, `/project`, `/provenance`, `/mesh`, `/results`)
-/// atomically via a temporary staging file + rename without timestamp attributes (0-byte-diff reproducibility).
-pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldStorageLayout) -> Result<()> {
-    write_results_v4_view(path, &record.as_view(), layout)
+#[derive(serde::Serialize)]
+struct EmeBasisSegMetaJson {
+    y_mesh_lo: f64,
+    y_mesh_hi: f64,
+    length_m: f64,
+    unique_slice: usize,
+    n_modes: usize,
 }
 
-/// Zero-copy borrowed counterpart of [`write_results_v4`] writing directly from caller slices with single-pass
-/// LE cell-field packing (`DatasetBuilder::with_raw_data`).
+fn write_eme_basis_group(g: &mut GroupBuilder, basis: &EmeBasisRecord, layout: FieldStorageLayout) -> Result<()> {
+    let mut bg = g.create_group("eme_basis");
+    bg.set_attr("freq_hz", AttrValue::F64(basis.freq_hz));
+    bg.set_attr("order", AttrValue::I64(basis.order as i64));
+    bg.set_attr("n_slices", AttrValue::I64(basis.slices.len() as i64));
+    bg.set_attr("n_segments", AttrValue::I64(basis.segments.len() as i64));
+
+    let flatten_pairs = |v: &[[f64; 2]]| -> Vec<f64> {
+        let mut out = Vec::with_capacity(v.len() * 2);
+        for [a, b] in v {
+            out.push(*a);
+            out.push(*b);
+        }
+        out
+    };
+
+    for (idx, sl) in basis.slices.iter().enumerate() {
+        let mut sg = bg.create_group(&format!("slice_{idx}"));
+        sg.set_attr("order", AttrValue::I64(sl.order as i64));
+        sg.set_attr("n_modes", AttrValue::I64(sl.n_modes as i64));
+        sg.set_attr("n_edge_dofs", AttrValue::I64(sl.n_edge_dofs as i64));
+        sg.set_attr("n_scalar_dofs", AttrValue::I64(sl.n_scalar_dofs as i64));
+
+        fill_v4_f64(sg.create_dataset("points"), &sl.points, 2, layout);
+        fill_v4_u32(sg.create_dataset("cells"), &sl.cells, 3, layout);
+        fill_v4_i32(sg.create_dataset("cell_labels"), &sl.cell_labels, 0, layout);
+        fill_v4_f64(sg.create_dataset("neff_fwd"), &flatten_pairs(&sl.neff_fwd), 2, layout);
+        fill_v4_f64(sg.create_dataset("neff_bwd"), &flatten_pairs(&sl.neff_bwd), 2, layout);
+        fill_v4_f64(sg.create_dataset("beta_fwd"), &flatten_pairs(&sl.beta_fwd), 2, layout);
+        fill_v4_f64(sg.create_dataset("beta_bwd"), &flatten_pairs(&sl.beta_bwd), 2, layout);
+        fill_v4_f64(sg.create_dataset("et"), &sl.et, 2, layout);
+        fill_v4_f64(sg.create_dataset("phi"), &sl.phi, 2, layout);
+        if !sl.mui_wafer.is_empty() {
+            fill_v4_f64(sg.create_dataset("mui_wafer"), &sl.mui_wafer, 18, layout);
+        }
+        bg.add_group(sg.finish());
+    }
+
+    let mut seg_grp = bg.create_group("segments");
+    let seg_meta: Vec<EmeBasisSegMetaJson> = basis
+        .segments
+        .iter()
+        .map(|s| EmeBasisSegMetaJson {
+            y_mesh_lo: s.y_mesh_lo,
+            y_mesh_hi: s.y_mesh_hi,
+            length_m: s.length_m,
+            unique_slice: s.unique_slice,
+            n_modes: s.n_modes,
+        })
+        .collect();
+    let seg_meta_bytes = serde_json::to_vec(&seg_meta)?;
+    fill_v4_u8(seg_grp.create_dataset("meta_json"), &seg_meta_bytes, layout);
+
+    let total_amp: usize = basis.segments.iter().map(|s| s.n_modes).sum();
+    let mut a_flat = Vec::with_capacity(total_amp * 2);
+    let mut b_flat = Vec::with_capacity(total_amp * 2);
+    for s in &basis.segments {
+        for &[re, im] in &s.a_seg {
+            a_flat.push(re);
+            a_flat.push(im);
+        }
+        for &[re, im] in &s.b_seg {
+            b_flat.push(re);
+            b_flat.push(im);
+        }
+    }
+    fill_v4_f64(seg_grp.create_dataset("a_seg"), &a_flat, 2, layout);
+    fill_v4_f64(seg_grp.create_dataset("b_seg"), &b_flat, 2, layout);
+    bg.add_group(seg_grp.finish());
+
+    g.add_group(bg.finish());
+    Ok(())
+}
+
+/// Writes a full `nyx-results` v5 HDF5 file (`I32(5)` version, `/project`, `/provenance`, optional `/mesh`, `/results`)
+/// atomically via a temporary staging file + rename without timestamp attributes (0-byte-diff reproducibility).
+pub fn write_results_v5(path: &Path, record: &ResultsFileRecord, layout: FieldStorageLayout) -> Result<()> {
+    write_results_v5_view(path, &record.as_view(), layout)
+}
+
+/// Legacy entrypoint forwarding to [`write_results_v5`].
+pub fn write_results_v4(path: &Path, record: &ResultsFileRecord, layout: FieldStorageLayout) -> Result<()> {
+    write_results_v5(path, record, layout)
+}
+
+/// Legacy entrypoint forwarding to [`write_results_v5_view`].
 pub fn write_results_v4_view(path: &Path, record: &ResultsFileView<'_>, layout: FieldStorageLayout) -> Result<()> {
+    write_results_v5_view(path, record, layout)
+}
+
+/// Zero-copy borrowed counterpart of [`write_results_v5`] writing directly from caller slices with single-pass
+/// LE cell/nodal field packing (`DatasetBuilder::with_raw_data`).
+pub fn write_results_v5_view(path: &Path, record: &ResultsFileView<'_>, layout: FieldStorageLayout) -> Result<()> {
     let mut fb = FileBuilder::new();
     let p = &record.provenance;
     fb.set_attr("writer", text_attr_checked(p.writer)?);
     fb.set_attr("processes", AttrValue::I64(p.processes));
     fb.set_attr("format", text_attr_checked("nyx-results")?);
-    fb.set_attr("version", AttrValue::I32(4));
+    fb.set_attr("version", AttrValue::I32(5));
     fb.set_attr("nyx_version", text_attr_checked(p.nyx_version)?);
     fb.set_attr("git_commit", text_attr_checked(p.git_commit)?);
     fb.set_attr("rustc_version", text_attr_checked(p.rustc_version)?);
     fb.set_attr("nyx_threads", AttrValue::I64(p.nyx_threads));
     fb.set_attr("nyx_factor_threads", AttrValue::I64(p.nyx_factor_threads));
 
+    let write_root_mesh = record.fields_saved && !(record.mesh.n_cells() == 0 && record.mesh.points.is_empty());
     if !record.fields_saved {
         fb.set_attr("fields_saved", AttrValue::I64(0));
+    }
+    if !write_root_mesh {
+        fb.set_attr("mesh_saved", AttrValue::I64(0));
         fb.set_attr("mesh_dim", AttrValue::I64(record.mesh_dim as i64));
         fb.set_attr("mesh_points", AttrValue::I64(record.mesh_points_count as i64));
         fb.set_attr("mesh_cells", AttrValue::I64(record.mesh_cells_count as i64));
@@ -814,14 +1098,13 @@ pub fn write_results_v4_view(path: &Path, record: &ResultsFileView<'_>, layout: 
     fb.add_group(prov.finish());
 
     let d = record.mesh_dim;
-    if record.fields_saved {
+    if write_root_mesh {
         let mut m = fb.create_group("mesh");
         write_v4_mesh_datasets(&mut m, &record.mesh, d, layout)?;
         fb.add_group(m.finish());
     }
 
     let mut root = fb.create_group("results");
-    let n_cells = record.mesh_cells_count;
     for (code, r) in &record.results {
         let mut g = root.create_group(&link_name(code));
         g.set_attr("physics", text_attr_checked(code)?);
@@ -835,18 +1118,28 @@ pub fn write_results_v4_view(path: &Path, record: &ResultsFileView<'_>, layout: 
             g.set_attr("fields_saved", AttrValue::I64(0));
         }
 
+        let phys_n_cells = r.mesh.as_ref().map_or(record.mesh_cells_count, MeshView::n_cells);
+        let phys_dim = r.mesh.as_ref().map_or(d, |pm| (pm.space_dimension as usize).max(1));
         let ord = if r.field_sample_order.unwrap_or(r.order) == 2 { 2 } else { 1 };
         if record.fields_saved {
-            fill_v4_f64(g.create_dataset("points"), r.dof_points, d, layout);
-            fill_v4_u32(g.create_dataset("cells"), r.dof_cells, r.cell_nloc, layout);
+            if !r.dof_points.is_empty() || !r.dof_cells.is_empty() {
+                fill_v4_f64(g.create_dataset("points"), r.dof_points, phys_dim, layout);
+                let ds_dc = fill_v4_u32(g.create_dataset("dof_cells"), r.dof_cells, r.cell_nloc, layout);
+                if r.cell_nloc > 0 {
+                    ds_dc.set_attr("dof_cells_layout", text_attr_checked("padded_u32_v1")?);
+                }
+            }
             if let Some(pm) = &r.mesh {
                 let pm_d = (pm.space_dimension as usize).max(1);
                 let mut mg = g.create_group("mesh");
                 write_v4_mesh_datasets(&mut mg, pm, pm_d, layout)?;
                 g.add_group(mg.finish());
             }
+            if let Some(basis) = r.eme_basis {
+                write_eme_basis_group(&mut g, basis, layout)?;
+            }
         }
-        g.set_attr("cell_order", text_attr_checked(cell_order_text(d, ord))?);
+        g.set_attr("cell_order", text_attr_checked(cell_order_text(phys_dim, ord))?);
 
         let scalars_text = serialize_scalar_views(&r.scalars);
         fill_v4_u8(g.create_dataset("scalars"), scalars_text.as_bytes(), layout);
@@ -876,37 +1169,49 @@ pub fn write_results_v4_view(path: &Path, record: &ResultsFileView<'_>, layout: 
             fill_v4_f64(g.create_dataset("eigenvalues"), &eig_flat, 2, layout);
         }
 
-        let packed_info = if record.fields_saved && layout != FieldStorageLayout::L1LegacyGzip3 {
-            packable_view_cell_fields(r, n_cells)
-        } else {
-            None
-        };
-        let effective_layout =
-            if !record.fields_saved || packed_info.is_some() || r.solutions.iter().all(|s| s.cell_fields.is_empty()) {
-                layout
-            } else {
-                FieldStorageLayout::L1LegacyGzip3
-            };
-        g.set_attr("field_layout", text_attr_checked(effective_layout.as_str())?);
+        // CRITICAL GUARD: only pure-Lagrange `sms`/`dfs` components can pack into continuous nodal DOFs.
+        let allow_nodal = matches!(*code, "sms" | "dfs") && matches!(r.physics, "sms" | "dfs");
+        let partitioned =
+            if record.fields_saved { partition_view_fields_for_packing(r, phys_n_cells, allow_nodal) } else { None };
+        g.set_attr("field_layout", text_attr_checked(layout.as_str())?);
+
+        let mut cell_packed_written = false;
+        let mut fallback_cell_indices: Option<&[usize]> = None;
 
         if record.fields_saved {
-            if let Some((nloc_cf, ref meta)) = packed_info {
-                let field_len = n_cells * nloc_cf;
-                let (ri, total_elems, packed_bytes) = build_view_packed_cell_fields_le(r, meta, field_len);
-                let c_comp = meta.len() as u64;
-                let ri_u64 = ri as u64;
-                let ds_packed = g
-                    .create_dataset("cell_fields_packed")
-                    .with_raw_data(make_f64_type(), packed_bytes, total_elems)
-                    .with_shape(&[m_sol as u64, c_comp, n_cells as u64, nloc_cf as u64, ri_u64]);
-                if layout == FieldStorageLayout::L2ShuffleLzfPacked {
-                    ds_packed
-                        .with_chunks(&[1, c_comp, n_cells as u64, nloc_cf as u64, ri_u64])
-                        .with_shuffle()
-                        .with_lzf();
+            if let Some(ref part) = partitioned {
+                if !part.nodal_indices.is_empty() && part.n_dof > 0 {
+                    let (total_elems, packed_bytes) =
+                        build_view_packed_nodal_le(r, &part.nodal_indices, r.dof_cells, part.n_dof);
+                    let c_nodal = part.nodal_meta.len() as u64;
+                    let n_dof_u64 = part.n_dof as u64;
+                    let ds_nodal = g
+                        .create_dataset("nodal_fields_packed")
+                        .with_raw_data(make_f64_type(), packed_bytes, total_elems)
+                        .with_shape(&[m_sol as u64, c_nodal, 2, n_dof_u64]);
+                    let chunk_4d = [1, c_nodal, 1, n_dof_u64.min(65536)];
+                    apply_packed_chunk_filter(ds_nodal, &chunk_4d, total_elems as usize, 1, true, layout);
+                    let nodal_meta_bytes = serde_json::to_vec(&part.nodal_meta)?;
+                    fill_v4_u8(g.create_dataset("nodal_fields_meta"), &nodal_meta_bytes, layout);
                 }
-                let meta_bytes = serde_json::to_vec(meta)?;
-                fill_v4_u8(g.create_dataset("cell_fields_meta"), &meta_bytes, layout);
+                if let Some((nloc_cf, ref meta)) = part.cell_meta {
+                    let field_len = phys_n_cells * nloc_cf;
+                    let (ri, total_elems, packed_bytes) =
+                        build_view_packed_cell_fields_subset_le(r, &part.cell_indices, meta, field_len);
+                    let c_comp = meta.len() as u64;
+                    let ri_u64 = ri as u64;
+                    let ds_packed = g
+                        .create_dataset("cell_fields_packed")
+                        .with_raw_data(make_f64_type(), packed_bytes, total_elems)
+                        .with_shape(&[m_sol as u64, c_comp, phys_n_cells as u64, nloc_cf as u64, ri_u64]);
+                    let chunk_5d = [1, c_comp, phys_n_cells as u64, nloc_cf as u64, ri_u64];
+                    apply_packed_chunk_filter(ds_packed, &chunk_5d, total_elems as usize, 1, true, layout);
+                    let meta_bytes = serde_json::to_vec(meta)?;
+                    fill_v4_u8(g.create_dataset("cell_fields_meta"), &meta_bytes, layout);
+                    cell_packed_written = true;
+                } else if !part.cell_indices.is_empty() {
+                    fallback_cell_indices = Some(&part.cell_indices);
+                }
             }
         }
 
@@ -919,6 +1224,15 @@ pub fn write_results_v4_view(path: &Path, record: &ResultsFileView<'_>, layout: 
             if let Some([re, im]) = s.eigenvalue {
                 sg.set_attr("eig_re", AttrValue::F64(re));
                 sg.set_attr("eig_im", AttrValue::F64(im));
+            }
+            if let Some(vg) = s.viz_gauge {
+                sg.set_attr("rot_re", AttrValue::F64(vg.rot_re));
+                sg.set_attr("rot_im", AttrValue::F64(vg.rot_im));
+                sg.set_attr("y_is_quadrature", AttrValue::I64(if vg.y_is_quadrature { 1 } else { 0 }));
+                if !vg.omitted.is_empty() {
+                    let omitted_json = serde_json::to_string(&vg.omitted)?;
+                    sg.set_attr("viz_omitted_json", text_attr_checked(&omitted_json)?);
+                }
             }
 
             if record.fields_saved {
@@ -938,9 +1252,21 @@ pub fn write_results_v4_view(path: &Path, record: &ResultsFileView<'_>, layout: 
                 }
                 sg.add_group(fg.finish());
 
-                if packed_info.is_none() && !s.cell_fields.is_empty() {
+                let write_fallback = !cell_packed_written
+                    && !s.cell_fields.is_empty()
+                    && (partitioned.is_none() || fallback_cell_indices.is_some());
+                if write_fallback {
                     let mut cg = sg.create_group("cell_fields");
-                    for (i, f) in s.cell_fields.iter().enumerate() {
+                    let all_indices: Vec<usize>;
+                    let indices: &[usize] = match fallback_cell_indices {
+                        Some(idxs) => idxs,
+                        None => {
+                            all_indices = (0..s.cell_fields.len()).collect();
+                            &all_indices
+                        }
+                    };
+                    for &i in indices {
+                        let f = &s.cell_fields[i];
                         let mut fgp = cg.create_group(&format!("{i:02}_{}", link_name(f.name)));
                         fgp.set_attr("name", text_attr_checked(f.name)?);
                         fgp.set_attr("unit", text_attr_checked(f.unit)?);
@@ -948,9 +1274,9 @@ pub fn write_results_v4_view(path: &Path, record: &ResultsFileView<'_>, layout: 
                         if let Some(so) = f.sample_order {
                             fgp.set_attr("sample_order", AttrValue::I64(so as i64));
                         }
-                        fill_v4_f64(fgp.create_dataset("re"), f.re, 0, FieldStorageLayout::L1LegacyGzip3);
+                        fill_v4_f64(fgp.create_dataset("re"), f.re, 0, layout);
                         if !f.im.is_empty() {
-                            fill_v4_f64(fgp.create_dataset("im"), f.im, 0, FieldStorageLayout::L1LegacyGzip3);
+                            fill_v4_f64(fgp.create_dataset("im"), f.im, 0, layout);
                         }
                         cg.add_group(fgp.finish());
                     }

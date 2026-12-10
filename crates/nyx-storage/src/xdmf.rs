@@ -297,7 +297,7 @@ pub fn generate_results_xdmf_mixed(
                 p.n_cells,
                 format!("{} {}", p.n_cells, p.cell_nloc),
                 p.n_dofs,
-                format!("{base}/cells"),
+                format!("{base}/dof_cells"),
                 format!("{base}/points"),
                 cell_order_text(p.dim, ord),
             ),

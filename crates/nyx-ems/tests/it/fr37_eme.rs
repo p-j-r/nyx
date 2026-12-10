@@ -178,7 +178,7 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
             y_range: None,
             port_modes: 0,
             port_z0_ohm: 50.0,
-            reconstruct_fields: true,
+            reconstruct_fields: nyx_ems::EmeFieldMode::ThreeD,
         },
         2,
     );
@@ -206,7 +206,7 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
         y_range: None,
         port_modes: 0,
         port_z0_ohm: 50.0,
-        reconstruct_fields: false,
+        reconstruct_fields: nyx_ems::EmeFieldMode::None,
     };
     let res_eme_5single = run(&ex3_3db, &p_eme_5single, &progress).expect("EME 1-segment 5-mode coupler solve");
     let dp_multi = DrivenPortData::of(&res_eme_multi).unwrap();
@@ -230,7 +230,7 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
         y_range: None,
         port_modes: 0,
         port_z0_ohm: 50.0,
-        reconstruct_fields: false,
+        reconstruct_fields: nyx_ems::EmeFieldMode::None,
     };
     let res_eme = run(&ex3_3db, &p_eme, &progress).expect("EME 1-segment 2-supermode coupler solve");
     let eme_data = EmeData::of(&res_eme).expect("EmeData");
@@ -316,7 +316,7 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
             y_range: None,
             port_modes: 0,
             port_z0_ohm: 50.0,
-            reconstruct_fields: false,
+            reconstruct_fields: nyx_ems::EmeFieldMode::None,
         },
         2,
     );
@@ -435,7 +435,7 @@ fn waveguide_step_and_adiabatic_taper_match_3d_driven_within_half_percent() {
             y_range: None,
             port_modes: 1,
             port_z0_ohm: 50.0,
-            reconstruct_fields: true,
+            reconstruct_fields: nyx_ems::EmeFieldMode::ThreeD,
         },
         2,
     );
@@ -539,7 +539,7 @@ fn waveguide_step_and_adiabatic_taper_match_3d_driven_within_half_percent() {
             y_range: None,
             port_modes: 1,
             port_z0_ohm: 50.0,
-            reconstruct_fields: false,
+            reconstruct_fields: nyx_ems::EmeFieldMode::None,
         },
         2,
     );
@@ -679,7 +679,7 @@ fn dbr_bragg_grating_1000_periods_binary_exponentiation_matches_abeles_tmm() {
                 y_range: None,
                 port_modes: 1,
                 port_z0_ohm: 50.0,
-                reconstruct_fields: false,
+                reconstruct_fields: nyx_ems::EmeFieldMode::None,
             },
             1,
         );
@@ -775,7 +775,7 @@ fn bent_waveguide_and_gyrotropic_biorthogonal_eme_and_network_touchstone() {
                 y_range: None,
                 port_modes: 1,
                 port_z0_ohm: 50.0,
-                reconstruct_fields: false,
+                reconstruct_fields: nyx_ems::EmeFieldMode::None,
             },
             2,
         );
@@ -808,7 +808,7 @@ fn bent_waveguide_and_gyrotropic_biorthogonal_eme_and_network_touchstone() {
             y_range: None,
             port_modes: 2,
             port_z0_ohm: 50.0,
-            reconstruct_fields: true,
+            reconstruct_fields: nyx_ems::EmeFieldMode::ThreeD,
         },
         2,
     );
@@ -917,7 +917,7 @@ fn repro_d1_1_eme_core_add_size_mmi() {
                 y_range: None,
                 port_modes: 2,
                 port_z0_ohm: 50.0,
-                reconstruct_fields: false,
+                reconstruct_fields: nyx_ems::EmeFieldMode::None,
             },
             2,
         );
@@ -990,7 +990,7 @@ fn repro_d1_2_unstructured_mmi_deduplicates_access_waveguides() {
             y_range: None,
             port_modes: 1,
             port_z0_ohm: 50.0,
-            reconstruct_fields: false,
+            reconstruct_fields: nyx_ems::EmeFieldMode::None,
         },
         1,
     );
@@ -1040,7 +1040,7 @@ fn d1_3_slice_mode_polarization_and_confinement_classification() {
             y_range: None,
             port_modes: 2,
             port_z0_ohm: 50.0,
-            reconstruct_fields: false,
+            reconstruct_fields: nyx_ems::EmeFieldMode::None,
         },
         2,
     );
@@ -1112,7 +1112,7 @@ fn d1_4_eme_length_sweep_peaks_and_omit_s_matrix() {
             y_range: None,
             port_modes: 1,
             port_z0_ohm: 50.0,
-            reconstruct_fields: false,
+            reconstruct_fields: nyx_ems::EmeFieldMode::None,
         },
         2,
     );
@@ -1178,7 +1178,7 @@ fn d2_1_eme_grating_coupled_mode_kappa_diagnostics() {
             y_range: None,
             port_modes: 1,
             port_z0_ohm: 50.0,
-            reconstruct_fields: false,
+            reconstruct_fields: nyx_ems::EmeFieldMode::None,
         },
         1,
     );
@@ -1274,7 +1274,7 @@ fn d2_1_eme_grating_coupled_mode_kappa_diagnostics() {
             y_range: None,
             port_modes: 1,
             port_z0_ohm: 50.0,
-            reconstruct_fields: false,
+            reconstruct_fields: nyx_ems::EmeFieldMode::None,
         },
         2,
     );

@@ -42,7 +42,7 @@ pub(super) fn expr_poly_degree(tree: &Tree, prep: &Prep) -> Option<usize> {
         Tree::Leaf(i) => match prep.leaves.get(*i).map(|l| &l.kind) {
             Some(Kind::Const(_) | Kind::Normal(_)) => Some(0),
             Some(Kind::Coord(_)) => Some(1),
-            Some(Kind::Cell(_) | Kind::Dof(_)) => Some(prep.order),
+            Some(Kind::Cell(_) | Kind::Dof(_) | Kind::EmeBasis(_)) => Some(prep.order),
             Some(Kind::Transferred { order, .. }) => Some(*order),
             None => None,
         },

@@ -372,6 +372,9 @@ fn check_value(v: &Value, d: &ParamDesc, what: &str) -> Result<(), String> {
             v.as_bool().ok_or("must be true or false")?;
         }
         ParamKind::Choice { options, .. } => {
+            if d.name == "reconstruct_fields" && v.is_boolean() {
+                return Ok(());
+            }
             let s = v.as_str().ok_or("must be text")?;
             if !options.iter().any(|o| o == s) {
                 return Err(format!("'{s}' is not one of {}", options.join(", ")));

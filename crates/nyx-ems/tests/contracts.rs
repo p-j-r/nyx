@@ -284,7 +284,7 @@ fn result_shape_exemplar_is_stable() {
             y_range: None,
             port_modes: 1,
             port_z0_ohm: 50.0,
-            reconstruct_fields: true,
+            reconstruct_fields: nyx_ems::EmeFieldMode::ThreeD,
         },
         2,
     );
@@ -506,13 +506,28 @@ fn compute_cell_fields_false_skips_cell_arrays_and_preserves_fields_scalars_and_
     // 2. EME (preserves SolveResult::extensions.eme)
     let pm_eme = Arc::new(PreparedMesh::new(m3.clone()));
     let mut eme_spec = ProblemSpec::new("ems", 1, "eme");
-    eme_spec.study.params = json!({ "freq": 10.0e9, "n_modes": 1 });
+    eme_spec.study.params = json!({ "freq": 10.0e9, "n_modes": 1, "reconstruct_fields": "3d" });
     eme_spec.materials.insert("guide".into(), MaterialAssign::Props([("eps_r".to_string(), 4.0)].into()));
     let r_eme_on = Ems.solve_prepared(&pm_eme, &eme_spec, &mut Ctx::new(&table)).unwrap();
     let mut ctx_eme_off = Ctx::new(&table);
     ctx_eme_off.compute_cell_fields = false;
     let r_eme_off = Ems.solve_prepared(&pm_eme, &eme_spec, &mut ctx_eme_off).unwrap();
     assert!(!r_eme_on.solutions[0].cell_fields.is_empty());
+
+    let mut eme_basis_spec = ProblemSpec::new("ems", 1, "eme");
+    eme_basis_spec.study.params = json!({ "freq": 10.0e9, "n_modes": 1 });
+    eme_basis_spec.materials.insert("guide".into(), MaterialAssign::Props([("eps_r".to_string(), 4.0)].into()));
+    let r_eme_basis = Ems.solve_prepared(&pm_eme, &eme_basis_spec, &mut Ctx::new(&table)).unwrap();
+    assert!(r_eme_basis.solutions[0].cell_fields.is_empty());
+    assert!(r_eme_basis.solutions[0].fields.is_empty());
+    assert!(r_eme_basis.extensions.as_ref().and_then(|e| e.eme_basis.as_ref()).is_some());
+
+    let mut eme_none_spec = ProblemSpec::new("ems", 1, "eme");
+    eme_none_spec.study.params = json!({ "freq": 10.0e9, "n_modes": 1, "reconstruct_fields": "none" });
+    eme_none_spec.materials.insert("guide".into(), MaterialAssign::Props([("eps_r".to_string(), 4.0)].into()));
+    let r_eme_none = Ems.solve_prepared(&pm_eme, &eme_none_spec, &mut Ctx::new(&table)).unwrap();
+    assert!(r_eme_none.solutions[0].cell_fields.is_empty());
+    assert!(r_eme_none.extensions.as_ref().and_then(|e| e.eme_basis.as_ref()).is_none());
     assert!(r_eme_off.solutions.iter().all(|s| s.cell_fields.is_empty()));
     assert_eq!(r_eme_off.scalars, r_eme_on.scalars);
     assert_eq!(r_eme_off.extensions, r_eme_on.extensions);
