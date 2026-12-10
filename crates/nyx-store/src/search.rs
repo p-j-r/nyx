@@ -263,19 +263,25 @@ pub fn run_hits(q: &Query, entries: &[Entry], hits: &[Hit], limit: usize) -> Vec
     }
     for h in hits.iter().take(limit) {
         let e = &entries[h.index];
-        for x in &e.wf.experiments {
-            let (rs, _) = crate::runs::read(&e.dir.join(&x.id).join("runs.jsonl"));
-            for r in rs.iter().take(2000) {
-                if let Some((k, v)) = matching_param(r, &nums) {
-                    out.push(RunHit {
-                        index: h.index,
-                        experiment: x.id.clone(),
-                        run: r.id.clone(),
-                        what: format!("{k} {:.0} nm", v * 1e9),
-                    });
-                    if out.len() >= 12 {
-                        return out;
-                    }
+        let (rs, _) = crate::runs::read(&e.dir.join("runs.jsonl"));
+        for r in rs.iter().take(2000) {
+            if let Some((k, v)) = matching_param(r, &nums) {
+                let exp = if r.exp.is_empty() {
+                    e.wf.experiments
+                        .first()
+                        .map(|x| x.id.clone())
+                        .unwrap_or_else(|| "e1".into())
+                } else {
+                    r.exp.clone()
+                };
+                out.push(RunHit {
+                    index: h.index,
+                    experiment: exp,
+                    run: r.id.clone(),
+                    what: format!("{k} {:.0} nm", v * 1e9),
+                });
+                if out.len() >= 12 {
+                    return out;
                 }
             }
         }

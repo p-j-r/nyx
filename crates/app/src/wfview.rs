@@ -1236,8 +1236,9 @@ impl App {
                         r.status,
                         w.dir.as_ref().map(|d| {
                             (
+                                d.root.clone(),
                                 d.root.join(&w.exp),
-                                d.run_dir(&w.exp, &rid),
+                                d.blob_h5(&rid),
                                 r.artifacts.clone(),
                             )
                         }),
@@ -1267,12 +1268,12 @@ impl App {
                         self.show_results = self.current.is_some();
                         return;
                     }
-                    let has_h5 = paths.is_some_and(|(exp_dir, run_dir, arts)| {
-                        run_dir.join("results.h5").exists()
+                    let has_h5 = paths.is_some_and(|(wf_root, exp_dir, blob_h5, arts)| {
+                        blob_h5.exists()
                             || arts.iter().any(|a| {
                                 (a.kind == "result" || a.path.ends_with(".h5"))
-                                    && (exp_dir.join(&a.path).exists()
-                                        || run_dir.join(&a.path).exists())
+                                    && (wf_root.join(&a.path).exists()
+                                        || exp_dir.join(&a.path).exists())
                             })
                     });
                     if let Some(w) = self.shell.open.get_mut(id) {
@@ -1288,7 +1289,7 @@ impl App {
                         self.tab = Tab::Results;
                         self.current = None;
                         self.show_results = false;
-                        self.status = format!("Run {rid} has recorded scalars only — no results.h5 saved; press Compute to generate fields.");
+                        self.status = format!("Run {rid} has recorded scalars only — no HDF5 fields saved; press Compute to generate fields.");
                     }
                 }
             }
@@ -1324,20 +1325,19 @@ impl App {
                     let rid = run_id.as_deref()?;
                     let d = w.dir.as_ref()?;
                     let exp_dir = d.root.join(&w.exp);
-                    let run_dir = d.run_dir(&w.exp, rid);
-                    let mut path = run_dir.join("results.h5");
+                    let mut path = d.blob_h5(rid);
                     if let Some(r) = w.runs.iter().find(|r| r.id == rid) {
                         if let Some(art) = r
                             .artifacts
                             .iter()
                             .find(|a| a.kind == "result" || a.path.ends_with(".h5"))
                         {
+                            let p_root = d.root.join(&art.path);
                             let p_exp = exp_dir.join(&art.path);
-                            let p_run = run_dir.join(&art.path);
-                            if p_exp.exists() {
+                            if p_root.exists() {
+                                path = p_root;
+                            } else if p_exp.exists() {
                                 path = p_exp;
-                            } else if p_run.exists() {
-                                path = p_run;
                             }
                         }
                     }
@@ -1345,16 +1345,18 @@ impl App {
                 });
                 if let Some(path) = h5_path {
                     if let Ok(prev) = self.engine.read_results_preview(&path) {
-                        let map = prev.results.into_iter().collect();
-                        self.enter_preview_result(
-                            label,
-                            run_id,
-                            std::sync::Arc::new(prev.mesh),
-                            None,
-                            map,
-                            mode_idx,
-                        );
-                        return;
+                        if let Some(mesh) = prev.mesh {
+                            let map = prev.results.into_iter().collect();
+                            self.enter_preview_result(
+                                label,
+                                run_id,
+                                std::sync::Arc::new(mesh),
+                                None,
+                                map,
+                                mode_idx,
+                            );
+                            return;
+                        }
                     }
                 }
                 if let Some(w) = self.shell.open.get_mut(id) {
@@ -4547,18 +4549,19 @@ impl App {
         let ctx = ui.ctx().clone();
         let log_text = w.dir.as_ref().and_then(|d| {
             let exp_dir = d.root.join(&w.exp);
-            let run_dir = d.run_dir(&w.exp, &fr.id);
-            let p = run_dir.join("log.txt");
+            let p = d.blob_log(&fr.id);
             if p.exists() {
                 std::fs::read_to_string(p).ok()
             } else {
                 fr.artifacts
                     .iter()
-                    .find(|a| a.kind == "log" || a.path.ends_with("log.txt"))
+                    .find(|a| {
+                        a.kind == "log" || a.path.ends_with(".log") || a.path.ends_with("log.txt")
+                    })
                     .and_then(|a| {
-                        std::fs::read_to_string(exp_dir.join(&a.path))
+                        std::fs::read_to_string(d.root.join(&a.path))
                             .ok()
-                            .or_else(|| std::fs::read_to_string(run_dir.join(&a.path)).ok())
+                            .or_else(|| std::fs::read_to_string(exp_dir.join(&a.path)).ok())
                     })
             }
         });

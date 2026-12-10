@@ -386,12 +386,17 @@ fn a_project_is_stored_solved_into_the_run_table_and_reopened() {
     assert_eq!(runs[0]["status"], "ok");
     assert!(runs[0]["metrics"]["cells"].as_f64().unwrap() > 50.0);
     assert_eq!(runs[0]["params"]["w"], 5e-7, "numeric model parameters are the run's parameters");
-    let run_dir = folder.join("e1").join("runs").join(runs[0]["id"].as_str().unwrap());
-    // the fields of a run are HDF5 (ADR 62, 63): `results.h5` in a build with the feature; there is never a JSON copy of the fields
-    assert!(run_dir.join("log.txt").exists());
-    assert_eq!(run_dir.join("results.h5").exists(), cfg!(feature = "hdf5"));
-    let any_json_result = std::fs::read_dir(&run_dir)
-        .unwrap()
+    let rid = runs[0]["id"].as_str().unwrap();
+    let blobs_dir = folder.join("blobs");
+    // the fields of a run are HDF5 (ADR 62, 63): `blobs/<rid>.h5` in a build with the feature; there is never a JSON copy of the fields
+    assert!(folder.join("runs.jsonl").is_file());
+    assert!(!blobs_dir.join(format!("{rid}.log")).exists(), "successful run skips .log unless verbose_log is enabled");
+    assert_eq!(blobs_dir.join(format!("{rid}.h5")).exists(), cfg!(feature = "hdf5"));
+    assert!(!blobs_dir.join(format!("{rid}.xdmf")).exists());
+    let any_json_result = std::fs::read_dir(&blobs_dir)
+        .ok()
+        .into_iter()
+        .flatten()
         .filter_map(|e| e.ok())
         .any(|e| e.file_name().to_string_lossy().starts_with("result_"));
     assert!(!any_json_result, "no bulk data is stored as JSON");

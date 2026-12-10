@@ -11,6 +11,7 @@ Queues a `solve` (default; `physics` is a code or a list), a `mesh` build or a m
 | `apply_extrapolated` | true or false | no |  | convergence: promote extrapolated capacitance matrix onto stored result |
 | `coarsen` | true or false | no |  | convergence: invert factor < 1 into a coarsening ladder relative to present mesh |
 | `detached` | true or false | no |  | solve only, with `shared`: write the item into the queue and return at once, with nothing of this session waiting for it; the answer is the item (`shared_id`, and `results`, the file that `open_results` reads once its state is `done`). Closing the program leaves it running |
+| `exclude_pml_fields` | true or false | no |  | solve only: mask PML regions when persisting HDF5 fields |
 | `extrapolate` | text: `richardson_log_spd`, `richardson_linear` | no |  | convergence: optional Richardson extrapolation mode |
 | `factor` | number | no |  | convergence: comparison/present element size, default 0.6 |
 | `force` | true or false | no |  | start even when the memory estimate says this machine cannot hold the solve (an estimate exists once earlier solves of this kind ran in workers); without it such a solve is refused, and one that fits the machine but not the memory free now waits |
@@ -33,6 +34,9 @@ Queues a `solve` (default; `physics` is a code or a list), a `mesh` build or a m
 | `retain_amr_data` | true or false | no |  | solve only: retain transient cellwise ElectroAmrData indicators on the stored result instead of stripping them after solve; default false |
 | `save_fields` | true or false | no |  | solve only: when false, omit mesh and nodal/cell field arrays from worker HDF5 I/O and stored results after running any post_analyses; default true |
 | `shared` | true or false | no |  | hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process |
+| `store_field_domains` | list of text or null | no |  | solve only: persistence-only domain whitelist |
+| `store_field_names` | list of text or null | no |  | solve only: persistence-only field/component whitelist |
+| `store_fields` | text or null: `none`, `scalars`, `fields`, `null` | no |  | solve only: per-call HDF5 persistence override ('none', 'scalars', or 'fields') |
 | `strict_material_range` | true or false | no |  | solve only: refuse out-of-range material temperature evaluations with an error instead of clamping and emitting a warning (default false; overrides project strict_material_range) |
 | `supersede` | true or false | no |  | replace a queued request of the same kind and targets |
 | `tolerance` | number | no |  | convergence: largest accepted relative difference |

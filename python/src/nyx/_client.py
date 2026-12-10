@@ -549,6 +549,7 @@ class Session:
         executable: str | os.PathLike[str] | None = None,
         *,
         workspace: str | os.PathLike[str] | None = None,
+        workflow: str | None = None,
         store: bool = True,
         sandbox: str | os.PathLike[str] | None = None,
         isolate: bool = False,
@@ -563,6 +564,8 @@ class Session:
             argv.extend(["--workspace", os.fspath(workspace)])
             if not store:
                 argv.append("--no-store")
+        if workflow is not None:
+            argv.extend(["--workflow", workflow])
         if sandbox is not None:
             argv.extend(["--sandbox", os.fspath(sandbox)])
         if isolate:
@@ -669,6 +672,7 @@ class Session:
         self._stashed: dict[Any, tuple[Any, bytearray | None]] = {}
         self._catalog_cache: list[dict[str, Any]] | None = None
         self._default_save_fields: bool | None = None
+        self._default_store_fields: str | None = None
         self.server_info: dict[str, Any] = {}
 
         self._stderr_lock = threading.Lock()
@@ -999,6 +1003,8 @@ class Session:
     def _apply_call_defaults(self, cmd: str, args: dict[str, Any]) -> dict[str, Any]:
         if cmd == "solve_run" and self._default_save_fields is not None and "save_fields" not in args:
             args["save_fields"] = self._default_save_fields
+        if cmd in ("solve_run", "sweep_run") and self._default_store_fields is not None and "store_fields" not in args:
+            args["store_fields"] = self._default_store_fields
         return args
 
     def call(
@@ -1228,6 +1234,28 @@ class Session:
         finally:
             self._default_save_fields = prev
 
+    @contextmanager
+    def store_fields_policy(self, policy: str | None) -> Iterator[Session]:
+        """Default ``store_fields`` (``'none' | 'scalars' | 'fields'``) on ``solve_run`` / ``sweep_run`` inside this block."""
+        prev = self._default_store_fields
+        self._default_store_fields = policy
+        try:
+            yield self
+        finally:
+            self._default_store_fields = prev
+
+    def open_or_create_workflow(
+        self,
+        title: str,
+        *,
+        workspace: str | os.PathLike[str] | None = None,
+    ) -> Any:
+        """Reuse or create ``<workspace>/workflows/<slug(title)>`` and bind the active project."""
+        args: dict[str, Any] = {"workflow": title}
+        if workspace is not None:
+            args["workspace"] = os.fspath(workspace)
+        return self.call("store_save", args)
+
     def export_nys(self, path: str | os.PathLike[str] | None = None) -> str:
         """Export the active project as a replayable ``.nys`` Python script."""
         res = self.call("project_script")
@@ -1353,6 +1381,7 @@ def connect(
     executable: str | os.PathLike[str] | None = None,
     *,
     workspace: str | os.PathLike[str] | None = None,
+    workflow: str | None = None,
     store: bool = True,
     sandbox: str | os.PathLike[str] | None = None,
     isolate: bool = False,
@@ -1365,6 +1394,7 @@ def connect(
     return Session(
         executable,
         workspace=workspace,
+        workflow=workflow,
         store=store,
         sandbox=sandbox,
         isolate=isolate,

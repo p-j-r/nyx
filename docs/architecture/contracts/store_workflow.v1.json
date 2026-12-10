@@ -30,7 +30,7 @@
   ],
   "id": "wf-example",
   "kind": "workflow",
-  "nyx": 1,
+  "nyx": 2,
   "origin": "gui",
   "pinned": false,
   "scripts_approved": false,

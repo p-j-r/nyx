@@ -4,12 +4,58 @@
 //! run table, and the search card and the run metrics are made here, from the project and the results, because the store does not know what
 //! a project or a result looks like (R21, R25). `StoreLink` is the project's binding to a workflow folder.
 
-use crate::project::Project;
+use crate::project::{Project, QuotaPolicy, StoreFieldsPolicy};
 use nyx_physics::{Error, Scalar, SolveResult};
 use nyx_store::runs::{self, Artifact, RunRecord, RunStatus};
+use nyx_store::workspace::{apply_retention_policy, Workspace};
 use nyx_store::{Card, Dim, GeoCard, WorkflowDir};
 use std::collections::BTreeMap;
 use std::path::Path;
+
+pub fn infer_error_budget_tier(results: &[SolveResult], hint: Option<&str>) -> String {
+    if let Some(t) = hint {
+        return t.to_string();
+    }
+    if results.iter().any(|r| r.diagnostics.as_ref().is_some_and(|d| !d.converged)) {
+        return "non_convergent".into();
+    }
+    for r in results {
+        if let Some(sp) = r.error_budget.as_ref().and_then(|eb| eb.spatial_discretization.as_ref()) {
+            return match sp.method.as_str() {
+                "roache_gci_3grid" => "gci_verified".into(),
+                m if m.contains("two_grid") => "two_grid_checked".into(),
+                m if m.contains("residual") => "residual_checked".into(),
+                _ => "exploratory".into(),
+            };
+        }
+    }
+    "exploratory".into()
+}
+
+pub(crate) fn resolve_store_fields_policy(
+    project: &Project,
+    explicit: Option<StoreFieldsPolicy>,
+    ws_policy: Option<&nyx_store::model::WorkspacePolicy>,
+    is_sweep: bool,
+    headless_cli: bool,
+    targets_or_results_modes: bool,
+    save_fields: bool,
+) -> StoreFieldsPolicy {
+    let base = explicit
+        .or(project.output.store_fields)
+        .or_else(|| ws_policy.and_then(|p| p.default_store_fields.as_deref()).and_then(StoreFieldsPolicy::parse))
+        .unwrap_or({
+            if is_sweep || (headless_cli && targets_or_results_modes) {
+                StoreFieldsPolicy::None
+            } else {
+                StoreFieldsPolicy::Fields
+            }
+        });
+    if !save_fields && explicit != Some(StoreFieldsPolicy::Scalars) {
+        return StoreFieldsPolicy::None;
+    }
+    base
+}
 
 fn store_err(e: String) -> Error {
     Error::invalid(e)
@@ -194,6 +240,19 @@ pub fn metrics_of(res: &SolveResult) -> BTreeMap<String, f64> {
     m
 }
 
+/// Extracts bounded text scalars (`len <= 8192`) from `res` for `RunRecord::scalar_texts`.
+pub fn scalar_texts_of(res: &SolveResult) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in &res.scalars {
+        if let Scalar::Text(t) = v {
+            if t.len() <= 8192 {
+                out.insert(k.clone(), t.clone());
+            }
+        }
+    }
+    out
+}
+
 /// How a run ended.
 pub enum RunOutcome<'a> {
     Solved(&'a [SolveResult]),
@@ -211,11 +270,30 @@ pub struct StoreLink {
 }
 
 impl StoreLink {
-    /// Makes a new workflow folder in `workspace` holding `project` as its first experiment.
+    /// Makes a new workflow folder under `<workspace>/workflows/<slug>` holding `project` as its first experiment.
     pub fn create(workspace: &Path, project: &Project, origin: &str) -> Result<StoreLink, Error> {
         let dir = WorkflowDir::create_with(workspace, None, &project.title, origin, &project.to_json(), card_of)
             .map_err(store_err)?;
         let experiment = dir.wf.experiments[0].id.clone();
+        Ok(StoreLink { dir, experiment, script: None, library: None })
+    }
+
+    /// Opens an existing workflow at `<workspace>/workflows/<slug(title)>` (committing `project` if changed)
+    /// or creates it when absent.
+    pub fn open_or_create(workspace: &Path, title: &str, project: &Project, origin: &str) -> Result<StoreLink, Error> {
+        let dir = WorkflowDir::open_or_create_with(workspace, title, origin, &project.to_json(), card_of)
+            .map_err(store_err)?;
+        let experiment = dir.wf.experiments.last().map(|e| e.id.clone()).unwrap_or_else(|| "e1".into());
+        Ok(StoreLink { dir, experiment, script: None, library: None })
+    }
+
+    /// Reuses an existing deterministic `<workspace>/workflows/<slug>` if unchanged, otherwise creates
+    /// a fresh numbered `<slug>` / `<slug>-2` inside `<workspace>/workflows/`.
+    pub fn open_or_create_auto(workspace: &Path, project: &Project, origin: &str) -> Result<StoreLink, Error> {
+        let dir =
+            WorkflowDir::reuse_unchanged_or_create_with(workspace, &project.title, origin, &project.to_json(), card_of)
+                .map_err(store_err)?;
+        let experiment = dir.wf.experiments.last().map(|e| e.id.clone()).unwrap_or_else(|| "e1".into());
         Ok(StoreLink { dir, experiment, script: None, library: None })
     }
 
@@ -245,8 +323,8 @@ impl StoreLink {
         self.dir.commit_spec(&self.experiment, &project.to_json()).map_err(store_err)
     }
 
-    /// Adds a run to the table: the project as it was solved (frozen), the metrics of the results and the stage log. The heavy files
-    /// (`results.h5` with the project, the mesh and all fields, and `results.xdmf`, in a build with HDF5; `log.txt`) go in the run's folder, which can be deleted without losing the record. The fields are never written as JSON (ADR 62, 63).
+    /// Adds a run to the table: the project as it was solved (frozen), the metrics/text scalars of the results and
+    /// any failure/verbose log. Heavy HDF5 output (`blobs/<rid>.h5`) follows `StoreFieldsPolicy` without per-run nested folders or `.xdmf`.
     pub fn record(
         &mut self,
         project: &Project,
@@ -270,7 +348,29 @@ impl StoreLink {
         fields_saved: bool,
         post_analyses: &[serde_json::Value],
     ) -> Result<RunRecord, Error> {
-        self.record_with_staged_h5(project, outcome, seconds, log, mesh, fields_saved, post_analyses, None)
+        let own_models = BTreeMap::new();
+        let own_meshes = BTreeMap::new();
+        let policy = project.output.store_fields.unwrap_or(if fields_saved {
+            StoreFieldsPolicy::Fields
+        } else {
+            StoreFieldsPolicy::None
+        });
+        self.record_frozen_full(
+            project,
+            outcome,
+            seconds,
+            log,
+            mesh,
+            None,
+            &own_models,
+            &own_meshes,
+            None,
+            policy,
+            fields_saved,
+            post_analyses,
+            None,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -281,12 +381,32 @@ impl StoreLink {
         seconds: f64,
         log: &[String],
         mesh: Option<&femcore::mesh::MixedDiscretisation>,
-        fields_saved: bool,
+        model: Option<&crate::meshing::MeshedModel>,
+        own_models: &BTreeMap<String, &crate::meshing::MeshedModel>,
+        own_meshes: &BTreeMap<String, &femcore::mesh::MixedDiscretisation>,
+        policy: StoreFieldsPolicy,
+        save_fields: bool,
         post_analyses: &[serde_json::Value],
-        staged_h5: Option<&Path>,
+        staged_h5: Option<(&Path, bool)>,
+        error_budget_tier_hint: Option<&str>,
     ) -> Result<RunRecord, Error> {
         self.commit(project)?;
-        self.record_frozen(project, outcome, seconds, log, mesh, None, fields_saved, post_analyses, staged_h5)
+        self.record_frozen_full(
+            project,
+            outcome,
+            seconds,
+            log,
+            mesh,
+            model,
+            own_models,
+            own_meshes,
+            None,
+            policy,
+            save_fields,
+            post_analyses,
+            staged_h5,
+            error_budget_tier_hint,
+        )
     }
 
     /// Adds a run for a project that is not the experiment's own (a point of a sweep): the run freezes the project it solved, and the
@@ -300,7 +420,25 @@ impl StoreLink {
         mesh: Option<&femcore::mesh::MixedDiscretisation>,
         reuse: Option<&serde_json::Value>,
     ) -> Result<RunRecord, Error> {
-        self.record_frozen(project, outcome, seconds, log, mesh, reuse, true, &[], None)
+        let own_models = BTreeMap::new();
+        let own_meshes = BTreeMap::new();
+        let policy = project.output.store_fields.unwrap_or(StoreFieldsPolicy::None);
+        self.record_frozen_full(
+            project,
+            outcome,
+            seconds,
+            log,
+            mesh,
+            None,
+            &own_models,
+            &own_meshes,
+            reuse,
+            policy,
+            true,
+            &[],
+            None,
+            None,
+        )
     }
 
     /// `record_point` with explicit `fields_saved` and optional `post_analyses` results.
@@ -316,7 +454,25 @@ impl StoreLink {
         fields_saved: bool,
         post_analyses: &[serde_json::Value],
     ) -> Result<RunRecord, Error> {
-        self.record_point_with_staged_h5(project, outcome, seconds, log, mesh, reuse, fields_saved, post_analyses, None)
+        let own_models = BTreeMap::new();
+        let own_meshes = BTreeMap::new();
+        let policy = project.output.store_fields.unwrap_or(StoreFieldsPolicy::None);
+        self.record_frozen_full(
+            project,
+            outcome,
+            seconds,
+            log,
+            mesh,
+            None,
+            &own_models,
+            &own_meshes,
+            reuse,
+            policy,
+            fields_saved,
+            post_analyses,
+            None,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -327,28 +483,62 @@ impl StoreLink {
         seconds: f64,
         log: &[String],
         mesh: Option<&femcore::mesh::MixedDiscretisation>,
+        model: Option<&crate::meshing::MeshedModel>,
+        own_models: &BTreeMap<String, &crate::meshing::MeshedModel>,
+        own_meshes: &BTreeMap<String, &femcore::mesh::MixedDiscretisation>,
         reuse: Option<&serde_json::Value>,
-        fields_saved: bool,
+        policy: StoreFieldsPolicy,
+        save_fields: bool,
         post_analyses: &[serde_json::Value],
-        staged_h5: Option<&Path>,
+        staged_h5: Option<(&Path, bool)>,
+        error_budget_tier_hint: Option<&str>,
     ) -> Result<RunRecord, Error> {
-        self.record_frozen(project, outcome, seconds, log, mesh, reuse, fields_saved, post_analyses, staged_h5)
+        self.record_frozen_full(
+            project,
+            outcome,
+            seconds,
+            log,
+            mesh,
+            model,
+            own_models,
+            own_meshes,
+            reuse,
+            policy,
+            save_fields,
+            post_analyses,
+            staged_h5,
+            error_budget_tier_hint,
+        )
+    }
+
+    fn workspace_root_dir(&self) -> Option<std::path::PathBuf> {
+        let p = self.dir.root.parent()?;
+        if p.file_name().is_some_and(|n| n == "workflows") {
+            p.parent().map(Path::to_path_buf)
+        } else {
+            Some(self.dir.root.clone())
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_frozen(
+    fn record_frozen_full(
         &mut self,
         project: &Project,
         outcome: RunOutcome,
         seconds: f64,
         log: &[String],
         mesh: Option<&femcore::mesh::MixedDiscretisation>,
+        model: Option<&crate::meshing::MeshedModel>,
+        own_models: &BTreeMap<String, &crate::meshing::MeshedModel>,
+        own_meshes: &BTreeMap<String, &femcore::mesh::MixedDiscretisation>,
         reuse: Option<&serde_json::Value>,
-        fields_saved: bool,
+        mut policy: StoreFieldsPolicy,
+        save_fields: bool,
         post_analyses: &[serde_json::Value],
-        staged_h5: Option<&Path>,
+        staged_h5: Option<(&Path, bool)>,
+        error_budget_tier_hint: Option<&str>,
     ) -> Result<RunRecord, Error> {
-        let (existing, _) = self.dir.runs(&self.experiment);
+        let (existing, _) = self.dir.runs_all();
         let id = runs::next_id(&existing);
         let created_utc = nyx_store::util::iso(nyx_store::util::now_secs());
         let materials_prov = crate::provenance::resolve_materials_for_project(project, self.library.as_deref());
@@ -368,6 +558,7 @@ impl StoreLink {
             study: active_physics.and_then(|code| project.spec(code)).map(|s| s.study.kind.clone()),
             mesh_hash: mesh.map(crate::vvuq_report::canonical_mixed_mesh_blake3),
             mesh_cells: mesh.map(|m| m.n_cells() as u64),
+            exp: self.experiment.clone(),
             ..Default::default()
         };
         for p in project.geometry.params.iter().filter_map(|p| match p.value {
@@ -377,22 +568,27 @@ impl StoreLink {
             rec.params.insert(p.0, p.1);
         }
         let mut log: Vec<String> = log.to_vec();
-        let run_dir = self.dir.run_dir(&self.experiment, &id);
+        let blobs_dir = self.dir.blobs_dir();
         let mut artifacts = vec![];
         #[allow(unused_mut)]
         let mut extra: Vec<Artifact> = vec![];
-        let mut write = |name: &str, kind: &str, bytes: Vec<u8>| -> Result<(), Error> {
-            std::fs::create_dir_all(&run_dir).map_err(|e| Error::invalid(format!("{}: {e}", run_dir.display())))?;
-            let path = run_dir.join(name);
-            nyx_store::util::write_atomic(&path, &bytes)
+        let mut write_blob = |path: &Path, kind: &str, rel_path: String, bytes: Vec<u8>| -> Result<(), Error> {
+            nyx_store::util::create_private_dir_all(&blobs_dir)
+                .map_err(|e| Error::invalid(format!("{}: {e}", blobs_dir.display())))?;
+            nyx_store::util::write_atomic(path, &bytes)
                 .map_err(|e| Error::invalid(format!("{}: {e}", path.display())))?;
-            artifacts.push(Artifact {
-                kind: kind.into(),
-                path: format!("runs/{id}/{name}"),
-                bytes: bytes.len() as u64,
-            });
+            artifacts.push(Artifact { kind: kind.into(), path: rel_path, bytes: bytes.len() as u64 });
             Ok(())
         };
+
+        let mut ws_policy = None;
+        let ws_root_opt = self.workspace_root_dir();
+        if let Some(ref ws_root) = ws_root_opt {
+            if let Ok(ws) = Workspace::open(ws_root) {
+                ws_policy = ws.load_policy().ok().flatten();
+            }
+        }
+
         match outcome {
             RunOutcome::Solved(results) => {
                 rec.status = RunStatus::Ok;
@@ -406,80 +602,168 @@ impl StoreLink {
                     for (k, v) in metrics_of(r) {
                         rec.metrics.insert(format!("{prefix}{k}"), v);
                     }
+                    for (k, t) in scalar_texts_of(r) {
+                        rec.scalar_texts.insert(format!("{prefix}{k}"), t);
+                    }
                 }
-                // the fields are never written as JSON text (ADR 62, 63): without the feature a run keeps its metrics and its log only
+                rec.error_budget_tier = Some(infer_error_budget_tier(results, error_budget_tier_hint));
+
+                let has_extensions = results.iter().any(|r| r.extensions.as_ref().is_some_and(|e| !e.is_empty()));
+                if !save_fields && policy == StoreFieldsPolicy::Fields {
+                    policy = StoreFieldsPolicy::None;
+                }
+                if policy == StoreFieldsPolicy::None && save_fields && has_extensions {
+                    policy = StoreFieldsPolicy::Scalars;
+                }
+
+                let max_gb =
+                    project.output.max_workspace_gb.or_else(|| ws_policy.as_ref().and_then(|p| p.max_workspace_gb));
+                let quota_policy = ws_policy
+                    .as_ref()
+                    .and_then(|p| p.quota_policy.as_deref().and_then(QuotaPolicy::parse))
+                    .filter(|_| project.output.quota_policy.is_default())
+                    .unwrap_or(project.output.quota_policy);
+                if policy != StoreFieldsPolicy::None {
+                    if let (Some(gb), Some(ref ws_root)) = (max_gb, &ws_root_opt) {
+                        if let Ok(ws) = Workspace::open(ws_root) {
+                            let used = ws.disk_usage_bytes();
+                            let limit = (gb * 1_000_000_000.0) as u64;
+                            if used >= limit {
+                                match quota_policy {
+                                    QuotaPolicy::Error => {
+                                        return Err(Error::invalid(format!(
+                                            "quota_exceeded: workspace usage ({:.3} GB) reached max_workspace_gb ({gb:.3} GB)",
+                                            used as f64 / 1e9
+                                        )));
+                                    }
+                                    QuotaPolicy::Downgrade => {
+                                        let downgraded = if has_extensions {
+                                            StoreFieldsPolicy::Scalars
+                                        } else {
+                                            StoreFieldsPolicy::None
+                                        };
+                                        let msg = format!(
+                                            "quota_exceeded: workspace usage ({:.3} GB) reached max_workspace_gb ({gb:.3} GB); downgrading store_fields from '{}' to '{}'",
+                                            used as f64 / 1e9,
+                                            policy.as_str(),
+                                            downgraded.as_str()
+                                        );
+                                        eprintln!("warning: {msg}");
+                                        log.push(msg);
+                                        policy = downgraded;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // the fields are never written as JSON text (ADR 62, 63)
                 #[cfg(not(feature = "hdf5"))]
-                let log_note = Some(
-                    "the fields are not stored: this build has no HDF5 support (cargo feature `hdf5`)".to_string(),
-                );
+                let log_note = (policy != StoreFieldsPolicy::None).then(|| {
+                    "the fields are not stored: this build has no HDF5 support (cargo feature `hdf5`)".to_string()
+                });
                 #[cfg(feature = "hdf5")]
                 let log_note: Option<String> = None;
                 if let Some(n) = log_note {
                     log.push(n);
                 }
                 #[cfg(feature = "hdf5")]
-                if let Some(mesh) = mesh {
-                    std::fs::create_dir_all(&run_dir)
-                        .map_err(|e| Error::invalid(format!("{}: {e}", run_dir.display())))?;
-                    let path = run_dir.join("results.h5");
-                    let refs: Vec<(String, &SolveResult)> = results.iter().map(|r| (r.physics.clone(), r)).collect();
-                    // Prefer O(1) same-FS placement of the worker's staged results.h5 over re-serializing in the parent.
-                    let placed = staged_h5.filter(|src| src.is_file()).is_some_and(|src| {
-                        std::fs::hard_link(src, &path).or_else(|_| std::fs::rename(src, &path)).is_ok()
-                    });
-                    if !placed {
-                        let own = BTreeMap::new();
-                        crate::h5io::write_results_mixed(
-                            &path,
-                            project,
-                            mesh,
-                            &own,
-                            &refs,
-                            crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
-                            fields_saved,
-                            None,
-                            Some(&materials_prov),
-                        )
-                        .map_err(Error::invalid)?;
-                    }
-                    if fields_saved {
-                        let x = crate::h5io::write_xdmf_mixed(&path, mesh, &refs).map_err(Error::invalid)?;
+                if policy != StoreFieldsPolicy::None {
+                    if let Some(mesh) = mesh {
+                        nyx_store::util::create_private_dir_all(&blobs_dir)
+                            .map_err(|e| Error::invalid(format!("{}: {e}", blobs_dir.display())))?;
+                        let path = self.dir.blob_h5(&id);
+                        let persist_fields = policy == StoreFieldsPolicy::Fields;
+                        let has_mask = project.output.has_persistence_mask();
+                        // Guard hard-link/rename strictly on exact policy + staged flags + zero persistence mask.
+                        let can_link = staged_h5
+                            .filter(|(src, _)| src.is_file())
+                            .filter(|(_, staged_fields)| {
+                                !has_mask
+                                    && ((persist_fields && *staged_fields) || (!persist_fields && !*staged_fields))
+                            })
+                            .is_some_and(|(src, _)| {
+                                std::fs::hard_link(src, &path).or_else(|_| std::fs::rename(src, &path)).is_ok()
+                            });
+                        if !can_link {
+                            let raw_refs: Vec<(String, &SolveResult)> =
+                                results.iter().map(|r| (r.physics.clone(), r)).collect();
+                            let filtered = if persist_fields && has_mask {
+                                crate::h5io::filter_results_for_persistence(
+                                    &raw_refs,
+                                    project,
+                                    model,
+                                    own_models,
+                                    mesh,
+                                    own_meshes,
+                                    &project.output,
+                                )
+                            } else {
+                                None
+                            };
+                            let masked_refs: Vec<(String, &SolveResult)>;
+                            let write_refs: &[(String, &SolveResult)] = match &filtered {
+                                Some(v) => {
+                                    masked_refs = v.iter().map(|(c, r)| (c.clone(), r)).collect();
+                                    &masked_refs
+                                }
+                                None => &raw_refs,
+                            };
+                            crate::h5io::write_results_mixed(
+                                &path,
+                                project,
+                                mesh,
+                                own_meshes,
+                                write_refs,
+                                crate::h5io::FieldStorageLayout::L2ShuffleLzfPacked,
+                                persist_fields,
+                                None,
+                                Some(&materials_prov),
+                            )
+                            .map_err(Error::invalid)?;
+                        }
                         extra.push(Artifact {
                             kind: "result".into(),
-                            path: format!("runs/{id}/results.xdmf"),
-                            bytes: std::fs::metadata(&x).map(|m| m.len()).unwrap_or(0),
+                            path: format!("blobs/{id}.h5"),
+                            bytes: crate::h5io::file_bytes(&path),
                         });
                     }
-                    extra.push(Artifact {
-                        kind: "result".into(),
-                        path: format!("runs/{id}/results.h5"),
-                        bytes: crate::h5io::file_bytes(&path),
-                    });
                 }
                 #[cfg(not(feature = "hdf5"))]
-                let _ = (mesh, fields_saved, staged_h5);
+                let _ = (mesh, model, own_models, own_meshes, staged_h5);
                 if !post_analyses.is_empty() {
                     let bytes = serde_json::to_vec(post_analyses).map_err(|e| Error::invalid(e.to_string()))?;
-                    write("post_analyses.json", "analysis", bytes)?;
+                    let pa_path = self.dir.blob_analyses(&id);
+                    write_blob(&pa_path, "analysis", format!("blobs/{id}.analyses.json"), bytes)?;
                 }
             }
             RunOutcome::Failed(e) => {
                 rec.status = if matches!(e, Error::Cancelled) { RunStatus::Cancelled } else { RunStatus::Failed };
                 rec.error = Some(e.to_string());
+                let _ = (mesh, model, own_models, own_meshes, staged_h5, policy, save_fields, post_analyses);
             }
         }
-        if !log.is_empty() {
-            write("log.txt", "log", format!("{}\n", log.join("\n")).into_bytes())?;
+        if (rec.status != RunStatus::Ok || project.output.verbose_log) && !log.is_empty() {
+            let log_path = self.dir.blob_log(&id);
+            write_blob(&log_path, "log", format!("blobs/{id}.log"), format!("{}\n", log.join("\n")).into_bytes())?;
         }
-        // the script that made this run, with its hash in the file name (`script-b3:...` would not be a Windows file name: the hash is hex)
         if let Some((_, text)) = &self.script {
-            let hash = nyx_store::util::hash_bytes(text.as_bytes());
-            write(&format!("script-{}.nys", hash.trim_start_matches("b3:")), "script", text.clone().into_bytes())?;
+            let (rel_script, _) = self.dir.ensure_script(text).map_err(store_err)?;
+            rec.script = Some(rel_script);
         }
         artifacts.extend(extra);
         rec.artifacts = artifacts;
         let spec = project.to_json();
-        self.dir.record_run(&self.experiment, rec, &spec).map_err(store_err)
+        let saved = self.dir.record_run(&self.experiment, rec, &spec).map_err(store_err)?;
+
+        let keep_last = project.output.keep_fields_last.or_else(|| ws_policy.as_ref().and_then(|p| p.keep_fields_last));
+        let keep_best = project.output.keep_fields_best_k.as_ref().map(|(m, k)| (m.as_str(), *k));
+        if keep_last.is_some() || keep_best.is_some() {
+            apply_retention_policy(&mut self.dir, keep_last, keep_best, None, nyx_store::util::now_secs())
+                .map_err(store_err)?;
+        }
+        Ok(saved)
     }
 
     /// The run table of the bound experiment, oldest first.
@@ -644,14 +928,15 @@ mod tests {
                 &[],
             )
             .unwrap();
-        assert!(r_full.artifacts.iter().any(|a| a.kind == "script" && a.path.ends_with(".nys")));
+        assert_eq!(r_full.script.as_deref().map(|s| s.ends_with(".nys")), Some(true));
+        assert!(link.dir.root.join(r_full.script.as_ref().unwrap()).is_file());
         assert_eq!(r_full.physics.as_deref(), Some("dfs"));
         assert_eq!(r_full.study.as_deref(), Some("electrostatic"));
         assert_eq!(r_full.mesh_hash.as_deref(), Some(crate::vvuq_report::canonical_mixed_mesh_blake3(&mesh).as_str()));
         assert_eq!(r_full.mesh_cells, Some(mesh.n_cells() as u64));
         if cfg!(feature = "hdf5") {
-            assert!(r_full.artifacts.iter().any(|a| a.path.ends_with("/results.xdmf")));
-            assert!(r_full.artifacts.iter().any(|a| a.path.ends_with("/results.h5")));
+            assert!(!r_full.artifacts.iter().any(|a| a.path.ends_with(".xdmf")));
+            assert!(r_full.artifacts.iter().any(|a| a.path == format!("blobs/{}.h5", r_full.id)));
         }
 
         let r_light = link
@@ -665,8 +950,9 @@ mod tests {
                 &[],
             )
             .unwrap();
-        assert!(r_light.artifacts.iter().any(|a| a.kind == "script" && a.path.ends_with(".nys")));
-        assert!(!r_light.artifacts.iter().any(|a| a.path.ends_with("/results.xdmf")));
+        assert_eq!(r_light.script, r_full.script, "script-<b3>.nys is content-addressed and deduplicated");
+        assert!(!r_light.artifacts.iter().any(|a| a.path.ends_with(".xdmf")));
+        assert!(!r_light.artifacts.iter().any(|a| a.path.ends_with(".h5")));
 
         let _ = std::fs::remove_dir_all(&ws);
     }

@@ -318,6 +318,7 @@ fn isolated_worker_save_fields_false_runs_post_analyses_and_keeps_100k_tet_resul
             &json!({
                 "isolate": true,
                 "save_fields": false,
+                "store_fields": "scalars",
                 "post_analyses": post_reqs,
             }),
         )
@@ -346,15 +347,17 @@ fn isolated_worker_save_fields_false_runs_post_analyses_and_keeps_100k_tet_resul
     assert!(!res_iso.scalars.is_empty());
     assert!(res_iso.solutions.iter().all(|s| s.fields.is_empty() && s.cell_fields.is_empty()));
 
-    // Verify recorded run's results.h5 is < 256 KiB and results.xdmf was skipped!
+    // Verify recorded run's blobs/<rid>.h5 is < 256 KiB and results.xdmf was skipped!
     let runs = iso.call("store_runs", &json!({})).unwrap();
     let artifacts = runs[0]["artifacts"].as_array().unwrap();
     assert!(
-        !artifacts.iter().any(|a| a["path"].as_str().unwrap().ends_with("results.xdmf")),
-        "xdmf::write must be skipped when !fields_saved: {artifacts:?}"
+        !artifacts.iter().any(|a| a["path"].as_str().unwrap().ends_with(".xdmf")),
+        "xdmf::write must be skipped: {artifacts:?}"
     );
-    let h5_art =
-        artifacts.iter().find(|a| a["path"].as_str().unwrap().ends_with("results.h5")).expect("results.h5 artifact");
+    let h5_art = artifacts
+        .iter()
+        .find(|a| a["path"].as_str().is_some_and(|p| p.starts_with("blobs/") && p.ends_with(".h5")))
+        .expect("blobs/<rid>.h5 artifact");
     let h5_bytes = h5_art["bytes"].as_u64().unwrap();
     assert!(h5_bytes > 0 && h5_bytes < 256 * 1024, "100k+ tet results.h5 must be < 256 KiB, got {h5_bytes} B");
 
@@ -480,13 +483,13 @@ fn workspace_tmp_jobs_stages_worker_h5_on_same_fs_and_cleans_up() {
     let runs = e.call("store_runs", &json!({})).unwrap();
     let artifacts = runs[0]["artifacts"].as_array().unwrap();
     assert!(
-        artifacts.iter().any(|a| a["path"].as_str().unwrap().ends_with("results.h5")),
-        "expected recorded results.h5 artifact: {artifacts:?}"
+        artifacts.iter().any(|a| a["path"].as_str().is_some_and(|p| p.starts_with("blobs/") && p.ends_with(".h5"))),
+        "expected recorded blobs/<rid>.h5 artifact: {artifacts:?}"
     );
     fn find_results_h5(dir: &std::path::Path) -> Option<PathBuf> {
         for ent in std::fs::read_dir(dir).ok()?.flatten() {
             let p = ent.path();
-            if p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some("results.h5") {
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("h5") {
                 return Some(p);
             }
             if p.is_dir() {
@@ -497,12 +500,12 @@ fn workspace_tmp_jobs_stages_worker_h5_on_same_fs_and_cleans_up() {
         }
         None
     }
-    let wf_dir = std::fs::read_dir(&ws)
+    let wf_dir = std::fs::read_dir(ws.join("workflows"))
         .unwrap()
         .filter_map(|ent| ent.ok().map(|x| x.path()))
-        .find(|p| p.is_dir() && p.file_name().and_then(|n| n.to_str()) != Some(".tmp-jobs"))
-        .expect("workflow folder created in workspace");
-    let h5_path = find_results_h5(&wf_dir).expect("expected stored results.h5 under workflow folder");
+        .find(|p| p.is_dir())
+        .expect("workflow folder created in workspace/workflows");
+    let h5_path = find_results_h5(&wf_dir).expect("expected stored blobs/<rid>.h5 under workflow folder");
     assert!(h5_path.is_file(), "expected stored results.h5 at {}", h5_path.display());
 
     let mut reader = Engine::new();

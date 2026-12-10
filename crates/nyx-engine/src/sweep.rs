@@ -462,6 +462,8 @@ impl Engine {
         e.path_roots = self.path_roots.clone();
         e.isolate_locked = self.isolate_locked;
         e.offline = self.offline;
+        e.headless_cli = self.headless_cli;
+        e.cli_output = self.cli_output.clone();
         e
     }
 
@@ -573,6 +575,10 @@ impl Engine {
             memory_wait_timeout_s,
             retain_amr_data: false,
             strict_material_range: None,
+            store_fields: crate::queue::store_fields_of(args)?,
+            store_field_names: crate::queue::store_field_names_of(args)?,
+            store_field_domains: crate::queue::store_field_domains_of(args)?,
+            exclude_pml_fields: crate::queue::exclude_pml_fields_of(args)?,
         };
         if self.isolate_locked {
             opts.isolate = Some(true);
@@ -644,6 +650,54 @@ impl Engine {
         Ok(Prepared { asked, targets, opts, warm, mesh_keys, checkpoint_path, checkpoint_lzf, sampling: None })
     }
 
+    fn estimate_sweep_disk_output(
+        &self,
+        targets: &[String],
+        opts: &QueueOpts,
+        n_pts: usize,
+    ) -> Result<(crate::project::StoreFieldsPolicy, u64, String, Option<String>), Error> {
+        use crate::project::StoreFieldsPolicy;
+        let out_project = self.effective_output_project(&self.project, Some(opts));
+        let ws_policy = self.workspace_policy_snapshot();
+        let resolved = crate::store_link::resolve_store_fields_policy(
+            &out_project,
+            opts.store_fields,
+            ws_policy.as_ref(),
+            true,
+            self.headless_cli,
+            Self::targets_has_modes(&out_project, targets),
+            opts.save_fields,
+        );
+        let (policy, quota_warn) = self.check_workspace_quota(&out_project, targets, resolved)?;
+        let cells = self.model().map(|m| m.mesh().n_cells() as u64).unwrap_or(2_000);
+        let n_phys = targets.len().max(1) as u64;
+        let per_point_bytes: u64 = match policy {
+            StoreFieldsPolicy::None => 0,
+            StoreFieldsPolicy::Scalars => 32 * 1024,
+            StoreFieldsPolicy::Fields => cells.saturating_mul(128).saturating_mul(n_phys).max(64 * 1024),
+        };
+        let total_bytes = per_point_bytes.saturating_mul(n_pts as u64);
+        let size_label = if total_bytes == 0 {
+            "0 MB".to_string()
+        } else if total_bytes < 100_000 {
+            "0.1 MB".to_string()
+        } else if total_bytes < 1_000_000_000 {
+            format!("{:.1} MB", total_bytes as f64 / 1e6)
+        } else {
+            format!("{:.2} GB", total_bytes as f64 / 1e9)
+        };
+        let msg = format!(
+            "estimated sweep disk output: {size_label} ({}); pass store_fields='none' for 0 MB HDF5",
+            policy.as_str()
+        );
+        if let Some(sink) = &self.progress_sink {
+            sink(&msg);
+        }
+        eprintln!("{msg}");
+        femcore::progress::note(msg.clone());
+        Ok((policy, total_bytes, msg, quota_warn))
+    }
+
     fn sweep_run(&mut self, args: &Value) -> Result<Value, Error> {
         let Prepared { asked, targets, opts, warm, mesh_keys: _, checkpoint_path, checkpoint_lzf, sampling } =
             self.sweep_prepare(args)?;
@@ -652,6 +706,9 @@ impl Engine {
         }
 
         let n_pts = asked.len();
+        let targets_pre = targets.clone().unwrap_or_else(|| self.default_targets());
+        let (est_policy, est_bytes, est_msg, quota_warn) =
+            self.estimate_sweep_disk_output(&targets_pre, &opts, n_pts)?;
         let cells: Vec<std::sync::Arc<crate::reuse::WarmCell>> =
             (0..n_pts).map(|_| crate::reuse::WarmCell::new()).collect();
         // a host that records (the MCP server) gets its workflow before the first run, as a solve does
@@ -705,10 +762,15 @@ impl Engine {
             id,
             Sweep { name: name.clone(), targets: resolved, points, qmc_job: None, qmc_summary: None, qmc_dims: None },
         );
-        Ok(json!({
+        let mut out = json!({
             "sweep": id, "name": name, "points": listed, "cost": cost,
+            "disk_estimate": { "bytes": est_bytes, "store_fields": est_policy.as_str(), "points": n_pts, "message": est_msg },
             "note": "the points are queued at their priority and run one at a time; sweep_table shows them as they finish, and the current project and results are not touched",
-        }))
+        });
+        if let Some(qw) = quota_warn {
+            out["warnings"] = json!([qw]);
+        }
+        Ok(out)
     }
 
     fn sweep_run_qmc(
@@ -721,6 +783,9 @@ impl Engine {
         checkpoint_lzf: bool,
     ) -> Result<Value, Error> {
         let resolved_targets = targets.unwrap_or_else(|| self.default_targets());
+        let n_qmc_samples = qmc.samples.len();
+        let (est_policy, est_bytes, est_msg, quota_warn) =
+            self.estimate_sweep_disk_output(&resolved_targets, opts, n_qmc_samples)?;
         if self.should_auto_store() {
             self.save_to_workspace(None)?;
         }
@@ -829,11 +894,12 @@ impl Engine {
 
         let dim_meta: Vec<Value> =
             qmc.dims.iter().map(|d| json!({ "name": d.col_name, "cmd": d.cmd, "field": d.field })).collect();
-        Ok(json!({
+        let mut out = json!({
             "sweep": id,
             "name": name,
             "points": listed,
             "checkpoint_path": checkpoint_path,
+            "disk_estimate": { "bytes": est_bytes, "store_fields": est_policy.as_str(), "points": n_qmc_samples, "message": est_msg },
             "sampling": {
                 "method": qmc.method.as_str(),
                 "n_samples": qmc.samples.len(),
@@ -844,7 +910,11 @@ impl Engine {
                 "parameters": dim_meta,
             },
             "note": "QMC sweep streams one sample at a time on the heavy lane; use sweep_table with wait_s to collect results and skipped_invalid_geometry counts",
-        }))
+        });
+        if let Some(qw) = quota_warn {
+            out["warnings"] = json!([qw]);
+        }
+        Ok(out)
     }
 
     pub(crate) fn apply_qmc_sweep(&mut self, sweep: u64, outcome: Result<JobOutput, Error>) -> Result<Value, Error> {
@@ -960,6 +1030,7 @@ impl Engine {
         sweep: u64,
         index: usize,
         project: crate::project::Project,
+        store_fields: crate::project::StoreFieldsPolicy,
         outcome: Result<JobOutput, Error>,
     ) -> Result<Value, Error> {
         let seconds = self.jobs.info(id).map(|i| i.seconds).unwrap_or(0.0);
@@ -971,6 +1042,7 @@ impl Engine {
         let (state, error, run, numbers, dofs, cells, mesh_hash) = match outcome {
             Ok(JobOutput::Solved {
                 model,
+                models,
                 results,
                 failed,
                 worker,
@@ -983,10 +1055,10 @@ impl Engine {
                 reuse = reuse_of;
                 pt_fields_saved = fields_saved;
                 pt_post_analyses = post_analyses;
-                let mesh = {
+                let (mesh, own_meshes_arc) = {
                     let refs: Vec<(String, &nyx_physics::SolveResult)> =
                         results.iter().map(|r| (r.physics.clone(), r)).collect();
-                    crate::meshing::snapshot_mixed_mesh(&model, &refs, &std::collections::BTreeMap::new()).0
+                    crate::meshing::snapshot_mixed_mesh(&model, &refs, &models)
                 };
                 for r in &results {
                     log.extend(r.log.iter().map(|l| format!("{}: {l}", r.physics)));
@@ -1009,32 +1081,45 @@ impl Engine {
                 match failed {
                     Some(e) => {
                         log.push(format!("stopped: {e}"));
-                        let run = self.record_point(
-                            &project,
-                            RunOutcome::Failed(&e),
-                            seconds,
-                            &log,
-                            Some(mesh),
-                            reuse.as_ref(),
-                            fields_saved,
-                            &[],
-                        );
+                        drop(staged_h5);
+                        let run = self
+                            .record_point_with_staged_h5(
+                                &project,
+                                RunOutcome::Failed(&e),
+                                seconds,
+                                &log,
+                                Some(mesh),
+                                Some(&model),
+                                &models,
+                                &own_meshes_arc,
+                                reuse.as_ref(),
+                                store_fields,
+                                fields_saved,
+                                &[],
+                                None,
+                            )
+                            .unwrap_or_else(|err| json!({ "error": err.to_string() }));
                         ("failed", Some(e.to_string()), run, numbers, dofs, Some(cells), Some(mesh_hash))
                     }
                     None => {
                         self.learn(&project, &results, cells as u64, model.mesh().dim() as u8, &worker);
-                        let run = self.record_point_with_staged_h5(
+                        let run_res = self.record_point_with_staged_h5(
                             &project,
                             RunOutcome::Solved(&results),
                             seconds,
                             &log,
                             Some(mesh),
+                            Some(&model),
+                            &models,
+                            &own_meshes_arc,
                             reuse.as_ref(),
+                            store_fields,
                             fields_saved,
                             &pt_post_analyses,
-                            staged_h5.as_deref().filter(|s| s.fields_saved() == fields_saved).map(|s| s.path()),
+                            staged_h5.as_deref().map(|s| (s.path(), s.fields_saved())),
                         );
                         drop(staged_h5);
+                        let run = run_res?;
                         if fields_saved && model.mixed_mesh().dim == 2 && !results.is_empty() {
                             let map = results.into_iter().map(|r| (r.physics.clone(), Arc::new(r))).collect();
                             self.sweep_previews.insert((sweep, index), model, map);
@@ -1058,7 +1143,24 @@ impl Engine {
                 let run = if never_ran {
                     Value::Null
                 } else {
-                    self.record_point(&project, RunOutcome::Failed(&e), seconds, &log, None, None, true, &[])
+                    let empty_models = std::collections::BTreeMap::new();
+                    let empty_meshes = std::collections::BTreeMap::new();
+                    self.record_point_with_staged_h5(
+                        &project,
+                        RunOutcome::Failed(&e),
+                        seconds,
+                        &log,
+                        None,
+                        None,
+                        &empty_models,
+                        &empty_meshes,
+                        None,
+                        store_fields,
+                        false,
+                        &[],
+                        None,
+                    )
+                    .unwrap_or_else(|err| json!({ "error": err.to_string() }))
                 };
                 let state = if matches!(e, Error::Cancelled) { "cancelled" } else { "failed" };
                 (state, Some(e.to_string()), run, Map::new(), Map::new(), None, None)
@@ -1089,21 +1191,6 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record_point(
-        &mut self,
-        project: &crate::project::Project,
-        outcome: RunOutcome,
-        seconds: f64,
-        log: &[String],
-        mesh: Option<std::sync::Arc<femcore::mesh::MixedDiscretisation>>,
-        reuse: Option<&Value>,
-        fields_saved: bool,
-        post_analyses: &[Value],
-    ) -> Value {
-        self.record_point_with_staged_h5(project, outcome, seconds, log, mesh, reuse, fields_saved, post_analyses, None)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn record_point_with_staged_h5(
         &mut self,
         project: &crate::project::Project,
@@ -1111,29 +1198,43 @@ impl Engine {
         seconds: f64,
         log: &[String],
         mesh: Option<std::sync::Arc<femcore::mesh::MixedDiscretisation>>,
+        model: Option<&std::sync::Arc<crate::meshing::MeshedModel>>,
+        own_models: &std::collections::BTreeMap<String, std::sync::Arc<crate::meshing::MeshedModel>>,
+        own_meshes: &std::collections::BTreeMap<String, std::sync::Arc<femcore::mesh::MixedDiscretisation>>,
         reuse: Option<&Value>,
+        policy: crate::project::StoreFieldsPolicy,
         fields_saved: bool,
         post_analyses: &[Value],
-        staged_h5: Option<&std::path::Path>,
-    ) -> Value {
+        staged_h5: Option<(&std::path::Path, bool)>,
+    ) -> Result<Value, Error> {
         let script = self.script.clone();
         match self.link.as_mut() {
-            None => Value::Null,
+            None => Ok(Value::Null),
             Some(l) => {
                 l.script = script;
+                let own_models_ref: std::collections::BTreeMap<String, &crate::meshing::MeshedModel> =
+                    own_models.iter().map(|(k, m)| (k.clone(), m.as_ref())).collect();
+                let own_meshes_ref: std::collections::BTreeMap<String, &femcore::mesh::MixedDiscretisation> =
+                    own_meshes.iter().map(|(k, m)| (k.clone(), m.as_ref())).collect();
                 match l.record_point_with_staged_h5(
                     project,
                     outcome,
                     seconds,
                     log,
                     mesh.as_deref(),
+                    model.map(|m| m.as_ref()),
+                    &own_models_ref,
+                    &own_meshes_ref,
                     reuse,
+                    policy,
                     fields_saved,
                     post_analyses,
                     staged_h5,
+                    None,
                 ) {
-                    Ok(r) => json!({ "id": r.id, "version": r.version, "status": r.status }),
-                    Err(e) => json!({ "error": e.to_string() }),
+                    Ok(r) => Ok(json!({ "id": r.id, "version": r.version, "status": r.status })),
+                    Err(e) if e.to_string().starts_with("quota_exceeded:") => Err(e),
+                    Err(e) => Ok(json!({ "error": e.to_string() })),
                 }
             }
         }

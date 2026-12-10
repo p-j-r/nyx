@@ -742,6 +742,26 @@ impl Engine {
                     &[],
                 ),
             ),
+            cmd(
+                "set_output",
+                "Configure HDF5 persistence and workspace quota policy",
+                "Configures workspace persistence (`store_fields`: `\"none\" | \"scalars\" | \"fields\"`, optional component/domain/PML filters `store_field_names`, `store_field_domains`, `exclude_pml_fields`), rolling HDF5 retention (`keep_fields_last`, `keep_fields_best_k`), workspace disk quota (`max_workspace_gb`, `quota_policy`: `\"downgrade\" | \"error\"`), and verbose run logs (`verbose_log`). In-memory `SolveResult` and `save_fields` RAM behavior remain unaffected.",
+                Edit,
+                schema(
+                    vec![
+                        ("store_fields", json!({ "type": ["string", "null"], "enum": ["none", "scalars", "fields", null], "description": "HDF5 persistence policy ('none', 'scalars', or 'fields'); null resets to context default" })),
+                        ("store_field_names", json!({ "type": ["array", "null"], "items": { "type": "string" }, "description": "persistence-only whitelist of field/component names (e.g. [\"E\", \"u\"]); null persists all" })),
+                        ("store_field_domains", json!({ "type": ["array", "null"], "items": { "type": "string" }, "description": "persistence-only whitelist of domain names whose DOFs/cells are saved (excluded domains masked to 0 on disk); null persists all" })),
+                        ("exclude_pml_fields", boolean("zero out PML regions when persisting HDF5 fields without mutating in-memory SolveResult; default false")),
+                        ("keep_fields_last", json!({ "type": ["integer", "null"], "minimum": 0, "description": "retain blobs/<rid>.h5 for only the newest N runs across the workflow; null disables" })),
+                        ("keep_fields_best_k", json!({ "oneOf": [{ "type": "null" }, { "type": "object", "properties": { "metric": { "type": "string", "description": "run metric key ranked descending" }, "k": { "type": "integer", "minimum": 1, "description": "top-K runs protected from field eviction" } }, "required": ["metric", "k"] }, { "type": "array", "minItems": 2, "maxItems": 2, "description": "[metric, k] tuple" }], "description": "KPI-aware retention protecting top-K runs on a metric from field eviction; null disables" })),
+                        ("max_workspace_gb", json!({ "type": ["number", "null"], "exclusiveMinimum": 0.0, "description": "workspace disk cap in GB (10^9 bytes); null disables" })),
+                        ("quota_policy", json!({ "type": ["string", "null"], "enum": ["downgrade", "error", null], "description": "action when workspace usage >= max_workspace_gb: 'downgrade' (default) or 'error'; null resets to 'downgrade'" })),
+                        ("verbose_log", boolean("write blobs/<rid>.log on successful runs as well as failures; default false")),
+                    ],
+                    &[],
+                ),
+            ),
             cmd("check_project", "Check the project", "Checks the geometry, the element size and every problem against the descriptors of its physics, without meshing.", Read, schema(vec![], &[])),
             cmd("import_gds", "Import GDSII conductive sheets", "Reads a binary GDSII (.gds) stream in a 3D project, flattens SREF/AREF hierarchy and PATH/BOUNDARY/BOX geometry into SI metres, unions each requested [layer, datatype] pair, optionally splits disconnected conductive islands and renames islands from TEXT labels on `pin_layer`, fits circular arcs within `arc_tol`, and adds `Polygons` + `Sheet` features at height `z`. Returns `{ sheets, layers, bbox, unpadded_bbox, padded_bbox, lateral_pad, pins }`.", Edit,
                 schema(vec![
@@ -851,7 +871,7 @@ impl Engine {
                     ("sweep_axis", json!({ "type": ["string", "null"], "enum": ["X", "Y", "Z", "x", "y", "z", null], "description": "axis along which `sweep` extrudes a 2D cross-section or 3D model (\"X\", \"Y\", or \"Z\"); null defaults to \"Y\"" }))], &[])),
             cmd("mesh_build", "Mesh the geometry", "Meshes the geometry with the current settings. With wait false it starts a job and returns its id.", Expensive, schema(vec![("wait", boolean("wait for the mesh, default true"))], &[])),
             cmd("solve_run", "Solve", "Solves the active physics (or the named ones, in coupling order), meshing first when needed. With wait false it starts a job. When the project is bound to a workflow the run is recorded.", Expensive,
-                schema(vec![("physics", json!({ "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "physics code(s); default the active one" })), ("wait", boolean("wait for the result, default true")), ("isolate", boolean("run the solve in a worker process: running out of memory or crashing fails this job and not the program, and a cancel stops it at once; the cost is a results round trip. Default: what the program was set up to do")), ("shared", boolean("hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process")), ("force", boolean("start even when the memory estimate says this machine cannot hold the solve (an estimate exists once earlier solves of this kind ran in workers); without it such a solve is refused, and one that fits the machine but not the memory free now waits")), ("save_fields", boolean("when false, omit mesh and nodal/cell field arrays from worker HDF5 I/O and stored results after running any post_analyses, keeping scalars and eigenvalues; default true")), ("retain_amr_data", boolean("retain transient cellwise ElectroAmrData indicators on SolveResult instead of stripping them after solve; default false")), ("strict_material_range", boolean("refuse out-of-range material temperature evaluations with an error instead of clamping and emitting a warning (default false; overrides project strict_material_range)")), ("post_analyses", post_analyses_schema()), ("memory_wait_timeout_s", number("maximum seconds (>= 0) to wait when free RAM is below the solve estimate (overrides NYX_MEMORY_WAIT_TIMEOUT_S and engine default)"))], &[])),
+                schema(vec![("physics", json!({ "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "physics code(s); default the active one" })), ("wait", boolean("wait for the result, default true")), ("isolate", boolean("run the solve in a worker process: running out of memory or crashing fails this job and not the program, and a cancel stops it at once; the cost is a results round trip. Default: what the program was set up to do")), ("shared", boolean("hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process")), ("force", boolean("start even when the memory estimate says this machine cannot hold the solve (an estimate exists once earlier solves of this kind ran in workers); without it such a solve is refused, and one that fits the machine but not the memory free now waits")), ("save_fields", boolean("when false, omit mesh and nodal/cell field arrays from worker HDF5 I/O and stored results after running any post_analyses, keeping scalars and eigenvalues; default true")), ("store_fields", json!({ "type": ["string", "null"], "enum": ["none", "scalars", "fields", null], "description": "per-call HDF5 persistence override ('none', 'scalars', or 'fields') without affecting solver RAM or in-memory analyse() chains" })), ("store_field_names", json!({ "type": ["array", "null"], "items": { "type": "string" }, "description": "per-call persistence-only whitelist of field/component names" })), ("store_field_domains", json!({ "type": ["array", "null"], "items": { "type": "string" }, "description": "per-call persistence-only whitelist of domain names" })), ("exclude_pml_fields", boolean("per-call persistence mask zeroing PML regions in HDF5 blobs without mutating RAM results")), ("retain_amr_data", boolean("retain transient cellwise ElectroAmrData indicators on SolveResult instead of stripping them after solve; default false")), ("strict_material_range", boolean("refuse out-of-range material temperature evaluations with an error instead of clamping and emitting a warning (default false; overrides project strict_material_range)")), ("post_analyses", post_analyses_schema()), ("memory_wait_timeout_s", number("maximum seconds (>= 0) to wait when free RAM is below the solve estimate (overrides NYX_MEMORY_WAIT_TIMEOUT_S and engine default)"))], &[])),
             cmd("job_status", "Status of a job", "State, current stage, fraction done and elapsed time.", Read, schema(vec![("id", int("job id"))], &["id"])),
             cmd("job_list", "List the jobs", "", Read, schema(vec![], &[])),
             cmd("job_cancel", "Cancel a job", "The solver notices at its next check; a factorisation in progress finishes first.", Expensive, schema(vec![("id", int("job id"))], &["id"])),
@@ -862,7 +882,7 @@ impl Engine {
                     ("priority", int("1, 2 or 3; lower runs first")), ("supersede", boolean("replace a queued request of the same kind and targets")), ("hold", boolean("start held")),
                     ("shared", boolean("hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process")), ("detached", boolean("solve only, with `shared`: write the item into the queue and return at once, with nothing of this session waiting for it; the answer is the item (`shared_id`, and `results`, the file that `open_results` reads once its state is `done`). Closing the program leaves it running")),
                     ("isolate", boolean("solve in a worker process (only for kind solve): running out of memory or crashing fails this job and not the program, and a cancel stops it at once; the cost is a results round trip. Default: what the program was set up to do")), ("force", boolean("start even when the memory estimate says this machine cannot hold the solve (an estimate exists once earlier solves of this kind ran in workers); without it such a solve is refused, and one that fits the machine but not the memory free now waits")),
-                    ("save_fields", boolean("solve only: when false, omit mesh and nodal/cell field arrays from worker HDF5 I/O and stored results after running any post_analyses; default true")), ("retain_amr_data", boolean("solve only: retain transient cellwise ElectroAmrData indicators on the stored result instead of stripping them after solve; default false")), ("strict_material_range", boolean("solve only: refuse out-of-range material temperature evaluations with an error instead of clamping and emitting a warning (default false; overrides project strict_material_range)")), ("post_analyses", post_analyses_schema()), ("memory_wait_timeout_s", number("solve only: maximum seconds (>= 0) to wait when free RAM is below the solve estimate (overrides NYX_MEMORY_WAIT_TIMEOUT_S and engine default)"))], &[])),
+                    ("save_fields", boolean("solve only: when false, omit mesh and nodal/cell field arrays from worker HDF5 I/O and stored results after running any post_analyses; default true")), ("store_fields", json!({ "type": ["string", "null"], "enum": ["none", "scalars", "fields", null], "description": "solve only: per-call HDF5 persistence override ('none', 'scalars', or 'fields')" })), ("store_field_names", json!({ "type": ["array", "null"], "items": { "type": "string" }, "description": "solve only: persistence-only field/component whitelist" })), ("store_field_domains", json!({ "type": ["array", "null"], "items": { "type": "string" }, "description": "solve only: persistence-only domain whitelist" })), ("exclude_pml_fields", boolean("solve only: mask PML regions when persisting HDF5 fields")), ("retain_amr_data", boolean("solve only: retain transient cellwise ElectroAmrData indicators on the stored result instead of stripping them after solve; default false")), ("strict_material_range", boolean("solve only: refuse out-of-range material temperature evaluations with an error instead of clamping and emitting a warning (default false; overrides project strict_material_range)")), ("post_analyses", post_analyses_schema()), ("memory_wait_timeout_s", number("solve only: maximum seconds (>= 0) to wait when free RAM is below the solve estimate (overrides NYX_MEMORY_WAIT_TIMEOUT_S and engine default)"))], &[])),
             cmd("queue_list", "List the queue", "Every job of this session and every item that another program wrote into the workspace queue (`foreign`, with a `shared_id`), oldest first, with its state (`queued`, `running`, `done`, `cancelled`, `failed`), lane, owner, priority, position in the queue, the time it waited and ran, its stage, what it was asked (`kind`, `targets`), `project_changed` and `applied`.", Read,
                 schema(vec![("owner", text("only this owner: gui, ai or cli")), ("state", text("only this state"))], &[])),
             cmd("queue_get", "One job of the queue", "The entry of `queue_list` for one job and the last lines of its stage log. Give `id` (a job of this session) or `shared_id` (an item of the workspace queue).", Read, schema(vec![("id", int("job id")), ("shared_id", text("an item of the workspace queue (from queue_list), instead of `id`: the queue is shared, so it can be an item another program wrote"))], &[])),
@@ -901,7 +921,7 @@ impl Engine {
                     }, "required": ["n_samples", "parameters"] })),
                     ("checkpoint_path", text("optional .h5 file path for incremental HDF5 SweepCheckpoint streaming of solved points and skipped invalid geometries")),
                     ("checkpoint_lzf", boolean("compress checkpoint columns with Shuffle+LZF; default false")),
-                    ("priority", int("1, 2 or 3; default 3")), ("hold", boolean("queue the points held; release each with queue_release")), ("reuse", json!({ "type": "string", "enum": ["none", "warm"], "description": "`warm`: each point starts its eigensolves from the modes of the previous point instead of a random block (the first point only records them), which shortens the iterations of a sweep that keeps its mesh (a material, a study value, a boundary condition, a frequency with the mesh not sized by the physics; a point whose mesh or number of unknowns differs starts cold). The numbers agree to the solver's tolerance but not bit for bit with a cold solve, so a warm point is marked `exploratory` in its row and run (`reuse`) until it is solved cold. Default `none`: every point is a cold solve" })), ("shared", boolean("hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process")), ("isolate", boolean("solve every point in a worker process, as for solve_run")), ("force", boolean("start even when the memory estimate says this machine cannot hold the solve (an estimate exists once earlier solves of this kind ran in workers); without it such a solve is refused, and one that fits the machine but not the memory free now waits")), ("save_fields", boolean("when false, omit mesh and nodal/cell field arrays from worker HDF5 I/O and stored results at every sweep point after running any post_analyses; default true")), ("post_analyses", post_analyses_schema()), ("memory_wait_timeout_s", number("maximum seconds (>= 0) to wait per sweep point when free RAM is below the solve estimate (overrides NYX_MEMORY_WAIT_TIMEOUT_S and engine default)"))], &[])),
+                    ("priority", int("1, 2 or 3; default 3")), ("hold", boolean("queue the points held; release each with queue_release")), ("reuse", json!({ "type": "string", "enum": ["none", "warm"], "description": "`warm`: each point starts its eigensolves from the modes of the previous point instead of a random block (the first point only records them), which shortens the iterations of a sweep that keeps its mesh (a material, a study value, a boundary condition, a frequency with the mesh not sized by the physics; a point whose mesh or number of unknowns differs starts cold). The numbers agree to the solver's tolerance but not bit for bit with a cold solve, so a warm point is marked `exploratory` in its row and run (`reuse`) until it is solved cold. Default `none`: every point is a cold solve" })), ("shared", boolean("hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process")), ("isolate", boolean("solve every point in a worker process, as for solve_run")), ("force", boolean("start even when the memory estimate says this machine cannot hold the solve (an estimate exists once earlier solves of this kind ran in workers); without it such a solve is refused, and one that fits the machine but not the memory free now waits")), ("save_fields", boolean("when false, omit mesh and nodal/cell field arrays from worker HDF5 I/O and stored results at every sweep point after running any post_analyses; default true")), ("store_fields", json!({ "type": ["string", "null"], "enum": ["none", "scalars", "fields", null], "description": "HDF5 persistence policy for sweep points ('none' default, 'scalars', or 'fields')" })), ("store_field_names", json!({ "type": ["array", "null"], "items": { "type": "string" }, "description": "persistence-only field/component whitelist for sweep HDF5 blobs" })), ("store_field_domains", json!({ "type": ["array", "null"], "items": { "type": "string" }, "description": "persistence-only domain whitelist for sweep HDF5 blobs" })), ("exclude_pml_fields", boolean("mask PML regions when persisting sweep HDF5 fields; default false")), ("post_analyses", post_analyses_schema()), ("memory_wait_timeout_s", number("maximum seconds (>= 0) to wait per sweep point when free RAM is below the solve estimate (overrides NYX_MEMORY_WAIT_TIMEOUT_S and engine default)"))], &[])),
             cmd("sweep_table", "The table of a sweep", "Applies the points that have finished and returns one row per point: its label and edits, its state (`queued`, `running`, `done`, `skipped_invalid_geometry`, `cancelled`, `failed`), the numbers of each physics solved (eigenvalues, values, numeric scalars), the unknowns and cells, the seconds and the run it was recorded as, plus `skipped_invalid_geometry` counts and optional HDF5 `checkpoint_path` when running QMC/checkpointed sweeps. With `wait_s` it waits up to that many seconds for the points to finish (`complete` says whether they all have). Without `sweep` it lists the sweeps of this session.", Read,
                 schema(vec![("sweep", int("the sweep's number")), ("wait_s", number("longest wait in seconds, default 0"))], &[])),
             cmd("sweep_cancel", "Cancel the points of a sweep that have not finished", "Queued points never run; a running one stops at its next check.", Expensive, schema(vec![("sweep", int("the sweep's number"))], &["sweep"])),
@@ -1107,7 +1127,7 @@ impl Engine {
                     ("max_seconds", number("refuse, before any solve, a check estimated (from the solves this machine has run; no refusal without an estimate) to take longer than this for the comparison mesh")),
                     ("dry_run", boolean("only build the comparison mesh(es) and answer their cells and what a solve of each is expected to cost; nothing is solved")),
                     ("wait", boolean("wait for the answer, default true; false starts a job that job_list, job_status and job_cancel see and job_wait answers"))], &["physics"])),
-            cmd("export_results", "Write the results to an HDF5 file", "Writes the project, the mesh and the latest result of every solved physics (all fields, compressed, exact) into an HDF5 file and an XDMF index of the stored datasets next to it, for nyx and its tools only (not for ParaView or VisIt). Needs a build with HDF5 support; `parallel` also needs `phdf5`.", Expensive, schema(vec![("path", text("file path, .h5")), ("parallel", boolean("write with the MPI-IO driver; every process of an MPI run calls this with the same arguments and writes its own rows (needs a build with the `phdf5` feature)")), ("wait", boolean("wait for the file, default true; false starts a job that writes what the engine holds now, under its name only when complete"))], &["path"])),
+            cmd("export_results", "Write the results to an HDF5 file", "Writes the project, the mesh and the latest result of every solved physics (all fields, compressed, exact) into an HDF5 file (pass `write_xdmf: true` to also write a companion `.xdmf` index next to it), for nyx and its tools only (not for ParaView or VisIt). Needs a build with HDF5 support; `parallel` also needs `phdf5`.", Expensive, schema(vec![("path", text("file path, .h5")), ("parallel", boolean("write with the MPI-IO driver; every process of an MPI run calls this with the same arguments and writes its own rows (needs a build with the `phdf5` feature)")), ("wait", boolean("wait for the file, default true; false starts a job that writes what the engine holds now, under its name only when complete")), ("write_xdmf", boolean("also write a companion .xdmf index next to the HDF5 file; default false"))], &["path"])),
             cmd(
                 "export_step",
                 "Export 3D CAD B-Rep geometry to STEP",
@@ -1314,8 +1334,8 @@ impl Engine {
                     ("qoi_name", text("output quantity label recorded in UqQuantity (defaults to quantity or 'qoi')")),
                     ("unit", text("physical unit label for the surrogate output"))
                 ], &[])),
-            cmd("store_save", "Save into a workspace", "Binds the project to a workflow folder (created in `workspace` the first time) or stores a new version of it. Later solves are recorded in the run table.", Expensive,
-                schema(vec![("workspace", text("workspace folder, needed the first time"))], &[])),
+            cmd("store_save", "Save into a workspace", "Binds the project to a workflow folder (`<workspace>/workflows/<slug>`, created or reused when `workflow` is given) or stores a new version of it. Later solves are recorded in `runs.jsonl`.", Expensive,
+                schema(vec![("workspace", text("workspace folder, needed the first time")), ("workflow", text("optional workflow title/slug to reuse or create inside the workspace"))], &[])),
             cmd("store_open", "Open a workflow", "Opens a workflow folder and makes its experiment the project.", Edit, schema(vec![("folder", text("workflow folder")), ("experiment", text("experiment id, default the first"))], &["folder"])),
             cmd("store_runs", "Run table", "The runs of the bound experiment: status, time, params and metrics.", Read, schema(vec![], &[])),
         ];
@@ -1690,6 +1710,7 @@ impl Engine {
                 ok()
             }
             "set_coupled_loop" => self.set_coupled_loop(args),
+            "set_output" => self.set_output(args),
             "check_project" => self.check_project_cmd(),
             "import_gds" => self.import_gds(args),
             "import_plc" => self.import_plc(args),
@@ -1721,6 +1742,10 @@ impl Engine {
                     memory_wait_timeout_s: crate::queue::memory_wait_timeout_of(args)?,
                     retain_amr_data: crate::queue::retain_amr_data_of(args)?,
                     strict_material_range: crate::queue::strict_material_range_of(args)?,
+                    store_fields: crate::queue::store_fields_of(args)?,
+                    store_field_names: crate::queue::store_field_names_of(args)?,
+                    store_field_domains: crate::queue::store_field_domains_of(args)?,
+                    exclude_pml_fields: crate::queue::exclude_pml_fields_of(args)?,
                     ..Default::default()
                 };
                 if self.isolate_locked {
@@ -1902,14 +1927,15 @@ impl Engine {
             }
             "export_results" => {
                 let parallel = args.get("parallel").and_then(Value::as_bool).unwrap_or(false);
+                let write_xdmf = opt_bool(args, "write_xdmf", false);
                 if opt_bool(args, "wait", true) {
-                    let out = self.export_results(get_str(args, "path")?, parallel)?;
+                    let out = self.export_results_with_xdmf(get_str(args, "path")?, parallel, write_xdmf)?;
                     if let Some(p) = out.get("path").and_then(Value::as_str) {
                         self.last_results_h5 = Some((self.stamp(), std::path::PathBuf::from(p)));
                     }
                     Ok(out)
                 } else {
-                    Ok(json!({ "job": self.start_export_results(get_str(args, "path")?, parallel)? }))
+                    Ok(json!({ "job": self.start_export_results_with_xdmf(get_str(args, "path")?, parallel, write_xdmf)? }))
                 }
             }
             "export_step" => self.export_step(args),
@@ -1947,7 +1973,9 @@ impl Engine {
             "circuit_export" => self.cmd_circuit_export(args),
             "macromodel_export" => self.cmd_macromodel_export(args),
             "pce_surrogate" => self.cmd_pce_surrogate(args),
-            "store_save" => self.save_to_workspace(opt_str(args, "workspace").map(Into::into)),
+            "store_save" => {
+                self.save_to_workspace_with(opt_str(args, "workspace").map(Into::into), opt_str(args, "workflow"))
+            }
             "store_open" => {
                 let folder = get_str(args, "folder")?.to_string();
                 self.open_workflow(std::path::Path::new(&folder), opt_str(args, "experiment"))
@@ -3423,6 +3451,144 @@ impl Engine {
             }
         }
         self.project.coupled_loop = Some(cfg);
+        ok()
+    }
+
+    fn set_output(&mut self, args: &Value) -> R {
+        use crate::project::{QuotaPolicy, StoreFieldsPolicy};
+        let a = args_obj(args)?;
+        for (k, v) in a {
+            match k.as_str() {
+                "store_fields" => {
+                    self.project.output.store_fields = if v.is_null() {
+                        None
+                    } else {
+                        let s = v.as_str().ok_or_else(|| {
+                            Error::invalid("`store_fields` must be 'none', 'scalars', 'fields', or null")
+                        })?;
+                        let p = StoreFieldsPolicy::parse(s).ok_or_else(|| {
+                            Error::invalid(format!("`store_fields` must be 'none', 'scalars', or 'fields', not '{s}'"))
+                        })?;
+                        Some(p)
+                    };
+                }
+                "store_field_names" => {
+                    self.project.output.store_field_names = if v.is_null() {
+                        None
+                    } else {
+                        let arr = v
+                            .as_array()
+                            .ok_or_else(|| Error::invalid("`store_field_names` must be an array of strings or null"))?;
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let s =
+                                item.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                                    Error::invalid("`store_field_names` items must be non-empty strings")
+                                })?;
+                            out.push(s.to_string());
+                        }
+                        Some(out)
+                    };
+                }
+                "store_field_domains" => {
+                    self.project.output.store_field_domains = if v.is_null() {
+                        None
+                    } else {
+                        let arr = v.as_array().ok_or_else(|| {
+                            Error::invalid("`store_field_domains` must be an array of strings or null")
+                        })?;
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let s = item.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                                Error::invalid("`store_field_domains` items must be non-empty strings")
+                            })?;
+                            out.push(s.to_string());
+                        }
+                        Some(out)
+                    };
+                }
+                "exclude_pml_fields" => {
+                    let b = v.as_bool().ok_or_else(|| Error::invalid("`exclude_pml_fields` must be a boolean"))?;
+                    self.project.output.exclude_pml_fields = b;
+                }
+                "keep_fields_last" => {
+                    self.project.output.keep_fields_last = if v.is_null() {
+                        None
+                    } else {
+                        let n = v.as_u64().and_then(|x| usize::try_from(x).ok()).ok_or_else(|| {
+                            Error::invalid("`keep_fields_last` must be a non-negative integer or null")
+                        })?;
+                        Some(n)
+                    };
+                }
+                "keep_fields_best_k" => {
+                    self.project.output.keep_fields_best_k = if v.is_null() {
+                        None
+                    } else if let Some(obj) = v.as_object() {
+                        let metric = obj
+                            .get("metric")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| Error::invalid("`keep_fields_best_k.metric` must be a non-empty string"))?;
+                        let k = obj
+                            .get("k")
+                            .and_then(Value::as_u64)
+                            .and_then(|x| usize::try_from(x).ok())
+                            .filter(|&x| x >= 1)
+                            .ok_or_else(|| Error::invalid("`keep_fields_best_k.k` must be an integer >= 1"))?;
+                        Some((metric.to_string(), k))
+                    } else if let Some(arr) = v.as_array() {
+                        if arr.len() != 2 {
+                            return Err(Error::invalid("`keep_fields_best_k` array must be [metric, k]"));
+                        }
+                        let metric =
+                            arr[0].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                                Error::invalid("`keep_fields_best_k[0]` must be a non-empty metric name")
+                            })?;
+                        let k = arr[1]
+                            .as_u64()
+                            .and_then(|x| usize::try_from(x).ok())
+                            .filter(|&x| x >= 1)
+                            .ok_or_else(|| Error::invalid("`keep_fields_best_k[1]` must be an integer >= 1"))?;
+                        Some((metric.to_string(), k))
+                    } else {
+                        return Err(Error::invalid("`keep_fields_best_k` must be { metric, k }, [metric, k], or null"));
+                    };
+                }
+                "max_workspace_gb" => {
+                    self.project.output.max_workspace_gb = if v.is_null() {
+                        None
+                    } else {
+                        let gb = v.as_f64().filter(|&x| x > 0.0 && x.is_finite()).ok_or_else(|| {
+                            Error::invalid("`max_workspace_gb` must be a positive finite number or null")
+                        })?;
+                        Some(gb)
+                    };
+                }
+                "quota_policy" => {
+                    self.project.output.quota_policy = if v.is_null() {
+                        QuotaPolicy::Downgrade
+                    } else {
+                        let s = v
+                            .as_str()
+                            .ok_or_else(|| Error::invalid("`quota_policy` must be 'downgrade', 'error', or null"))?;
+                        QuotaPolicy::parse(s).ok_or_else(|| {
+                            Error::invalid(format!("`quota_policy` must be 'downgrade' or 'error', not '{s}'"))
+                        })?
+                    };
+                }
+                "verbose_log" => {
+                    let b = v.as_bool().ok_or_else(|| Error::invalid("`verbose_log` must be a boolean"))?;
+                    self.project.output.verbose_log = b;
+                }
+                other => {
+                    return Err(Error::invalid(format!(
+                        "set_output has no field '{other}' (store_fields, store_field_names, store_field_domains, exclude_pml_fields, keep_fields_last, keep_fields_best_k, max_workspace_gb, quota_policy, verbose_log)"
+                    )));
+                }
+            }
+        }
         ok()
     }
 

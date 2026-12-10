@@ -110,7 +110,7 @@ fn store_run_record_exemplar_is_stable_and_old_lines_still_read() {
         tags: vec!["baseline".into()],
         star: true,
         note: "first".into(),
-        artifacts: vec![Artifact { kind: "fields".into(), path: "r0001_abcd/fields.h5".into(), bytes: 1024 }],
+        artifacts: vec![Artifact { kind: "fields".into(), path: "blobs/r0001_abcd.h5".into(), bytes: 1024 }],
         error: None,
         convergence: Some(Convergence {
             factor: 0.6,
@@ -161,6 +161,10 @@ fn store_run_record_exemplar_is_stable_and_old_lines_still_read() {
         study: None,
         mesh_hash: None,
         mesh_cells: None,
+        exp: "e1".into(),
+        script: Some("specs/script-0000.nys".into()),
+        scalar_texts: [("mode".into(), "TE0".into())].into(),
+        error_budget_tier: Some("gci_verified".into()),
     };
     check_exemplar(
         "store_run.v1.json",
@@ -219,13 +223,15 @@ fn store_format_gate_refuses_a_newer_manifest() {
     assert!(WorkflowDir::open(&d.root)
         .unwrap_err()
         .contains("newer nyx"));
-    // the files a workflow is made of (ADR 14)
+    // the files a workflow is made of (ADR 14, v2 layout)
+    let spec_p = d.spec_path("e1").to_string_lossy().replace('\\', "/");
     assert!(
-        d.spec_path("e1").ends_with("e1/experiment.nyx.json")
-            || d.spec_path("e1")
-                .to_string_lossy()
-                .replace('\\', "/")
-                .ends_with("e1/experiment.nyx.json")
+        spec_p.contains("/specs/") && spec_p.ends_with(".nyx.json"),
+        "expected content-addressed specs/<b3>.nyx.json path, got {spec_p}"
+    );
+    assert!(
+        !d.root.join("e1/experiment.nyx.json").exists(),
+        "v2 drops duplicate e1/experiment.nyx.json"
     );
     let _ = std::fs::remove_dir_all(&ws);
 }

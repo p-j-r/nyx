@@ -590,12 +590,13 @@ pub fn serve<R: BufRead + Send + 'static, W: Write>(engine: &mut Engine, reader:
 }
 
 fn rpc_usage() -> &'static str {
-    "usage: nyx rpc [--workspace DIR] [--no-store] [--sandbox DIR] [--isolate] [--owner NAME] [--ephemeral] [--help]"
+    "usage: nyx rpc [--workspace DIR] [--workflow NAME] [--no-store] [--sandbox DIR] [--isolate] [--owner NAME] [--ephemeral] [--help]"
 }
 
 /// CLI entrypoint shared by `nyx-mcp --rpc` and `nyx rpc`.
 pub fn cli(args: &[String]) -> i32 {
     let mut workspace: Option<PathBuf> = None;
+    let mut workflow: Option<String> = None;
     let mut no_store = false;
     let mut sandbox: Option<PathBuf> = None;
     let mut isolate = false;
@@ -619,6 +620,14 @@ pub fn cli(args: &[String]) -> i32 {
                     return 2;
                 };
                 workspace = Some(PathBuf::from(v));
+            }
+            "--workflow" => {
+                i += 1;
+                let Some(v) = args.get(i).filter(|s| !s.trim().is_empty()) else {
+                    eprintln!("--workflow requires a non-empty name\n{}", rpc_usage());
+                    return 2;
+                };
+                workflow = Some(v.clone());
             }
             "--sandbox" => {
                 i += 1;
@@ -649,6 +658,7 @@ pub fn cli(args: &[String]) -> i32 {
     engine.set_self_as_worker(true);
     engine.set_owner(&owner);
     engine.set_workspace_origin(&owner);
+    engine.set_workflow_name(workflow);
     if ephemeral {
         engine.project.ephemeral = true;
     }

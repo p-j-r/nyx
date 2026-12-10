@@ -468,6 +468,103 @@ impl CoupledLoopConfig {
     }
 }
 
+/// Policy controlling HDF5 field persistence into `<workspace>/workflows/<slug>/blobs/<rid>.h5`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoreFieldsPolicy {
+    /// Write zero HDF5 files (metadata and scalars only in `runs.jsonl`).
+    None,
+    /// Write `blobs/<rid>.h5` at `@fields_saved = 0` without `/mesh` or field datasets.
+    Scalars,
+    /// Write self-contained `blobs/<rid>.h5` with mesh and fields (subject to any persistence filters).
+    Fields,
+}
+
+impl StoreFieldsPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Scalars => "scalars",
+            Self::Fields => "fields",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "none" => Some(Self::None),
+            "scalars" => Some(Self::Scalars),
+            "fields" => Some(Self::Fields),
+            _ => None,
+        }
+    }
+}
+
+/// Action taken when workspace disk usage meets or exceeds `max_workspace_gb`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuotaPolicy {
+    /// Downgrade persisted HDF5 output to `"scalars"`/`"none"` and emit a `quota_exceeded` warning.
+    #[default]
+    Downgrade,
+    /// Refuse further heavy writes with a quota error.
+    Error,
+}
+
+impl QuotaPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Downgrade => "downgrade",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "downgrade" => Some(Self::Downgrade),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Project-level output persistence, filtering, retention, and workspace quota settings (`set_output`).
+/// Omitted from project JSON when equal to `Default` for clean contract compatibility.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProjectOutputConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_fields: Option<StoreFieldsPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_field_names: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_field_domains: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_pml_fields: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_fields_last: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_fields_best_k: Option<(String, usize)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_workspace_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "QuotaPolicy::is_default")]
+    pub quota_policy: QuotaPolicy,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verbose_log: bool,
+}
+
+impl ProjectOutputConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn has_persistence_mask(&self) -> bool {
+        self.store_field_names.is_some() || self.store_field_domains.is_some() || self.exclude_pml_fields
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     /// the file format, `1` (ADR 63)
@@ -501,6 +598,9 @@ pub struct Project {
     /// content-addressed watertight CAD surface PLC assets keyed by BLAKE3 digest (`b3:...`) referenced by `Op::ImportPlc`
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub plc_assets: std::collections::BTreeMap<String, geom::surface3::TaggedPlc>,
+    /// persistence, filtering, retention, and quota settings configured via `set_output`
+    #[serde(default, skip_serializing_if = "ProjectOutputConfig::is_default")]
+    pub output: ProjectOutputConfig,
 }
 
 impl Project {
@@ -519,6 +619,7 @@ impl Project {
             coupled_loop: None,
             ephemeral: false,
             plc_assets: Default::default(),
+            output: ProjectOutputConfig::default(),
         }
     }
 

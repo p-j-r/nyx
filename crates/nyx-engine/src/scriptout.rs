@@ -135,6 +135,9 @@ fn build(p: &Project, geometry_json: bool) -> Result<Vec<Cmd>, Error> {
     if let Some(cl) = &p.coupled_loop {
         c.push(("set_coupled_loop".into(), serde_json::to_value(cl).map_err(|e| Error::invalid(e.to_string()))?));
     }
+    if !p.output.is_default() {
+        c.push(("set_output".into(), serde_json::to_value(&p.output).map_err(|e| Error::invalid(e.to_string()))?));
+    }
     Ok(c)
 }
 

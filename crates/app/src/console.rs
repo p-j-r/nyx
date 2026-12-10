@@ -15,6 +15,7 @@ pub fn wants_console(args: &[String]) -> bool {
                 | "check"
                 | "run"
                 | "material"
+                | "store"
                 | "queue"
                 | "calibrate"
                 | "--calibrate"

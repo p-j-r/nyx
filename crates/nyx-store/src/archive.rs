@@ -124,22 +124,26 @@ fn simple_file(s: &str, exts: &[&str]) -> bool {
 pub fn allowed(name: &str) -> bool {
     let p: Vec<&str> = name.split('/').collect();
     match p.as_slice() {
-        [MANIFEST] | ["workflow.json"] | ["history.jsonl"] | ["notes.md"] | [".gitignore"] => true,
+        [MANIFEST]
+        | ["workflow.json"]
+        | ["history.jsonl"]
+        | ["notes.md"]
+        | [".gitignore"]
+        | ["runs.jsonl"] => true,
         ["specs", f] => {
-            f.ends_with(".nyx.json")
-                && f.len() < 100
+            (f.ends_with(".nyx.json") || (f.starts_with("script-") && f.ends_with(".nys")))
+                && f.len() < 120
                 && f.chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
         }
         ["analysis", f] => simple_file(f, &["rhai", "py", "md", "txt", "json", "csv"]),
-        [e, "experiment.nyx.json"] | [e, "runs.jsonl"] => simple(e, 'e'),
-        [e, "runs", r, f] => {
-            simple(e, 'e')
-                && simple(r, 'r')
+        ["blobs", f] => {
+            let prefix = f.split('.').next().unwrap_or("");
+            simple(prefix, 'r')
                 && simple_file(
                     f,
                     &[
-                        "txt", "h5", "hdf5", "json", "csv", "mesh", "png", "nys", "xdmf",
+                        "txt", "h5", "hdf5", "log", "json", "csv", "mesh", "png", "nys", "xdmf",
                     ],
                 )
         }
@@ -155,11 +159,11 @@ fn is_mesh(name: &str) -> bool {
     name.ends_with(".mesh")
 }
 
-/// Heavy per-run outputs under `<e>/runs/<r>/` excluded from `ShareLevel::Recipe`.
-/// Lightweight provenance (`log.txt`, `script-<hash>.nys`) travels at `Recipe`;
-/// `.xdmf` indices travel alongside `results.h5` at `Results` and `Meshes`.
+/// Heavy per-run outputs under `blobs/` excluded from `ShareLevel::Recipe`.
+/// Lightweight provenance (`<rid>.log`, `<rid>.analyses.json`, `specs/script-*.nys`) travels at `Recipe`;
+/// `.xdmf` indices travel alongside `<rid>.h5` at `Results` and `Meshes`.
 fn is_heavy(name: &str) -> bool {
-    name.contains("/runs/") && !name.ends_with("/log.txt") && !name.ends_with(".nys")
+    name.starts_with("blobs/") && !name.ends_with(".log") && !name.ends_with(".analyses.json")
 }
 
 // ---------------------------------------------------------------------------------------------------------- export
@@ -172,38 +176,53 @@ fn plan(
 ) -> Result<Vec<(String, PathBuf)>, String> {
     let keep = |eid: &str| only.is_none_or(|o| o.iter().any(|x| x == eid));
     let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for f in ["history.jsonl", "notes.md", ".gitignore"] {
+    for f in ["history.jsonl", "notes.md"] {
         if w.root.join(f).is_file() {
             files.insert(f.into(), w.root.join(f));
         }
     }
     let mut hashes: Vec<String> = vec![];
     for e in w.wf.experiments.iter().filter(|e| keep(&e.id)) {
-        files.insert(format!("{}/experiment.nyx.json", e.id), w.spec_path(&e.id));
-        if w.runs_path(&e.id).is_file() {
-            files.insert(format!("{}/runs.jsonl", e.id), w.runs_path(&e.id));
-            hashes.extend(w.runs(&e.id).0.into_iter().map(|r| r.spec));
-        }
         hashes.push(e.spec_hash.clone());
-        let runs_dir = w.root.join(&e.id).join("runs");
-        if let Ok(rd) = std::fs::read_dir(&runs_dir) {
-            for run in rd.filter_map(|r| r.ok()).filter(|r| r.path().is_dir()) {
-                let rid = run.file_name().to_string_lossy().to_string();
-                for f in std::fs::read_dir(run.path())
-                    .map_err(|e| io_err(&run.path(), e))?
-                    .filter_map(|f| f.ok())
-                    .filter(|f| f.path().is_file())
-                {
-                    let name = format!("{}/runs/{rid}/{}", e.id, f.file_name().to_string_lossy());
-                    let wanted = match level {
-                        ShareLevel::Recipe => !is_heavy(&name),
-                        ShareLevel::Results => !is_mesh(&name),
-                        ShareLevel::Meshes => true,
-                    };
-                    if wanted && allowed(&name) {
-                        files.insert(name, f.path());
-                    }
-                }
+    }
+    let (all_runs, _) = w.runs_all();
+    let mut kept_run_ids = std::collections::HashSet::new();
+    if w.runs_path().is_file() {
+        files.insert("runs.jsonl".into(), w.runs_path());
+    }
+    for r in all_runs.iter().filter(|r| {
+        let eid = if r.exp.is_empty() {
+            "e1"
+        } else {
+            r.exp.as_str()
+        };
+        keep(eid)
+    }) {
+        kept_run_ids.insert(r.id.clone());
+        hashes.push(r.spec.clone());
+        if let Some(ref script_rel) = r.script {
+            let p = w.root.join(script_rel);
+            if p.is_file() && allowed(script_rel) {
+                files.insert(script_rel.clone(), p);
+            }
+        }
+    }
+    let blobs_dir = w.blobs_dir();
+    if let Ok(rd) = std::fs::read_dir(&blobs_dir) {
+        for f in rd.filter_map(|f| f.ok()).filter(|f| f.path().is_file()) {
+            let fname = f.file_name().to_string_lossy().to_string();
+            let rid = fname.split('.').next().unwrap_or("");
+            if !kept_run_ids.contains(rid) {
+                continue;
+            }
+            let name = format!("blobs/{fname}");
+            let wanted = match level {
+                ShareLevel::Recipe => !is_heavy(&name),
+                ShareLevel::Results => !is_mesh(&name),
+                ShareLevel::Meshes => true,
+            };
+            if wanted && allowed(&name) {
+                files.insert(name, f.path());
             }
         }
     }
@@ -351,6 +370,26 @@ pub fn export<W: Write + Seek>(w: &WorkflowDir, opt: &ExportOptions, out: W) -> 
                 data = x.into_bytes();
             }
             sources.push((name, ExportSource::Bytes(data)));
+        } else if name == "runs.jsonl" {
+            if let Some(only) = opt.only {
+                let raw = std::fs::read_to_string(&path).map_err(|e| io_err(&path, e))?;
+                let (runs, _) = crate::runs::parse(&raw);
+                let mut filtered = String::new();
+                for r in runs.into_iter().filter(|r| {
+                    let eid = if r.exp.is_empty() {
+                        "e1"
+                    } else {
+                        r.exp.as_str()
+                    };
+                    only.iter().any(|x| x == eid)
+                }) {
+                    filtered.push_str(&serde_json::to_string(&r).map_err(|e| e.to_string())?);
+                    filtered.push('\n');
+                }
+                sources.push((name, ExportSource::Bytes(filtered.into_bytes())));
+            } else {
+                sources.push((name, ExportSource::File(path)));
+            }
         } else {
             sources.push((name, ExportSource::File(path)));
         }
@@ -969,9 +1008,9 @@ fn inspect_zip<R: Read + Seek>(
                 ins.experiments = wf.experiments.len();
                 ins.runs = wf.run_count();
                 ins.summary = wf.summary();
-                if wf.nyx > FORMAT {
+                if wf.nyx != FORMAT {
                     ins.problems
-                        .push(format!("made with a newer nyx (format {})", wf.nyx));
+                        .push(format!("unsupported nyx workflow format {}", wf.nyx));
                 }
             } else {
                 ins.problems
@@ -988,6 +1027,12 @@ fn inspect_zip<R: Read + Seek>(
 
     if !manifest_map.contains_key("workflow.json") {
         ins.problems.push("workflow.json is missing".into());
+    }
+    if ins.versions == 0
+        && !ins.title.is_empty()
+        && !ins.problems.iter().any(|p| p.contains("workflow.json"))
+    {
+        ins.versions = 1;
     }
     ins.unpacked_bytes = total;
     ins.intact = intact && ins.problems.is_empty();
@@ -1174,7 +1219,16 @@ pub fn import(path: &Path, workspace: &Path, lim: &Limits) -> Result<WorkflowDir
     d.wf.scripts_approved = false;
     d.wf.touched = iso(now_secs());
     d.save()?;
-    let final_dir = workspace.join(format!("{}_{}", slug(&d.wf.title), d.wf.id));
+    let wf_root = crate::flow::workflows_root(workspace);
+    create_private_dir_all(&wf_root).map_err(|e| io_err(&wf_root, e))?;
+    crate::flow::ensure_workspace_gitignore(workspace)?;
+    let base_slug = slug(&d.wf.title);
+    let mut final_dir = wf_root.join(&base_slug);
+    let mut n = 2usize;
+    while final_dir.exists() {
+        final_dir = wf_root.join(format!("{base_slug}-{n}"));
+        n += 1;
+    }
     std::fs::rename(&tmp, &final_dir).map_err(|e| io_err(&final_dir, e))?;
     tmp_guard.disarm();
     d.root = final_dir;
@@ -1205,10 +1259,10 @@ mod tests {
                     &spec,
                 )
                 .unwrap();
-            let dir = d.run_dir("e1", &r.id);
+            let dir = d.blobs_dir();
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("log.txt"), "stage log").unwrap();
-            std::fs::write(dir.join("results.h5"), vec![7u8; 5000]).unwrap();
+            std::fs::write(d.blob_log(&r.id), "stage log").unwrap();
+            std::fs::write(d.blob_h5(&r.id), vec![7u8; 5000]).unwrap();
         }
         std::fs::create_dir_all(d.root.join("analysis")).unwrap();
         std::fs::write(d.root.join("analysis/dispersion.rhai"), "let x = 1;").unwrap();
@@ -1246,10 +1300,10 @@ mod tests {
         sorted.sort();
         assert_eq!(n, sorted, "sorted order");
         assert!(
-            n.iter().any(|x| x == "e1/runs.jsonl")
+            n.iter().any(|x| x == "runs.jsonl")
                 && n.iter().any(|x| x == "workflow.json")
                 && n.iter().any(|x| x == "analysis/dispersion.rhai")
-                && n.iter().any(|x| x.ends_with("/log.txt"))
+                && n.iter().any(|x| x.ends_with(".log"))
         );
         assert!(
             !n.iter().any(|x| x.ends_with(".h5")),
@@ -1315,9 +1369,18 @@ mod tests {
             names(&std::fs::read(&file).unwrap())
         );
         assert_eq!(
-            std::fs::read_dir(&inbox).unwrap().count(),
+            std::fs::read_dir(crate::flow::workflows_root(&inbox))
+                .unwrap()
+                .count(),
             1,
-            "no temporary folder is left behind"
+            "one imported workflow folder and no temporary folder left behind"
+        );
+        assert!(
+            !std::fs::read_dir(&inbox)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().contains(".tmp")),
+            "no temporary staging folder left behind"
         );
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&inbox);
@@ -1328,38 +1391,36 @@ mod tests {
         let ws = tmp("prov_nys_xdmf");
         let mut d = workflow(&ws);
         let spec = d.read_spec("e1").unwrap();
+        let nys_text = "nyx.project_new(dim=2, title='prov')\nnyx.solve_run(wait=True)\n";
+        let nys_bytes = nys_text.as_bytes().to_vec();
+        let nys_hash = hash_bytes(&nys_bytes);
+        let (rel_nys, _) = d.ensure_script(nys_text).unwrap();
         let rec = d
             .record_run(
                 "e1",
                 RunRecord {
                     sec: 0.2,
                     metrics: [("neff_re".to_string(), 2.45)].into(),
+                    script: Some(rel_nys.clone()),
                     ..Default::default()
                 },
                 &spec,
             )
             .unwrap();
-        let run_dir = d.run_dir("e1", &rec.id);
-        std::fs::create_dir_all(&run_dir).unwrap();
-
-        let nys_bytes =
-            b"nyx.project_new(dim=2, title='prov')\nnyx.solve_run(wait=True)\n".to_vec();
-        let nys_hash = hash_bytes(&nys_bytes);
-        let nys_name = format!("script-{}.nys", nys_hash.trim_start_matches("b3:"));
+        let blobs_dir = d.blobs_dir();
+        std::fs::create_dir_all(&blobs_dir).unwrap();
         let xdmf_bytes = b"<?xml version=\"1.0\"?>\n<Xdmf Version=\"3.0\"><Domain><Information Name=\"Note\" Value=\"nyx\"/></Domain></Xdmf>\n".to_vec();
         let h5_bytes = vec![42u8; 256];
 
-        std::fs::write(run_dir.join("log.txt"), b"ok\n").unwrap();
-        std::fs::write(run_dir.join(&nys_name), &nys_bytes).unwrap();
-        std::fs::write(run_dir.join("results.h5"), &h5_bytes).unwrap();
-        std::fs::write(run_dir.join("results.xdmf"), &xdmf_bytes).unwrap();
+        std::fs::write(d.blob_log(&rec.id), b"ok\n").unwrap();
+        std::fs::write(d.blob_h5(&rec.id), &h5_bytes).unwrap();
+        std::fs::write(blobs_dir.join(format!("{}.xdmf", rec.id)), &xdmf_bytes).unwrap();
 
-        let rel_nys = format!("e1/runs/{}/{nys_name}", rec.id);
-        let rel_xdmf = format!("e1/runs/{}/results.xdmf", rec.id);
+        let rel_xdmf = format!("blobs/{}.xdmf", rec.id);
         assert!(allowed(&rel_nys), "{rel_nys} must be allowed");
         assert!(allowed(&rel_xdmf), "{rel_xdmf} must be allowed");
 
-        // Recipe keeps lightweight script provenance (.nys) and log.txt, while excluding heavy results (.h5 + .xdmf)
+        // Recipe keeps lightweight script provenance (specs/script-*.nys) and <rid>.log, while excluding heavy results (<rid>.h5 + .xdmf)
         let recipe_zip = export_bytes(&d, &opt(ShareLevel::Recipe)).unwrap();
         let recipe_names = names(&recipe_zip);
         assert!(
@@ -1370,7 +1431,7 @@ mod tests {
             !recipe_names.contains(&rel_xdmf),
             "Recipe must exclude heavy .xdmf index without .h5: {recipe_names:?}"
         );
-        assert!(!recipe_names.iter().any(|n| n.ends_with("/results.h5")));
+        assert!(!recipe_names.iter().any(|n| n.ends_with(".h5")));
 
         // Results keeps .nys, .h5, and .xdmf with exact BLAKE3 manifest hashes and intact round-trip
         let file = ws.join("results.nyx");
@@ -1402,9 +1463,9 @@ mod tests {
 
         let inbox = tmp("prov_inbox");
         let imported = import(&file, &inbox, &Limits::default()).unwrap();
-        let imp_run_dir = imported.run_dir("e1", &rec.id);
-        let got_nys = std::fs::read(imp_run_dir.join(&nys_name)).unwrap();
-        let got_xdmf = std::fs::read(imp_run_dir.join("results.xdmf")).unwrap();
+        let got_nys = std::fs::read(imported.root.join(&rel_nys)).unwrap();
+        let got_xdmf =
+            std::fs::read(imported.blobs_dir().join(format!("{}.xdmf", rec.id))).unwrap();
         assert_eq!(hash_bytes(&got_nys), nys_hash);
         assert_eq!(hash_bytes(&got_xdmf), hash_bytes(&xdmf_bytes));
         assert_eq!(got_nys, nys_bytes);
@@ -1486,7 +1547,7 @@ mod tests {
             check_name("NUL   .json").is_err(),
             "NUL   .json must be refused"
         );
-        assert!(check_name("e1/runs/r0001_abc/log.txt").is_ok());
+        assert!(check_name("blobs/r0001_abc.log").is_ok());
         // names that are fine as paths but not part of a workflow are refused too
         for odd in [
             "evil.exe",

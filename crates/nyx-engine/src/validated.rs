@@ -518,7 +518,12 @@ impl Engine {
         let run = self.results.get(physics).filter(|s| s.key == key).and_then(|s| s.run.clone());
         let written = match (&mut self.link, run) {
             (Some(link), Some(rid)) => {
-                let patch = nyx_store::runs::RunPatch { convergence: Some(check.to_record()), ..Default::default() };
+                let conv = check.to_record();
+                let patch = nyx_store::runs::RunPatch {
+                    error_budget_tier: conv.tier.clone(),
+                    convergence: Some(conv),
+                    ..Default::default()
+                };
                 link.dir.patch_run(&link.experiment, &rid, patch).ok().map(|_| rid)
             }
             _ => None,

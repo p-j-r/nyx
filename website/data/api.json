@@ -1,6 +1,6 @@
 {
-  "command_count": 152,
-  "catalog_hash": "b3:21fe1dfe4426b7a465556a859110ce93",
+  "command_count": 153,
+  "catalog_hash": "b3:e1ad59a4b4f7fa4780e78a266f827508",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -4118,8 +4118,8 @@
       "category": "Projects & Storage",
       "access": "expensive",
       "summary": "Write the results to an HDF5 file",
-      "description": "Writes the project, the mesh and the latest result of every solved physics (all fields, compressed, exact) into an HDF5 file and an XDMF index of the stored datasets next to it, for nyx and its tools only (not for ParaView or VisIt). Needs a build with HDF5 support; `parallel` also needs `phdf5`.",
-      "signature": "export_results(path: text, [parallel: true or false], [wait: true or false])",
+      "description": "Writes the project, the mesh and the latest result of every solved physics (all fields, compressed, exact) into an HDF5 file (pass `write_xdmf: true` to also write a companion `.xdmf` index next to it), for nyx and its tools only (not for ParaView or VisIt). Needs a build with HDF5 support; `parallel` also needs `phdf5`.",
+      "signature": "export_results(path: text, [parallel: true or false], [wait: true or false], [write_xdmf: true or false])",
       "arguments": [
         {
           "name": "parallel",
@@ -4141,6 +4141,13 @@
           "required": false,
           "default": null,
           "description": "wait for the file, default true; false starts a job that writes what the engine holds now, under its name only when complete"
+        },
+        {
+          "name": "write_xdmf",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "also write a companion .xdmf index next to the HDF5 file; default false"
         }
       ],
       "example": "{\"cmd\":\"export_results\",\"args\":{\"path\":\"<path>\"}}",
@@ -6315,7 +6322,7 @@
       "access": "expensive",
       "summary": "Submit work to the queue",
       "description": "Queues a `solve` (default; `physics` is a code or a list), a `mesh` build or a mesh `convergence` check (`physics`, `factor`, `grids`, `tolerance`) and returns its entry at once. The heavy lane runs one job at a time in order of priority (1 a person's request, 2 an agent's, the default, 3 sweeps and batches; a waiting job rises one level after a minute), then in turns between owners, then in order of submission. The job carries a frozen copy of the project: later edits do not change it (`project_changed` says they happened). `supersede` replaces a queued request of the same kind and targets; `hold` keeps it from starting until `queue_release`. A job that comes after another of the same project reuses the mesh the first built.",
-      "signature": "queue_submit([apply_extrapolated: true or false], [coarsen: true or false], [detached: true or false], [extrapolate: text: `richardson_log_spd`, `richardson_linear`], [factor: number], [force: true or false], [grids: integer: `2`, `3`], [hold: true or false], [isolate: true or false], [kind: text: `solve`, `mesh`, `convergence`], [match: text: `index`, `nearest`], [memory_wait_timeout_s: number], [physics: text or list of text], [post_analyses: list of object], [priority: integer], [quantities: list of text], [retain_amr_data: true or false], [save_fields: true or false], [shared: true or false], [strict_material_range: true or false], [supersede: true or false], [tolerance: number])",
+      "signature": "queue_submit([apply_extrapolated: true or false], [coarsen: true or false], [detached: true or false], [exclude_pml_fields: true or false], [extrapolate: text: `richardson_log_spd`, `richardson_linear`], [factor: number], [force: true or false], [grids: integer: `2`, `3`], [hold: true or false], [isolate: true or false], [kind: text: `solve`, `mesh`, `convergence`], [match: text: `index`, `nearest`], [memory_wait_timeout_s: number], [physics: text or list of text], [post_analyses: list of object], [priority: integer], [quantities: list of text], [retain_amr_data: true or false], [save_fields: true or false], [shared: true or false], [store_field_domains: list of text or null], [store_field_names: list of text or null], [store_fields: text or null: `none`, `scalars`, `fields`, `null`], [strict_material_range: true or false], [supersede: true or false], [tolerance: number])",
       "arguments": [
         {
           "name": "apply_extrapolated",
@@ -6337,6 +6344,13 @@
           "required": false,
           "default": null,
           "description": "solve only, with `shared`: write the item into the queue and return at once, with nothing of this session waiting for it; the answer is the item (`shared_id`, and `results`, the file that `open_results` reads once its state is `done`). Closing the program leaves it running"
+        },
+        {
+          "name": "exclude_pml_fields",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "solve only: mask PML regions when persisting HDF5 fields"
         },
         {
           "name": "extrapolate",
@@ -6491,6 +6505,27 @@
           "required": false,
           "default": null,
           "description": "hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process"
+        },
+        {
+          "name": "store_field_domains",
+          "type": "list of text or null",
+          "required": false,
+          "default": null,
+          "description": "solve only: persistence-only domain whitelist"
+        },
+        {
+          "name": "store_field_names",
+          "type": "list of text or null",
+          "required": false,
+          "default": null,
+          "description": "solve only: persistence-only field/component whitelist"
+        },
+        {
+          "name": "store_fields",
+          "type": "text or null: `none`, `scalars`, `fields`, `null`",
+          "required": false,
+          "default": null,
+          "description": "solve only: per-call HDF5 persistence override ('none', 'scalars', or 'fields')"
         },
         {
           "name": "strict_material_range",
@@ -7483,6 +7518,81 @@
       "doc_file": "docs/api/set_mesh.md"
     },
     {
+      "name": "set_output",
+      "category": "Projects & Storage",
+      "access": "edit",
+      "summary": "Configure HDF5 persistence and workspace quota policy",
+      "description": "Configures workspace persistence (`store_fields`: `\"none\" | \"scalars\" | \"fields\"`, optional component/domain/PML filters `store_field_names`, `store_field_domains`, `exclude_pml_fields`), rolling HDF5 retention (`keep_fields_last`, `keep_fields_best_k`), workspace disk quota (`max_workspace_gb`, `quota_policy`: `\"downgrade\" | \"error\"`), and verbose run logs (`verbose_log`). In-memory `SolveResult` and `save_fields` RAM behavior remain unaffected.",
+      "signature": "set_output([exclude_pml_fields: true or false], [keep_fields_best_k: null or object or list of 2 (any)], [keep_fields_last: integer or null], [max_workspace_gb: number or null], [quota_policy: text or null: `downgrade`, `error`, `null`], [store_field_domains: list of text or null], [store_field_names: list of text or null], [store_fields: text or null: `none`, `scalars`, `fields`, `null`], [verbose_log: true or false])",
+      "arguments": [
+        {
+          "name": "exclude_pml_fields",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "zero out PML regions when persisting HDF5 fields without mutating in-memory SolveResult; default false"
+        },
+        {
+          "name": "keep_fields_best_k",
+          "type": "null or object or list of 2 (any)",
+          "required": false,
+          "default": null,
+          "description": "KPI-aware retention protecting top-K runs on a metric from field eviction; null disables"
+        },
+        {
+          "name": "keep_fields_last",
+          "type": "integer or null",
+          "required": false,
+          "default": null,
+          "description": "retain blobs/<rid>.h5 for only the newest N runs across the workflow; null disables"
+        },
+        {
+          "name": "max_workspace_gb",
+          "type": "number or null",
+          "required": false,
+          "default": null,
+          "description": "workspace disk cap in GB (10^9 bytes); null disables"
+        },
+        {
+          "name": "quota_policy",
+          "type": "text or null: `downgrade`, `error`, `null`",
+          "required": false,
+          "default": null,
+          "description": "action when workspace usage >= max_workspace_gb: 'downgrade' (default) or 'error'; null resets to 'downgrade'"
+        },
+        {
+          "name": "store_field_domains",
+          "type": "list of text or null",
+          "required": false,
+          "default": null,
+          "description": "persistence-only whitelist of domain names whose DOFs/cells are saved (excluded domains masked to 0 on disk); null persists all"
+        },
+        {
+          "name": "store_field_names",
+          "type": "list of text or null",
+          "required": false,
+          "default": null,
+          "description": "persistence-only whitelist of field/component names (e.g. [\"E\", \"u\"]); null persists all"
+        },
+        {
+          "name": "store_fields",
+          "type": "text or null: `none`, `scalars`, `fields`, `null`",
+          "required": false,
+          "default": null,
+          "description": "HDF5 persistence policy ('none', 'scalars', or 'fields'); null resets to context default"
+        },
+        {
+          "name": "verbose_log",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "write blobs/<rid>.log on successful runs as well as failures; default false"
+        }
+      ],
+      "example": "{\"cmd\":\"set_output\",\"args\":{}}",
+      "doc_file": "docs/api/set_output.md"
+    },
+    {
       "name": "set_param",
       "category": "Geometry & Meshing",
       "access": "edit",
@@ -7702,8 +7812,15 @@
       "access": "expensive",
       "summary": "Solve",
       "description": "Solves the active physics (or the named ones, in coupling order), meshing first when needed. With wait false it starts a job. When the project is bound to a workflow the run is recorded.",
-      "signature": "solve_run([force: true or false], [isolate: true or false], [memory_wait_timeout_s: number], [physics: text or list of text], [post_analyses: list of object], [retain_amr_data: true or false], [save_fields: true or false], [shared: true or false], [strict_material_range: true or false], [wait: true or false])",
+      "signature": "solve_run([exclude_pml_fields: true or false], [force: true or false], [isolate: true or false], [memory_wait_timeout_s: number], [physics: text or list of text], [post_analyses: list of object], [retain_amr_data: true or false], [save_fields: true or false], [shared: true or false], [store_field_domains: list of text or null], [store_field_names: list of text or null], [store_fields: text or null: `none`, `scalars`, `fields`, `null`], [strict_material_range: true or false], [wait: true or false])",
       "arguments": [
+        {
+          "name": "exclude_pml_fields",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "per-call persistence mask zeroing PML regions in HDF5 blobs without mutating RAM results"
+        },
         {
           "name": "force",
           "type": "true or false",
@@ -7803,6 +7920,27 @@
           "description": "hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process"
         },
         {
+          "name": "store_field_domains",
+          "type": "list of text or null",
+          "required": false,
+          "default": null,
+          "description": "per-call persistence-only whitelist of domain names"
+        },
+        {
+          "name": "store_field_names",
+          "type": "list of text or null",
+          "required": false,
+          "default": null,
+          "description": "per-call persistence-only whitelist of field/component names"
+        },
+        {
+          "name": "store_fields",
+          "type": "text or null: `none`, `scalars`, `fields`, `null`",
+          "required": false,
+          "default": null,
+          "description": "per-call HDF5 persistence override ('none', 'scalars', or 'fields') without affecting solver RAM or in-memory analyse() chains"
+        },
+        {
           "name": "strict_material_range",
           "type": "true or false",
           "required": false,
@@ -7888,9 +8026,16 @@
       "category": "Projects & Storage",
       "access": "expensive",
       "summary": "Save into a workspace",
-      "description": "Binds the project to a workflow folder (created in `workspace` the first time) or stores a new version of it. Later solves are recorded in the run table.",
-      "signature": "store_save([workspace: text])",
+      "description": "Binds the project to a workflow folder (`<workspace>/workflows/<slug>`, created or reused when `workflow` is given) or stores a new version of it. Later solves are recorded in `runs.jsonl`.",
+      "signature": "store_save([workflow: text], [workspace: text])",
       "arguments": [
+        {
+          "name": "workflow",
+          "type": "text",
+          "required": false,
+          "default": null,
+          "description": "optional workflow title/slug to reuse or create inside the workspace"
+        },
         {
           "name": "workspace",
           "type": "text",
@@ -7953,7 +8098,7 @@
       "access": "expensive",
       "summary": "Run a sweep: one recorded run per point",
       "description": "Queues one solve per explicit point (`points` or `series`) or streams a deterministic LHS / Sobol QMC ensemble (`sampling`, checking geometry and `SimplexMesh::check()` per sample and recording invalid samples as `skipped_invalid_geometry` without aborting the ensemble). An explicit point is a list of edits (`{ \"cmd\": \"set_param\", \"args\": { \"name\": \"w\", \"value\": 4e-7 } }`) applied to a copy of the project on demand without upfront `Vec<Engine>` cloning. `physics` is the code or list solved at every point (default: what a solve would solve). Points run at priority 3 on the engine's mesh/solve stage caches; optionally pass `checkpoint_path` (`.h5`) to stream points and skipped metadata incrementally to HDF5 `SweepCheckpoint`. Read the table with `sweep_table`.",
-      "signature": "sweep_run([checkpoint_lzf: true or false], [checkpoint_path: text], [force: true or false], [hold: true or false], [isolate: true or false], [memory_wait_timeout_s: number], [name: text], [physics: text or list of text], [points: list of object], [post_analyses: list of object], [priority: integer], [reuse: text: `none`, `warm`], [sampling: object], [save_fields: true or false], [series: object], [shared: true or false])",
+      "signature": "sweep_run([checkpoint_lzf: true or false], [checkpoint_path: text], [exclude_pml_fields: true or false], [force: true or false], [hold: true or false], [isolate: true or false], [memory_wait_timeout_s: number], [name: text], [physics: text or list of text], [points: list of object], [post_analyses: list of object], [priority: integer], [reuse: text: `none`, `warm`], [sampling: object], [save_fields: true or false], [series: object], [shared: true or false], [store_field_domains: list of text or null], [store_field_names: list of text or null], [store_fields: text or null: `none`, `scalars`, `fields`, `null`])",
       "arguments": [
         {
           "name": "checkpoint_lzf",
@@ -7968,6 +8113,13 @@
           "required": false,
           "default": null,
           "description": "optional .h5 file path for incremental HDF5 SweepCheckpoint streaming of solved points and skipped invalid geometries"
+        },
+        {
+          "name": "exclude_pml_fields",
+          "type": "true or false",
+          "required": false,
+          "default": null,
+          "description": "mask PML regions when persisting sweep HDF5 fields; default false"
         },
         {
           "name": "force",
@@ -8290,6 +8442,27 @@
           "required": false,
           "default": null,
           "description": "hand the solve to the queue of the workspace, which every program that uses the workspace shares (the window, the MCP server, `nyx queue`): a queue worker process runs the items one at a time in a worker, and keeps running when the program that asked is closed. Default: what the program was set up to do; implies a worker process"
+        },
+        {
+          "name": "store_field_domains",
+          "type": "list of text or null",
+          "required": false,
+          "default": null,
+          "description": "persistence-only domain whitelist for sweep HDF5 blobs"
+        },
+        {
+          "name": "store_field_names",
+          "type": "list of text or null",
+          "required": false,
+          "default": null,
+          "description": "persistence-only field/component whitelist for sweep HDF5 blobs"
+        },
+        {
+          "name": "store_fields",
+          "type": "text or null: `none`, `scalars`, `fields`, `null`",
+          "required": false,
+          "default": null,
+          "description": "HDF5 persistence policy for sweep points ('none' default, 'scalars', or 'fields')"
         }
       ],
       "example": "{\"cmd\":\"sweep_run\",\"args\":{}}",
