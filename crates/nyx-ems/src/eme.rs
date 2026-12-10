@@ -52,7 +52,24 @@ pub use nyx_physics::{
 };
 
 /// Allowed flat choices for `grid_kind` on `StudyDesc` `"eme"`.
-pub const EME_GRID_KIND_CHOICES: [&str; 5] = ["uniform", "explicit", "periodic_subgrid", "composite", "json"];
+pub const EME_GRID_KIND_CHOICES: [&str; 6] =
+    ["uniform", "explicit", "periodic_subgrid", "adaptive_taper", "composite", "json"];
+
+fn default_adaptive_n_cells() -> usize {
+    10
+}
+
+fn default_adapt_tol() -> f64 {
+    1e-3
+}
+
+fn default_max_adapt_passes() -> usize {
+    3
+}
+
+fn default_adapt_max_cells() -> usize {
+    256
+}
 
 /// Hierarchical partition of the propagation interval `y in [y0, y1]` into translationally invariant EME segments.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -77,6 +94,22 @@ pub enum EmeGridSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mesh_lengths: Option<Vec<f64>>,
     },
+    /// Adaptive taper slice refinement along `+y`: starts with `n_cells` seed slices and iteratively bisects
+    /// interfaces whose fundamental-mode scattering loss `1 - |O_{00}|^2 > adapt_tol` (WS-5.2).
+    AdaptiveTaper {
+        #[serde(default = "default_adaptive_n_cells")]
+        n_cells: usize,
+        #[serde(default = "default_adapt_tol")]
+        adapt_tol: f64,
+        #[serde(default = "default_max_adapt_passes")]
+        max_adapt_passes: usize,
+        #[serde(default = "default_adapt_max_cells")]
+        max_cells: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        n_modes: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bend_radius: Option<f64>,
+    },
     /// Concatenation of child subgrids along `+y`.
     Composite { subgrids: Vec<EmeGridSpec> },
     /// Periodic repetition (`num_reps >= 1`) of `unit_cell`, evaluated in `O(log num_reps)` Redheffer star products.
@@ -93,6 +126,9 @@ impl EmeGridSpec {
     pub fn is_finite(&self) -> bool {
         match self {
             Self::Uniform { bend_radius, .. } => bend_radius.is_none_or(f64::is_finite),
+            Self::AdaptiveTaper { adapt_tol, bend_radius, .. } => {
+                adapt_tol.is_finite() && bend_radius.is_none_or(f64::is_finite)
+            }
             Self::Explicit { lengths, bend_radius, mesh_lengths, .. } => {
                 lengths.iter().all(|l| l.is_finite())
                     && bend_radius.as_ref().is_none_or(|bs| bs.iter().all(|b| b.is_none_or(f64::is_finite)))
@@ -107,7 +143,7 @@ impl EmeGridSpec {
 
     fn explicit_optical_length(&self) -> Option<f64> {
         match self {
-            Self::Uniform { .. } => None,
+            Self::Uniform { .. } | Self::AdaptiveTaper { .. } => None,
             Self::Explicit { lengths, .. } => Some(lengths.iter().sum()),
             Self::Composite { subgrids } => {
                 let mut total = 0.0;
@@ -125,7 +161,7 @@ impl EmeGridSpec {
 
     fn explicit_unit_mesh_length(&self) -> Option<f64> {
         match self {
-            Self::Uniform { .. } => None,
+            Self::Uniform { .. } | Self::AdaptiveTaper { .. } => None,
             Self::Explicit { lengths, mesh_lengths, .. } => Some(mesh_lengths.as_ref().unwrap_or(lengths).iter().sum()),
             Self::Composite { subgrids } => {
                 let mut total = 0.0;
@@ -142,7 +178,7 @@ impl EmeGridSpec {
 
     fn uniform_cell_weight(&self) -> usize {
         match self {
-            Self::Uniform { n_cells, .. } => (*n_cells).max(1),
+            Self::Uniform { n_cells, .. } | Self::AdaptiveTaper { n_cells, .. } => (*n_cells).max(1),
             Self::Explicit { .. } => 0,
             Self::Composite { subgrids } => subgrids.iter().map(Self::uniform_cell_weight).sum(),
             Self::PeriodicSubgrid { unit_cell, num_reps, unit_length } => {
@@ -152,6 +188,74 @@ impl EmeGridSpec {
                     unit_cell.uniform_cell_weight().saturating_mul((*num_reps).max(1))
                 }
             }
+        }
+    }
+
+    /// Returns a grid refined by `multiplier >= 1` for EME slice-refinement convergence checks (WS-5.2).
+    pub fn refine_slices(&self, multiplier: usize) -> Self {
+        let m = multiplier.max(1);
+        if m == 1 {
+            return self.clone();
+        }
+        match self {
+            Self::Uniform { n_cells, n_modes, bend_radius } => Self::Uniform {
+                n_cells: (*n_cells).max(1).saturating_mul(m),
+                n_modes: *n_modes,
+                bend_radius: *bend_radius,
+            },
+            Self::AdaptiveTaper { n_cells, adapt_tol, max_adapt_passes, max_cells, n_modes, bend_radius } => {
+                Self::AdaptiveTaper {
+                    n_cells: (*n_cells).max(2).saturating_mul(m),
+                    adapt_tol: (*adapt_tol / (m as f64)).max(1e-7),
+                    max_adapt_passes: *max_adapt_passes,
+                    max_cells: (*max_cells).max(2).saturating_mul(m),
+                    n_modes: *n_modes,
+                    bend_radius: *bend_radius,
+                }
+            }
+            Self::Explicit { lengths, n_modes, bend_radius, mesh_lengths } => {
+                let mut new_lens = Vec::with_capacity(lengths.len().saturating_mul(m));
+                for &l in lengths {
+                    let sub = l / (m as f64);
+                    new_lens.extend(std::iter::repeat_n(sub, m));
+                }
+                let new_modes = n_modes.as_ref().map(|ms| {
+                    let mut out = Vec::with_capacity(ms.len().saturating_mul(m));
+                    for &nm in ms {
+                        out.extend(std::iter::repeat_n(nm, m));
+                    }
+                    out
+                });
+                let new_bends = bend_radius.as_ref().map(|bs| {
+                    let mut out = Vec::with_capacity(bs.len().saturating_mul(m));
+                    for &br in bs {
+                        out.extend(std::iter::repeat_n(br, m));
+                    }
+                    out
+                });
+                let new_mesh_lens = mesh_lengths.as_ref().map(|ml| {
+                    let mut out = Vec::with_capacity(ml.len().saturating_mul(m));
+                    for &l in ml {
+                        let sub = l / (m as f64);
+                        out.extend(std::iter::repeat_n(sub, m));
+                    }
+                    out
+                });
+                Self::Explicit {
+                    lengths: new_lens,
+                    n_modes: new_modes,
+                    bend_radius: new_bends,
+                    mesh_lengths: new_mesh_lens,
+                }
+            }
+            Self::Composite { subgrids } => {
+                Self::Composite { subgrids: subgrids.iter().map(|sg| sg.refine_slices(m)).collect() }
+            }
+            Self::PeriodicSubgrid { unit_cell, num_reps, unit_length } => Self::PeriodicSubgrid {
+                unit_cell: Box::new(unit_cell.refine_slices(m)),
+                num_reps: *num_reps,
+                unit_length: *unit_length,
+            },
         }
     }
 }
@@ -177,6 +281,19 @@ pub(crate) fn decode_eme_grid(sp: &Params) -> Result<EmeGridSpec, Error> {
 
     let spec = match grid_kind.as_str() {
         "uniform" | "" => EmeGridSpec::Uniform { n_cells, n_modes: None, bend_radius: bend },
+        "adaptive_taper" => {
+            let adapt_tol = sp.number("adapt_tol")?;
+            let max_adapt_passes = sp.integer("max_adapt_passes")?.max(0) as usize;
+            let max_cells = sp.integer("max_cells")?.max(2) as usize;
+            EmeGridSpec::AdaptiveTaper {
+                n_cells: n_cells.max(2).min(max_cells),
+                adapt_tol,
+                max_adapt_passes,
+                max_cells,
+                n_modes: None,
+                bend_radius: bend,
+            }
+        }
         "explicit" => {
             if lengths.is_empty() {
                 return Err(Error::invalid("eme study: 'explicit' grid_kind requires non-empty 'lengths'"));
@@ -217,6 +334,28 @@ fn validate_grid_spec(spec: &EmeGridSpec) -> Result<(), String> {
             if let Some(m) = n_modes {
                 if *m == 0 {
                     return Err("EME Uniform subgrid requires n_modes >= 1 when specified".into());
+                }
+            }
+            if let Some(r) = bend_radius {
+                if !r.is_finite() || *r == 0.0 {
+                    return Err(format!("EME bend_radius must be finite and non-zero (got {r})"));
+                }
+            }
+            Ok(())
+        }
+        EmeGridSpec::AdaptiveTaper { n_cells, adapt_tol, max_cells, n_modes, bend_radius, .. } => {
+            if *n_cells == 0 {
+                return Err("EME AdaptiveTaper requires n_cells >= 1".into());
+            }
+            if *max_cells < 2 {
+                return Err("EME AdaptiveTaper requires max_cells >= 2".into());
+            }
+            if !(*adapt_tol > 0.0 && *adapt_tol < 1.0 && adapt_tol.is_finite()) {
+                return Err(format!("EME AdaptiveTaper requires 0 < adapt_tol < 1 (got {adapt_tol})"));
+            }
+            if let Some(m) = n_modes {
+                if *m == 0 {
+                    return Err("EME AdaptiveTaper requires n_modes >= 1 when specified".into());
                 }
             }
             if let Some(r) = bend_radius {
@@ -573,6 +712,9 @@ pub struct EmeAssembly {
     pub mesh_segments: Vec<EmeSegmentPlan>,
     pub unique_slices: Vec<EmeUniqueSlice>,
     pub waveport_patches: Vec<EmeWavePortPatch>,
+    /// Cached slice eigenmodes solved during `grid_kind = "adaptive_taper"` adaptation so [`solve_eme_cascade`]
+    /// reuses them without re-solving 2D cross-sections (`WS-5.2`).
+    pub(crate) precomputed_slice_modes: Option<Vec<SolvedSliceModes>>,
 }
 
 /// Stage 2 solved eigenmode set on a unique 2D slice (or waveport patch).
@@ -667,14 +809,6 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
         return Err(format!(
             "EME domain {dom} has a PML absorbing along propagation axis y; EME handles propagation along +y analytically and uses transverse (x, z) PMLs only"
         ));
-    }
-
-    // Build segment plans and cascade tree
-    let mut raw_segments: Vec<EmeSegmentPlan> = Vec::new();
-    let mut subgrid_counter = 0usize;
-    let tree = build_grid_tree(grid, y0, y1, hi3[1], n_modes, &mut raw_segments, &mut subgrid_counter)?;
-    if raw_segments.is_empty() {
-        return Err("EME grid produced zero segments".into());
     }
 
     // Prepare 3D temperature and potential transfer evaluators (cross-mesh FR-44 or same-mesh)
@@ -924,42 +1058,46 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
     let mut unique_canon_infos: Vec<SliceCanonicalInfo> = Vec::new();
     let mut by_hash: HashMap<String, Vec<usize>> = HashMap::new();
 
-    for seg in &mut raw_segments {
+    let extract_and_dedup = |y_lo_seg: f64,
+                             y_hi_seg: f64,
+                             seg_modes: usize,
+                             seg_bend: Option<f64>,
+                             unique_slices: &mut Vec<EmeUniqueSlice>,
+                             unique_canon_infos: &mut Vec<SliceCanonicalInfo>,
+                             by_hash: &mut HashMap<String, Vec<usize>>|
+     -> Result<(usize, f64), String> {
         femcore::progress::check()?;
-        let (mesh_2d, y_actual) = extract_2d_cross_section(&d3, &mesh_y_planes, seg.y_mesh_lo, seg.y_mesh_hi)?;
-        seg.y_sample = y_actual;
-
-        if let Some(r_bend) = seg.bend_radius_m {
+        let (mesh_2d, y_actual) = extract_2d_cross_section(&d3, &mesh_y_planes, y_lo_seg, y_hi_seg)?;
+        if let Some(r_bend) = seg_bend {
             validate_bend_mesh_2d(&mesh_2d, r_bend)?;
         }
 
-        // Sample domain-filtered temperatures T(x_q, y_c, z_q) when thermo-optic coupling is active
         let (cell_quad4_temps, cell_quad6_temps, cell_avg_temps, has_subcell_temp_grad) =
             if !problem.thermo_optic_domains.is_empty() && temp_idx_and_field.is_some() {
                 let (ref t_idx, ref t_sf) =
                     temp_idx_and_field.as_ref().ok_or_else(|| "internal temperature index missing".to_string())?;
-                sample_slice_temperatures(&mesh_2d, seg.y_sample, problem, t_idx, t_sf, &quad4, &quad6)?
+                sample_slice_temperatures(&mesh_2d, y_actual, problem, t_idx, t_sf, &quad4, &quad6)?
             } else {
                 (Vec::new(), Vec::new(), Vec::new(), false)
             };
 
         let (cell_quad4_e_dc, cell_quad6_e_dc, cell_avg_e_dc, subcell_e_grad) =
             if let Some((ref e_idx, ref e_src)) = elec_idx_and_src {
-                sample_slice_vec_field::<3>(&mesh_2d, seg.y_sample, problem, e_idx, e_src, &quad4, &quad6)?
+                sample_slice_vec_field::<3>(&mesh_2d, y_actual, problem, e_idx, e_src, &quad4, &quad6)?
             } else {
                 (Vec::new(), Vec::new(), Vec::new(), false)
             };
 
         let (cell_quad4_strain, cell_quad6_strain, cell_avg_strain, subcell_s_grad) =
             if let Some((ref s_idx, ref s_src)) = strain_idx_and_src {
-                sample_slice_vec_field::<6>(&mesh_2d, seg.y_sample, problem, s_idx, s_src, &quad4, &quad6)?
+                sample_slice_vec_field::<6>(&mesh_2d, y_actual, problem, s_idx, s_src, &quad4, &quad6)?
             } else {
                 (Vec::new(), Vec::new(), Vec::new(), false)
             };
         let has_subcell_eo_pe_grad = subcell_e_grad || subcell_s_grad;
 
         let slice_potential = if let Some((ref p_idx, ref p_sf)) = pot_idx_and_field {
-            Some(sample_slice_potential(&mesh_2d, seg.y_sample, p_idx, p_sf)?)
+            Some(sample_slice_potential(&mesh_2d, y_actual, p_idx, p_sf)?)
         } else {
             None
         };
@@ -968,7 +1106,7 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
             &mesh_2d,
             problem,
             freq,
-            seg.bend_radius_m,
+            seg_bend,
             &eo_pe_domains,
             &cell_quad4_temps,
             &cell_quad4_e_dc,
@@ -982,24 +1120,23 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
             })
         });
 
-        if let Some(uid) = matched_uid {
-            seg.unique_slice = uid;
-            if seg.n_modes > unique_slices[uid].max_modes {
-                unique_slices[uid].max_modes = seg.n_modes;
+        let uid = if let Some(uid) = matched_uid {
+            if seg_modes > unique_slices[uid].max_modes {
+                unique_slices[uid].max_modes = seg_modes;
             }
+            uid
         } else {
             let uid = unique_slices.len();
-            seg.unique_slice = uid;
             by_hash.entry(canon.bucket_hash.clone()).or_default().push(uid);
             let blake3_hash = canon.blake3_hash.clone();
             unique_canon_infos.push(canon);
             unique_slices.push(EmeUniqueSlice {
                 unique_id: uid,
                 blake3_hash,
-                sample_y_m: seg.y_sample,
+                sample_y_m: y_actual,
                 mesh_2d,
-                max_modes: seg.n_modes,
-                bend_radius_m: seg.bend_radius_m,
+                max_modes: seg_modes,
+                bend_radius_m: seg_bend,
                 cell_quad4_temps,
                 cell_quad6_temps,
                 cell_avg_temps,
@@ -1013,11 +1150,218 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
                 has_subcell_eo_pe_grad,
                 slice_potential,
             });
-        }
-    }
+            uid
+        };
+        Ok((uid, y_actual))
+    };
+
+    let (raw_segments, mut tree, precomputed_slice_modes, total_periodic_subgrids) =
+        if let EmeGridSpec::AdaptiveTaper {
+            n_cells: seed_cells,
+            adapt_tol,
+            max_adapt_passes,
+            max_cells,
+            n_modes: grid_modes,
+            bend_radius: grid_bend,
+        } = grid
+        {
+            let seg_modes = grid_modes.unwrap_or(n_modes).max(1);
+            let init_n = (*seed_cells).max(2).min(*max_cells);
+            let dl = span_y / (init_n as f64);
+            let mut intervals: Vec<(f64, f64, Option<(usize, f64)>)> = (0..init_n)
+                .map(|k| {
+                    let a = y0 + (k as f64) * dl;
+                    let b = if k + 1 == init_n { y1 } else { y0 + ((k + 1) as f64) * dl };
+                    (a, b, None)
+                })
+                .collect();
+            let mut solved_cache: HashMap<usize, SolvedSliceModes> = HashMap::new();
+            let mut if_loss_cache: HashMap<(usize, usize), f64> = HashMap::new();
+            let min_seg_len = (1e-12 * span_y).max(1e-15);
+
+            let ensure_solved = |intervals: &mut Vec<(f64, f64, Option<(usize, f64)>)>,
+                                 unique_slices: &mut Vec<EmeUniqueSlice>,
+                                 unique_canon_infos: &mut Vec<SliceCanonicalInfo>,
+                                 by_hash: &mut HashMap<String, Vec<usize>>,
+                                 solved_cache: &mut HashMap<usize, SolvedSliceModes>|
+             -> Result<(), String> {
+                for iv in intervals.iter_mut() {
+                    if iv.2.is_none() {
+                        let (uid, y_act) = extract_and_dedup(
+                            iv.0,
+                            iv.1,
+                            seg_modes,
+                            *grid_bend,
+                            unique_slices,
+                            unique_canon_infos,
+                            by_hash,
+                        )?;
+                        iv.2 = Some((uid, y_act));
+                    }
+                    let uid = iv.2.unwrap().0;
+                    if let std::collections::hash_map::Entry::Vacant(entry) = solved_cache.entry(uid) {
+                        femcore::progress::check()?;
+                        let solved =
+                            solve_unique_slice_modes(&unique_slices[uid], problem, freq, n_target, evanescent)?;
+                        entry.insert(solved);
+                    }
+                }
+                Ok(())
+            };
+
+            for _pass in 0..*max_adapt_passes {
+                ensure_solved(
+                    &mut intervals,
+                    &mut unique_slices,
+                    &mut unique_canon_infos,
+                    &mut by_hash,
+                    &mut solved_cache,
+                )?;
+                if intervals.len() >= *max_cells {
+                    break;
+                }
+                let n_iv = intervals.len();
+                let mut flagged: Vec<(usize, f64)> = Vec::new();
+                for k in 0..n_iv.saturating_sub(1) {
+                    let ul = intervals[k].2.unwrap().0;
+                    let ur = intervals[k + 1].2.unwrap().0;
+                    if ul == ur {
+                        continue;
+                    }
+                    let loss = match if_loss_cache.get(&(ul, ur)) {
+                        Some(&v) => v,
+                        None => {
+                            let ov = compute_interface_overlap(ul, &solved_cache[&ul], ur, &solved_cache[&ur])?;
+                            let o00 =
+                                ov.cross_power_overlap.first().and_then(|r| r.first()).copied().unwrap_or([0.0, 0.0]);
+                            let v = (1.0 - (o00[0] * o00[0] + o00[1] * o00[1])).max(0.0);
+                            if_loss_cache.insert((ul, ur), v);
+                            v
+                        }
+                    };
+                    if loss > *adapt_tol {
+                        flagged.push((k, loss));
+                    }
+                }
+                if flagged.is_empty() {
+                    break;
+                }
+                flagged.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+                let mut split_mask = vec![false; n_iv];
+                let mut budget = max_cells.saturating_sub(n_iv);
+                for (k, _) in flagged {
+                    if budget == 0 {
+                        break;
+                    }
+                    let len_l = intervals[k].1 - intervals[k].0;
+                    let len_r = intervals[k + 1].1 - intervals[k + 1].0;
+                    let can_l = !split_mask[k] && len_l > 2.0 * min_seg_len;
+                    let can_r = !split_mask[k + 1] && len_r > 2.0 * min_seg_len;
+                    let order = if len_r > len_l { [k + 1, k] } else { [k, k + 1] };
+                    for idx in order {
+                        if budget == 0 {
+                            break;
+                        }
+                        let eligible = if idx == k { can_l } else { can_r };
+                        if eligible && !split_mask[idx] {
+                            split_mask[idx] = true;
+                            budget -= 1;
+                        }
+                    }
+                }
+                if !split_mask.iter().any(|&s| s) {
+                    break;
+                }
+                let mut next_intervals = Vec::with_capacity(n_iv + split_mask.iter().filter(|&&s| s).count());
+                for (idx, iv) in intervals.into_iter().enumerate() {
+                    if split_mask[idx] {
+                        let mid = 0.5 * (iv.0 + iv.1);
+                        next_intervals.push((iv.0, mid, None));
+                        next_intervals.push((mid, iv.1, None));
+                    } else {
+                        next_intervals.push(iv);
+                    }
+                }
+                intervals = next_intervals;
+            }
+
+            ensure_solved(
+                &mut intervals,
+                &mut unique_slices,
+                &mut unique_canon_infos,
+                &mut by_hash,
+                &mut solved_cache,
+            )?;
+
+            // Compact final unique slices and precomputed slice modes to only slices used by final segments.
+            let mut remap: HashMap<usize, usize> = HashMap::new();
+            let mut final_unique: Vec<EmeUniqueSlice> = Vec::new();
+            let mut final_solved: Vec<SolvedSliceModes> = Vec::new();
+            let mut raw_segments = Vec::with_capacity(intervals.len());
+            let mut children = Vec::with_capacity(intervals.len());
+
+            for (s_idx, (a, b, info)) in intervals.into_iter().enumerate() {
+                let (old_uid, y_act) = info.unwrap();
+                let new_uid = if let Some(&nid) = remap.get(&old_uid) {
+                    nid
+                } else {
+                    let nid = final_unique.len();
+                    let mut us = unique_slices[old_uid].clone();
+                    us.unique_id = nid;
+                    let sm =
+                        solved_cache.remove(&old_uid).ok_or_else(|| "missing solved adaptive slice".to_string())?;
+                    final_unique.push(us);
+                    final_solved.push(sm);
+                    remap.insert(old_uid, nid);
+                    nid
+                };
+                let len = b - a;
+                raw_segments.push(EmeSegmentPlan {
+                    segment_index: s_idx,
+                    y_mesh_lo: a,
+                    y_mesh_hi: b,
+                    y_sample: y_act,
+                    length_m: len,
+                    n_modes: seg_modes,
+                    bend_radius_m: *grid_bend,
+                    unique_slice: new_uid,
+                });
+                children.push(EmeCascadeNode::Segment {
+                    segment_index: s_idx,
+                    unique_slice: new_uid,
+                    length_m: len,
+                    n_modes: seg_modes,
+                    bend_radius_m: *grid_bend,
+                });
+            }
+            unique_slices = final_unique;
+            let tree = if children.len() == 1 { children.remove(0) } else { EmeCascadeNode::Composite { children } };
+            (raw_segments, tree, Some(final_solved), 0usize)
+        } else {
+            let mut raw_segments: Vec<EmeSegmentPlan> = Vec::new();
+            let mut subgrid_counter = 0usize;
+            let tree = build_grid_tree(grid, y0, y1, hi3[1], n_modes, &mut raw_segments, &mut subgrid_counter)?;
+            if raw_segments.is_empty() {
+                return Err("EME grid produced zero segments".into());
+            }
+            for seg in &mut raw_segments {
+                let (uid, y_actual) = extract_and_dedup(
+                    seg.y_mesh_lo,
+                    seg.y_mesh_hi,
+                    seg.n_modes,
+                    seg.bend_radius_m,
+                    &mut unique_slices,
+                    &mut unique_canon_infos,
+                    &mut by_hash,
+                )?;
+                seg.y_sample = y_actual;
+                seg.unique_slice = uid;
+            }
+            (raw_segments, tree, None, subgrid_counter)
+        };
 
     // Update segment unique_slice references inside EmeCascadeNode tree
-    let mut tree = tree;
     assign_tree_unique_slices(&mut tree, &raw_segments);
 
     // Extract optional explicit waveports on y = y0 and y = y1
@@ -1034,10 +1378,11 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
         port_z0_ohm,
         reconstruct_fields,
         tree,
-        total_periodic_subgrids: subgrid_counter,
+        total_periodic_subgrids,
         mesh_segments: raw_segments,
         unique_slices,
         waveport_patches,
+        precomputed_slice_modes,
     })
 }
 
@@ -1055,7 +1400,8 @@ fn build_grid_tree(
         return Err(format!("EME subgrid interval [{y_lo:.6e}, {y_hi:.6e}] has non-positive span"));
     }
     match spec {
-        EmeGridSpec::Uniform { n_cells, n_modes, bend_radius } => {
+        EmeGridSpec::Uniform { n_cells, n_modes, bend_radius }
+        | EmeGridSpec::AdaptiveTaper { n_cells, n_modes, bend_radius, .. } => {
             let nc = (*n_cells).max(1);
             let m = n_modes.unwrap_or(default_modes).max(1);
             let dl = span / (nc as f64);
@@ -1260,6 +1606,82 @@ fn collect_sorted_y_planes(d3: &SimplexMesh, span_y: f64) -> Vec<f64> {
 /// 2. **General marching-tetrahedra path**: for sloped sidewalls (adiabatic tapers) or unstructured 3D meshes,
 ///    chooses `y_sample in [y_lo + 0.15 L, y_hi - 0.15 L]` strictly away from all 3D mesh vertices and
 ///    intersects every straddling tetrahedron and 3D boundary/sheet facet along sorted 3D edges.
+fn slice_cut_worst_aspect(d3: &SimplexMesh, seg_cells: &[usize], y_cut: f64) -> f64 {
+    let tri_ar = |p0: [f64; 2], p1: [f64; 2], p2: [f64; 2]| -> f64 {
+        let area = 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])).abs();
+        if area <= 1e-36 {
+            return f64::INFINITY;
+        }
+        let l2 = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2))
+            .max((p2[0] - p1[0]).powi(2) + (p2[1] - p1[1]).powi(2))
+            .max((p0[0] - p2[0]).powi(2) + (p0[1] - p2[1]).powi(2));
+        l2 / area
+    };
+    let mut worst = 0.0_f64;
+    let mut n_hit = 0usize;
+    let mut neg = [0u32; 4];
+    let mut pos = [0u32; 4];
+    let cut_pt = |u: u32, w: u32| -> [f64; 2] {
+        let pu = d3.point(u as usize);
+        let pw = d3.point(w as usize);
+        let denom = pw[1] - pu[1];
+        let t = if denom.abs() > 1e-300 { ((y_cut - pu[1]) / denom).clamp(0.0, 1.0) } else { 0.5 };
+        [pu[0] + t * (pw[0] - pu[0]), pu[2] + t * (pw[2] - pu[2])]
+    };
+    for &ci in seg_cells {
+        let cv = d3.cell(ci);
+        let (mut nn, mut np) = (0usize, 0usize);
+        for &v in cv {
+            if d3.point(v as usize)[1] < y_cut {
+                neg[nn] = v;
+                nn += 1;
+            } else {
+                pos[np] = v;
+                np += 1;
+            }
+        }
+        if nn == 0 || np == 0 {
+            continue;
+        }
+        n_hit += 1;
+        if nn == 1 && np == 3 {
+            let p0 = cut_pt(neg[0], pos[0]);
+            let p1 = cut_pt(neg[0], pos[1]);
+            let p2 = cut_pt(neg[0], pos[2]);
+            worst = worst.max(tri_ar(p0, p1, p2));
+        } else if nn == 3 && np == 1 {
+            let p0 = cut_pt(neg[0], pos[0]);
+            let p1 = cut_pt(neg[1], pos[0]);
+            let p2 = cut_pt(neg[2], pos[0]);
+            worst = worst.max(tri_ar(p0, p1, p2));
+        } else {
+            let mut ns = [neg[0], neg[1]];
+            let mut ps = [pos[0], pos[1]];
+            ns.sort_unstable();
+            ps.sort_unstable();
+            let p00 = cut_pt(ns[0], ps[0]);
+            let p10 = cut_pt(ns[1], ps[0]);
+            let p11 = cut_pt(ns[1], ps[1]);
+            let p01 = cut_pt(ns[0], ps[1]);
+            let d0_sq = (p00[0] - p11[0]).powi(2) + (p00[1] - p11[1]).powi(2);
+            let d1_sq = (p10[0] - p01[0]).powi(2) + (p10[1] - p01[1]).powi(2);
+            if d0_sq <= d1_sq {
+                worst = worst.max(tri_ar(p00, p10, p11)).max(tri_ar(p00, p11, p01));
+            } else {
+                worst = worst.max(tri_ar(p00, p10, p01)).max(tri_ar(p10, p11, p01));
+            }
+        }
+        if !worst.is_finite() {
+            return worst;
+        }
+    }
+    if n_hit == 0 {
+        f64::INFINITY
+    } else {
+        worst
+    }
+}
+
 fn extract_2d_cross_section(
     d3: &SimplexMesh,
     y_planes: &[f64],
@@ -1274,7 +1696,7 @@ fn extract_2d_cross_section(
     let win_hi = y_hi - 0.15 * seg_len;
     let min_clear = 1e-4 * seg_len;
     let near_mid = y_planes.iter().any(|&yp| (yp - y_mid).abs() <= min_clear);
-    let y_cut = if !near_mid {
+    let y_slab_try = if !near_mid {
         y_mid
     } else {
         let mut pts_in = vec![win_lo];
@@ -1299,12 +1721,58 @@ fn extract_2d_cross_section(
         best_y
     };
 
-    if let Some(slab_mesh) = try_extract_vertical_prism_slab(d3, y_planes, y_cut)? {
+    if let Some(slab_mesh) = try_extract_vertical_prism_slab(d3, y_planes, y_slab_try)? {
         return Ok((canonicalize_2d_mesh(&slab_mesh), y_mid));
     }
 
-    let sliced = slice_tetrahedra_at_plane(d3, y_cut)?;
-    Ok((canonicalize_2d_mesh(&sliced), y_cut))
+    // For unstructured 3D tetrahedral meshes, pick the vertex-gap midpoint inside `[win_lo, win_hi]`
+    // that minimizes sliced 2D triangle aspect ratio `l^2 / area` (avoiding near-vertex needle slivers).
+    let mut pts_in = vec![win_lo];
+    for &yp in y_planes {
+        if yp > win_lo && yp < win_hi {
+            pts_in.push(yp);
+        }
+    }
+    pts_in.push(win_hi);
+    let mut cands: Vec<(f64, f64)> = pts_in
+        .windows(2)
+        .filter_map(|w| {
+            let gap = w[1] - w[0];
+            (gap > 1e-14 * seg_len).then_some((gap, 0.5 * (w[0] + w[1])))
+        })
+        .collect();
+    cands.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| (a.1 - y_mid).abs().total_cmp(&(b.1 - y_mid).abs())));
+    cands.truncate(12);
+    if !near_mid {
+        cands.insert(0, (0.0, y_mid));
+    }
+    let seg_cells: Vec<usize> = (0..d3.n_cells())
+        .filter(|&ci| {
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for &v in d3.cell(ci) {
+                let y = d3.point(v as usize)[1];
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+            min_y < win_hi && max_y > win_lo
+        })
+        .collect();
+    let mut best_cut = y_slab_try;
+    let mut best_ar = f64::INFINITY;
+    for &(_gap, yc) in &cands {
+        let ar = slice_cut_worst_aspect(d3, &seg_cells, yc);
+        if ar < best_ar {
+            best_ar = ar;
+            best_cut = yc;
+            if best_ar <= 40.0 {
+                break;
+            }
+        }
+    }
+
+    let sliced = slice_tetrahedra_at_plane(d3, best_cut)?;
+    Ok((canonicalize_2d_mesh(&sliced), best_cut))
 }
 
 /// Checks whether the tetrahedra straddling `y_cut` form a straight vertical prism slab `[y_a, y_b]`
@@ -2784,15 +3252,30 @@ pub fn solve_eme_cascade(asm: &EmeAssembly) -> Result<EmeCascade, String> {
     let mut total_restarts = 0usize;
     let mut all_converged = true;
 
-    for us in &asm.unique_slices {
-        femcore::progress::check()?;
-        let solved = solve_unique_slice_modes(us, &asm.problem, asm.freq_hz, asm.n_target, asm.evanescent)?;
-        for &r in &solved.residuals {
-            max_residual = max_residual.max(r);
+    if let Some(ref pre) = asm.precomputed_slice_modes {
+        if pre.len() == n_unique {
+            for solved in pre {
+                for &r in &solved.residuals {
+                    max_residual = max_residual.max(r);
+                }
+                total_restarts += solved.restarts;
+                all_converged &= solved.converged;
+                slice_modes.push(solved.clone());
+            }
         }
-        total_restarts += solved.restarts;
-        all_converged &= solved.converged;
-        slice_modes.push(solved);
+    }
+    if slice_modes.len() != n_unique {
+        slice_modes.clear();
+        for us in &asm.unique_slices {
+            femcore::progress::check()?;
+            let solved = solve_unique_slice_modes(us, &asm.problem, asm.freq_hz, asm.n_target, asm.evanescent)?;
+            for &r in &solved.residuals {
+                max_residual = max_residual.max(r);
+            }
+            total_restarts += solved.restarts;
+            all_converged &= solved.converged;
+            slice_modes.push(solved);
+        }
     }
 
     // Collect every ordered (left_slice, right_slice) interface needed by the cascade tree (including Periodic wraps)
@@ -6275,7 +6758,8 @@ pub fn eme_set_spec_segment_lengths(
         ov: &BTreeMap<usize, f64>,
     ) -> (EmeGridSpec, bool) {
         match g {
-            EmeGridSpec::Uniform { n_cells, n_modes, bend_radius } => {
+            EmeGridSpec::Uniform { n_cells, n_modes, bend_radius }
+            | EmeGridSpec::AdaptiveTaper { n_cells, n_modes, bend_radius, .. } => {
                 let nc = (*n_cells).max(1);
                 let start = *cursor;
                 *cursor += nc;
