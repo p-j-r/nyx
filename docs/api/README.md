@@ -2,7 +2,7 @@
 
 Generated from `Engine::catalog()` by `nyx_engine::apiref` and checked by `crates/nyx-engine/tests/api_docs.rs`: **do not edit**. After a deliberate change of a command, rewrite with `NYX_WRITE_API=1 cargo test --release -p nyx-engine --test api_docs` (and the interface version, `engine_commands` in `docs/architecture/contracts/VERSIONS.md`, changes with it).
 
-Catalog hash: `b3:e1ad59a4b4f7fa4780e78a266f827508` · 153 commands. `nyx api list` and `nyx api show <command>` print the same text.
+Catalog hash: `b3:4ff958450ad556e46ff58d8e08f2a46f` · 154 commands. `nyx api list` and `nyx api show <command>` print the same text.
 
 Geometry selectors (`docs/ux/selectors.md`) use the 2D `(x, z)` cross-section plane (`in_box([x0, z0], [x1, z1])` or `[x0, 0, z0]`), expose `<contour>.<role>` segment names from `add_contour`, and support bounded local refinement via `add_size(..., box=[min3, max3])`.
 
@@ -51,6 +51,7 @@ Geometry selectors (`docs/ux/selectors.md`) use the 2D `(x, z)` cross-section pl
 | [`add_split`](add_split.md) | edit | Split |
 | [`add_sweep`](add_sweep.md) | edit | Sweep |
 | [`add_tag`](add_tag.md) | edit | Tag |
+| [`add_taper`](add_taper.md) | edit | Add a smooth 3D waveguide taper |
 | [`add_torus`](add_torus.md) | edit | Torus |
 | [`add_transform`](add_transform.md) | edit | Transform |
 | [`add_union`](add_union.md) | edit | Union |

@@ -7181,6 +7181,13 @@
               "params": {
                 "additionalProperties": false,
                 "properties": {
+                  "adapt_tol": {
+                    "default": 0.001,
+                    "description": "Adaptive taper overlap tolerance. maximum allowed fundamental-mode interface scattering loss 1 - |O_00|^2 before bisecting adjacent taper slices for grid_kind = 'adaptive_taper'",
+                    "maximum": 1.0,
+                    "minimum": 2.2250738585072014e-308,
+                    "type": "number"
+                  },
                   "bend_radius": {
                     "default": 0.0,
                     "description": "Cylindrical bend radius [m]. optional in-plane bend radius R_bend in metres along x (0 disables bending)",
@@ -7199,16 +7206,17 @@
                   },
                   "grid_json": {
                     "default": "",
-                    "description": "Nested grid specification JSON. optional serialized EmeGridSpec JSON ('uniform', 'explicit', 'composite', or 'periodic_subgrid') overriding flat grid parameters",
+                    "description": "Nested grid specification JSON. optional serialized EmeGridSpec JSON ('uniform', 'explicit', 'periodic_subgrid', 'adaptive_taper', or 'composite') overriding flat grid parameters",
                     "type": "string"
                   },
                   "grid_kind": {
                     "default": "uniform",
-                    "description": "Segment partition kind. partition kind along +y ('uniform', 'explicit', 'periodic_subgrid', or 'json' for nested composite/periodic specs)",
+                    "description": "Segment partition kind. partition kind along +y ('uniform', 'explicit', 'periodic_subgrid', 'adaptive_taper', or 'json' for nested composite/periodic specs)",
                     "enum": [
                       "uniform",
                       "explicit",
                       "periodic_subgrid",
+                      "adaptive_taper",
                       "composite",
                       "json"
                     ],
@@ -7222,9 +7230,21 @@
                     },
                     "type": "array"
                   },
+                  "max_adapt_passes": {
+                    "default": 3,
+                    "description": "Maximum adaptive taper passes. maximum number of adaptive interface-bisection refinement passes for grid_kind = 'adaptive_taper'",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "max_cells": {
+                    "default": 256,
+                    "description": "Maximum adaptive taper slices. maximum total number of EME slices allowed during grid_kind = 'adaptive_taper' refinement",
+                    "minimum": 2,
+                    "type": "integer"
+                  },
                   "n_cells": {
                     "default": 10,
-                    "description": "Uniform slice count. number of uniform slices along +y (or per unit cell)",
+                    "description": "Uniform slice count. number of uniform slices along +y (or initial seed slices for 'adaptive_taper' or per unit cell)",
                     "minimum": 1,
                     "type": "integer"
                   },
@@ -9055,13 +9075,14 @@
           "unit": ""
         },
         {
-          "doc": "partition kind along +y ('uniform', 'explicit', 'periodic_subgrid', or 'json' for nested composite/periodic specs)",
+          "doc": "partition kind along +y ('uniform', 'explicit', 'periodic_subgrid', 'adaptive_taper', or 'json' for nested composite/periodic specs)",
           "kind": {
             "default": "uniform",
             "options": [
               "uniform",
               "explicit",
               "periodic_subgrid",
+              "adaptive_taper",
               "composite",
               "json"
             ],
@@ -9073,7 +9094,7 @@
           "unit": ""
         },
         {
-          "doc": "number of uniform slices along +y (or per unit cell)",
+          "doc": "number of uniform slices along +y (or initial seed slices for 'adaptive_taper' or per unit cell)",
           "kind": {
             "default": 10,
             "max": null,
@@ -9110,6 +9131,45 @@
           "unit": ""
         },
         {
+          "doc": "maximum allowed fundamental-mode interface scattering loss 1 - |O_00|^2 before bisecting adjacent taper slices for grid_kind = 'adaptive_taper'",
+          "kind": {
+            "default": 0.001,
+            "max": 1.0,
+            "min": 2.2250738585072014e-308,
+            "type": "number"
+          },
+          "label": "Adaptive taper overlap tolerance",
+          "name": "adapt_tol",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "maximum number of adaptive interface-bisection refinement passes for grid_kind = 'adaptive_taper'",
+          "kind": {
+            "default": 3,
+            "max": null,
+            "min": 0,
+            "type": "integer"
+          },
+          "label": "Maximum adaptive taper passes",
+          "name": "max_adapt_passes",
+          "required": false,
+          "unit": ""
+        },
+        {
+          "doc": "maximum total number of EME slices allowed during grid_kind = 'adaptive_taper' refinement",
+          "kind": {
+            "default": 256,
+            "max": null,
+            "min": 2,
+            "type": "integer"
+          },
+          "label": "Maximum adaptive taper slices",
+          "name": "max_cells",
+          "required": false,
+          "unit": ""
+        },
+        {
           "doc": "optional in-plane bend radius R_bend in metres along x (0 disables bending)",
           "kind": {
             "default": 0.0,
@@ -9123,7 +9183,7 @@
           "unit": "m"
         },
         {
-          "doc": "optional serialized EmeGridSpec JSON ('uniform', 'explicit', 'composite', or 'periodic_subgrid') overriding flat grid parameters",
+          "doc": "optional serialized EmeGridSpec JSON ('uniform', 'explicit', 'periodic_subgrid', 'adaptive_taper', or 'composite') overriding flat grid parameters",
           "kind": {
             "default": "",
             "type": "text"

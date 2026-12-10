@@ -379,8 +379,8 @@ pub struct OverlapReport {
     /// `int (E x Hb*) . n` and `int (Eb x H*) . n`
     pub a: C64,
     pub b: C64,
-    /// `1/2 Re int (E x H*) . n` of the field and of the beam (W)
-    pub p_field_w: f64,
+    /// `1/2 Re int (E x H*) . n` of the field (`None` when H is omitted) and of the beam (W)
+    pub p_field_w: Option<f64>,
     pub p_beam_w: f64,
 }
 
@@ -418,15 +418,55 @@ pub fn beam_overlap(
     } else {
         eta_e
     };
-    OverlapReport {
-        eta,
-        eta_e,
-        uses_h: use_h,
-        a,
-        b,
-        p_field_w: if use_h { 0.5 * p1.re } else { f64::NAN },
-        p_beam_w: 0.5 * p2.re,
+    OverlapReport { eta, eta_e, uses_h: use_h, a, b, p_field_w: use_h.then_some(0.5 * p1.re), p_beam_w: 0.5 * p2.re }
+}
+
+struct PlaneSpec {
+    name: String,
+    axis: usize,
+    pos: f64,
+    lo: [f64; 2],
+    hi: [f64; 2],
+    nuv: [usize; 2],
+    sign: f64,
+}
+
+fn parse_plane_spec(
+    pl: &Value,
+    blo: [f64; 3],
+    bhi: [f64; 3],
+    default_h: f64,
+    fallback_name: &str,
+) -> Result<PlaneSpec, Error> {
+    if !pl.is_null() && !pl.is_object() {
+        return Err(Error::invalid("plane specification must be a JSON object"));
     }
+    let name = pl
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback_name.to_string());
+    let axis = axis_param(pl, "axis", 2)?;
+    let pos = f64_param(pl, "position", 0.0)?;
+    let sign = if f64_param(pl, "normal_sign", 1.0)? < 0.0 { -1.0 } else { 1.0 };
+    let (iu, iv) = uv_axes(axis);
+    let lo = vec2_param(pl, "lo")?.unwrap_or([blo[iu], blo[iv]]);
+    let hi = vec2_param(pl, "hi")?.unwrap_or([bhi[iu], bhi[iv]]);
+    if !(hi[0] > lo[0] && hi[1] > lo[1]) {
+        return Err(Error::invalid(format!("plane '{name}' needs hi > lo on both in-plane axes")));
+    }
+    let nuv = match pl.get("n").and_then(Value::as_array) {
+        Some(a) if a.len() == 2 => {
+            [a[0].as_u64().unwrap_or(1).max(1) as usize, a[1].as_u64().unwrap_or(1).max(1) as usize]
+        }
+        _ => {
+            let h = opt_f64(pl, "h")?.unwrap_or(default_h).max(1e-300);
+            [((hi[0] - lo[0]) / h).ceil() as usize, ((hi[1] - lo[1]) / h).ceil() as usize]
+        }
+    };
+    Ok(PlaneSpec { name, axis, pos, lo, hi, nuv, sign })
 }
 
 /// Whether `result` carries 3D per-cell `E` fields or [`nyx_physics::EmeFieldBasis`] (and so the beam overlap applies).
@@ -436,48 +476,56 @@ pub fn overlap_beam_applies(result: &SolveResult) -> bool {
             || result.solutions.iter().any(|s| s.cell_fields.iter().any(|f| f.name == "Ex" || f.name == "Esx")))
 }
 
-/// The beam-overlap analysis with JSON parameters (see [`BeamOverlapAnalysis`]).
+/// The beam-overlap and multi-plane Poynting flux analysis with JSON parameters (see [`BeamOverlapAnalysis`]).
 pub fn overlap_beam_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -> Result<Value, Error> {
     let beams_json: Vec<Value> =
         match (params.get("beams").filter(|v| !v.is_null()), params.get("beam").filter(|v| !v.is_null())) {
-            (Some(Value::Array(a)), _) => a.clone(),
-            (Some(_), _) => return Err(Error::invalid("params.beams must be an array of beam objects")),
-            (None, Some(b)) => vec![b.clone()],
-            (None, None) => {
-                return Err(Error::invalid("params.beam (or beams) is needed: {kind: gaussian | thin_lens | lp, ...}"))
+            (Some(Value::Array(a)), _) => {
+                for b in a {
+                    if !b.is_object() {
+                        return Err(Error::invalid("each entry in params.beams must be a beam object"));
+                    }
+                }
+                a.clone()
             }
+            (Some(_), _) => return Err(Error::invalid("params.beams must be an array of beam objects")),
+            (None, Some(b)) => {
+                if !b.is_object() {
+                    return Err(Error::invalid("params.beam must be a beam object"));
+                }
+                vec![b.clone()]
+            }
+            (None, None) => Vec::new(),
         };
+    let has_plane = params.get("plane").is_some_and(|v| !v.is_null());
+    let has_planes = params.get("planes").is_some_and(|v| !v.is_null());
+    if has_plane && has_planes {
+        return Err(Error::invalid("pass either params.plane or params.planes, not both"));
+    }
+
     let sel = FieldSelection::from_params(params)?;
     let sampler = CellSampler::new(mesh, result, &sel)?;
     let max_t = femcore::par::threads();
     let threads = usize_param(params, "threads", max_t)?.clamp(1, max_t);
     let medium = medium_from_params(params, sampler.solution_value())?;
-    let pl = params.get("plane").cloned().unwrap_or(Value::Null);
-    let axis = axis_param(&pl, "axis", 2)?;
-    let pos = f64_param(&pl, "position", 0.0)?;
-    let sign = if f64_param(&pl, "normal_sign", 1.0)? < 0.0 { -1.0 } else { 1.0 };
-    let (iu, iv) = uv_axes(axis);
+
     let (blo, bhi) = sampler.bbox();
-    let lo = vec2_param(&pl, "lo")?.unwrap_or([blo[iu], blo[iv]]);
-    let hi = vec2_param(&pl, "hi")?.unwrap_or([bhi[iu], bhi[iv]]);
-    if !(hi[0] > lo[0] && hi[1] > lo[1]) {
-        return Err(Error::invalid("plane needs hi > lo on both in-plane axes"));
-    }
-    let nuv = match pl.get("n").and_then(Value::as_array) {
-        Some(a) if a.len() == 2 => {
-            [a[0].as_u64().unwrap_or(1).max(1) as usize, a[1].as_u64().unwrap_or(1).max(1) as usize]
+    let default_h = sampler.default_h();
+    let plane_specs = if let Some(pls) = params.get("planes").filter(|v| !v.is_null()) {
+        let arr = pls.as_array().ok_or_else(|| Error::invalid("params.planes must be an array of plane objects"))?;
+        if arr.is_empty() {
+            return Err(Error::invalid("params.planes must not be empty"));
         }
-        _ => {
-            let h = opt_f64(&pl, "h")?.unwrap_or_else(|| sampler.default_h()).max(1e-300);
-            [((hi[0] - lo[0]) / h).ceil() as usize, ((hi[1] - lo[1]) / h).ceil() as usize]
+        let mut out = Vec::with_capacity(arr.len());
+        for (idx, pval) in arr.iter().enumerate() {
+            out.push(parse_plane_spec(pval, blo, bhi, default_h, &format!("plane_{}", idx + 1))?);
         }
+        out
+    } else {
+        let pl = params.get("plane").cloned().unwrap_or(Value::Null);
+        vec![parse_plane_spec(&pl, blo, bhi, default_h, "plane_1")?]
     };
-    let loc = Locator::new(sampler.disc());
-    let mut samples = Vec::new();
-    let (area, ncell, outside) = sampler.plane_grid(&loc, axis, pos, lo, hi, nuv, sign, &mut samples);
-    if samples.is_empty() {
-        return Err(Error::invalid("the overlap plane has no point inside the mesh"));
-    }
+
     let use_h = match params.get("mode").and_then(Value::as_str) {
         None | Some("auto") => sampler.has_h(),
         Some("poynting") => {
@@ -489,53 +537,125 @@ pub fn overlap_beam_with_params(mesh: &Mesh, result: &SolveResult, params: &Valu
         Some("e_only") => false,
         Some(m) => return Err(Error::invalid(format!("mode '{m}' is not one of auto, poynting, e_only"))),
     };
-    let mut centre = [0.0; 3];
-    centre[axis] = pos;
-    centre[iu] = 0.5 * (lo[0] + hi[0]);
-    centre[iv] = 0.5 * (lo[1] + hi[1]);
-    let mut ndir = [0.0; 3];
-    ndir[axis] = sign;
-    let mut pol = [0.0; 3];
-    pol[iu] = 1.0;
-    let mut reports = Vec::new();
-    for bj in &beams_json {
-        let beam = beam_from_params(bj, &medium, centre, ndir, pol)?;
-        let r = beam_overlap(&samples, &beam, &medium, use_h, threads);
-        let mut o = json!({
-            "kind": bj.get("kind").and_then(Value::as_str).unwrap_or("gaussian"),
-            "eta": r.eta, "eta_db": 10.0 * r.eta.log10(), "eta_e": r.eta_e, "uses_h": r.uses_h,
-            "A_re": r.a.re, "A_im": r.a.im, "B_re": r.b.re, "B_im": r.b.im, "P_beam_w": r.p_beam_w,
-            "origin_m": beam.origin, "direction": beam.direction, "polarization": beam.polarization
-        });
-        if let (BeamShape::Lp { mode, .. }, Some(m)) = (&beam.shape, o.as_object_mut()) {
-            m.insert(
-                "lp".into(),
-                json!({ "l": mode.l, "m": mode.m, "V": mode.v, "u": mode.u, "w": mode.w, "b": mode.b, "n_eff": mode.n_eff,
-                        "wavelength_m": mode.wavelength_m }),
-            );
+
+    let p_inc_w = match opt_f64(params, "p_inc_w")?.or(opt_f64(params, "input_power_w")?) {
+        Some(p) if p > 0.0 => Some(p),
+        Some(p) => return Err(Error::invalid(format!("params.p_inc_w must be positive, got {p}"))),
+        None => nyx_physics::DrivenPortData::of(result).filter(|dpd| !dpd.ports.is_empty()).map(|_| 1.0),
+    };
+
+    let loc = Locator::new(sampler.disc());
+    let mut plane_reports = Vec::with_capacity(plane_specs.len());
+    let mut plane_fluxes: Vec<Option<f64>> = Vec::with_capacity(plane_specs.len());
+    let mut first_beams: Vec<Value> = Vec::new();
+    let mut first_eta: Value = Value::Null;
+
+    for (idx, ps) in plane_specs.iter().enumerate() {
+        let mut samples = Vec::new();
+        let (area, ncell, outside) =
+            sampler.plane_grid(&loc, ps.axis, ps.pos, ps.lo, ps.hi, ps.nuv, ps.sign, &mut samples);
+        if samples.is_empty() {
+            return Err(Error::invalid(format!("the overlap plane '{}' has no point inside the mesh", ps.name)));
         }
-        reports.push(o);
+
+        let (iu, iv) = uv_axes(ps.axis);
+        let mut centre = [0.0; 3];
+        centre[ps.axis] = ps.pos;
+        centre[iu] = 0.5 * (ps.lo[0] + ps.hi[0]);
+        centre[iv] = 0.5 * (ps.lo[1] + ps.hi[1]);
+        let mut ndir = [0.0; 3];
+        ndir[ps.axis] = ps.sign;
+        let mut pol = [0.0; 3];
+        pol[iu] = 1.0;
+
+        let mut reports = Vec::with_capacity(beams_json.len());
+        for bj in &beams_json {
+            let beam = beam_from_params(bj, &medium, centre, ndir, pol)?;
+            let r = beam_overlap(&samples, &beam, &medium, use_h, threads);
+            let mut o = json!({
+                "kind": bj.get("kind").and_then(Value::as_str).unwrap_or("gaussian"),
+                "eta": r.eta, "eta_db": 10.0 * r.eta.log10(), "eta_e": r.eta_e, "uses_h": r.uses_h,
+                "A_re": r.a.re, "A_im": r.a.im, "B_re": r.b.re, "B_im": r.b.im,
+                "P_beam_w": r.p_beam_w, "p_field_w": r.p_field_w,
+                "origin_m": beam.origin, "direction": beam.direction, "polarization": beam.polarization
+            });
+            if let (BeamShape::Lp { mode, .. }, Some(m)) = (&beam.shape, o.as_object_mut()) {
+                m.insert(
+                    "lp".into(),
+                    json!({ "l": mode.l, "m": mode.m, "V": mode.v, "u": mode.u, "w": mode.w, "b": mode.b, "n_eff": mode.n_eff,
+                            "wavelength_m": mode.wavelength_m }),
+                );
+            }
+            reports.push(o);
+        }
+
+        let p_field = use_h.then(|| crate::farfield::surface_flux(&samples));
+        let fraction = p_field.zip(p_inc_w).map(|(pf, pin)| pf / pin);
+        plane_fluxes.push(p_field);
+
+        if idx == 0 {
+            first_eta = reports.first().and_then(|r| r.get("eta")).cloned().unwrap_or(Value::Null);
+            first_beams = reports.clone();
+        }
+
+        let mut entry = json!({
+            "name": ps.name,
+            "axis": AXIS_NAMES[ps.axis],
+            "position_m": ps.pos,
+            "lo_m": ps.lo,
+            "hi_m": ps.hi,
+            "n": ps.nuv,
+            "normal_sign": ps.sign,
+            "samples": samples.len(),
+            "n_samples": samples.len(),
+            "n_cells": ncell,
+            "n_outside": outside,
+            "area_m2": area,
+            "p_field_w": p_field,
+            "P_field_w": p_field,
+            "fraction": fraction,
+        });
+        if !reports.is_empty() {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("beams".into(), Value::Array(reports));
+            }
+        }
+        plane_reports.push(entry);
     }
-    let p_field = if use_h { crate::farfield::surface_flux(&samples) } else { f64::NAN };
+
+    let total_p_field_w = if use_h { Some(plane_fluxes.iter().flatten().sum::<f64>()) } else { None };
+    let total_fraction = total_p_field_w.zip(p_inc_w).map(|(pf, pin)| pf / pin);
+    let mode_str = if use_h { "poynting" } else { "e_only" };
     let (en, hn) = sampler.field_names();
     Ok(json!({
-        "analysis": "overlap_beam", "solution": sel.solution, "e_fields": en, "h_fields": hn,
-        "freq_hz": medium.freq_hz, "eps_r": medium.eps_r, "mu_r": medium.mu_r, "wavelength_m": medium.wavelength(),
-        "plane": { "axis": AXIS_NAMES[axis], "position_m": pos, "lo_m": lo, "hi_m": hi, "n": nuv,
-                   "normal_sign": sign, "n_samples": samples.len(), "n_cells": ncell, "n_outside": outside, "area_m2": area },
-        "P_field_w": p_field,
-        "eta": reports.first().and_then(|r| r.get("eta")).cloned().unwrap_or(Value::Null),
-        "beams": reports
+        "analysis": "overlap_beam",
+        "solution": sel.solution,
+        "mode": mode_str,
+        "e_fields": en,
+        "h_fields": hn,
+        "freq_hz": medium.freq_hz,
+        "eps_r": medium.eps_r,
+        "mu_r": medium.mu_r,
+        "wavelength_m": medium.wavelength(),
+        "p_inc_w": p_inc_w,
+        "total_p_field_w": total_p_field_w,
+        "fraction": total_fraction,
+        "plane": plane_reports.first().cloned().unwrap_or(Value::Null),
+        "planes": plane_reports,
+        "P_field_w": total_p_field_w,
+        "p_field_w": total_p_field_w,
+        "eta": first_eta,
+        "beams": first_beams
     }))
 }
 
-/// The vectorial beam-overlap analysis behind the `Analysis` trait.
+/// The vectorial beam-overlap and multi-plane Poynting flux analysis behind the `Analysis` trait.
 ///
-/// Parameters: `solution`, `field_prefix`, `e_fields`/`h_fields`, `freq_hz`, `eps_r`, `mu_r` (as `farfield`), `plane`
-/// {axis (z), position (0), lo/hi (mesh extent), n: [nu, nv] or h, normal_sign (1)}, `beam` or `beams`
-/// ({kind: gaussian, waist_m} | {kind: thin_lens, na} | {kind: lp, l, m, core_radius_m, n_core, n_clad, wavelength_m,
-/// orientation}, each with optional focus/center, direction (plane normal), polarization (plane u axis)), `mode`
-/// (auto | poynting | e_only), `threads`.
+/// Parameters: `solution`, `field_prefix`, `e_fields`/`h_fields`, `freq_hz`, `eps_r`, `mu_r` (as `farfield`),
+/// `plane` (`{name?, axis (z), position (0), lo/hi (mesh extent), n: [nu, nv] or h, normal_sign (1)}`) or
+/// `planes` (`[{name?, axis, position, lo?, hi?, n?, h?, normal_sign?}]`), optional `beam` or `beams`
+/// (`{kind: gaussian, waist_m}` | `{kind: thin_lens, na}` | `{kind: lp, ...}`; omit for pure Poynting flux),
+/// optional `p_inc_w` (defaults to `1.0 W` when `DrivenPortData` is present), `mode` (`auto` | `poynting` | `e_only`), `threads`.
 pub struct BeamOverlapAnalysis;
 
 impl crate::Analysis for BeamOverlapAnalysis {

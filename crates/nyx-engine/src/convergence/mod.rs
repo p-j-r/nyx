@@ -225,6 +225,7 @@ pub struct Limits {
     pub grids: usize,
     pub coarsen: bool,
     pub coarsen_factors: Option<Vec<f64>>,
+    pub slice_multipliers: Option<Vec<usize>>,
     pub force: bool,
     pub isolate: Option<bool>,
 }
@@ -242,6 +243,7 @@ impl Default for Limits {
             grids: 2,
             coarsen: false,
             coarsen_factors: None,
+            slice_multipliers: None,
             force: false,
             isolate: None,
         }
@@ -295,6 +297,19 @@ impl Limits {
             }
             if qs.iter().any(|q| q.trim().is_empty()) {
                 return Err(Error::invalid("every entry in `quantities` must be non-empty text"));
+            }
+        }
+        if let Some(sm) = &self.slice_multipliers {
+            if sm.len() < 2 {
+                return Err(Error::invalid(
+                    "`slice_multipliers` must contain at least 2 ascending integer multipliers",
+                ));
+            }
+            if sm.contains(&0) {
+                return Err(Error::invalid("every entry in `slice_multipliers` must be >= 1"));
+            }
+            if sm.windows(2).any(|w| w[0] >= w[1]) {
+                return Err(Error::invalid("entries in `slice_multipliers` must be strictly increasing"));
             }
         }
         Ok(())
@@ -416,6 +431,23 @@ impl Limits {
             None => None,
             Some(v) => Some(v.as_bool().ok_or_else(|| Error::invalid("`isolate` is true or false"))?),
         };
+        let slice_multipliers = match args.get("slice_multipliers").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => {
+                let arr = v.as_array().ok_or_else(|| {
+                    Error::invalid("`slice_multipliers` must be an array of at least 2 ascending integers >= 1")
+                })?;
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let m =
+                        item.as_u64().and_then(|u| usize::try_from(u).ok()).filter(|&u| u >= 1).ok_or_else(|| {
+                            Error::invalid("every entry in `slice_multipliers` must be an integer >= 1")
+                        })?;
+                    out.push(m);
+                }
+                Some(out)
+            }
+        };
         let limits = Limits {
             max_cells,
             max_seconds,
@@ -427,6 +459,7 @@ impl Limits {
             grids,
             coarsen,
             coarsen_factors,
+            slice_multipliers,
             force,
             isolate,
         };
@@ -657,13 +690,34 @@ impl ConvergenceJob {
     pub fn plan_with(&self, physics: &str, factor: f64, scale_sizes: bool) -> Result<Value, Error> {
         check_factor(factor)?;
         self.limits.validate()?;
-        self.project
+        let spec = self
+            .project
             .spec(physics)
             .ok_or_else(|| Error::invalid(format!("the project has no problem for '{physics}'")))?;
-        let targets = vec![physics.to_string()];
-        let sizing_order = self.scratch(self.project.clone()).sizing().map(|s| s.order);
         let mut base = self.project.clone();
         force_single_adapt_pass(&mut base);
+        if spec.physics == "ems" && spec.study.kind == "eme" {
+            let mults = self.limits.slice_multipliers.clone().unwrap_or_else(|| vec![1, 2, 4]);
+            let m = self.mesh_inline(&base)?;
+            if !m.mesh().is_pure_simplex() {
+                return Err(Error::unsupported("EME requires a pure-simplex mesh without Quad, Prism, or Hex cells"));
+            }
+            let cells = m.mesh().n_cells() as u64;
+            return Ok(json!({
+                "physics": physics,
+                "study": "eme",
+                "mode": "eme_slice_refinement",
+                "factor": factor,
+                "slice_multipliers": mults,
+                "reconstruct_fields": "none",
+                "dry_run": true,
+                "mesh_cells": cells,
+                "cells": { "coarse": cells, "refined": cells },
+                "note": "EME slice-refinement convergence keeps the 3D simplex mesh fixed and refines axial slices by `slice_multipliers` with reconstruct_fields = \"none\".",
+            }));
+        }
+        let targets = vec![physics.to_string()];
+        let sizing_order = self.scratch(self.project.clone()).sizing().map(|s| s.order);
         let ladder = self.ladder(factor)?;
         let order = build_order(&ladder);
         let mut built_slots: Vec<Option<(f64, bool, u64, Value)>> = vec![None; ladder.len()];

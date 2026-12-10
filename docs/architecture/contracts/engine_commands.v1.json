@@ -1410,6 +1410,71 @@
   },
   {
     "access": "edit",
+    "name": "add_taper",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "exponent": {
+          "type": "number"
+        },
+        "h": {
+          "type": "number"
+        },
+        "interp": {
+          "enum": [
+            "Linear",
+            "CatmullRom",
+            "CubicSplineC2",
+            "SmoothStepC2"
+          ],
+          "type": "string"
+        },
+        "length": {
+          "type": "number"
+        },
+        "n_sections": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "profile": {
+          "enum": [
+            "linear",
+            "parabolic",
+            "exponential",
+            "cosine"
+          ],
+          "type": "string"
+        },
+        "w_end": {
+          "type": "number"
+        },
+        "w_start": {
+          "type": "number"
+        },
+        "x0": {
+          "type": "number"
+        },
+        "y0": {
+          "type": "number"
+        },
+        "z0": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "w_start",
+        "w_end",
+        "h",
+        "length"
+      ],
+      "type": "object"
+    },
+    "title": "Add a smooth 3D waveguide taper"
+  },
+  {
+    "access": "edit",
     "name": "set_mesh",
     "schema": {
       "additionalProperties": false,
@@ -4379,6 +4444,14 @@
         },
         "scale_sizes": {
           "type": "boolean"
+        },
+        "slice_multipliers": {
+          "items": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "minItems": 2,
+          "type": "array"
         },
         "tolerance": {
           "type": "number"
