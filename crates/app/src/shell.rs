@@ -814,7 +814,7 @@ impl App {
         }
     }
 
-    /// Loads stored fields (`results.h5`) for run `rid` of workflow `wid`/`eid` into the open workflow tab.
+    /// Loads stored fields (`blobs/<rid>.h5`) for run `rid` of workflow `wid`/`eid` into the open workflow tab.
     pub fn load_run_results(&mut self, wid: &str, eid: &str, rid: &str) {
         if self.refuse_while_busy() {
             return;
@@ -824,25 +824,24 @@ impl App {
         };
         let Some(d) = &w.dir else { return };
         let exp_dir = d.root.join(eid);
-        let run_dir = d.run_dir(eid, rid);
-        let mut h5_path = run_dir.join("results.h5");
+        let mut h5_path = d.blob_h5(rid);
         if let Some(r) = w.runs.iter().find(|r| r.id == rid) {
             if let Some(art) = r
                 .artifacts
                 .iter()
                 .find(|a| a.kind == "result" || a.path.ends_with(".h5"))
             {
-                let p_run = run_dir.join(&art.path);
+                let p_root = d.root.join(&art.path);
                 let p_exp = exp_dir.join(&art.path);
-                if p_exp.exists() {
+                if p_root.exists() {
+                    h5_path = p_root;
+                } else if p_exp.exists() {
                     h5_path = p_exp;
-                } else if p_run.exists() {
-                    h5_path = p_run;
                 }
             }
         }
         if !h5_path.exists() {
-            self.status = format!("Run {rid} has recorded scalars only — no results.h5 was saved; press Compute to generate fields.");
+            self.status = format!("Run {rid} has recorded scalars only — no HDF5 fields were saved; press Compute to generate fields.");
             return;
         }
         match self
@@ -1830,6 +1829,14 @@ impl App {
             study,
             mesh_hash,
             mesh_cells,
+            exp: exp.clone(),
+            scalar_texts: crate::spans::span("scalar_texts_of", || {
+                nyx_engine::store_link::scalar_texts_of(res)
+            }),
+            error_budget_tier: Some(nyx_engine::store_link::infer_error_budget_tier(
+                std::slice::from_ref(res),
+                None,
+            )),
             ..Default::default()
         };
         let mut merged: Vec<String> = Vec::with_capacity(job_log.len() + res.log.len());
@@ -1839,7 +1846,9 @@ impl App {
             }
         }
         let log = (!merged.is_empty()).then(|| merged.join("\n"));
-        self.write_run(rc, rec, log, true).map(|run| LiveRun {
+        let want_h5 = self.engine.project().output.store_fields
+            != Some(nyx_engine::project::StoreFieldsPolicy::None);
+        self.write_run(rc, rec, log, want_h5).map(|run| LiveRun {
             wf_id,
             exp,
             run,
@@ -1921,6 +1930,7 @@ impl App {
             study,
             mesh_hash,
             mesh_cells,
+            exp: rc.exp.clone(),
             ..Default::default()
         };
         let log = (!job_log.is_empty()).then(|| job_log.join("\n"));
@@ -1934,10 +1944,11 @@ impl App {
         log: Option<String>,
         export_h5: bool,
     ) -> Option<String> {
+        let verbose_log = self.engine.project().output.verbose_log;
         let w = self.shell.open.get_mut(&rc.wf_id)?;
         let rid = {
             let d = w.dir.as_ref()?;
-            let (existing, _) = d.runs(&rc.exp);
+            let (existing, _) = d.runs_all();
             if rec.id.is_empty() {
                 nyx_engine::facade::store::runs::next_id(&existing)
             } else {
@@ -1945,12 +1956,16 @@ impl App {
             }
         };
         rec.id = rid.clone();
-        let log = log.filter(|text| !text.trim().is_empty());
+        if rec.exp.is_empty() {
+            rec.exp = rc.exp.clone();
+        }
+        let persist_log = rec.status != RunStatus::Ok || verbose_log;
+        let log = log.filter(|text| persist_log && !text.trim().is_empty());
         if let Some(ref text) = log {
             rec.artifacts
                 .push(nyx_engine::facade::store::runs::Artifact {
                     kind: "log".into(),
-                    path: format!("runs/{rid}/log.txt"),
+                    path: format!("blobs/{rid}.log"),
                     bytes: text.len() as u64,
                 });
         }
@@ -1959,7 +1974,7 @@ impl App {
             rec.artifacts
                 .push(nyx_engine::facade::store::runs::Artifact {
                     kind: "result".into(),
-                    path: format!("runs/{rid}/results.h5"),
+                    path: format!("blobs/{rid}.h5"),
                     bytes: 0,
                 });
         }
@@ -1971,17 +1986,17 @@ impl App {
         match res {
             Ok(r) => {
                 let d = w.dir.as_mut()?;
-                let dir = d.run_dir(&rc.exp, &r.id);
+                let blobs = d.blobs_dir();
                 if let Some(text) = log {
-                    let _ = std::fs::create_dir_all(&dir);
-                    let _ = std::fs::write(dir.join("log.txt"), text);
+                    let _ = std::fs::create_dir_all(&blobs);
+                    let _ = std::fs::write(d.blob_log(&r.id), text);
                 }
                 if export_h5 {
                     // written on an engine job, from a snapshot of what the engine holds now: the window does not wait for the file
                     #[cfg(feature = "hdf5")]
                     {
-                        let _ = std::fs::create_dir_all(&dir);
-                        let target = dir.join("results.h5").to_string_lossy().into_owned();
+                        let _ = std::fs::create_dir_all(&blobs);
+                        let target = d.blob_h5(&r.id).to_string_lossy().into_owned();
                         match crate::spans::span("start_export", || {
                             self.engine.start_export_results(&target, false)
                         }) {

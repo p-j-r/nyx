@@ -830,9 +830,10 @@ impl Workspace {
         .map_err(|e| io_err(&p, e))
     }
 
-    /// Every workflow folder with a readable manifest, newest id first. Only `workflow.json` is read.
+    /// Every workflow folder with a readable manifest under `<workspace>/workflows/`, newest id first. Only `workflow.json` is read.
     pub fn list(&self) -> Vec<Entry> {
-        let Ok(rd) = std::fs::read_dir(&self.root) else {
+        let wf_root = crate::flow::workflows_root(&self.root);
+        let Ok(rd) = std::fs::read_dir(&wf_root) else {
             return vec![];
         };
         let mut v: Vec<Entry> = rd
@@ -846,6 +847,30 @@ impl Workspace {
             .collect();
         v.sort_by(|a, b| b.wf.id.cmp(&a.wf.id));
         v
+    }
+
+    pub fn policy_path(&self) -> PathBuf {
+        self.root.join("nyx-workspace.toml")
+    }
+
+    pub fn load_policy(&self) -> Result<Option<WorkspacePolicy>, String> {
+        let p = self.policy_path();
+        if !p.is_file() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&p).map_err(|e| io_err(&p, e))?;
+        WorkspacePolicy::parse_toml(&text).map(Some)
+    }
+
+    pub fn save_policy(&self, policy: &WorkspacePolicy) -> Result<(), String> {
+        let p = self.policy_path();
+        create_private_dir_all(&self.root).map_err(|e| io_err(&self.root, e))?;
+        write_atomic(&p, policy.to_toml().as_bytes()).map_err(|e| io_err(&p, e))
+    }
+
+    /// Recursively totals bytes under `<workspace>` (skipping symlinks).
+    pub fn disk_usage_bytes(&self) -> u64 {
+        dir_bytes_recursive(&self.root)
     }
 
     pub fn find(&self, id: &str) -> Option<Entry> {
@@ -903,50 +928,132 @@ impl Workspace {
         sec
     }
 
-    /// Removes heavy artifacts (everything under `runs/<id>/` except the log) according to the settings. Returns the bytes freed.
-    /// Starred runs and every run record are kept.
+    /// Removes heavy `blobs/<rid>.h5` files (keeping `.log`, `.analyses.json`, `specs/`, and `runs.jsonl`)
+    /// according to workspace settings, appending `RunPatch { artifacts: Some(retained) }` under `WorkflowLock`.
+    /// Starred runs and every run record are kept. Returns bytes freed.
     pub fn housekeeping(&self, w: &mut WorkflowDir, now: i64) -> Result<u64, String> {
-        let mut freed = 0;
-        let ids: Vec<String> = w.wf.experiments.iter().map(|e| e.id.clone()).collect();
-        for eid in ids {
-            let (rs, _) = w.runs(&eid);
-            let ok_unstarred: Vec<&crate::runs::RunRecord> = rs
-                .iter()
-                .filter(|r| r.status == RunStatus::Ok && !r.star)
-                .collect();
-            let mut doomed: Vec<&str> = vec![];
-            if let Some(n) = self.settings.keep_heavy {
-                let cut = ok_unstarred.len().saturating_sub(n);
-                doomed.extend(ok_unstarred[..cut].iter().map(|r| r.id.as_str()));
+        apply_retention_policy(
+            w,
+            self.settings.keep_heavy,
+            None,
+            self.settings.failed_heavy_days,
+            now,
+        )
+    }
+}
+
+/// Unified retention enforcer used by `keep_fields_last`, `keep_fields_best_k`, and `Workspace::housekeeping`.
+/// Strips only `blobs/<rid>.h5` (preserving `.log`, `.analyses.json`, `specs/`, and `runs.jsonl`),
+/// holding `WorkflowLock` and appending `RunPatch { artifacts: Some(retained) }`.
+pub fn apply_retention_policy(
+    w: &mut WorkflowDir,
+    keep_last: Option<usize>,
+    keep_best_k: Option<(&str, usize)>,
+    failed_older_than_days: Option<u32>,
+    now: i64,
+) -> Result<u64, String> {
+    if keep_last.is_none() && keep_best_k.is_none() && failed_older_than_days.is_none() {
+        return Ok(0);
+    }
+    let mut doomed: Vec<String> = Vec::new();
+    let ids: Vec<String> = w.wf.experiments.iter().map(|e| e.id.clone()).collect();
+    for eid in ids {
+        let (rs, _) = w.runs(&eid);
+        let mut protected: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for r in &rs {
+            if r.star {
+                protected.insert(r.id.clone());
             }
-            if let Some(days) = self.settings.failed_heavy_days {
-                doomed.extend(
-                    rs.iter()
-                        .filter(|r| {
-                            r.status != RunStatus::Ok
-                                && !r.star
-                                && parse_iso(&r.t).is_some_and(|t| now - t > days as i64 * 86_400)
-                        })
-                        .map(|r| r.id.as_str()),
-                );
-            }
-            for rid in doomed {
-                let dir = w.run_dir(&eid, rid);
-                let Ok(rd) = std::fs::read_dir(&dir) else {
-                    continue;
-                };
-                for f in rd.filter_map(|f| f.ok()) {
-                    let p = f.path();
-                    if p.file_name().is_some_and(|n| n == "log.txt") || !p.is_file() {
-                        continue;
-                    }
-                    freed += f.metadata().map(|m| m.len()).unwrap_or(0);
-                    std::fs::remove_file(&p).map_err(|e| io_err(&p, e))?;
+        }
+        if let Some((metric, k)) = keep_best_k {
+            if k > 0 {
+                let mut ranked: Vec<(f64, usize, &str)> = rs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.status == RunStatus::Ok)
+                    .filter_map(|(idx, r)| {
+                        let v = r.metrics.get(metric).copied().filter(|x| x.is_finite())?;
+                        Some((v, idx, r.id.as_str()))
+                    })
+                    .collect();
+                ranked.sort_by(|a, b| {
+                    b.0.partial_cmp(&a.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| b.1.cmp(&a.1))
+                });
+                for (_, _, rid) in ranked.into_iter().take(k) {
+                    protected.insert(rid.to_string());
                 }
             }
         }
-        Ok(freed)
+        let ok_unstarred: Vec<&crate::runs::RunRecord> = rs
+            .iter()
+            .filter(|r| {
+                r.status == RunStatus::Ok
+                    && !r.star
+                    && (w.blob_h5(&r.id).is_file()
+                        || r.artifacts.iter().any(|a| {
+                            a.kind == "result"
+                                || a.kind == "fields"
+                                || a.path.ends_with(".h5")
+                                || a.path.ends_with(".hdf5")
+                        }))
+            })
+            .collect();
+        if let Some(n) = keep_last {
+            let cut = ok_unstarred.len().saturating_sub(n);
+            for r in &ok_unstarred[..cut] {
+                if !protected.contains(&r.id) {
+                    doomed.push(r.id.clone());
+                }
+            }
+        } else if keep_best_k.is_some() {
+            for r in &ok_unstarred {
+                if !protected.contains(&r.id) {
+                    doomed.push(r.id.clone());
+                }
+            }
+        }
+        if let Some(days) = failed_older_than_days {
+            for r in &rs {
+                if r.status != RunStatus::Ok
+                    && !protected.contains(&r.id)
+                    && parse_iso(&r.t).is_some_and(|t| now - t > days as i64 * 86_400)
+                    && (w.blob_h5(&r.id).is_file()
+                        || r.artifacts
+                            .iter()
+                            .any(|a| a.path.ends_with(".h5") || a.path.ends_with(".hdf5")))
+                {
+                    doomed.push(r.id.clone());
+                }
+            }
+        }
     }
+    doomed.sort();
+    doomed.dedup();
+    w.strip_runs_h5(&doomed)
+}
+
+fn dir_bytes_recursive(path: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            sum = sum.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            sum = sum.saturating_add(dir_bytes_recursive(&p));
+        }
+    }
+    sum
 }
 
 #[cfg(test)]
@@ -1073,10 +1180,10 @@ mod tests {
                     &spec,
                 )
                 .unwrap();
-            let dir = d.run_dir("e1", &r.id);
+            let dir = d.blobs_dir();
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("results.h5"), vec![0u8; 100]).unwrap();
-            std::fs::write(dir.join("log.txt"), "log").unwrap();
+            std::fs::write(d.blob_h5(&r.id), vec![0u8; 100]).unwrap();
+            std::fs::write(d.blob_log(&r.id), "log").unwrap();
             if i == 0 {
                 d.patch_run(
                     "e1",
@@ -1094,10 +1201,10 @@ mod tests {
         assert_eq!(freed, 100);
         let (rs, _) = d.runs("e1");
         assert_eq!(rs.len(), 3);
-        assert!(!d.run_dir("e1", &rs[1].id).join("results.h5").exists());
-        assert!(d.run_dir("e1", &rs[1].id).join("log.txt").exists());
-        assert!(d.run_dir("e1", &rs[0].id).join("results.h5").exists());
-        assert!(d.run_dir("e1", &rs[2].id).join("results.h5").exists());
+        assert!(!d.blob_h5(&rs[1].id).exists());
+        assert!(d.blob_log(&rs[1].id).exists());
+        assert!(d.blob_h5(&rs[0].id).exists());
+        assert!(d.blob_h5(&rs[2].id).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -4305,12 +4305,11 @@ impl App {
                         }
                         let has_h5 = w.dir.as_ref().is_some_and(|d| {
                             let exp_dir = d.root.join(&w.exp);
-                            let run_dir = d.run_dir(&w.exp, &r.id);
-                            run_dir.join("results.h5").exists()
+                            d.blob_h5(&r.id).exists()
                                 || r.artifacts.iter().any(|a| {
                                     (a.kind == "result" || a.path.ends_with(".h5"))
-                                        && (exp_dir.join(&a.path).exists()
-                                            || run_dir.join(&a.path).exists())
+                                        && (d.root.join(&a.path).exists()
+                                            || exp_dir.join(&a.path).exists())
                                 })
                         });
                         ui.add_space(8.0);
@@ -4319,7 +4318,7 @@ impl App {
                                 action = Some((wid.clone(), w.exp.clone(), r.id.clone(), true));
                             }
                         } else {
-                            ui.weak("Recorded scalars only — no results.h5 saved for this run; press Compute to generate fields.");
+                            ui.weak("Recorded scalars only — no HDF5 fields saved for this run; press Compute to generate fields.");
                         }
                         if kit::ghost(ui, "View all runs").clicked() {
                             action = Some((wid.clone(), w.exp.clone(), r.id.clone(), false));

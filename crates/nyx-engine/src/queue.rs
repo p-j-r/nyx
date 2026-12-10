@@ -43,6 +43,14 @@ pub struct QueueOpts {
     pub retain_amr_data: bool,
     /// override `Project::strict_material_range` for this solve (`None` uses the project setting)
     pub strict_material_range: Option<bool>,
+    /// optional per-call override for HDF5 persistence policy (`"none" | "scalars" | "fields"`)
+    pub store_fields: Option<crate::project::StoreFieldsPolicy>,
+    /// optional per-call override filtering stored field names/components
+    pub store_field_names: Option<Vec<String>>,
+    /// optional per-call override restricting stored fields to matching regions
+    pub store_field_domains: Option<Vec<String>>,
+    /// optional per-call override masking PML cells in persisted HDF5 fields
+    pub exclude_pml_fields: Option<bool>,
 }
 
 impl Default for QueueOpts {
@@ -60,6 +68,10 @@ impl Default for QueueOpts {
             memory_wait_timeout_s: None,
             retain_amr_data: false,
             strict_material_range: None,
+            store_fields: None,
+            store_field_names: None,
+            store_field_domains: None,
+            exclude_pml_fields: None,
         }
     }
 }
@@ -202,6 +214,50 @@ pub(crate) fn strict_material_range_of(args: &Value) -> Result<Option<bool>, Err
     match args.get("strict_material_range") {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v.as_bool().map(Some).ok_or_else(|| Error::invalid("`strict_material_range` must be true or false")),
+    }
+}
+
+pub(crate) fn store_fields_of(args: &Value) -> Result<Option<crate::project::StoreFieldsPolicy>, Error> {
+    match args.get("store_fields") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => crate::project::StoreFieldsPolicy::parse(s)
+            .map(Some)
+            .ok_or_else(|| Error::invalid(format!("`store_fields` must be 'none', 'scalars', or 'fields', not '{s}'"))),
+        Some(_) => Err(Error::invalid("`store_fields` must be 'none', 'scalars', or 'fields'")),
+    }
+}
+
+fn string_list_opt(args: &Value, key: &str) -> Result<Option<Vec<String>>, Error> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::invalid(format!("`{key}` items must be non-empty strings")))?;
+                out.push(s.to_string());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(Error::invalid(format!("`{key}` must be a list of strings"))),
+    }
+}
+
+pub(crate) fn store_field_names_of(args: &Value) -> Result<Option<Vec<String>>, Error> {
+    string_list_opt(args, "store_field_names")
+}
+
+pub(crate) fn store_field_domains_of(args: &Value) -> Result<Option<Vec<String>>, Error> {
+    string_list_opt(args, "store_field_domains")
+}
+
+pub(crate) fn exclude_pml_fields_of(args: &Value) -> Result<Option<bool>, Error> {
+    match args.get("exclude_pml_fields") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_bool().map(Some).ok_or_else(|| Error::invalid("`exclude_pml_fields` must be true or false")),
     }
 }
 
@@ -505,6 +561,10 @@ impl Engine {
                     memory_wait_timeout_s: memory_wait_timeout_of(args)?,
                     retain_amr_data: retain_amr_data_of(args)?,
                     strict_material_range: strict_material_range_of(args)?,
+                    store_fields: store_fields_of(args)?,
+                    store_field_names: store_field_names_of(args)?,
+                    store_field_domains: store_field_domains_of(args)?,
+                    exclude_pml_fields: exclude_pml_fields_of(args)?,
                 };
                 if self.isolate_locked {
                     opts.isolate = Some(true);

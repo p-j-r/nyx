@@ -72,6 +72,7 @@ mod sheets;
 mod shell;
 mod spans;
 mod state;
+mod storecmd;
 mod sweepui;
 mod tabs;
 mod tamagotchi;
@@ -125,10 +126,11 @@ fn main() -> eframe::Result {
                nyx --batch FILE [--physics LIST]   Mesh and solve without a window\n\
                nyx check FILE [--json]             Validate a command list or .nys script without running\n\
                nyx run FILE [OPTIONS]              Execute a command list or .nys script headlessly\n\
-                 (--workspace DIR, --no-store, --isolate, --param KEY=VAL, --params JSON, --progress, --json, --seconds N, --memory MB, --calls N)\n\
+                 (--workspace DIR, --workflow NAME, --no-store, --store-fields MODE, --keep-fields-last N, --max-workspace-gb X, --isolate, --param KEY=VAL, --params JSON, --progress, --json, --seconds N, --memory MB, --calls N)\n\
                nyx api <list|show|stubs|python>    Print the engine command catalog reference, stubs, or Python client\n\
                nyx rpc [OPTIONS]                   Serve persistent Engine JSON-RPC + binary arrays on stdio\n\
                nyx material <SUBCOMMAND>           Inspect, evaluate, or import materials\n\
+               nyx store <usage|prune>             Inspect workspace disk usage or prune heavy HDF5 blobs\n\
                nyx queue <SUBCOMMAND>              Manage the shared workspace solver queue\n\
                nyx --calibrate [--json] [--save]   Measure memory bandwidth and update system profile\n\
                nyx --version | -VV | --help        Print version, verbose binary/workspace info, or this help message",
@@ -178,6 +180,13 @@ fn main() -> eframe::Result {
     }
     if args.first().map(String::as_str) == Some("material") {
         if let Err((code, msg)) = matcmd::run(&args[1..]) {
+            eprintln!("nyx: {msg}");
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("store") {
+        if let Err((code, msg)) = storecmd::run(&args[1..]) {
             eprintln!("nyx: {msg}");
             std::process::exit(code);
         }

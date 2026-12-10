@@ -108,8 +108,8 @@ fn repeated_save_results_and_nyx_archives_are_byte_identical_and_omit_created_ut
     let mut za = ZipArchive::new(std::io::Cursor::new(&nyx_a)).unwrap();
     let h5_entry_name = (0..za.len())
         .map(|i| za.by_index(i).unwrap().name().unwrap().into_owned())
-        .find(|n| n.ends_with("/results.h5"))
-        .expect("results.h5 inside .nyx archive");
+        .find(|n| n.starts_with("blobs/") && n.ends_with(".h5"))
+        .expect("blobs/<rid>.h5 inside .nyx archive");
     let mut archived_h5 = Vec::new();
     za.by_name(&h5_entry_name).unwrap().read_to_end(&mut archived_h5).unwrap();
     let extracted_h5 = root.join("from_archive.h5");
@@ -293,9 +293,8 @@ fn store_link_persists_run_record_v1_1_provenance_and_gci_convergence() {
     assert!(si_hash.starts_with("b3:"));
 
     let store_folder = PathBuf::from(call(&mut e, "project_info", json!({}))["store"]["folder"].as_str().unwrap());
-    let run_h5_rel =
-        rec.artifacts.iter().find(|a| a.path.ends_with("results.h5")).expect("results.h5 artifact").path.clone();
-    let run_h5_path = store_folder.join("e1").join(&run_h5_rel);
+    let run_h5_rel = rec.artifacts.iter().find(|a| a.path.ends_with(".h5")).expect(".h5 artifact").path.clone();
+    let run_h5_path = store_folder.join(&run_h5_rel);
     assert_no_created_utc_anywhere(&run_h5_path);
     let stored_run_h5 = nyx_engine::h5io::read_results(&run_h5_path).unwrap();
     assert_eq!(stored_run_h5.materials.get("silicon").map(|m| &m.blake3), Some(si_hash));

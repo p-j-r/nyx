@@ -182,6 +182,18 @@ pub struct RunRecord {
     pub mesh_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_cells: Option<u64>,
+    /// experiment id within the workflow (`runs.jsonl` is workflow-wide in v2)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub exp: String,
+    /// content-addressed provenance script path relative to the workflow root (`specs/script-<b3>.nys`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// text-valued scalars retained on disk even when `store_fields = "none"`
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scalar_texts: BTreeMap<String, String>,
+    /// convergence / error-budget tier summary (e.g. `"exploratory"`, `"mesh_checked"`, `"gci_verified"`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_budget_tier: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -196,6 +208,8 @@ pub struct RunPatch {
     pub convergence: Option<Convergence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<Vec<Artifact>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_budget_tier: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -817,9 +831,13 @@ mod tests {
             std::env::temp_dir().join(format!("nyx-store-artifacts-{}", crate::util::short_id()));
         let path = dir.join("runs.jsonl");
         let mut rec = run("r0001_art", 5e-7, 2.4);
+        rec.exp = "e1".into();
+        rec.script = Some("specs/script-0000.nys".into());
+        rec.scalar_texts.insert("mode".into(), "TE0".into());
+        rec.error_budget_tier = Some("exploratory".into());
         rec.artifacts = vec![Artifact {
             kind: "log".into(),
-            path: "r0001_art/log.txt".into(),
+            path: "blobs/r0001_art.log".into(),
             bytes: 42,
         }];
         rec.mesh_hash = Some("b3:deadbeef".into());
@@ -829,12 +847,12 @@ mod tests {
         let new_artifacts = vec![
             Artifact {
                 kind: "log".into(),
-                path: "r0001_art/log.txt".into(),
+                path: "blobs/r0001_art.log".into(),
                 bytes: 42,
             },
             Artifact {
                 kind: "fields".into(),
-                path: "r0001_art/results.h5".into(),
+                path: "blobs/r0001_art.h5".into(),
                 bytes: 4096,
             },
         ];
@@ -864,6 +882,13 @@ mod tests {
         assert_eq!(runs[0].note, "with fields");
         assert_eq!(runs[0].mesh_hash.as_deref(), Some("b3:deadbeef"));
         assert_eq!(runs[0].mesh_cells, Some(12345));
+        assert_eq!(runs[0].exp, "e1");
+        assert_eq!(runs[0].script.as_deref(), Some("specs/script-0000.nys"));
+        assert_eq!(
+            runs[0].scalar_texts.get("mode").map(String::as_str),
+            Some("TE0")
+        );
+        assert_eq!(runs[0].error_budget_tier.as_deref(), Some("exploratory"));
 
         let plain_json = serde_json::to_string(&run("r0002_plain", 5e-7, 2.4)).unwrap();
         assert!(!plain_json.contains("mesh_hash") && !plain_json.contains("mesh_cells"));

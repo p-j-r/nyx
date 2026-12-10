@@ -75,12 +75,14 @@ pub(crate) enum Pending {
         generation: u64,
         upstream_used: Vec<String>,
         warnings: Vec<String>,
+        store_fields: crate::project::StoreFieldsPolicy,
     },
     /// a point of a sweep: its frozen project, solved for the table and recorded; it never replaces the engine's own results
     Point {
         sweep: u64,
         index: usize,
         project: Box<Project>,
+        store_fields: crate::project::StoreFieldsPolicy,
     },
     /// a streaming LHS/Sobol QMC sweep running point-by-point inside one lane job
     QmcSweep {
@@ -180,6 +182,12 @@ pub struct Engine {
     pub(crate) script: Option<(String, String)>,
     /// origin tag recorded when auto-creating a workspace workflow (`"ai"` when unset; `"python"` for Python RPC sessions)
     pub(crate) workspace_origin: Option<String>,
+    /// optional named workflow folder selected via `--workflow` or `store_save(workflow=...)`
+    pub(crate) workflow_name: Option<String>,
+    /// true when running inside the headless CLI (`nyx run`) where sweep/`modes` persistence defaults to `"none"`
+    pub(crate) headless_cli: bool,
+    /// CLI-supplied `ProjectOutputConfig` overrides (`--store-fields`, `--keep-fields-last`, `--max-workspace-gb`)
+    pub(crate) cli_output: Option<crate::project::ProjectOutputConfig>,
     /// cooperative cancellation flag shared with background stdin readers for synchronous engine calls
     pub(crate) cancel_flag: Arc<std::sync::atomic::AtomicBool>,
     /// most recently saved, opened, or run-recorded `results.h5` path paired with the project stamp it came from
@@ -409,6 +417,9 @@ impl Engine {
             offline: false,
             script: None,
             workspace_origin: None,
+            workflow_name: None,
+            headless_cli: false,
+            cli_output: None,
             cancel_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_results_h5: None,
             circuit_runs: Default::default(),
@@ -722,6 +733,37 @@ impl Engine {
         self.workspace_origin = Some(origin.into());
     }
 
+    /// Names the workflow folder reused or created inside the workspace (`--workflow NAME`).
+    pub fn set_workflow_name(&mut self, name: Option<String>) {
+        self.workflow_name = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
+
+    /// Marks whether this engine runs inside the headless CLI (`nyx run`), where sweep / `modes` solves default `store_fields` to `"none"`.
+    pub fn set_headless_cli(&mut self, headless: bool) {
+        self.headless_cli = headless;
+    }
+
+    /// Applies CLI-level `ProjectOutputConfig` overrides (`--store-fields`, `--keep-fields-last`, `--max-workspace-gb`).
+    pub fn set_cli_output(&mut self, output: Option<crate::project::ProjectOutputConfig>) {
+        self.cli_output = output;
+    }
+
+    /// Strips older `blobs/<rid>.h5` field files from the bound workflow, retaining the newest `keep_last` runs.
+    pub fn retain_workflow_fields_last(&mut self, keep_last: usize) -> Result<usize, Error> {
+        let Some(l) = self.link.as_mut() else {
+            return Ok(0);
+        };
+        nyx_store::workspace::apply_retention_policy(
+            &mut l.dir,
+            Some(keep_last),
+            None,
+            None,
+            nyx_store::util::now_secs(),
+        )
+        .map(|n| n as usize)
+        .map_err(Error::invalid)
+    }
+
     /// Returns the shared cooperative cancellation flag used to interrupt synchronous calls (`optimize_run`, `sensitivity_run`).
     pub fn cancel_token(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.cancel_flag.clone()
@@ -913,6 +955,126 @@ impl Engine {
 
     pub(crate) fn should_auto_store(&self) -> bool {
         self.auto_store && !self.project.ephemeral && self.link.is_none() && self.workspace.is_some()
+    }
+
+    pub(crate) fn effective_workspace_root(&self) -> Option<PathBuf> {
+        self.workspace.clone().or_else(|| {
+            self.link.as_ref().and_then(|l| {
+                let parent = l.dir.root.parent()?;
+                if parent.file_name().is_some_and(|n| n == "workflows") {
+                    parent.parent().map(PathBuf::from)
+                } else {
+                    Some(l.dir.root.clone())
+                }
+            })
+        })
+    }
+
+    pub(crate) fn workspace_policy_snapshot(&self) -> Option<nyx_store::model::WorkspacePolicy> {
+        let root = self.effective_workspace_root()?;
+        nyx_store::workspace::Workspace::open(&root).ok().and_then(|ws| ws.load_policy().ok().flatten())
+    }
+
+    pub(crate) fn effective_output_project(&self, base: &Project, opts: Option<&QueueOpts>) -> Project {
+        let mut p = base.clone();
+        if let Some(ref cli) = self.cli_output {
+            if cli.store_fields.is_some() {
+                p.output.store_fields = cli.store_fields;
+            }
+            if cli.keep_fields_last.is_some() {
+                p.output.keep_fields_last = cli.keep_fields_last;
+            }
+            if cli.max_workspace_gb.is_some() {
+                p.output.max_workspace_gb = cli.max_workspace_gb;
+            }
+            if !cli.quota_policy.is_default() {
+                p.output.quota_policy = cli.quota_policy;
+            }
+            if cli.verbose_log {
+                p.output.verbose_log = true;
+            }
+        }
+        if let Some(o) = opts {
+            if o.store_fields.is_some() {
+                p.output.store_fields = o.store_fields;
+            }
+            if o.store_field_names.is_some() {
+                p.output.store_field_names = o.store_field_names.clone();
+            }
+            if o.store_field_domains.is_some() {
+                p.output.store_field_domains = o.store_field_domains.clone();
+            }
+            if let Some(ex) = o.exclude_pml_fields {
+                p.output.exclude_pml_fields = ex;
+            }
+        }
+        p
+    }
+
+    pub(crate) fn targets_has_modes(project: &Project, targets: &[String]) -> bool {
+        targets.iter().any(|code| {
+            project.spec(code).is_some_and(|s| matches!(s.study.kind.as_str(), "modes" | "axisymmetric_modes"))
+        })
+    }
+
+    pub(crate) fn check_workspace_quota(
+        &self,
+        output_project: &Project,
+        targets: &[String],
+        mut policy: crate::project::StoreFieldsPolicy,
+    ) -> Result<(crate::project::StoreFieldsPolicy, Option<String>), Error> {
+        use crate::project::{QuotaPolicy, StoreFieldsPolicy};
+        if policy == StoreFieldsPolicy::None {
+            return Ok((policy, None));
+        }
+        let Some(ws_root) = self.effective_workspace_root() else {
+            return Ok((policy, None));
+        };
+        if self.link.is_none() && !self.should_auto_store() {
+            return Ok((policy, None));
+        }
+        let Ok(ws) = nyx_store::workspace::Workspace::open(&ws_root) else {
+            return Ok((policy, None));
+        };
+        let ws_policy = ws.load_policy().ok().flatten();
+        let max_gb =
+            output_project.output.max_workspace_gb.or_else(|| ws_policy.as_ref().and_then(|p| p.max_workspace_gb));
+        let Some(gb) = max_gb else {
+            return Ok((policy, None));
+        };
+        let qp = ws_policy
+            .as_ref()
+            .and_then(|p| p.quota_policy.as_deref().and_then(QuotaPolicy::parse))
+            .filter(|_| output_project.output.quota_policy.is_default())
+            .unwrap_or(output_project.output.quota_policy);
+        let used = ws.disk_usage_bytes();
+        let limit = (gb * 1_000_000_000.0) as u64;
+        if used < limit {
+            return Ok((policy, None));
+        }
+        match qp {
+            QuotaPolicy::Error => Err(Error::invalid(format!(
+                "quota_exceeded: workspace usage ({:.3} GB) reached max_workspace_gb ({gb:.3} GB)",
+                used as f64 / 1e9
+            ))),
+            QuotaPolicy::Downgrade => {
+                let may_have_extensions = targets.iter().any(|code| {
+                    output_project
+                        .spec(code)
+                        .is_some_and(|s| matches!(s.study.kind.as_str(), "eme" | "driven" | "fdtd"))
+                });
+                let downgraded = if may_have_extensions { StoreFieldsPolicy::Scalars } else { StoreFieldsPolicy::None };
+                let msg = format!(
+                    "quota_exceeded: workspace usage ({:.3} GB) reached max_workspace_gb ({gb:.3} GB); downgrading store_fields from '{}' to '{}'",
+                    used as f64 / 1e9,
+                    policy.as_str(),
+                    downgraded.as_str()
+                );
+                eprintln!("warning: {msg}");
+                policy = downgraded;
+                Ok((policy, Some(msg)))
+            }
+        }
     }
 
     /// The mesh if one has been built for the current geometry and settings.
@@ -1195,6 +1357,27 @@ impl Engine {
             }
             s.project.check(&s.registry)?;
         }
+        let targets_pre = {
+            let s = src.unwrap_or(&*self);
+            targets.clone().unwrap_or_else(|| s.default_targets())
+        };
+        let is_sweep_pre = matches!(purpose, Purpose::Point { .. });
+        let ws_policy_pre = self.workspace_policy_snapshot();
+        let pre_project = {
+            let s = src.unwrap_or(&*self);
+            self.effective_output_project(&s.project, Some(opts))
+        };
+        let resolved_store_fields = crate::store_link::resolve_store_fields_policy(
+            &pre_project,
+            opts.store_fields,
+            ws_policy_pre.as_ref(),
+            is_sweep_pre,
+            self.headless_cli,
+            Self::targets_has_modes(&pre_project, &targets_pre),
+            opts.save_fields,
+        );
+        let (store_fields, quota_warn) =
+            self.check_workspace_quota(&pre_project, &targets_pre, resolved_store_fields)?;
         if matches!(purpose, Purpose::Current) && self.should_auto_store() {
             self.save_to_workspace(None)?;
         }
@@ -1209,7 +1392,7 @@ impl Engine {
         let wait_timeout =
             crate::estimate::resolve_memory_wait_timeout(opts.memory_wait_timeout_s, self.memory_wait_timeout)?;
         let (registry, mesher, mut project, sizing) =
-            (s.registry.clone(), s.mesher.clone(), s.project.clone(), s.sizing());
+            (s.registry.clone(), s.mesher.clone(), self.effective_output_project(&s.project, Some(opts)), s.sizing());
         if let Some(strict) = opts.strict_material_range {
             project.strict_material_range = strict;
         }
@@ -1258,7 +1441,12 @@ impl Engine {
         let isolate_locked = self.isolate_locked;
         let explicit = self.isolate_locked || opts.isolate == Some(true) || explicit_shared;
         let job_root = self.job_root();
-        let (seed_done, seed_models, upstream_used, seed_warnings) = s.collect_upstream_seeds(&project, &targets);
+        let (seed_done, seed_models, upstream_used, mut seed_warnings) = s.collect_upstream_seeds(&project, &targets);
+        if let Some(qw) = quota_warn {
+            if !seed_warnings.contains(&qw) {
+                seed_warnings.push(qw);
+            }
+        }
         let seed_bundle = if !seed_done.is_empty() {
             let primary_m =
                 cached.clone().or_else(|| seed_models.values().next().cloned()).and_then(|m| m.try_mixed_mesh().ok());
@@ -1532,13 +1720,14 @@ impl Engine {
                         generation: self.generation,
                         upstream_used,
                         warnings: seed_warnings,
+                        store_fields,
                     },
                 );
                 self.note_job_estimate(id, "solve", targets, estimate_slot);
                 self.note_shared(id, used_shared.then_some(shared_id));
             }
             Purpose::Point { sweep, index } => {
-                self.pending.insert(id, Pending::Point { sweep, index, project: Box::new(project) });
+                self.pending.insert(id, Pending::Point { sweep, index, project: Box::new(project), store_fields });
                 self.note_job_estimate(id, "sweep", targets, estimate_slot);
                 self.note_shared(id, used_shared.then_some(shared_id));
             }
@@ -1742,8 +1931,17 @@ impl Engine {
     /// Starts writing the results the engine holds now (the project, the mesh and the latest result of every physics) into an HDF5 file on a job.
     /// What is written is the snapshot of this moment, whatever the engine does next. The file appears under its name only when it is complete.
     pub fn start_export_results(&mut self, path: &str, parallel: bool) -> Result<JobId, Error> {
+        self.start_export_results_with_xdmf(path, parallel, false)
+    }
+
+    pub fn start_export_results_with_xdmf(
+        &mut self,
+        path: &str,
+        parallel: bool,
+        write_xdmf: bool,
+    ) -> Result<JobId, Error> {
         let confined = crate::path_guard::check_path(&self.path_roots, "export_results", "path", path)?;
-        if !self.path_roots.is_empty() {
+        if write_xdmf && !self.path_roots.is_empty() {
             let xdmf_cand = confined.with_extension("xdmf");
             let xdmf_str = xdmf_cand
                 .to_str()
@@ -1760,7 +1958,7 @@ impl Engine {
                 return Err(Error::Cancelled);
             }
             let _stage = femcore::progress::stage("writing the results file");
-            crate::results_file::write_snapshot_confined(&snapshot, &path, parallel, true, &path_roots)
+            crate::results_file::write_snapshot_confined(&snapshot, &path, parallel, true, write_xdmf, &path_roots)
                 .map(JobOutput::Exported)
         });
         self.pending.insert(id, Pending::Export);
@@ -1916,7 +2114,7 @@ impl Engine {
                 Err(Error::invalid("the project was replaced while this solve ran; its results were dropped"))
             }
             (
-                Pending::Solve { key, keys, project, upstream_used, warnings, .. },
+                Pending::Solve { key, keys, project, upstream_used, mut warnings, store_fields, .. },
                 Ok(JobOutput::Solved {
                     model,
                     models,
@@ -1934,11 +2132,12 @@ impl Engine {
                     crate::solve::append_mesh_warnings(r, m);
                 }
                 let (cells, dim) = (model.mesh().n_cells() as u64, model.mesh().dim() as u8);
-                let mesh = if cells > 0 {
+                let (mesh, own_meshes_arc) = if cells > 0 {
                     let refs: Vec<(String, &SolveResult)> = results.iter().map(|r| (r.physics.clone(), r)).collect();
-                    Some(crate::meshing::snapshot_mixed_mesh(&model, &refs, &models).0)
+                    let (m, own) = crate::meshing::snapshot_mixed_mesh(&model, &refs, &models);
+                    (Some(m), own)
                 } else {
-                    None
+                    (None, BTreeMap::new())
                 };
                 let solved_on = model.clone();
                 self.install_model(key, model);
@@ -1972,39 +2171,50 @@ impl Engine {
                     // a physics of the chain failed after others had been solved: what was solved stays (it is a valid result of its own
                     // problem), the run is recorded as failed and the caller gets the error
                     log.push(format!("stopped: {e}"));
-                    let _ = self.record_with_options(
+                    drop(staged_h5);
+                    let _ = self.record_with_staged_h5(
                         &project,
                         RunOutcome::Failed(&e),
                         seconds,
                         &log,
                         mesh,
+                        Some(&solved_on),
+                        &models,
+                        &own_meshes_arc,
+                        store_fields,
                         fields_saved,
                         &[],
+                        None,
                     );
                     self.store_results(results, keep, id, &solved_on, &models, None);
                     return Err(e);
                 }
                 self.learn(&project, &results, cells, dim, &worker);
-                let run = self.record_with_staged_h5(
+                let run_res = self.record_with_staged_h5(
                     &project,
                     RunOutcome::Solved(&results),
                     seconds,
                     &log,
                     mesh,
+                    Some(&solved_on),
+                    &models,
+                    &own_meshes_arc,
+                    store_fields,
                     fields_saved,
                     &post_analyses,
-                    staged_h5.as_deref().filter(|s| s.fields_saved() == fields_saved).map(|s| s.path()),
+                    staged_h5.as_deref().map(|s| (s.path(), s.fields_saved())),
                 );
                 drop(staged_h5);
+                let (run, quota_warn) = run_res?;
+                if let Some(qw) = quota_warn {
+                    if !warnings.contains(&qw) {
+                        warnings.push(qw);
+                    }
+                }
                 let run_id = run["id"].as_str().map(str::to_string);
                 self.last_results_h5 = run_id
                     .as_deref()
-                    .and_then(|rid| {
-                        self.link
-                            .as_ref()
-                            .map(|l| l.dir.run_dir(&l.experiment, rid).join("results.h5"))
-                            .filter(|p| p.is_file())
-                    })
+                    .and_then(|rid| self.link.as_ref().map(|l| l.dir.blob_h5(rid)).filter(|p| p.is_file()))
                     .map(|p| (self.stamp(), p));
                 self.store_results(results, keep, id, &solved_on, &models, run_id);
                 let mut answer =
@@ -2026,8 +2236,8 @@ impl Engine {
                 }
                 Ok(answer)
             }
-            (Pending::Point { sweep, index, project }, outcome) => {
-                self.apply_point(id, sweep, index, *project, outcome)
+            (Pending::Point { sweep, index, project, store_fields }, outcome) => {
+                self.apply_point(id, sweep, index, *project, store_fields, outcome)
             }
             (Pending::QmcSweep { sweep }, outcome) => self.apply_qmc_sweep(sweep, outcome),
             (Pending::CircuitSweep, Ok(JobOutput::CircuitSweep(v))) => Ok(v),
@@ -2155,23 +2365,37 @@ impl Engine {
                         let log_lines = vec![format!(
                             "optimize_run ({algorithm}) finished in {total_iters} iterations: J = {init_obj:.6e} -> {final_obj:.6e}"
                         )];
-                        let run_json = self.record_with_options(
-                            &self.project.clone(),
+                        let opt_project = self.effective_output_project(&self.project, None);
+                        let ws_policy = self.workspace_policy_snapshot();
+                        let opt_targets = vec![target.clone()];
+                        let opt_store_fields = crate::store_link::resolve_store_fields_policy(
+                            &opt_project,
+                            None,
+                            ws_policy.as_ref(),
+                            false,
+                            self.headless_cli,
+                            Self::targets_has_modes(&opt_project, &opt_targets),
+                            true,
+                        );
+                        let empty_models = BTreeMap::new();
+                        let empty_meshes = BTreeMap::new();
+                        let (run_json, _) = self.record_with_staged_h5(
+                            &opt_project,
                             RunOutcome::Solved(&results_vec),
                             seconds,
                             &log_lines,
                             final_rec_mesh,
+                            Some(&model_for_res),
+                            &empty_models,
+                            &empty_meshes,
+                            opt_store_fields,
                             true,
                             &[],
-                        );
+                            None,
+                        )?;
                         let run_id = run_json.get("id").and_then(Value::as_str).map(String::from);
                         if let Some(rid) = run_id.as_deref() {
-                            if let Some(p) = self
-                                .link
-                                .as_ref()
-                                .map(|l| l.dir.run_dir(&l.experiment, rid).join("results.h5"))
-                                .filter(|p| p.is_file())
-                            {
+                            if let Some(p) = self.link.as_ref().map(|l| l.dir.blob_h5(rid)).filter(|p| p.is_file()) {
                                 self.last_results_h5 = Some((self.stamp(), p));
                             }
                         }
@@ -2404,21 +2628,35 @@ impl Engine {
         log: &[String],
         mesh: Option<Arc<femcore::mesh::MixedDiscretisation>>,
     ) -> Value {
-        self.record_with_options(project, outcome, seconds, log, mesh, true, &[])
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_with_options(
-        &mut self,
-        project: &Project,
-        outcome: RunOutcome,
-        seconds: f64,
-        log: &[String],
-        mesh: Option<Arc<femcore::mesh::MixedDiscretisation>>,
-        fields_saved: bool,
-        post_analyses: &[Value],
-    ) -> Value {
-        self.record_with_staged_h5(project, outcome, seconds, log, mesh, fields_saved, post_analyses, None)
+        let out_proj = self.effective_output_project(project, None);
+        let ws_policy = self.workspace_policy_snapshot();
+        let policy = crate::store_link::resolve_store_fields_policy(
+            &out_proj,
+            None,
+            ws_policy.as_ref(),
+            false,
+            self.headless_cli,
+            false,
+            true,
+        );
+        let empty_models = BTreeMap::new();
+        let empty_meshes = BTreeMap::new();
+        self.record_with_staged_h5(
+            &out_proj,
+            outcome,
+            seconds,
+            log,
+            mesh,
+            None,
+            &empty_models,
+            &empty_meshes,
+            policy,
+            true,
+            &[],
+            None,
+        )
+        .map(|(v, _)| v)
+        .unwrap_or_else(|e| json!({ "error": e.to_string() }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2429,27 +2667,41 @@ impl Engine {
         seconds: f64,
         log: &[String],
         mesh: Option<Arc<femcore::mesh::MixedDiscretisation>>,
+        model: Option<&Arc<MeshedModel>>,
+        own_models: &BTreeMap<String, Arc<MeshedModel>>,
+        own_meshes: &BTreeMap<String, Arc<femcore::mesh::MixedDiscretisation>>,
+        policy: crate::project::StoreFieldsPolicy,
         fields_saved: bool,
         post_analyses: &[Value],
-        staged_h5: Option<&std::path::Path>,
-    ) -> Value {
+        staged_h5: Option<(&std::path::Path, bool)>,
+    ) -> Result<(Value, Option<String>), Error> {
         let script = self.script.clone();
         match self.link.as_mut() {
-            None => Value::Null,
+            None => Ok((Value::Null, None)),
             Some(l) => {
                 l.script = script;
+                let own_models_ref: BTreeMap<String, &MeshedModel> =
+                    own_models.iter().map(|(k, m)| (k.clone(), m.as_ref())).collect();
+                let own_meshes_ref: BTreeMap<String, &femcore::mesh::MixedDiscretisation> =
+                    own_meshes.iter().map(|(k, m)| (k.clone(), m.as_ref())).collect();
                 match l.record_with_staged_h5(
                     project,
                     outcome,
                     seconds,
                     log,
                     mesh.as_deref(),
+                    model.map(|m| m.as_ref()),
+                    &own_models_ref,
+                    &own_meshes_ref,
+                    policy,
                     fields_saved,
                     post_analyses,
                     staged_h5,
+                    None,
                 ) {
-                    Ok(r) => json!({ "id": r.id, "version": r.version, "status": r.status }),
-                    Err(e) => json!({ "error": e.to_string() }),
+                    Ok(r) => Ok((json!({ "id": r.id, "version": r.version, "status": r.status }), None)),
+                    Err(e) if e.to_string().starts_with("quota_exceeded:") => Err(e),
+                    Err(e) => Ok((json!({ "error": e.to_string() }), None)),
                 }
             }
         }
@@ -2476,22 +2728,53 @@ impl Engine {
 
     // ----------------------------------------------------------------------------------------------------------------- store
 
-    /// Binds the project to a new workflow folder in `workspace` (or commits it, when already bound).
+    /// Binds the project to a workflow folder in `workspace` (or commits it, when already bound).
     pub fn save_to_workspace(&mut self, workspace: Option<PathBuf>) -> Result<Value, Error> {
+        self.save_to_workspace_with(workspace, None)
+    }
+
+    /// Opens `<workspace>/workflows/<slug(title)>` if present or creates it cleanly (`StoreLink::open_or_create`), binding the engine.
+    pub fn open_or_create_workflow(&mut self, workspace: Option<PathBuf>, title: &str) -> Result<Value, Error> {
+        self.save_to_workspace_with(workspace, Some(title))
+    }
+
+    /// Binds the project to an existing/new named workflow (`workflow`), auto-reusing unchanged slug when omitted.
+    pub fn save_to_workspace_with(
+        &mut self,
+        workspace: Option<PathBuf>,
+        workflow: Option<&str>,
+    ) -> Result<Value, Error> {
+        let wf_req = workflow
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.workflow_name.clone());
         if let Some(l) = self.link.as_mut() {
-            let v = l.commit(&self.project)?;
-            return Ok(
-                json!({ "workflow": l.dir.wf.id, "experiment": l.experiment, "version": v.unwrap_or(l.dir.wf.version), "changed": v.is_some() }),
-            );
+            let folder_slug = l.dir.root.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let switching = wf_req
+                .as_deref()
+                .is_some_and(|w| l.dir.wf.id != w && folder_slug != nyx_store::util::slug(w) && l.dir.wf.title != w);
+            if !switching {
+                let v = l.commit(&self.project)?;
+                return Ok(
+                    json!({ "workflow": l.dir.wf.id, "folder": l.dir.root, "experiment": l.experiment, "version": v.unwrap_or(l.dir.wf.version), "changed": v.is_some() }),
+                );
+            }
         }
         let root = workspace
-            .or_else(|| self.workspace.clone())
+            .or_else(|| self.effective_workspace_root())
             .ok_or_else(|| Error::invalid("name a workspace folder (`workspace`) to save into"))?;
         std::fs::create_dir_all(&root).map_err(|e| Error::invalid(format!("{}: {e}", root.display())))?;
         let wf_origin = self.workspace_origin.as_deref().unwrap_or("ai");
-        let link = StoreLink::create(&root, &self.project, wf_origin)?;
+        let link = match wf_req.as_deref() {
+            Some(title) => StoreLink::open_or_create(&root, title, &self.project, wf_origin)?,
+            None => StoreLink::open_or_create_auto(&root, &self.project, wf_origin)?,
+        };
         let v = json!({ "workflow": link.dir.wf.id, "folder": link.dir.root, "experiment": link.experiment, "version": link.dir.wf.version, "changed": true });
         self.workspace = Some(root);
+        if let Some(title) = wf_req {
+            self.workflow_name = Some(title);
+        }
         self.link = Some(link);
         Ok(v)
     }

@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-const EXPECTED_COMMAND_COUNT: usize = 152;
-const EXPECTED_CATALOG_HASH: &str = "b3:21fe1dfe4426b7a465556a859110ce93";
+const EXPECTED_COMMAND_COUNT: usize = 153;
+const EXPECTED_CATALOG_HASH: &str = "b3:e1ad59a4b4f7fa4780e78a266f827508";
 
 #[derive(Debug, Serialize)]
 pub struct ApiArgument {
@@ -347,7 +347,9 @@ fn categorize_command(name: &str) -> &'static str {
 
         "check_project" | "export_results" | "open_results" | "project_info" | "project_json"
         | "project_load" | "project_new" | "project_open" | "project_save" | "project_script"
-        | "results_file_info" | "store_open" | "store_runs" | "store_save" => "Projects & Storage",
+        | "results_file_info" | "set_output" | "store_open" | "store_runs" | "store_save" => {
+            "Projects & Storage"
+        }
 
         "job_cancel" | "job_list" | "job_status" | "job_wait" | "poll_jobs" | "queue_cancel"
         | "queue_get" | "queue_hold" | "queue_list" | "queue_pause" | "queue_release"

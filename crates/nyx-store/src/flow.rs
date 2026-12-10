@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
-//! One workflow folder: `workflow.json`, `history.jsonl`, `notes.md`, `specs/` and one folder per experiment.
+//! One workflow folder under `<workspace>/workflows/<slug>/`: `workflow.json`, `specs/`, `runs.jsonl`, lazy `history.jsonl`, and lazy `blobs/`.
 //!
 //! ```text
-//! <slug>_<id>/                  the folder never moves when the title changes
-//!   workflow.json               the manifest (KB)
-//!   history.jsonl               versions of the set-up
-//!   notes.md                    free text
-//!   specs/<hash>.nyx.json        frozen specs, content addressed (versions and runs point here)
-//!   analysis/                   scripts (never run until the person approves them)
-//!   <experiment id>/
-//!     experiment.nyx.json        the current spec (a `nyx_project`, as the app saves it)
-//!     runs.jsonl                append-only run records
-//!     runs/<run id>/            heavy and deletable: log.txt, results.h5, ...
+//! <workspace>/
+//!   .gitignore                     (single workspace-root file)
+//!   nyx-workspace.toml             (optional quota & retention policy)
+//!   workflows/<slug>/
+//!     workflow.json                the manifest (KB)
+//!     history.jsonl                versions of the set-up (created lazily once >1 version exists)
+//!     notes.md                     free text
+//!     specs/<hash>.nyx.json        frozen specs, content addressed (versions and runs point here)
+//!     specs/script-<hash>.nys      deduplicated provenance scripts
+//!     runs.jsonl                   single append-only ledger per workflow (`exp` identifies experiment)
+//!     blobs/                       heavy/optional artifacts (created lazily): `<rid>.h5`, `<rid>.log`
 //! ```
 //!
 //! Every write of a whole file is write-then-rename. The manifest's run digest is derived from `runs.jsonl` and rebuilt when it is missing
@@ -800,6 +801,81 @@ fn parse_spec(text: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(text).map_err(|e| format!("not a nyx project: {e}"))
 }
 
+/// Workflows directory inside a workspace (`<workspace>/workflows`).
+pub fn workflows_root(workspace: &Path) -> PathBuf {
+    workspace.join("workflows")
+}
+
+/// Ensures the single workspace-root `.gitignore` exists without overwriting user edits.
+pub fn ensure_workspace_gitignore(workspace: &Path) -> Result<(), String> {
+    create_private_dir_all(workspace).map_err(|e| io_err(workspace, e))?;
+    let p = workspace.join(".gitignore");
+    if p.exists() {
+        return Ok(());
+    }
+    write_atomic(
+        &p,
+        b"# meshes and heavy results stay out of git\nworkflows/*/blobs/*.h5\nworkflows/*/blobs/*.hdf5\nworkflows/*/blobs/*.mesh\n*.tmp*\n.tmp-jobs/\nworkflow.lock\n",
+    )
+    .map_err(|e| io_err(&p, e))
+}
+
+fn allocate_numbered_workflow_dir(wf_root: &Path, base_slug: &str) -> Result<PathBuf, String> {
+    let first = wf_root.join(base_slug);
+    match create_private_dir_exclusive(&first) {
+        Ok(()) => return Ok(first),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(io_err(&first, e)),
+    }
+    let mut max_n: usize = 1;
+    let prefix = format!("{base_slug}-");
+    if let Ok(rd) = std::fs::read_dir(wf_root) {
+        for ent in rd.flatten() {
+            if let Some(name) = ent.file_name().to_str() {
+                if let Some(rest) = name.strip_prefix(&prefix) {
+                    if let Ok(n) = rest.parse::<usize>() {
+                        if n > max_n {
+                            max_n = n;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut n = max_n.saturating_add(1);
+    for _ in 0..4096 {
+        let cand = wf_root.join(format!("{base_slug}-{n}"));
+        match create_private_dir_exclusive(&cand) {
+            Ok(()) => return Ok(cand),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(io_err(&cand, e)),
+        }
+    }
+    Err(format!(
+        "{}: could not allocate numbered workflow directory for '{base_slug}'",
+        wf_root.display()
+    ))
+}
+
+fn id_exists_in_workspace(wf_root: &Path, id: &str) -> bool {
+    let Ok(rd) = std::fs::read_dir(wf_root) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path().join("workflow.json");
+        if p.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                if let Ok(wf) = serde_json::from_str::<Workflow>(&text) {
+                    if wf.id == id {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 impl WorkflowDir {
     // ------------------------------------------------------------------------------------------------------ paths
 
@@ -813,18 +889,39 @@ impl WorkflowDir {
         self.root.join("notes.md")
     }
     pub fn spec_path(&self, eid: &str) -> PathBuf {
-        self.root.join(eid).join("experiment.nyx.json")
+        if let Some(e) = self.wf.experiment(eid) {
+            self.frozen_path(&e.spec_hash)
+        } else {
+            self.root.join("specs").join(format!("{eid}.nyx.json"))
+        }
     }
-    pub fn runs_path(&self, eid: &str) -> PathBuf {
-        self.root.join(eid).join("runs.jsonl")
+    pub fn runs_path(&self) -> PathBuf {
+        self.root.join("runs.jsonl")
     }
-    pub fn run_dir(&self, eid: &str, rid: &str) -> PathBuf {
-        self.root.join(eid).join("runs").join(rid)
+    pub fn specs_dir(&self) -> PathBuf {
+        self.root.join("specs")
     }
     pub fn frozen_path(&self, hash: &str) -> PathBuf {
         self.root
             .join("specs")
             .join(format!("{}.nyx.json", hash.replace(':', "-")))
+    }
+    pub fn script_path(&self, hash: &str) -> PathBuf {
+        self.root
+            .join("specs")
+            .join(format!("script-{}.nys", hash.trim_start_matches("b3:")))
+    }
+    pub fn blobs_dir(&self) -> PathBuf {
+        self.root.join("blobs")
+    }
+    pub fn blob_h5(&self, rid: &str) -> PathBuf {
+        self.blobs_dir().join(format!("{rid}.h5"))
+    }
+    pub fn blob_log(&self, rid: &str) -> PathBuf {
+        self.blobs_dir().join(format!("{rid}.log"))
+    }
+    pub fn blob_analyses(&self, rid: &str) -> PathBuf {
+        self.blobs_dir().join(format!("{rid}.analyses.json"))
     }
 
     // ------------------------------------------------------------------------------------------------------ create, open, save
@@ -860,23 +957,17 @@ impl WorkflowDir {
         card_of: CardFn,
     ) -> Result<WorkflowDir, String> {
         parse_spec(spec_json)?;
-        create_private_dir_all(workspace).map_err(|e| io_err(workspace, e))?;
+        let wf_root = workflows_root(workspace);
+        create_private_dir_all(&wf_root).map_err(|e| io_err(&wf_root, e))?;
+        ensure_workspace_gitignore(workspace)?;
         let mut wf = Workflow::new(title, origin);
         if let Some(id) = id {
-            wf.id = id.to_string();
-        }
-        let base_slug = slug(title);
-        let mut root = workspace.join(format!("{base_slug}_{}", wf.id));
-        for attempt in 0..128 {
-            match create_private_dir_exclusive(&root) {
-                Ok(()) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 127 => {
-                    wf.id = short_id();
-                    root = workspace.join(format!("{base_slug}_{}", wf.id));
-                }
-                Err(e) => return Err(io_err(&root, e)),
+            if !id_exists_in_workspace(&wf_root, id) {
+                wf.id = id.to_string();
             }
         }
+        let base_slug = slug(title);
+        let root = allocate_numbered_workflow_dir(&wf_root, &base_slug)?;
         wf.experiments.clear();
         let mut d = WorkflowDir {
             root,
@@ -885,8 +976,114 @@ impl WorkflowDir {
             loaded_manifest_hash: String::new(),
         };
         d.add_experiment("Experiment 1", spec_json, None)?;
-        d.write_gitignore()?;
         Ok(d)
+    }
+
+    /// Opens an existing workflow at `<workspace>/workflows/<slug(title)>` (committing `spec_json` if changed),
+    /// or creates it when absent.
+    pub fn open_or_create_with(
+        workspace: &Path,
+        title: &str,
+        origin: &str,
+        spec_json: &str,
+        card_of: CardFn,
+    ) -> Result<WorkflowDir, String> {
+        parse_spec(spec_json)?;
+        let wf_root = workflows_root(workspace);
+        create_private_dir_all(&wf_root).map_err(|e| io_err(&wf_root, e))?;
+        ensure_workspace_gitignore(workspace)?;
+        let s = slug(title);
+        let root = wf_root.join(&s);
+        if root.join("workflow.json").is_file() {
+            let mut d = Self::open_with(&root, card_of)?;
+            let eid =
+                d.wf.experiments
+                    .last()
+                    .map(|e| e.id.clone())
+                    .unwrap_or_else(|| "e1".into());
+            d.commit_spec(&eid, spec_json)?;
+            return Ok(d);
+        }
+        match create_private_dir_exclusive(&root) {
+            Ok(()) => {
+                let mut wf = Workflow::new(title, origin);
+                wf.experiments.clear();
+                let mut d = WorkflowDir {
+                    root,
+                    wf,
+                    card_of,
+                    loaded_manifest_hash: String::new(),
+                };
+                d.add_experiment("Experiment 1", spec_json, None)?;
+                Ok(d)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                for _ in 0..40 {
+                    if root.join("workflow.json").is_file() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                let mut d = Self::open_with(&root, card_of)?;
+                let eid =
+                    d.wf.experiments
+                        .last()
+                        .map(|e| e.id.clone())
+                        .unwrap_or_else(|| "e1".into());
+                d.commit_spec(&eid, spec_json)?;
+                Ok(d)
+            }
+            Err(e) => Err(io_err(&root, e)),
+        }
+    }
+
+    /// Reuses an existing deterministic `<workspace>/workflows/<slug>` (or `<slug>-N`) when the active
+    /// spec hash is unchanged; otherwise creates a fresh numbered `<slug>` / `<slug>-2` inside `workflows/`.
+    pub fn reuse_unchanged_or_create_with(
+        workspace: &Path,
+        title: &str,
+        origin: &str,
+        spec_json: &str,
+        card_of: CardFn,
+    ) -> Result<WorkflowDir, String> {
+        parse_spec(spec_json)?;
+        let wf_root = workflows_root(workspace);
+        create_private_dir_all(&wf_root).map_err(|e| io_err(&wf_root, e))?;
+        ensure_workspace_gitignore(workspace)?;
+        let base_slug = slug(title);
+        let h = hash_bytes(spec_json.as_bytes());
+        let first = wf_root.join(&base_slug);
+        if first.join("workflow.json").is_file() {
+            if let Ok(d) = Self::open_with(&first, card_of) {
+                if d.wf.experiments.last().is_some_and(|e| e.spec_hash == h) {
+                    return Ok(d);
+                }
+            }
+        }
+        let prefix = format!("{base_slug}-");
+        let mut numbered: Vec<(usize, PathBuf)> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&wf_root) {
+            for ent in rd.flatten() {
+                if let Some(name) = ent.file_name().to_str() {
+                    if let Some(rest) = name.strip_prefix(&prefix) {
+                        if let Ok(n) = rest.parse::<usize>() {
+                            numbered.push((n, ent.path()));
+                        }
+                    }
+                }
+            }
+        }
+        numbered.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, cand) in numbered {
+            if cand.join("workflow.json").is_file() {
+                if let Ok(d) = Self::open_with(&cand, card_of) {
+                    if d.wf.experiments.last().is_some_and(|e| e.spec_hash == h) {
+                        return Ok(d);
+                    }
+                }
+            }
+        }
+        Self::create_with(workspace, None, title, origin, spec_json, card_of)
     }
 
     pub fn open(root: &Path) -> Result<WorkflowDir, String> {
@@ -904,6 +1101,13 @@ impl WorkflowDir {
         if wf.nyx > FORMAT {
             return Err(format!(
                 "{}: made with a newer nyx (format {}, this one reads {FORMAT})",
+                p.display(),
+                wf.nyx
+            ));
+        }
+        if wf.nyx < FORMAT {
+            return Err(format!(
+                "{}: legacy nyx-store format {} is not supported by clean-slate format {FORMAT}",
                 p.display(),
                 wf.nyx
             ));
@@ -989,16 +1193,6 @@ impl WorkflowDir {
         self.touch_unlocked()
     }
 
-    fn write_gitignore(&self) -> Result<(), String> {
-        let p = self.root.join(".gitignore");
-        if p.exists() {
-            return Ok(());
-        }
-        write_atomic(&p, b"# meshes and heavy results stay out of git\n*/runs/*/*.h5\n*/runs/*/*.hdf5\n*/runs/*/*.mesh\n*.tmp*\nworkflow.lock\n").map_err(|e| io_err(&p, e))
-    }
-
-    // ------------------------------------------------------------------------------------------------------ experiments
-
     fn freeze(&self, text: &str) -> Result<String, String> {
         let h = hash_bytes(text.as_bytes());
         let p = self.frozen_path(&h);
@@ -1006,6 +1200,23 @@ impl WorkflowDir {
             write_atomic(&p, text.as_bytes()).map_err(|e| io_err(&p, e))?;
         }
         Ok(h)
+    }
+
+    /// Deduplicates script provenance text into `specs/script-<b3>.nys` and returns
+    /// `(relative_path, byte_len)`.
+    pub fn ensure_script(&self, text: &str) -> Result<(String, u64), String> {
+        let h = hash_bytes(text.as_bytes());
+        let p = self.script_path(&h);
+        if !p.exists() {
+            write_atomic(&p, text.as_bytes()).map_err(|e| io_err(&p, e))?;
+        }
+        let rel = format!(
+            "specs/{}",
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("script.nys")
+        );
+        Ok((rel, text.len() as u64))
     }
 
     pub fn read_spec(&self, eid: &str) -> Result<String, String> {
@@ -1032,8 +1243,6 @@ impl WorkflowDir {
         let value = parse_spec(spec_json)?;
         let id = format!("e{}", self.wf.experiments.len() + 1);
         let hash = self.freeze(spec_json)?;
-        write_atomic(&self.spec_path(&id), spec_json.as_bytes())
-            .map_err(|e| io_err(&self.spec_path(&id), e))?;
         self.wf.experiments.push(Experiment {
             id: id.clone(),
             title: title.into(),
@@ -1079,12 +1288,40 @@ impl WorkflowDir {
     // ------------------------------------------------------------------------------------------------------ versions
 
     pub fn history(&self) -> Vec<Version> {
-        std::fs::read_to_string(self.history_path())
-            .map(|t| versions::parse_history(&t))
+        if self.history_path().exists() {
+            return std::fs::read_to_string(self.history_path())
+                .map(|t| versions::parse_history(&t))
+                .unwrap_or_default();
+        }
+        if self.wf.version == 0 {
+            return vec![];
+        }
+        self.wf
+            .experiments
+            .first()
+            .map(|e| {
+                vec![Version {
+                    n: 1,
+                    t: self.wf.created.clone(),
+                    kind: VersionKind::Auto,
+                    name: None,
+                    experiment: e.id.clone(),
+                    spec_hash: e.spec_hash.clone(),
+                    prev_hash: None,
+                    summary: "Created".into(),
+                    changes: vec![],
+                }]
+            })
             .unwrap_or_default()
     }
 
     fn write_history(&self, v: &[Version]) -> Result<(), String> {
+        if v.len() <= 1
+            && !self.history_path().exists()
+            && v.iter().all(|x| x.kind == VersionKind::Auto)
+        {
+            return Ok(());
+        }
         write_atomic(&self.history_path(), versions::render_history(v).as_bytes())
             .map_err(|e| io_err(&self.history_path(), e))
     }
@@ -1103,10 +1340,7 @@ impl WorkflowDir {
         if merge {
             if let Some(last) = h.last().cloned() {
                 let recent = parse_iso(&last.t).is_some_and(|t| now_secs() - t < MERGE_SECS);
-                let has_runs = runs::read(&self.runs_path(eid))
-                    .0
-                    .iter()
-                    .any(|r| r.version == last.n);
+                let has_runs = self.runs(eid).0.iter().any(|r| r.version == last.n);
                 if last.kind == VersionKind::Auto
                     && last.experiment == eid
                     && last.prev_hash.is_some()
@@ -1192,8 +1426,6 @@ impl WorkflowDir {
             .unwrap_or_default();
         let summary = versions::summarize(&changes);
         self.freeze(spec_json)?;
-        write_atomic(&self.spec_path(eid), spec_json.as_bytes())
-            .map_err(|e| io_err(&self.spec_path(eid), e))?;
         let e = self.wf.experiment_mut(eid).unwrap();
         e.spec_hash = new_hash.clone();
         e.card = (self.card_of)(&new_value);
@@ -1247,8 +1479,6 @@ impl WorkflowDir {
         if cur != v.spec_hash {
             let (old, new) = (parse_spec(&self.read_frozen(&cur)?)?, parse_spec(&text)?);
             let changes = versions::diff(&old, &new);
-            write_atomic(&self.spec_path(&eid), text.as_bytes())
-                .map_err(|e| io_err(&self.spec_path(&eid), e))?;
             let e = self.wf.experiment_mut(&eid).unwrap();
             e.spec_hash = v.spec_hash.clone();
             e.card = (self.card_of)(&new);
@@ -1267,8 +1497,15 @@ impl WorkflowDir {
 
     // ------------------------------------------------------------------------------------------------------ runs
 
+    /// Reads all runs in this workflow's single `runs.jsonl` ledger.
+    pub fn runs_all(&self) -> (Vec<RunRecord>, usize) {
+        runs::read(&self.runs_path())
+    }
+
     pub fn runs(&self, eid: &str) -> (Vec<RunRecord>, usize) {
-        runs::read(&self.runs_path(eid))
+        let (mut rs, bad) = runs::read(&self.runs_path());
+        rs.retain(|r| r.exp == eid || (r.exp.is_empty() && eid == "e1"));
+        (rs, bad)
     }
 
     /// Adds a run to `eid`: freezes the spec it solved, appends the line and refreshes the digest.
@@ -1283,9 +1520,15 @@ impl WorkflowDir {
         let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
         let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
         self.verify_manifest_hash()?;
+        if self.wf.experiment(eid).is_none() {
+            return Err("no such experiment".into());
+        }
 
         r.spec = self.freeze(spec_json)?;
-        let (existing, _) = self.runs(eid);
+        if r.exp.is_empty() {
+            r.exp = eid.to_string();
+        }
+        let (existing, _) = self.runs_all();
         if r.id.is_empty() {
             r.id = runs::next_id(&existing);
         }
@@ -1296,7 +1539,7 @@ impl WorkflowDir {
             r.femcore = env!("CARGO_PKG_VERSION").into();
         }
         r.version = self.wf.version;
-        runs::append(&self.runs_path(eid), &r)?;
+        runs::append(&self.runs_path(), &r)?;
         // one manifest write for the digest and the touch (each write is a temporary file and a rename: 2 to 5 ms on a machine with a scanner)
         self.wf.touched = iso(now_secs());
         self.rebuild_digest_unlocked(eid)?;
@@ -1308,9 +1551,91 @@ impl WorkflowDir {
         let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
         let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
         self.verify_manifest_hash()?;
-        runs::append_patch(&self.runs_path(eid), rid, p)?;
+        if self.wf.experiment(eid).is_none() {
+            return Err("no such experiment".into());
+        }
+        runs::append_patch(&self.runs_path(), rid, p)?;
         self.wf.touched = iso(now_secs());
         self.rebuild_digest_unlocked(eid)
+    }
+
+    /// Strips `blobs/<rid>.h5` (keeping `.log`, `.analyses.json`, `specs/`, and `runs.jsonl`) for `rids`,
+    /// appending `RunPatch { artifacts: Some(retained) }` under `WorkflowLock`.
+    pub fn strip_runs_h5(&mut self, rids: &[String]) -> Result<u64, String> {
+        if rids.is_empty() {
+            return Ok(0);
+        }
+        let proc_guard = record_run_mutex(&self.root);
+        let _proc_lock = proc_guard.lock().unwrap_or_else(|e| e.into_inner());
+        let _wf_lock = Self::acquire_lock_for_write(&self.root)?;
+        self.verify_manifest_hash()?;
+
+        let (all_runs, _) = self.runs_all();
+        let by_id: HashMap<String, RunRecord> =
+            all_runs.into_iter().map(|r| (r.id.clone(), r)).collect();
+        let mut freed: u64 = 0;
+        let mut touched_exps: HashSet<String> = HashSet::new();
+
+        for rid in rids {
+            let mut removed_any = false;
+            for p in [
+                self.blob_h5(rid),
+                self.blobs_dir().join(format!("{rid}.hdf5")),
+                self.blobs_dir().join(format!("{rid}.h5.partial")),
+                self.blobs_dir().join(format!("{rid}.xdmf")),
+            ] {
+                if p.is_file() {
+                    freed =
+                        freed.saturating_add(std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0));
+                    std::fs::remove_file(&p).map_err(|e| io_err(&p, e))?;
+                    removed_any = true;
+                }
+            }
+            if let Some(rec) = by_id.get(rid) {
+                let retained: Vec<crate::runs::Artifact> = rec
+                    .artifacts
+                    .iter()
+                    .filter(|a| {
+                        !(a.kind == "result"
+                            || a.kind == "fields"
+                            || a.path.ends_with(".h5")
+                            || a.path.ends_with(".hdf5")
+                            || a.path.ends_with(".xdmf"))
+                    })
+                    .cloned()
+                    .collect();
+                if removed_any || retained.len() != rec.artifacts.len() {
+                    runs::append_patch(
+                        &self.runs_path(),
+                        rid,
+                        RunPatch {
+                            artifacts: Some(retained),
+                            ..Default::default()
+                        },
+                    )?;
+                    let eid = if rec.exp.is_empty() {
+                        "e1".to_string()
+                    } else {
+                        rec.exp.clone()
+                    };
+                    touched_exps.insert(eid);
+                }
+            }
+        }
+        if !touched_exps.is_empty() {
+            self.wf.touched = iso(now_secs());
+            for eid in touched_exps {
+                if self.wf.experiment(&eid).is_some() {
+                    let (rs, _) = self.runs(&eid);
+                    let d = runs::digest(&rs);
+                    if let Some(exp) = self.wf.experiment_mut(&eid) {
+                        exp.runs = d;
+                    }
+                }
+            }
+            self.save_unlocked()?;
+        }
+        Ok(freed)
     }
 
     fn rebuild_digest_unlocked(&mut self, eid: &str) -> Result<(), String> {
@@ -1451,13 +1776,13 @@ pub(crate) mod tests {
         let ws = tmp("flow");
         let mut d =
             WorkflowDir::create(&ws, "SOI TE modes sweep", "gui", &spec_json(5e-7, 4)).unwrap();
-        assert!(d
-            .root
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("soi-te-modes-sweep_"));
+        assert!(d.root.ends_with("workflows/soi-te-modes-sweep"));
+        assert!(!d.history_path().exists(), "history.jsonl is lazy on v1");
+        assert!(!d.blobs_dir().exists(), "blobs/ is lazy when empty");
+        assert!(
+            !d.root.join(".gitignore").exists(),
+            "no per-workflow .gitignore"
+        );
         assert_eq!(d.wf.version, 1);
         assert_eq!(d.history().len(), 1);
         let e1 = d.wf.experiments[0].id.clone();
@@ -1518,7 +1843,7 @@ pub(crate) mod tests {
         assert!(stale.digest_is_stale());
         stale.rebuild_digest(&e1).unwrap();
         assert!(!stale.digest_is_stale());
-        let gitignore = std::fs::read_to_string(d.root.join(".gitignore")).unwrap();
+        let gitignore = std::fs::read_to_string(ws.join(".gitignore")).unwrap();
         assert!(gitignore.contains("workflow.lock"));
         assert_eq!(d.sparkline(&e1), [2.44]);
         let _ = std::fs::remove_dir_all(&ws);
@@ -1781,7 +2106,7 @@ pub(crate) mod tests {
 
         // d1 updates workflow manifest (changing loaded_manifest_hash)
         d1.set_title("UpdatedTitle").unwrap();
-        assert!(!d2.runs_path(&eid).exists());
+        assert!(!d2.runs_path().exists());
 
         // d2 has stale loaded_manifest_hash: record_run must fail BEFORE appending to runs.jsonl
         let err = d2
@@ -1789,7 +2114,7 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(err.contains("modified on disk"), "{err}");
         assert!(
-            !d2.runs_path(&eid).exists(),
+            !d2.runs_path().exists(),
             "stale record_run must not append orphan line to runs.jsonl"
         );
 
@@ -1902,7 +2227,7 @@ pub(crate) mod tests {
         let d = WorkflowDir::create(&ws, "x", "gui", &spec_json(5e-7, 4)).unwrap();
         let text = std::fs::read_to_string(d.manifest_path())
             .unwrap()
-            .replace("\"nyx\": 1", "\"nyx\": 99");
+            .replace(&format!("\"nyx\": {FORMAT}"), "\"nyx\": 99");
         std::fs::write(d.manifest_path(), text).unwrap();
         assert!(WorkflowDir::open(&d.root)
             .unwrap_err()
@@ -1935,6 +2260,8 @@ pub(crate) mod tests {
         assert_eq!(first.wf.id, "fixedid01");
         assert_ne!(second.wf.id, "fixedid01");
         assert_ne!(first.root, second.root);
+        assert!(first.root.ends_with("workflows/sweep"));
+        assert!(second.root.ends_with("workflows/sweep-2"));
 
         // 2. Rapid parallel + tight-loop creates in the same workspace never collide
         let per_thread: usize = if cfg!(miri) { 4 } else { 125 };
