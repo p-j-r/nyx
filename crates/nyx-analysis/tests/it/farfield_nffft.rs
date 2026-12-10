@@ -536,3 +536,74 @@ fn mixed_hex_prism_tet_sample_surface_and_flux() {
     assert!((pl_surf.area - want_area).abs() < 1e-12);
     assert!((surface_flux(&pl_surf.samples) - want_flux).abs() < 1e-12 * want_flux);
 }
+
+#[test]
+fn pure_flux_multi_plane_and_e_only_null_in_overlap_beam() {
+    use nyx_physics::DrivenPortData;
+
+    let (w1, l) = (2.0, 9.0);
+    let (mesh, mut result, _) = gaussian_slab(w1, l, 36);
+    result.scalars.push(
+        DrivenPortData {
+            ports: vec!["p1".into(), "p2".into()],
+            freqs_hz: vec![C0],
+            z0_ohm: vec![vec![[50.0, 0.0], [50.0, 0.0]]],
+            s_matrix: vec![vec![vec![[0.0, 0.0], [1.0, 0.0]], vec![[1.0, 0.0], [0.0, 0.0]]]],
+            y_matrix: vec![],
+            z_matrix: vec![],
+            hdm_solves: 0,
+            rom_dim: 0,
+            anchor_freqs_hz: vec![],
+            max_residual: 0.0,
+        }
+        .scalar(),
+    );
+
+    // 1. Multi-plane pure Poynting flux without `beam` / `beams`: infers `p_inc_w = 1.0` from DrivenPortData
+    let params = json!({
+        "planes": [
+            { "name": "up", "axis": "z", "position": 0.0, "lo": [-l, -l], "hi": [l, l], "n": [80, 80], "normal_sign": 1.0 },
+            { "name": "down", "axis": "z", "position": 0.0, "lo": [-l, -l], "hi": [l, l], "n": [80, 80], "normal_sign": -1.0 }
+        ]
+    });
+    let out = BeamOverlapAnalysis.run_with_params(&mesh, &result, &params).unwrap();
+    assert_eq!(out["p_inc_w"], json!(1.0));
+    assert!(out["beams"].as_array().is_some_and(|a| a.is_empty()));
+    assert!(out["eta"].is_null());
+    let planes = out["planes"].as_array().expect("planes array");
+    assert_eq!(planes.len(), 2);
+    assert_eq!(planes[0]["name"], json!("up"));
+    assert_eq!(planes[1]["name"], json!("down"));
+    let p_up = num(&planes[0], "p_field_w");
+    let p_down = num(&planes[1], "p_field_w");
+    assert!(p_up > 0.0 && p_down < 0.0);
+    assert!((p_up + p_down).abs() < 1e-12, "oppositely oriented planes cancel: {p_up} vs {p_down}");
+    assert!(planes[0]["samples"].as_u64().unwrap() > 0);
+    assert!(num(&planes[0], "area_m2") > 0.0);
+    assert!((num(&planes[0], "fraction") - p_up).abs() < 1e-12);
+    assert!((num(&out, "total_p_field_w") - (p_up + p_down)).abs() < 1e-12);
+
+    // 2. Explicit `p_inc_w` overrides port power, and `mode = "e_only"` returns JSON `null` instead of NaN
+    let params_e = json!({
+        "mode": "e_only",
+        "p_inc_w": 2.5,
+        "plane": { "axis": "z", "position": 0.0, "lo": [-l, -l], "hi": [l, l], "n": [40, 40] },
+        "beam": { "kind": "gaussian", "waist_m": w1 }
+    });
+    let out_e = BeamOverlapAnalysis.run_with_params(&mesh, &result, &params_e).unwrap();
+    assert_eq!(out_e["p_inc_w"], json!(2.5));
+    assert!(out_e["P_field_w"].is_null());
+    assert!(out_e["p_field_w"].is_null());
+    assert!(out_e["total_p_field_w"].is_null());
+    assert!(out_e["fraction"].is_null());
+    assert!(out_e["planes"][0]["p_field_w"].is_null());
+    assert!(out_e["planes"][0]["fraction"].is_null());
+    assert!(out_e["beams"][0]["p_field_w"].is_null());
+
+    // 3. Direct `beam_overlap` helper also yields `p_field_w == None` when `use_h == false`
+    let medium = Medium::new(1.0, 1.0, C0).unwrap();
+    let g = Beam::new(BeamShape::Gaussian { waist_m: w1 }, [0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]).unwrap();
+    let samples = beam_plane_samples(&g, &medium, 2, 0.0, [-l, -l], [l, l], [32, 32]);
+    let rep_e = beam_overlap(&samples, &g, &medium, false, 2);
+    assert_eq!(rep_e.p_field_w, None);
+}

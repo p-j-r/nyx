@@ -127,9 +127,9 @@ pub use ports::{
 };
 pub use problem::{
     decode, symmetry_facet_flags, BlochBandsSpec, BlochKPoint, BranchTerminalGeom, DiffractionPortBc, EmeFieldMode,
-    EmeModeSelection, LumpedElementBc, LumpedElementTopology, LumpedJjBc, LumpedPortBc, LumpedPortSource,
-    PlanarIeSpec, Problem, Sheet2dBc, Study, SurfaceImpedanceBc, Symmetry, TdBackend, TdPrecision, ThermoOpticDomain,
-    WavePortBc, BLOCH_BANDS_POL_CHOICES, CAVITY_SOLVER_CHOICES, DRIVEN_SOLVER_CHOICES, DRIVEN_SWEEP_MODE_CHOICES,
+    EmeModeSelection, LumpedElementBc, LumpedElementTopology, LumpedJjBc, LumpedPortBc, LumpedPortSource, PlanarIeSpec,
+    Problem, Sheet2dBc, Study, SurfaceImpedanceBc, Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc,
+    BLOCH_BANDS_POL_CHOICES, CAVITY_SOLVER_CHOICES, DRIVEN_SOLVER_CHOICES, DRIVEN_SWEEP_MODE_CHOICES,
     EME_RECONSTRUCT_FIELDS_CHOICES, IBC_MODE_CHOICES, PLANAR_IE_SOLVER_CHOICES, PLANAR_IE_SWEEP_MODE_CHOICES,
     SYMMETRY_CHOICES, TD_BACKEND_CHOICES, TD_PRECISION_CHOICES,
 };
@@ -469,11 +469,33 @@ impl Physics for Ems {
                         "Segment partition kind",
                         &EME_GRID_KIND_CHOICES,
                         "uniform",
-                        "partition kind along +y ('uniform', 'explicit', 'periodic_subgrid', or 'json' for nested composite/periodic specs)",
+                        "partition kind along +y ('uniform', 'explicit', 'periodic_subgrid', 'adaptive_taper', or 'json' for nested composite/periodic specs)",
                     ),
-                    ParamDesc::integer("n_cells", "Uniform slice count", 10, 1, "number of uniform slices along +y (or per unit cell)"),
+                    ParamDesc::integer("n_cells", "Uniform slice count", 10, 1, "number of uniform slices along +y (or initial seed slices for 'adaptive_taper' or per unit cell)"),
                     ParamDesc::numbers("lengths", "Explicit segment lengths", "m", "explicit positive segment lengths L_c in metres along +y"),
                     ParamDesc::integer("num_reps", "Periodic repetitions", 1, 1, "unit-cell repetition count N_rep for 'periodic_subgrid'"),
+                    ParamDesc::number(
+                        "adapt_tol",
+                        "Adaptive taper overlap tolerance",
+                        "",
+                        1e-3,
+                        "maximum allowed fundamental-mode interface scattering loss 1 - |O_00|^2 before bisecting adjacent taper slices for grid_kind = 'adaptive_taper'",
+                    )
+                    .range(Some(f64::MIN_POSITIVE), Some(1.0)),
+                    ParamDesc::integer(
+                        "max_adapt_passes",
+                        "Maximum adaptive taper passes",
+                        3,
+                        0,
+                        "maximum number of adaptive interface-bisection refinement passes for grid_kind = 'adaptive_taper'",
+                    ),
+                    ParamDesc::integer(
+                        "max_cells",
+                        "Maximum adaptive taper slices",
+                        256,
+                        2,
+                        "maximum total number of EME slices allowed during grid_kind = 'adaptive_taper' refinement",
+                    ),
                     ParamDesc::number(
                         "bend_radius",
                         "Cylindrical bend radius",
@@ -485,7 +507,7 @@ impl Physics for Ems {
                         "grid_json",
                         "Nested grid specification JSON",
                         "",
-                        "optional serialized EmeGridSpec JSON ('uniform', 'explicit', 'composite', or 'periodic_subgrid') overriding flat grid parameters",
+                        "optional serialized EmeGridSpec JSON ('uniform', 'explicit', 'periodic_subgrid', 'adaptive_taper', or 'composite') overriding flat grid parameters",
                     ),
                     ParamDesc::numbers(
                         "y_range",
