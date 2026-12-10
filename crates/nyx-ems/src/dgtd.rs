@@ -5137,7 +5137,7 @@ pub fn dgtd_fields(_mesh: &Mesh, asm: &DgtdAssembly, sol: &DgtdSolve) -> Result<
         solutions,
         scalars,
         mode_scalars: Vec::new(),
-        extensions: Some(SolveExtensions { eme: None, dgtd: Some(dgtd_data) }),
+        extensions: Some(SolveExtensions { eme: None, eme_basis: None, dgtd: Some(dgtd_data) }),
         log: vec![],
         diagnostics,
         error_budget: None,

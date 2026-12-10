@@ -52,6 +52,13 @@ fn find_h5py_python() -> Option<PathBuf> {
     None
 }
 
+fn require_h5py_if_configured(py_exe: &Option<PathBuf>) -> Result<()> {
+    if std::env::var("NYX_REQUIRE_H5PY").as_deref() == Ok("1") && py_exe.is_none() {
+        bail!("NYX_REQUIRE_H5PY=1 is set, but no Python executable with `h5py` + `numpy` was found");
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 mod win_mem {
     #[repr(C)]
@@ -679,11 +686,12 @@ fn gate3_ec02_ec06_ec07_ec08_bm5_roundtrip_compression_filters_ieee_sweep() -> R
     }
     let raw_bytes_2d = (packed_2d.len() * 8) as f64;
 
+    let mut l4_ratio_2d = 0.0;
     let mut l2_ratio_2d = 0.0;
     for layout in [
+        FieldStorageLayout::L4ShuffleDeflatePacked,
         FieldStorageLayout::L2ShuffleLzfPacked,
         FieldStorageLayout::L3ContiguousPacked,
-        FieldStorageLayout::L1LegacyGzip3,
     ] {
         let p = scratch.join(format!("tri6_2d_{}.h5", layout.as_str()));
         write_nyx_packed(
@@ -698,7 +706,16 @@ fn gate3_ec02_ec06_ec07_ec08_bm5_roundtrip_compression_filters_ieee_sweep() -> R
             &packed_2d,
             layout,
         )?;
-        if layout == FieldStorageLayout::L2ShuffleLzfPacked {
+        if layout == FieldStorageLayout::L4ShuffleDeflatePacked {
+            let fsize = std::fs::metadata(&p)?.len() as f64;
+            l4_ratio_2d = raw_bytes_2d / fsize;
+            if l4_ratio_2d <= 15.0 {
+                bail!(
+                    "Expected L4 Shuffle+Deflate(3) compression ratio > 15x on smooth P2 modes, got {:.2}x",
+                    l4_ratio_2d
+                );
+            }
+        } else if layout == FieldStorageLayout::L2ShuffleLzfPacked {
             let fsize = std::fs::metadata(&p)?.len() as f64;
             l2_ratio_2d = raw_bytes_2d / fsize;
             if l2_ratio_2d <= 15.0 {
@@ -809,9 +826,12 @@ with h5py.File(p3d, "r") as f:
     assert np.array_equal(m2, exp2), "3D mode 2 0-ULP mismatch in h5py"
 "#;
     let py_exe = find_h5py_python();
+    require_h5py_if_configured(&py_exe)?;
     let p_2d_l2 = scratch.join("tri6_2d_L2ShuffleLzfPacked.h5");
+    let p_2d_l4 = scratch.join("tri6_2d_L4ShuffleDeflatePacked.h5");
     if let Some(py) = py_exe.as_deref() {
         run_python_inline(py, py_verify_packed, &[p_2d_l2.to_str().unwrap(), p_3d_l2.to_str().unwrap()])?;
+        run_python_inline(py, py_verify_packed, &[p_2d_l4.to_str().unwrap(), p_3d_l2.to_str().unwrap()])?;
     }
 
     // Also test legacy v3 write_nyx_v3 + direct-path XDMF generation & XML DataItem resolution on a portable synthetic v3 summary
@@ -1012,7 +1032,7 @@ with h5py.File(sys.argv[2], "r") as f:
     // -------------------------------------------------------------------------
     // 5. Incremental Streaming Mode Append (`init_nyx_packed_streaming` + `append_solved_mode_in_place`)
     // -------------------------------------------------------------------------
-    let stream_path = scratch.join("streaming_modes_l2.h5");
+    let stream_path = scratch.join("streaming_modes_l4.h5");
     init_nyx_packed_streaming(
         &stream_path,
         b"{\"streaming\":true}",
@@ -1021,7 +1041,7 @@ with h5py.File(sys.argv[2], "r") as f:
         "cavity",
         Some(1.55e-6),
         &comps_3d,
-        FieldStorageLayout::L2ShuffleLzfPacked,
+        FieldStorageLayout::L4ShuffleDeflatePacked,
     )?;
     for m in 0..n_modes_3d {
         let slice = &packed_3d[m * mode_len_3d..(m + 1) * mode_len_3d];
@@ -1085,8 +1105,9 @@ with h5py.File(path, "r") as f:
     }
 
     println!(
-        "[Gate 3 / EC-02..EC-08 & BM-5 PASS] ({:.1} ms) 2D/3D L2/L3/L1 0-ULP round-trip (L2 ratio={:.2}x > 15x), partial edge chunks, 15 IEEE-754 bit patterns, degenerate shapes, streaming mode append, and 50-pt SweepCheckpoint{}",
+        "[Gate 3 / EC-02..EC-08 & BM-5 PASS] ({:.1} ms) 2D/3D L4/L2/L3 0-ULP round-trip (L4={:.2}x, L2={:.2}x > 15x), partial edge chunks, 15 IEEE-754 bit patterns, degenerate shapes, L4 streaming mode append, and 50-pt SweepCheckpoint{}",
         t0.elapsed().as_secs_f64() * 1000.0,
+        l4_ratio_2d,
         l2_ratio_2d,
         if py_exe.is_some() { " (cross-checked with h5py)" } else { " (pure-Rust portable mode)" }
     );
@@ -2832,6 +2853,7 @@ fn write_results_v4_view_matches_owned_writer_and_round_trips_extensions_and_ran
                 dof_cells: vec![0, 1, 2, 0, 2, 3],
                 cell_nloc: 3,
                 mesh: None,
+                eme_basis: None,
                 solutions: vec![
                     SolutionRecord {
                         label: "sol 0".into(),
@@ -2839,6 +2861,7 @@ fn write_results_v4_view_matches_owned_writer_and_round_trips_extensions_and_ran
                         eigenvalue: Some([1.5, -0.01]),
                         fields: vec![FieldRecord::new("|E|".into(), "V/m".into(), vec![], vec![1.0, 2.0, 3.0, 4.0])],
                         cell_fields: vec![make_cf("Ex", true, 1.0), make_cf("Ey", false, 2.0)],
+                        viz_gauge: None,
                     },
                     SolutionRecord {
                         label: "sol 1".into(),
@@ -2846,6 +2869,7 @@ fn write_results_v4_view_matches_owned_writer_and_round_trips_extensions_and_ran
                         eigenvalue: Some([2.5, -0.02]),
                         fields: vec![FieldRecord::new("|E|".into(), "V/m".into(), vec![], vec![4.0, 3.0, 2.0, 1.0])],
                         cell_fields: vec![make_cf("Ex", true, 3.0), make_cf("Ey", false, 4.0)],
+                        viz_gauge: None,
                     },
                 ],
             },
@@ -2995,6 +3019,7 @@ fn mixed_cell_mesh_v4_round_trip_xdmf_and_budget_checks() -> Result<()> {
                 dof_cells: vec![],
                 cell_nloc: 0,
                 mesh: None,
+                eme_basis: None,
                 solutions: vec![SolutionRecord {
                     label: "stationary".into(),
                     value: None,
@@ -3014,6 +3039,7 @@ fn mixed_cell_mesh_v4_round_trip_xdmf_and_budget_checks() -> Result<()> {
                         im: vec![],
                         sample_order: None,
                     }],
+                    viz_gauge: None,
                 }],
             },
         )],
@@ -3084,6 +3110,7 @@ fn mixed_cell_mesh_v4_round_trip_xdmf_and_budget_checks() -> Result<()> {
                 dof_cells: vec![],
                 cell_nloc: 0,
                 mesh: None,
+                eme_basis: None,
                 solutions: vec![SolutionRecord {
                     label: "mode_0".into(),
                     value: Some(5.0e9),
@@ -3103,6 +3130,7 @@ fn mixed_cell_mesh_v4_round_trip_xdmf_and_budget_checks() -> Result<()> {
                         im: cf_im,
                         sample_order: None,
                     }],
+                    viz_gauge: None,
                 }],
             },
         )],
@@ -3180,6 +3208,441 @@ fn mixed_cell_mesh_v4_round_trip_xdmf_and_budget_checks() -> Result<()> {
     fb.add_group(rg.finish());
     fb.write(&p_bad_csr)?;
     assert!(read_results_v4(&p_bad_csr, ReadBudgetConfig::default()).is_err());
+
+    let _ = std::fs::remove_dir_all(&scratch);
+    Ok(())
+}
+
+// =============================================================================
+// V5 CLEAN-SLATE STORAGE GATES (PR A2 / WS-1.4 & WS-1.5):
+// Realistic Krylov L4 Compression, Mixed Tet+Prism `nodal_fields_packed`,
+// `ems` Nedelec Guard, AMR Per-Physics `own_meshes`, `EmeBasisRecord` & `h5py`
+// =============================================================================
+
+#[test]
+fn gate3_realistic_krylov_compression_and_l4_ieee_roundtrip() -> Result<()> {
+    let scratch = test_scratch_dir("gate3_krylov_l4")?;
+    let n_modes = 8usize;
+    let n_comp = 3usize;
+    let n_cells = 4_096usize;
+    let nloc = 6usize;
+
+    let mesh = MeshData {
+        cell_topology: "Triangle_6".into(),
+        element_family: "Lagrange".into(),
+        element_degree: 2,
+        space_dimension: 2,
+        cell_labels: vec![1i32; n_cells],
+        cells_shape: [n_cells, nloc],
+        cells: (0..(n_cells * nloc) as u32).map(|i| i % 2200).collect(),
+        facet_labels: vec![2i32; 64],
+        facets_shape: [64, 3],
+        facets: (0..192u32).collect(),
+        points_shape: [2200, 2],
+        points: (0..4400).map(|i| (i as f64) * 1.37e-7 - 1.5e-4).collect(),
+        ..Default::default()
+    };
+    let headers: Vec<ModeHeader> = (0..n_modes)
+        .map(|k| ModeHeader {
+            mode_index: k,
+            eig_re: 2.81e9 + (k as f64) * 3.17e7,
+            eig_im: 1.42e4 + (k as f64) * 1e3,
+            label: format!("krylov_{k}"),
+        })
+        .collect();
+    let comps = vec![
+        PackedComponentMeta { name: "ux".into(), unit: "a.u.".into(), nloc, has_im: true, sample_order: None },
+        PackedComponentMeta { name: "uz".into(), unit: "a.u.".into(), nloc, has_im: true, sample_order: None },
+        PackedComponentMeta { name: "uy".into(), unit: "a.u.".into(), nloc, has_im: true, sample_order: None },
+    ];
+    let mode_len = n_comp * n_cells * nloc * 2;
+    let mut packed = Vec::with_capacity(n_modes * mode_len);
+    // High-entropy realistic Krylov-Schur eigenvector spectrum: non-dyadic IEEE-754 mantissas
+    for m in 0..n_modes {
+        let km = (m as f64 + 1.0) * 0.3141592653589793;
+        for c in 0..n_comp {
+            let phase = (c as f64) * std::f64::consts::FRAC_PI_4;
+            for cell in 0..n_cells {
+                let x = (cell as f64) / (n_cells as f64);
+                for node in 0..nloc {
+                    let s = x + (node as f64) * 0.0017320508075688772;
+                    let amp = (km * s * std::f64::consts::TAU + phase).sin() * (-3.1 * (s - 0.5).powi(2)).exp();
+                    let im = 1e-13 * (km * s * 11.0 + 0.1234567890123456).cos() + 0.05 * amp * (c as f64 - 1.0);
+                    packed.push(amp + 1e-15 * (node as f64 + 0.7));
+                    packed.push(im);
+                }
+            }
+        }
+    }
+
+    let raw_bytes = (packed.len() * 8) as f64;
+    let p_l2 = scratch.join("krylov_l2.h5");
+    let p_l4 = scratch.join("krylov_l4.h5");
+    write_nyx_packed(
+        &p_l2,
+        b"{}",
+        &mesh,
+        "sms",
+        "modes",
+        None,
+        &headers,
+        &comps,
+        &packed,
+        FieldStorageLayout::L2ShuffleLzfPacked,
+    )?;
+    write_nyx_packed(
+        &p_l4,
+        b"{}",
+        &mesh,
+        "sms",
+        "modes",
+        None,
+        &headers,
+        &comps,
+        &packed,
+        FieldStorageLayout::L4ShuffleDeflatePacked,
+    )?;
+
+    let size_l2 = std::fs::metadata(&p_l2)?.len() as f64;
+    let size_l4 = std::fs::metadata(&p_l4)?.len() as f64;
+    let ratio_l2 = raw_bytes / size_l2;
+    let ratio_l4 = raw_bytes / size_l4;
+    assert!(ratio_l4 > 1.25, "Expected L4 Shuffle+Deflate on high-entropy Krylov floats > 1.25x, got {ratio_l4:.2}x");
+    assert!(size_l4 < size_l2, "Expected L4 ({size_l4}) < L2 ({size_l2}) on realistic Krylov data");
+    println!(
+        "[Gate 3 Krylov L4] raw={raw_bytes:.0}B, L2={size_l2:.0}B ({ratio_l2:.2}x), L4={size_l4:.0}B ({ratio_l4:.2}x)"
+    );
+
+    let reader = NyxReader::open(&p_l4, ReadBudgetConfig::default())?;
+    for m in [0, 3, 7] {
+        let got = reader.read_mode_cell_fields("sms", m)?;
+        assert_f64_bits_eq(&format!("krylov_l4_mode_{m}"), &got, &packed[m * mode_len..(m + 1) * mode_len])?;
+    }
+
+    let _ = std::fs::remove_dir_all(&scratch);
+    Ok(())
+}
+
+#[test]
+fn v5_mixed_tet_prism_nodal_packing_ems_guard_amr_own_mesh_and_eme_basis() -> Result<()> {
+    use nyx_storage::{
+        read_results_v5, write_results_v5_view, CellFieldRecord, EmeBasisRecord, EmeBasisSegmentRecord,
+        EmeBasisSliceRecord, PhysicsResultRecord, ProvenanceRecord, ResultsFileRecord, SolutionRecord, CELL_TYPE_PRISM,
+        CELL_TYPE_TET,
+    };
+
+    let scratch = test_scratch_dir("v5_packing_and_guards")?;
+
+    // Mixed 3D Tet (10 local DOFs) + Prism (15 local DOFs) padded to max_nloc = 15 with u32::MAX sentinel.
+    // Total vertices = 10, edges = 16 -> N_dof = 26.
+    let mesh_3d = MeshData {
+        cell_topology: "Mixed".into(),
+        element_family: "Lagrange".into(),
+        element_degree: 2,
+        space_dimension: 3,
+        cell_labels: vec![1, 2],
+        cells_shape: [2, 0],
+        cells: vec![0, 1, 2, 3, 1, 2, 3, 4, 5, 6],
+        facet_labels: vec![10],
+        facets_shape: [1, 0],
+        facets: vec![0, 1, 2],
+        points_shape: [10, 3],
+        points: (0..30).map(|i| (i as f64) * 0.1).collect(),
+        cell_types: vec![CELL_TYPE_TET, CELL_TYPE_PRISM],
+        cell_offsets: vec![0, 4, 10],
+        facet_offsets: vec![0, 3],
+        ..Default::default()
+    };
+
+    let n_dof = 26usize;
+    let max_nloc = 15usize;
+    // cell 0 = Tet10 (slots 0..10 active, 10..15 sentinel); cell 1 = Prism15 (slots 0..15 active)
+    // Shared DOFs 1, 2, 3 on vertices + 10, 11, 12 on edges!
+    let dof_cells: Vec<u32> = vec![
+        0,
+        1,
+        2,
+        3,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        u32::MAX,
+        u32::MAX,
+        u32::MAX,
+        u32::MAX,
+        u32::MAX, // Tet10
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        10,
+        11,
+        12,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21, // Prism15
+    ];
+    let dof_points: Vec<f64> = (0..n_dof * 3).map(|i| (i as f64) * 0.025).collect();
+
+    // Continuous SMS modes -> MUST go into `nodal_fields_packed` [2, 2, 2, 26]
+    let build_cf_from_dof = |re_dof: &[f64], im_dof: &[f64]| -> (Vec<f64>, Vec<f64>) {
+        let mut re = Vec::with_capacity(2 * max_nloc);
+        let mut im = Vec::with_capacity(2 * max_nloc);
+        for &d in &dof_cells {
+            if d == u32::MAX {
+                re.push(0.0);
+                im.push(0.0);
+            } else {
+                re.push(re_dof[d as usize]);
+                im.push(im_dof[d as usize]);
+            }
+        }
+        (re, im)
+    };
+    let sms_re0: Vec<f64> = (0..n_dof).map(|d| (d as f64) * 1.125 - 0.5).collect();
+    let sms_im0: Vec<f64> = (0..n_dof).map(|d| -(d as f64) * 0.375 + 0.1).collect();
+    let sms_re1: Vec<f64> = (0..n_dof).map(|d| ((d as f64) * 0.25).sin()).collect();
+    let sms_im1: Vec<f64> = (0..n_dof).map(|d| ((d as f64) * 0.25).cos()).collect();
+    let (ux0_r, ux0_i) = build_cf_from_dof(&sms_re0, &sms_im0);
+    let (uy0_r, uy0_i) = build_cf_from_dof(&sms_re1, &sms_im1);
+    let (ux1_r, ux1_i) = build_cf_from_dof(&sms_im1, &sms_re0);
+    let (uy1_r, uy1_i) = build_cf_from_dof(&sms_im0, &sms_re1);
+
+    // CRITICAL GUARD check: EMS continuous-looking values MUST STILL go into `cell_fields_packed` (NEVER `nodal_fields_packed`),
+    // AND here EMS has its OWN AMR mesh with 3 cells != primary 2 cells!
+    let amr_mesh = MeshData {
+        cell_topology: "Tetrahedron".into(),
+        element_family: "Lagrange".into(),
+        element_degree: 1,
+        space_dimension: 3,
+        cell_labels: vec![1, 1, 2],
+        cells_shape: [3, 4],
+        cells: vec![0, 1, 2, 3, 1, 2, 3, 4, 2, 3, 4, 5],
+        facet_labels: vec![1],
+        facets_shape: [1, 3],
+        facets: vec![0, 1, 2],
+        points_shape: [6, 3],
+        points: (0..18).map(|i| (i as f64) * 0.05).collect(),
+        ..Default::default()
+    };
+    let ems_dof_cells: Vec<u32> = vec![0, 1, 2, 3, 1, 2, 3, 4, 2, 3, 4, 5];
+    let ems_re: Vec<f64> = (0..12).map(|i| (i as f64) * 0.5).collect();
+    let ems_im: Vec<f64> = (0..12).map(|i| -(i as f64) * 0.25).collect();
+
+    let rec = ResultsFileRecord {
+        project_json: "{\"format\":1,\"title\":\"v5-mixed-guard-amr\"}".into(),
+        mesh: mesh_3d.clone(),
+        mesh_dim: 3,
+        mesh_points_count: 10,
+        mesh_cells_count: 2,
+        fields_saved: true,
+        provenance: ProvenanceRecord {
+            writer: "serial".into(),
+            processes: 1,
+            nyx_version: "0.4.0".into(),
+            git_commit: "test".into(),
+            rustc_version: "rustc".into(),
+            ..Default::default()
+        },
+        results: vec![
+            (
+                "sms".into(),
+                PhysicsResultRecord {
+                    physics: "sms".into(),
+                    study: "modes".into(),
+                    order: 2,
+                    dim: 3,
+                    dofs: n_dof,
+                    seconds: 0.1,
+                    dof_points: dof_points.clone(),
+                    dof_cells: dof_cells.clone(),
+                    cell_nloc: max_nloc,
+                    solutions: vec![
+                        SolutionRecord {
+                            label: "m0".into(),
+                            eigenvalue: Some([1e9, 1e4]),
+                            cell_fields: vec![
+                                CellFieldRecord::new(
+                                    "ux".into(),
+                                    "a.u.".into(),
+                                    max_nloc,
+                                    ux0_r.clone(),
+                                    ux0_i.clone(),
+                                ),
+                                CellFieldRecord::new(
+                                    "uy".into(),
+                                    "a.u.".into(),
+                                    max_nloc,
+                                    uy0_r.clone(),
+                                    uy0_i.clone(),
+                                ),
+                            ],
+                            ..Default::default()
+                        },
+                        SolutionRecord {
+                            label: "m1".into(),
+                            eigenvalue: Some([2e9, 2e4]),
+                            cell_fields: vec![
+                                CellFieldRecord::new(
+                                    "ux".into(),
+                                    "a.u.".into(),
+                                    max_nloc,
+                                    ux1_r.clone(),
+                                    ux1_i.clone(),
+                                ),
+                                CellFieldRecord::new(
+                                    "uy".into(),
+                                    "a.u.".into(),
+                                    max_nloc,
+                                    uy1_r.clone(),
+                                    uy1_i.clone(),
+                                ),
+                            ],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ),
+            (
+                "ems".into(),
+                PhysicsResultRecord {
+                    physics: "ems".into(),
+                    study: "eme".into(),
+                    order: 1,
+                    dim: 3,
+                    dofs: 6,
+                    seconds: 0.2,
+                    dof_points: amr_mesh.points.clone(),
+                    dof_cells: ems_dof_cells.clone(),
+                    cell_nloc: 4,
+                    mesh: Some(amr_mesh.clone()),
+                    eme_basis: Some(EmeBasisRecord {
+                        freq_hz: 1.934e14,
+                        order: 2,
+                        slices: vec![EmeBasisSliceRecord {
+                            order: 2,
+                            n_modes: 1,
+                            n_edge_dofs: 3,
+                            n_scalar_dofs: 6,
+                            points: vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+                            cells: vec![0, 1, 2],
+                            cell_labels: vec![1],
+                            neff_fwd: vec![[2.5, 0.0]],
+                            neff_bwd: vec![[-2.5, 0.0]],
+                            beta_fwd: vec![[1e7, 0.0]],
+                            beta_bwd: vec![[-1e7, 0.0]],
+                            et: vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+                            phi: (0..12).map(|i| (i as f64) * 0.01).collect(),
+                            mui_wafer: Vec::new(),
+                        }],
+                        segments: vec![EmeBasisSegmentRecord {
+                            y_mesh_lo: 0.0,
+                            y_mesh_hi: 1e-5,
+                            length_m: 1e-5,
+                            unique_slice: 0,
+                            n_modes: 1,
+                            a_seg: vec![[1.0, 0.0]],
+                            b_seg: vec![[0.05, -0.02]],
+                        }],
+                    }),
+                    solutions: vec![SolutionRecord {
+                        label: "e0".into(),
+                        value: Some(1.934e14),
+                        cell_fields: vec![CellFieldRecord::new(
+                            "Ex".into(),
+                            "V/m".into(),
+                            4,
+                            ems_re.clone(),
+                            ems_im.clone(),
+                        )],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+        ],
+    };
+
+    let p = scratch.join("v5_mixed_guard_amr.h5");
+    write_results_v5_view(&p, &rec.as_view(), FieldStorageLayout::default())?;
+
+    let raw = File::open_streaming(&p)?;
+    assert_eq!(raw.root().attrs()?["version"], AttrValue::I32(5));
+
+    // Verify SMS used `nodal_fields_packed` [2, 2, 2, 26] and omitted `cell_fields_packed`
+    let g_sms = raw.group("results/sms")?;
+    assert_eq!(g_sms.attrs()?["field_layout"], AttrValue::VarLenString("L4ShuffleDeflatePacked".into()));
+    assert!(g_sms.dataset("cell_fields_packed").is_err(), "SMS pure nodal DOFs must not duplicate cell_fields_packed");
+    let ds_nodal = g_sms.dataset("nodal_fields_packed")?;
+    assert_eq!(ds_nodal.shape()?, vec![2, 2, 2, n_dof as u64]);
+    let ds_dc = g_sms.dataset("dof_cells")?;
+    assert_eq!(ds_dc.shape()?, vec![2, max_nloc as u64]);
+    assert_eq!(ds_dc.attrs()?["dof_cells_layout"], AttrValue::VarLenString("padded_u32_v1".into()));
+
+    // Verify EMS NEVER collapsed into `nodal_fields_packed`, and AMR own_mesh `n_cells = 3` packed cleanly!
+    let g_ems = raw.group("results/ems")?;
+    assert!(
+        g_ems.dataset("nodal_fields_packed").is_err(),
+        "CRITICAL GUARD: EMS Nedelec must NEVER use nodal_fields_packed"
+    );
+    let ds_ems_cf = g_ems.dataset("cell_fields_packed")?;
+    assert_eq!(ds_ems_cf.shape()?, vec![1, 1, 3, 4, 2]);
+    assert!(g_ems.group("eme_basis/slice_0").is_ok());
+
+    // Verify full Rust 0-ULP round-trip
+    let rt = read_results_v5(&p, ReadBudgetConfig::default())?;
+    assert_eq!(rt.results[0].1.dof_cells, ems_dof_cells);
+    assert_eq!(rt.results[0].1.eme_basis, rec.results[1].1.eme_basis);
+    assert_eq!(rt.results[0].1.mesh, Some(amr_mesh.clone()));
+    assert_eq!(rt.results[1].1.dof_cells, dof_cells);
+    assert_eq!(rt.results[1].1.solutions, rec.results[0].1.solutions);
+    assert_eq!(rt.results[0].1.solutions, rec.results[1].1.solutions);
+
+    // Verify tight ReadBudgetConfig rejects EmeBasisRecord cleanly without panic
+    let tight = ReadBudgetConfig { max_dataset_bytes: 32, max_total_result_bytes: 64, ..Default::default() };
+    assert!(read_results_v5(&p, tight).is_err());
+
+    // Verify stock h5py + numpy reader interop on L4ShuffleDeflatePacked + nodal_fields_packed + dof_cells + eme_basis
+    let py_exe = find_h5py_python();
+    require_h5py_if_configured(&py_exe)?;
+    let py_verify_v5 = r#"
+import json, sys, h5py, numpy as np
+p = sys.argv[1]
+with h5py.File(p, "r") as f:
+    assert int(f.attrs["version"]) == 5
+    sms = f["/results/sms"]
+    assert sms.attrs["field_layout"] == "L4ShuffleDeflatePacked"
+    nodal = sms["nodal_fields_packed"]
+    assert nodal.shape == (2, 2, 2, 26), f"bad nodal shape {nodal.shape}"
+    dc = sms["dof_cells"][:]
+    assert dc.shape == (2, 15) and dc[0, 14] == np.uint32(0xFFFFFFFF)
+    assert sms["dof_cells"].attrs["dof_cells_layout"] == "padded_u32_v1"
+    # Verify 0-ULP match of mode 0 ux real nodal DOFs for all active DOFs in dof_cells
+    active = np.unique(dc[dc != np.uint32(0xFFFFFFFF)])
+    got_re0 = nodal[0, 0, 0, :].view(np.uint64)
+    exp_re0 = (np.arange(26, dtype=np.float64) * 1.125 - 0.5).view(np.uint64)
+    assert np.array_equal(got_re0[active], exp_re0[active]), "nodal_fields_packed 0-ULP mismatch in h5py"
+
+    ems = f["/results/ems"]
+    assert "nodal_fields_packed" not in ems
+    assert ems["cell_fields_packed"].shape == (1, 1, 3, 4, 2)
+    eb = ems["eme_basis"]
+    assert int(eb.attrs["n_slices"]) == 1 and int(eb.attrs["n_segments"]) == 1
+    assert eb["slice_0/et"].shape == (3, 2)
+    assert eb["segments/a_seg"].shape == (1, 2)
+"#;
+    if let Some(py) = py_exe.as_deref() {
+        run_python_inline(py, py_verify_v5, &[p.to_str().unwrap()])?;
+    }
 
     let _ = std::fs::remove_dir_all(&scratch);
     Ok(())

@@ -2377,17 +2377,25 @@ impl Engine {
                             Self::targets_has_modes(&opt_project, &opt_targets),
                             true,
                         );
-                        let empty_models = BTreeMap::new();
-                        let empty_meshes = BTreeMap::new();
+                        let mut own_models = BTreeMap::new();
+                        let mut own_meshes = BTreeMap::new();
+                        if final_mesh_own {
+                            own_models.insert(target.clone(), Arc::clone(&model_for_res));
+                            if let Some(ref fm) = final_rec_mesh {
+                                own_meshes.insert(target.clone(), Arc::clone(fm));
+                            }
+                        }
+                        let shared_mesh = if final_mesh_own { None } else { final_rec_mesh };
+                        let shared_model = if final_mesh_own { None } else { Some(&model_for_res) };
                         let (run_json, _) = self.record_with_staged_h5(
                             &opt_project,
                             RunOutcome::Solved(&results_vec),
                             seconds,
                             &log_lines,
-                            final_rec_mesh,
-                            Some(&model_for_res),
-                            &empty_models,
-                            &empty_meshes,
+                            shared_mesh,
+                            shared_model,
+                            &own_models,
+                            &own_meshes,
                             opt_store_fields,
                             true,
                             &[],
@@ -2639,17 +2647,30 @@ impl Engine {
             false,
             true,
         );
-        let empty_models = BTreeMap::new();
-        let empty_meshes = BTreeMap::new();
+        let mut own_models = BTreeMap::new();
+        let mut own_meshes = BTreeMap::new();
+        for s in &out_proj.physics {
+            if out_proj.has_own_mesh(&s.physics) {
+                if let Some(m) = self.result_model(&s.physics) {
+                    if let Some((r, _)) = self.result(&s.physics) {
+                        if m.mesh().n_cells() > 0 {
+                            own_meshes.insert(s.physics.clone(), m.result_mixed_mesh(r));
+                        }
+                    }
+                    own_models.insert(s.physics.clone(), m.clone());
+                }
+            }
+        }
+        let primary_model = self.model.as_ref().map(|(_, m)| Arc::clone(m));
         self.record_with_staged_h5(
             &out_proj,
             outcome,
             seconds,
             log,
             mesh,
-            None,
-            &empty_models,
-            &empty_meshes,
+            primary_model.as_ref(),
+            &own_models,
+            &own_meshes,
             policy,
             true,
             &[],

@@ -272,7 +272,7 @@ fn nan_and_infinite_study_parameters_are_refused() {
                 y_range: None,
                 port_modes: 1,
                 port_z0_ohm: 50.0,
-                reconstruct_fields: false,
+                reconstruct_fields: nyx_ems::EmeFieldMode::None,
             },
             Study::Eme {
                 freq: 193.4e12,
@@ -283,7 +283,7 @@ fn nan_and_infinite_study_parameters_are_refused() {
                 y_range: None,
                 port_modes: 1,
                 port_z0_ohm: 50.0,
-                reconstruct_fields: false,
+                reconstruct_fields: nyx_ems::EmeFieldMode::None,
             },
             Study::Eme {
                 freq: 193.4e12,
@@ -294,7 +294,7 @@ fn nan_and_infinite_study_parameters_are_refused() {
                 y_range: None,
                 port_modes: 1,
                 port_z0_ohm: 50.0,
-                reconstruct_fields: false,
+                reconstruct_fields: nyx_ems::EmeFieldMode::None,
             },
             Study::Eme {
                 freq: 193.4e12,
@@ -310,7 +310,7 @@ fn nan_and_infinite_study_parameters_are_refused() {
                 y_range: None,
                 port_modes: 1,
                 port_z0_ohm: 50.0,
-                reconstruct_fields: false,
+                reconstruct_fields: nyx_ems::EmeFieldMode::None,
             },
             Study::Eme {
                 freq: 193.4e12,
@@ -321,7 +321,7 @@ fn nan_and_infinite_study_parameters_are_refused() {
                 y_range: Some([0.0, bad]),
                 port_modes: 1,
                 port_z0_ohm: 50.0,
-                reconstruct_fields: false,
+                reconstruct_fields: nyx_ems::EmeFieldMode::None,
             },
             Study::Eme {
                 freq: 193.4e12,
@@ -332,7 +332,7 @@ fn nan_and_infinite_study_parameters_are_refused() {
                 y_range: None,
                 port_modes: 1,
                 port_z0_ohm: bad,
-                reconstruct_fields: false,
+                reconstruct_fields: nyx_ems::EmeFieldMode::None,
             },
             Study::NonlinearDriven(nyx_ems::NonlinearDrivenSpec { freq: bad, ..Default::default() }),
             Study::NonlinearDriven(nyx_ems::NonlinearDrivenSpec { power_w: bad, ..Default::default() }),

@@ -23,7 +23,9 @@ use crate::ibc::{add_ibc_2d_waveguide, add_sheet2d_2d_waveguide, pec_edges_and_n
 use crate::mixed_ops::{apply_thermo_optic_to_c3, c3_mul_vec, is_c3_slice_non_symmetric, EmPmlTable, C3};
 use crate::modes::{assemble_modes_with_bcs_and_symmetry, solve_mode_pairs, EpsCell, C0};
 use crate::modes_complex::{add_waveguide_complex_point_full, solve_mode_pairs_complex, ModeAssemblyC, ModesC};
-use crate::problem::{pec_edges_and_nodes_2d_with_symmetry, Problem, Sheet2dBc, Study, Symmetry, WavePortBc};
+use crate::problem::{
+    pec_edges_and_nodes_2d_with_symmetry, EmeFieldMode, Problem, Sheet2dBc, Study, Symmetry, WavePortBc,
+};
 use femcore::edge::{cell_data, edge_basis, tri_g};
 use femcore::fem::{free_dofs, geometry, quad_rule, shape};
 use femcore::fields::{local_bary, node_average, CellFields};
@@ -43,9 +45,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
 use std::time::Instant;
 
-/// Scalar key carrying serialized [`EmeData`] on `ems` `eme` results for zero-re-solve sweeps (`ADR 140`).
+/// Scalar key and extensions carrying [`EmeData`] and [`EmeFieldBasis`] on `ems` `eme` results (`ADR 140`).
 pub use nyx_physics::{
-    EmeCascadeNode, EmeData, EmeInterfaceOverlap, EmeUniqueSliceSummary, SolveExtensions, EME_DATA_KEY,
+    EmeBasisSegment, EmeBasisSlice, EmeCascadeNode, EmeData, EmeFieldBasis, EmeInterfaceOverlap, EmeUniqueSliceSummary,
+    SolveExtensions, EME_DATA_KEY,
 };
 
 /// Allowed flat choices for `grid_kind` on `StudyDesc` `"eme"`.
@@ -564,7 +567,7 @@ pub struct EmeAssembly {
     pub y_range_m: [f64; 2],
     pub port_modes: usize,
     pub port_z0_ohm: f64,
-    pub reconstruct_fields: bool,
+    pub reconstruct_fields: EmeFieldMode,
     pub tree: EmeCascadeNode,
     pub total_periodic_subgrids: usize,
     pub mesh_segments: Vec<EmeSegmentPlan>,
@@ -6496,7 +6499,6 @@ pub fn evaluate_eme_length_sensitivity_from_data(
 /// into a [`SolveResult`] (`ADR 9`, `ADR 140`).
 pub fn eme_fields(_mesh: &Mesh, asm: &EmeAssembly, cascade: &EmeCascade) -> Result<SolveResult, String> {
     let t0 = Instant::now();
-    let d3 = &asm.mesh_3d;
     let order = asm.problem.order;
     let p_count = cascade.data.ports.len();
 
@@ -6517,20 +6519,13 @@ pub fn eme_fields(_mesh: &Mesh, asm: &EmeAssembly, cascade: &EmeCascade) -> Resu
         max_residual: cascade.max_residual,
     };
 
-    let (fields, cell_fields) = if asm.reconstruct_fields {
-        reconstruct_3d_eme_fields(asm, cascade)?
-    } else {
-        let nd = d3.n_dofs(order);
-        let z = || vec![0.0; nd];
-        (
-            vec![
-                Field::scalar("|E|", "a.u.", z()),
-                Field::scalar("Re Ex", "a.u.", z()),
-                Field::scalar("Re Ey", "a.u.", z()),
-                Field::scalar("Re Ez", "a.u.", z()),
-            ],
-            Vec::new(),
-        )
+    let (fields, cell_fields, eme_basis) = match asm.reconstruct_fields {
+        EmeFieldMode::ThreeD => {
+            let (f, cf) = reconstruct_3d_eme_fields(asm, cascade)?;
+            (f, cf, None)
+        }
+        EmeFieldMode::Basis => (Vec::new(), Vec::new(), Some(build_eme_field_basis(asm, cascade)?)),
+        EmeFieldMode::None => (Vec::new(), Vec::new(), None),
     };
 
     let mut scalars = vec![
@@ -6644,7 +6639,7 @@ pub fn eme_fields(_mesh: &Mesh, asm: &EmeAssembly, cascade: &EmeCascade) -> Resu
         solutions: vec![sol],
         scalars,
         mode_scalars: Vec::new(),
-        extensions: Some(SolveExtensions { eme: Some(cascade.data.clone()), dgtd: None }),
+        extensions: Some(SolveExtensions { eme: Some(cascade.data.clone()), eme_basis, dgtd: None }),
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: asm.slice_modes_total_dofs(),
@@ -6657,6 +6652,97 @@ impl EmeAssembly {
     fn slice_modes_total_dofs(&self) -> usize {
         self.unique_slices.iter().map(|u| u.mesh_2d.n_dofs(self.problem.order)).sum()
     }
+}
+
+/// Builds the compact generative [`EmeFieldBasis`] under `"basis"` mode without allocating 3D mesh field arrays.
+fn build_eme_field_basis(asm: &EmeAssembly, cascade: &EmeCascade) -> Result<EmeFieldBasis, String> {
+    let order = asm.problem.order;
+    let (a_seg, b_seg) = solve_mesh_segment_amplitudes(asm, cascade)?;
+    let is_identity_mui = |m: &C3| -> bool {
+        for i in 0..3 {
+            for j in 0..3 {
+                let target = if i == j { 1.0 } else { 0.0 };
+                if (m[i][j].re - target).abs() > 1e-14 || m[i][j].im.abs() > 1e-14 {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    let slices = cascade
+        .slice_modes
+        .iter()
+        .map(|sm| {
+            let n_modes = sm.neff_fwd.len();
+            let n_edge_dofs = sm.et.first().map_or(0, Vec::len);
+            let n_scalar_dofs = sm.phi.first().map_or(0, Vec::len);
+            let mut et_flat = Vec::with_capacity(n_modes * n_edge_dofs * 2);
+            for mode in &sm.et {
+                for v in mode {
+                    et_flat.push(v.re);
+                    et_flat.push(v.im);
+                }
+            }
+            let mut phi_flat = Vec::with_capacity(n_modes * n_scalar_dofs * 2);
+            for mode in &sm.phi {
+                for v in mode {
+                    phi_flat.push(v.re);
+                    phi_flat.push(v.im);
+                }
+            }
+            let mui_wafer = if sm.mui_phys_wafer.iter().all(is_identity_mui) {
+                Vec::new()
+            } else {
+                let mut flat = Vec::with_capacity(sm.mui_phys_wafer.len() * 18);
+                for m in &sm.mui_phys_wafer {
+                    for row in m {
+                        for v in row {
+                            flat.push(v.re);
+                            flat.push(v.im);
+                        }
+                    }
+                }
+                flat
+            };
+            EmeBasisSlice {
+                order: sm.order,
+                n_modes,
+                n_edge_dofs,
+                n_scalar_dofs,
+                points: sm.mesh_2d.points.clone(),
+                cells: sm.mesh_2d.cells.clone(),
+                cell_labels: sm.mesh_2d.cell_labels.clone(),
+                neff_fwd: sm.neff_fwd.iter().map(|z| [z.re, z.im]).collect(),
+                neff_bwd: sm.neff_bwd.iter().map(|z| [z.re, z.im]).collect(),
+                beta_fwd: sm.beta_fwd.iter().map(|z| [z.re, z.im]).collect(),
+                beta_bwd: sm.beta_bwd.iter().map(|z| [z.re, z.im]).collect(),
+                et: et_flat,
+                phi: phi_flat,
+                mui_wafer,
+            }
+        })
+        .collect();
+
+    let segments = asm
+        .mesh_segments
+        .iter()
+        .enumerate()
+        .map(|(idx, seg)| {
+            let k_m = a_seg[idx].len().min(b_seg[idx].len());
+            EmeBasisSegment {
+                y_mesh_lo: seg.y_mesh_lo,
+                y_mesh_hi: seg.y_mesh_hi,
+                length_m: seg.length_m,
+                unique_slice: seg.unique_slice,
+                n_modes: k_m,
+                a_seg: a_seg[idx][..k_m].iter().map(|z| [z.re, z.im]).collect(),
+                b_seg: b_seg[idx][..k_m].iter().map(|z| [z.re, z.im]).collect(),
+            }
+        })
+        .collect();
+
+    Ok(EmeFieldBasis { freq_hz: asm.freq_hz, order, slices, segments })
 }
 
 /// Reconstructs the bounded 3D electric field `E(x, y, z)` across `asm.mesh_3d` under unit incident drive on port 1.

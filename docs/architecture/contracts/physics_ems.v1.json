@@ -7258,9 +7258,14 @@
                     "type": "number"
                   },
                   "reconstruct_fields": {
-                    "default": true,
-                    "description": "Reconstruct 3D electric field. reconstruct the 3D bidirectional modal superposition electric field on the mesh under port 1 excitation",
-                    "type": "boolean"
+                    "default": "basis",
+                    "description": "Electric field reconstruction mode. electric-field reconstruction: \"basis\" (default: compact 2D slice modal basis + segment amplitudes), \"none\" (S-parameters only), or \"3d\" (full 3D volumetric reconstruction on the mesh; also accepts bool false -> \"none\", true -> \"3d\")",
+                    "enum": [
+                      "none",
+                      "basis",
+                      "3d"
+                    ],
+                    "type": "string"
                   },
                   "symmetry": {
                     "default": "none",
@@ -9166,12 +9171,17 @@
           "unit": "Ohm"
         },
         {
-          "doc": "reconstruct the 3D bidirectional modal superposition electric field on the mesh under port 1 excitation",
+          "doc": "electric-field reconstruction: \"basis\" (default: compact 2D slice modal basis + segment amplitudes), \"none\" (S-parameters only), or \"3d\" (full 3D volumetric reconstruction on the mesh; also accepts bool false -> \"none\", true -> \"3d\")",
           "kind": {
-            "default": true,
-            "type": "bool"
+            "default": "basis",
+            "options": [
+              "none",
+              "basis",
+              "3d"
+            ],
+            "type": "choice"
           },
-          "label": "Reconstruct 3D electric field",
+          "label": "Electric field reconstruction mode",
           "name": "reconstruct_fields",
           "required": false,
           "unit": ""

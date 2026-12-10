@@ -28,8 +28,77 @@ use std::collections::BTreeMap;
 /// Allowed values for the `cavity` study `solver` parameter (`P7-1`).
 pub const CAVITY_SOLVER_CHOICES: [&str; 4] = ["auto", "direct", "ams_jd", "mixed_fp32"];
 
-/// Allowed values for the 2D `bloch_bands` `polarization` parameter (`P3-1`).
+/// Allowed values for the `bloch_bands` polarization parameter (`TM` / `TE`).
 pub const BLOCH_BANDS_POL_CHOICES: [&str; 2] = ["tm", "te"];
+
+/// Allowed values for the `eme` study `reconstruct_fields` parameter.
+pub const EME_RECONSTRUCT_FIELDS_CHOICES: [&str; 3] = ["none", "basis", "3d"];
+
+/// Field reconstruction mode for [`Study::Eme`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EmeFieldMode {
+    /// Emit S-parameters and unique-slice modal overlaps only (no 3D fields or generative basis).
+    None,
+    /// Emit compact generative [`nyx_physics::EmeFieldBasis`] for analytical on-demand 2D slices & apertures.
+    #[default]
+    Basis,
+    /// Reconstruct full 3D volumetric fields across the 3D mesh under port 1 excitation.
+    ThreeD,
+}
+
+impl EmeFieldMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "none" => Ok(Self::None),
+            "basis" => Ok(Self::Basis),
+            "3d" => Ok(Self::ThreeD),
+            other => Err(format!("unknown reconstruct_fields mode '{other}' (expected 'none', 'basis', or '3d')")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Basis => "basis",
+            Self::ThreeD => "3d",
+        }
+    }
+}
+
+impl From<bool> for EmeFieldMode {
+    fn from(b: bool) -> Self {
+        if b {
+            Self::ThreeD
+        } else {
+            Self::None
+        }
+    }
+}
+
+impl serde::Serialize for EmeFieldMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for EmeFieldMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = EmeFieldMode;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("'none', 'basis', '3d', or a legacy boolean")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(EmeFieldMode::from(v))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                EmeFieldMode::parse(v).map_err(serde::de::Error::custom)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
 
 /// One k-point `(kx, kz)` on a 2D Brillouin-zone sweep path (`Study::BlochBands`).
 #[derive(Clone, Debug, PartialEq)]
@@ -442,7 +511,7 @@ pub enum Study {
         y_range: Option<[f64; 2]>,
         port_modes: usize,
         port_z0_ohm: f64,
-        reconstruct_fields: bool,
+        reconstruct_fields: EmeFieldMode,
     },
     /// 3D frequency-domain nonlinear Harmonic Balance & Coupled-Wave FEM (`"nonlinear_driven"`, ADR 143):
     /// single-tone `chi3` Kerr + TPA + FCA/FCD (with `power_ramp` and `arclength` bistability continuation)
@@ -3142,7 +3211,8 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     "eme study requires positive finite port_z0_ohm (got {port_z0_ohm})"
                 )));
             }
-            let reconstruct_fields = sp.boolean("reconstruct_fields")?;
+            let rf_str = sp.choice_or_bool("reconstruct_fields", "none", "3d")?;
+            let reconstruct_fields = EmeFieldMode::parse(&rf_str).map_err(Error::invalid)?;
             Study::Eme {
                 freq,
                 n_target,

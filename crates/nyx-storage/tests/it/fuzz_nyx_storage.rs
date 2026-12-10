@@ -144,7 +144,7 @@ fn seed_corpus() -> &'static [Vec<u8>; 4] {
     SEEDS.get_or_init(|| {
         [
             build_v3_seed_bytes(),
-            build_seed_bytes(FieldStorageLayout::L1LegacyGzip3),
+            build_seed_bytes(FieldStorageLayout::L4ShuffleDeflatePacked),
             build_seed_bytes(FieldStorageLayout::L2ShuffleLzfPacked),
             build_seed_bytes(FieldStorageLayout::L3ContiguousPacked),
         ]

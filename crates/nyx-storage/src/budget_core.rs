@@ -101,6 +101,26 @@ pub fn packed_5d_slice_bytes_core(
     Ok((row_elems, row_bytes))
 }
 
+/// Computes `(row_elems, row_bytes)` for one mode slice of a 4D `[M, C, 2, N_dof]` nodal dataset.
+pub fn packed_4d_slice_bytes_core(
+    shape: [u64; 4],
+    mode_idx: u64,
+    max_dataset_bytes: u64,
+) -> Result<(u64, u64), BudgetErr> {
+    if mode_idx >= shape[0] {
+        return Err(BudgetErr::ModeOutOfBounds);
+    }
+    if shape[1] == 0 || shape[2] == 0 || shape[3] == 0 {
+        return Ok((0, 0));
+    }
+    let row_elems = shape[1].checked_mul(shape[2]).and_then(|v| v.checked_mul(shape[3])).ok_or(BudgetErr::Overflow)?;
+    let row_bytes = row_elems.checked_mul(8).ok_or(BudgetErr::Overflow)?;
+    if row_bytes > max_dataset_bytes {
+        return Err(BudgetErr::ExceedsBudget);
+    }
+    Ok((row_elems, row_bytes))
+}
+
 /// Computes `(mode_elems, mode_bytes, start_offset)` for a 1D packed dataset slice given `tail = [C, N_c, N_v, ri]`.
 ///
 /// Rejects negative `tail[i]` with [`BudgetErr::NegativeDimension`] instead of clamping to zero.
@@ -199,6 +219,11 @@ mod tests {
         assert_eq!(packed_5d_slice_bytes_core([2, 3, 4, 5, 2], 2, 10_000), Err(BudgetErr::ModeOutOfBounds));
         assert_eq!(packed_5d_slice_bytes_core([2, 3, 4, 5, 2], 1, 959), Err(BudgetErr::ExceedsBudget));
         assert_eq!(packed_5d_slice_bytes_core([2, 3, 4, 5, 2], 1, 960), Ok((120, 960)));
+
+        assert_eq!(packed_4d_slice_bytes_core([2, u64::MAX, 0, 4], 1, 1024), Ok((0, 0)));
+        assert_eq!(packed_4d_slice_bytes_core([2, 3, 2, 5], 2, 10_000), Err(BudgetErr::ModeOutOfBounds));
+        assert_eq!(packed_4d_slice_bytes_core([2, 3, 2, 5], 1, 239), Err(BudgetErr::ExceedsBudget));
+        assert_eq!(packed_4d_slice_bytes_core([2, 3, 2, 5], 1, 240), Ok((30, 240)));
 
         assert_eq!(packed_shape_from_tail_core(400, [2, 10, 5, 2]), Ok(([2, 2, 10, 5, 2], false)));
         assert_eq!(packed_shape_from_tail_core(400, [0, 10, 5, 2]), Ok(([0, 0, 10, 5, 2], true)));

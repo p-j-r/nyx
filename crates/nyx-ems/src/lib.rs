@@ -76,10 +76,10 @@ pub use eme::{
     eme_interface_couplings, eme_length_sweep, eme_length_sweep_with_options, eme_mode_sweep,
     eme_mode_sweep_with_options, eme_nominal_segment_lengths, eme_periodicity_sweep,
     eme_periodicity_sweep_with_options, eme_set_spec_segment_lengths, eme_slice_classifications,
-    evaluate_eme_length_sensitivity_from_data, solve_eme, solve_eme_cascade, EmeAssembly, EmeCascade, EmeCascadeNode,
-    EmeData, EmeGratingCoupling, EmeGridSpec, EmeInterfaceCoupling, EmeInterfaceOverlap, EmeModeClassification,
-    EmeSweepExtremum, EmeSweepPoint, EmeSweepPortPeaks, EmeSweepReport, EmeUniqueSliceSummary, EME_DATA_KEY,
-    EME_GRID_KIND_CHOICES,
+    evaluate_eme_length_sensitivity_from_data, solve_eme, solve_eme_cascade, EmeAssembly, EmeBasisSegment,
+    EmeBasisSlice, EmeCascade, EmeCascadeNode, EmeData, EmeFieldBasis, EmeGratingCoupling, EmeGridSpec,
+    EmeInterfaceCoupling, EmeInterfaceOverlap, EmeModeClassification, EmeSweepExtremum, EmeSweepPoint,
+    EmeSweepPortPeaks, EmeSweepReport, EmeUniqueSliceSummary, EME_DATA_KEY, EME_GRID_KIND_CHOICES,
 };
 pub use excitation::{BeamModel, Excitation, ExcitationSpec, PreparedExcitation};
 pub use fdm::find_resonances_fdm;
@@ -126,11 +126,12 @@ pub use ports::{
     assemble_lumped_ports_3d, assemble_waveports_3d, validate_port_contacts_3d, AssembledLumpedPort, AssembledWavePort,
 };
 pub use problem::{
-    decode, symmetry_facet_flags, BlochBandsSpec, BlochKPoint, BranchTerminalGeom, DiffractionPortBc, LumpedElementBc,
-    LumpedElementTopology, LumpedJjBc, LumpedPortBc, LumpedPortSource, PlanarIeSpec, Problem, Sheet2dBc, Study,
-    SurfaceImpedanceBc, Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc, BLOCH_BANDS_POL_CHOICES,
-    CAVITY_SOLVER_CHOICES, DRIVEN_SOLVER_CHOICES, DRIVEN_SWEEP_MODE_CHOICES, IBC_MODE_CHOICES,
-    PLANAR_IE_SOLVER_CHOICES, PLANAR_IE_SWEEP_MODE_CHOICES, SYMMETRY_CHOICES, TD_BACKEND_CHOICES, TD_PRECISION_CHOICES,
+    decode, symmetry_facet_flags, BlochBandsSpec, BlochKPoint, BranchTerminalGeom, DiffractionPortBc, EmeFieldMode,
+    LumpedElementBc, LumpedElementTopology, LumpedJjBc, LumpedPortBc, LumpedPortSource, PlanarIeSpec, Problem,
+    Sheet2dBc, Study, SurfaceImpedanceBc, Symmetry, TdBackend, TdPrecision, ThermoOpticDomain, WavePortBc,
+    BLOCH_BANDS_POL_CHOICES, CAVITY_SOLVER_CHOICES, DRIVEN_SOLVER_CHOICES, DRIVEN_SWEEP_MODE_CHOICES,
+    EME_RECONSTRUCT_FIELDS_CHOICES, IBC_MODE_CHOICES, PLANAR_IE_SOLVER_CHOICES, PLANAR_IE_SWEEP_MODE_CHOICES,
+    SYMMETRY_CHOICES, TD_BACKEND_CHOICES, TD_PRECISION_CHOICES,
 };
 pub use qnm::{
     assemble_dispersive_qnm, solve_dispersive_qnm, solve_dispersive_qnm_modes, DispersiveQnmAssembly,
@@ -482,11 +483,12 @@ impl Physics for Ems {
                         "reference impedance Z_0 for S-to-Z/Y conversion when no waveport z0_ohm is set",
                     )
                     .range(Some(f64::MIN_POSITIVE), None),
-                    ParamDesc::boolean(
+                    ParamDesc::choice(
                         "reconstruct_fields",
-                        "Reconstruct 3D electric field",
-                        true,
-                        "reconstruct the 3D bidirectional modal superposition electric field on the mesh under port 1 excitation",
+                        "Electric field reconstruction mode",
+                        &EME_RECONSTRUCT_FIELDS_CHOICES,
+                        "basis",
+                        "electric-field reconstruction: \"basis\" (default: compact 2D slice modal basis + segment amplitudes), \"none\" (S-parameters only), or \"3d\" (full 3D volumetric reconstruction on the mesh; also accepts bool false -> \"none\", true -> \"3d\")",
                     ),
                     sym_param(),
                 ],
