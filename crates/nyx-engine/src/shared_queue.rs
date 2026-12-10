@@ -1321,28 +1321,39 @@ fn fail_item_with_error(dir: &Path, message: String, file_mode: u32) {
 }
 
 #[cfg(feature = "hdf5")]
+#[derive(Clone, Copy)]
+struct PublishBudget {
+    max_slots: usize,
+    thread_budget: usize,
+    ram_budget_bytes: u64,
+}
+
+#[cfg(feature = "hdf5")]
 fn publish_status_files(
     q: &SharedQueue,
     waiting: &[&Item],
     active_slots: &[ActiveSlot],
-    max_slots: usize,
-    thread_budget: usize,
-    ram_budget_bytes: u64,
+    budget: PublishBudget,
     lease: &Lease,
+    last_published_order: &mut Option<Vec<String>>,
 ) -> bool {
     if lease.is_lost() || !lease.beat() {
         return false;
     }
     let file_mode = q.file_mode();
-    let ids: Vec<&str> = waiting.iter().map(|i| i.request.id.as_str()).collect();
-    let _ = write_atomic(&q.root.join("order.json"), json!(ids).to_string().as_bytes(), file_mode);
+    let ids: Vec<String> = waiting.iter().map(|i| i.request.id.clone()).collect();
+    if last_published_order.as_ref() != Some(&ids)
+        && write_atomic(&q.root.join("order.json"), json!(ids).to_string().as_bytes(), file_mode).is_ok()
+    {
+        *last_published_order = Some(ids);
+    }
     let status = RunnerStatus {
         active_slots: active_slots.len(),
-        max_slots,
+        max_slots: budget.max_slots,
         active_threads: active_slots.iter().map(|s| s.threads).sum(),
-        thread_budget,
+        thread_budget: budget.thread_budget,
         reserved_ram_bytes: active_slots.iter().map(|s| s.reserved_bytes).sum(),
-        ram_budget_bytes,
+        ram_budget_bytes: budget.ram_budget_bytes,
         fast_lane_active: active_slots.iter().any(|s| s.fast_lane),
         queue_depth: waiting.len(),
         slots: active_slots
@@ -1612,6 +1623,7 @@ pub fn run_queue(workspace: &Path, o: &RunnerOptions) -> Result<(), String> {
     let mut active_slots: Vec<ActiveSlot> = Vec::new();
     let mut in_flight: BTreeSet<String> = BTreeSet::new();
     let mut memory_wait_since: BTreeMap<String, Instant> = BTreeMap::new();
+    let mut last_published_order: Option<Vec<String>> = None;
     let (done_tx, done_rx) = std::sync::mpsc::channel::<SlotOutcome>();
 
     loop {
@@ -1709,8 +1721,9 @@ pub fn run_queue(workspace: &Path, o: &RunnerOptions) -> Result<(), String> {
         let ram_budget_bytes = probe_mem
             .map(|(total, _)| ((total as f64) * plan.memory_ceiling_fraction) as u64)
             .unwrap_or(plan.memory_budget_bytes);
+        let budget = PublishBudget { max_slots, thread_budget, ram_budget_bytes };
 
-        if !publish_status_files(&q, &waiting, &active_slots, max_slots, thread_budget, ram_budget_bytes, &lease) {
+        if !publish_status_files(&q, &waiting, &active_slots, budget, &lease, &mut last_published_order) {
             terminate_all_slots_and_join(&mut active_slots);
             return Ok(());
         }
@@ -1915,10 +1928,9 @@ pub fn run_queue(workspace: &Path, o: &RunnerOptions) -> Result<(), String> {
                     &q,
                     &remaining_waiting,
                     &active_slots,
-                    max_slots,
-                    thread_budget,
-                    ram_budget_bytes,
+                    budget,
                     &lease,
+                    &mut last_published_order,
                 ) {
                     terminate_all_slots_and_join(&mut active_slots);
                     return Ok(());
