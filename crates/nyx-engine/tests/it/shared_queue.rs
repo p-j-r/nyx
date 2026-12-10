@@ -494,11 +494,12 @@ fn lease_loss_cancels_running_solver_child_and_suppresses_state_and_order_writes
     let id = submit_from_a_process(&ws, &slow, &[]);
     wait_for("slow item running in solver child", 90, || {
         q.item(&id).and_then(|i| i.state).is_some_and(|s| s.state == "running" && s.child_pid.is_some())
+            && q.runner_status().is_some_and(|st| st.active_slots == 1 && st.queue_depth == 0)
     });
 
-    // Replace order.json with a sentinel and steal runner.lock with a foreign token while the solver child is running
+    // Steal runner.lock with a foreign token BEFORE planting the order.json sentinel so the active
+    // coordinator cannot overwrite order.json in the window between the two writes.
     let order_path = q.root().join("order.json");
-    std::fs::write(&order_path, b"[\"sentinel-owner\"]").unwrap();
     let foreign = json!({
         "version": 1,
         "pid": std::process::id(),
@@ -512,6 +513,7 @@ fn lease_loss_cancels_running_solver_child_and_suppresses_state_and_order_writes
         "seq": 1
     });
     std::fs::write(q.root().join("runner.lock"), foreign.to_string()).unwrap();
+    std::fs::write(&order_path, b"[\"sentinel-owner\"]").unwrap();
 
     // Give the stale queue worker time to detect lease loss, kill its child, and exit without overwriting state.json or order.json
     let orig_lease: Value =
@@ -751,9 +753,9 @@ fn ram_backfill_and_borrowable_p1_fast_lane_and_multi_slot_lease_loss() {
     wait_for("both slow slots have live child PIDs", 60, || {
         q_ll.item(&s_a).and_then(|i| i.state).is_some_and(|s| s.state == "running" && s.child_pid.is_some())
             && q_ll.item(&s_b).and_then(|i| i.state).is_some_and(|s| s.state == "running" && s.child_pid.is_some())
+            && q_ll.runner_status().is_some_and(|st| st.active_slots == 2 && st.queue_depth == 0)
     });
     let order_path = q_ll.root().join("order.json");
-    std::fs::write(&order_path, b"[\"sentinel-multi\"]").unwrap();
     let foreign = json!({
         "version": 1,
         "pid": std::process::id(),
@@ -767,6 +769,7 @@ fn ram_backfill_and_borrowable_p1_fast_lane_and_multi_slot_lease_loss() {
         "seq": 1
     });
     std::fs::write(q_ll.root().join("runner.lock"), foreign.to_string()).unwrap();
+    std::fs::write(&order_path, b"[\"sentinel-multi\"]").unwrap();
     runner_ll.join().unwrap();
     assert_eq!(std::fs::read_to_string(&order_path).unwrap(), "[\"sentinel-multi\"]");
     for id in [&s_a, &s_b] {
