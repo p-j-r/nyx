@@ -1,18 +1,44 @@
 # nyx
 
-A desktop application for finite-element photonics and phononics (waveguide modes, effective index, polarization, vibration modes, anchor loss,
-cavities, heat and electrostatics), written in Rust. The numerics are pure Rust (`femcore`, three physics crates on top of it); no Python is needed to
-build or run anything (tests and CI use Python 3.12 with `h5py` and `numpy` to check the results files against a second HDF5 reader). There are three ways to drive one engine: the **window**, **scripts** (`*.nys`, Python syntax) and an **MCP server** for AI hosts.
-Every action is an engine command with a JSON Schema (one page each in [`docs/api`](docs/api)), so the three front-ends do the same things.
+**Light, sound and microwave simulation in one open, scriptable workbench.**
+
+nyx is a desktop and headless simulation workbench for photonics, phononics, MEMS and superconducting quantum circuits, written in Rust. Optical,
+elastic, piezoelectric, electrostatic, thermal and microwave physics share one geometry, one mesh pipeline and one results format, in the frequency domain
+and the time domain, so a coupled problem (an optomechanical resonator, a piezoelectric transducer, a qubit chip) is one project and not three tools joined by
+scripts. The numerics are pure Rust (`femcore`, three physics crates on top of it); no Python is needed to build or run anything (tests and CI use Python 3.12
+with `h5py` and `numpy` to check the results files against a second HDF5 reader). There are three ways to drive one engine: the **window**, **scripts**
+(`*.nys`, Python syntax) and an **MCP server** for AI hosts. Every action is an engine command with a JSON Schema (one page each in [`docs/api`](docs/api)),
+so the three front-ends do the same things.
+
+## Why nyx
+
+* **One model, several physics.** Optics (`ems`), elastic waves and piezoelectrics (`sms`), and electrostatics, heat and magnetostatics (`dfs`) are studies of
+  the same project. Coupling between them (heat sources, piezoelectric fields, optomechanics) happens inside the engine, with no file hand-offs.
+* **Frequency and time domain.** Modes, cavities, Bloch bands, driven S-parameters and eigenmode expansion (EME) sit next to FDTD and DGTD solvers, with a GPU
+  path (`--features gpu`) for the time-domain ones.
+* **Gradients for design.** `sensitivity_run` and `optimize_run` give exact discrete-adjoint gradients and gradient-based optimisation (L-BFGS, NCG, MMA) over
+  shape parameters, material scalars, EME segment lengths and filtered topology densities, with a finite-difference check (`fd_check`) built in.
+* **Verification is part of the repository.** Closed-form and golden-file tests, grid-convergence checks (`convergence_check`), upper and lower bounds
+  for capacitance, cited cross-code and experimental validation datasets under the ASME V&V 20 rule (`benchmarks/validation`), a three-tier CI, and a Lean 4
+  formal track (`formal/`). The same input gives the same numbers for any thread count.
+* **Built to be scripted and driven by agents.** One command catalogue behind the window, `*.nys` scripts, a zero-dependency Python client and an MCP server;
+  jobs run in cancellable worker processes, and recorded runs keep their log and results file.
+* **Self-contained and open.** One pure-Rust build with no C libraries, licence server or external HDF5; dual licensed (AGPL-3.0 or commercial).
+
+**When nyx is not the right tool.** nyx is research software at version 0.8, before 1.0: project files carry a `format` number and a file of another format is
+refused, not converted. Solid mechanics is linear (no contact or nonlinear solids). Geometry comes from nyx's own parametric kernel, GDS (`import_gds`) and PLC
+files; STEP is export only (`export_step`). The `results.xdmf` index is for nyx and its tools, not for ParaView or VisIt. See [Limits](#limits).
+
+## Layout
 
 ```
 crates/geom           geometry kernel: parametric wafer-frame models, named regions, selectors
 crates/femcore        the FEM core: meshes, meshing and adaptation, linear algebra (sparse, eigen, multigrid), finite-element basics, materials
 crates/nyx-physics    the Physics trait, the problem envelope, descriptors, SolveResult, JSON Schemas
-crates/nyx-dfs        diffusion: electrostatics, heat transfer (stationary, transient)
-crates/nyx-sms        solid mechanics: static, eigenfrequencies, axisymmetric eigenfrequencies, waveguide modes; fixed, load, low-reflecting, PML, Floquet conditions
-crates/nyx-ems        EM waves: waveguide modes, axisymmetric modes, cavity eigenfrequencies; PML, Floquet, magnetic wall
-crates/nyx-analysis   analyses of a result: polarization (Stokes, Poincare sphere), figures of modes (SVG, PNG)
+crates/nyx-dfs        diffusion: electrostatics, conduction, heat transfer (stationary, transient, harmonic), magnetostatics, magnetodynamics; open boundaries (infinite elements, planar BEM)
+crates/nyx-sms        solid mechanics: static, eigenfrequencies, axisymmetric eigenfrequencies, waveguide modes, driven response, piezoelectric coupling; fixed, load, low-reflecting, PML, Floquet conditions
+crates/nyx-ems        EM waves: waveguide modes, axisymmetric modes, cavity eigenfrequencies, driven sweeps, Bloch, EME, nonlinear, FDTD, DGTD; PML, Floquet, magnetic wall
+crates/nyx-analysis   analyses of a result: polarization (Stokes, Poincare sphere), figures of modes (SVG, PNG), cQED analyses and circuit quantisation
 crates/nyx-store      workspaces, workflows, experiments and run records (JSON)
 crates/nyx-storage    the pure-Rust HDF5 results file engine (read and write, packed layout)
 crates/nyx-engine     the Engine: project, commands, jobs and queue, sweeps, results files (HDF5), guide cards
@@ -102,15 +128,27 @@ parent folder.
 
 | Physics | Studies and features |
 |---|---|
-| `dfs` | **Electrostatics** 2D/3D (per-domain eps_r, space charge, potential, ground, surface charge, energy, capacitance). **Heat transfer**, stationary and transient, 2D/3D (k, rho, Cp, Q, temperature, flux, convection; exact semi-discrete solution, BDF2 for large models) |
-| `sms` | **Static** (plane stress or strain, 3D), **eigenfrequencies**, **axisymmetric eigenfrequencies** (bodies of revolution on the (r, z) half plane, axis conditions, cylindrical absorbing layers), **waveguide modes** (`modes`, 2.5D elastic waves `exp(-j q y)` on the 2D (x, z) cross-section at wavevector `q`); fixed constraints, boundary loads, thermal expansion; low-reflecting boundaries, PML, Floquet-periodic pairs; per mode frequency parts and energy shares per component and region |
-| `ems` | **Waveguide modes** (full-vector Nedelec(2)+P2 on the cross-section, complex neff and Q with PML, tilted anisotropic crystals), **axisymmetric modes**, **cavity eigenfrequencies** (Nedelec edge elements of degree 1 and 2 on tetrahedra, optional curved cells), PML, Floquet-periodic pairs (Bloch dispersion), magnetic walls |
+| `dfs` | **Electrostatics** 2D/3D (per-domain eps_r, space charge, potential, ground, surface charge, energy, capacitance). **Heat transfer**, stationary and transient, 2D/3D (k, rho, Cp, Q, temperature, flux, convection; exact semi-discrete solution, BDF2 for large models). **Conduction**, harmonic heat, **magnetostatics** and **magnetodynamics**, with axisymmetric forms of several studies. Open boundaries by far-field conditions, infinite elements or mesh-free planar BEM |
+| `sms` | **Static** (plane stress or strain, 3D), **eigenfrequencies**, **axisymmetric eigenfrequencies** (bodies of revolution on the (r, z) half plane, axis conditions, cylindrical absorbing layers), **waveguide modes** (`modes`, 2.5D elastic waves `exp(-j q y)` on the 2D (x, z) cross-section at wavevector `q`); fixed constraints, boundary loads, thermal expansion; low-reflecting boundaries, PML, Floquet-periodic pairs; per mode frequency parts and energy shares per component and region. **Driven** harmonic response and coupled **piezoelectric** systems, with frequency sweeps by reduced-order model (`prom`), adaptive AAA or a uniform grid |
+| `ems` | **Waveguide modes** (full-vector Nedelec(2)+P2 on the cross-section, complex neff and Q with PML, tilted anisotropic crystals), **axisymmetric modes**, **cavity eigenfrequencies** (Nedelec edge elements of degree 1 and 2 on tetrahedra, optional curved cells), PML, Floquet-periodic pairs (Bloch dispersion), magnetic walls. **Driven** frequency sweeps (S-parameters; lumped, wave and Floquet ports; surface impedance; lumped Josephson junctions; reduced-order models), **Bloch** (3D Floquet-Bloch) and **Bloch bands** (2D photonic-crystal dispersion), **EME** (eigenmode-expansion cascades, with `eme_sweep`), **nonlinear** harmonic balance (chi2 and chi3: harmonic generation, Kerr, two-photon absorption), **FDTD** (Yee grid, subpixel smoothing, CPML and ADE-PML, mode sources) and **DGTD** (curved elements, local time stepping), and **planar integral-equation** studies of layered chips (2.5D, in a PEC enclosure) |
 
 Elements are P1/P2 Lagrange on triangles and tetrahedra (Nedelec for the waves). Stiffness, thermal expansion, conductivity, permittivity and the
 photoelastic tensor are full tensors with Euler-angle orientation (`crates/femcore/tests/anisotropic.rs`). The solvers are checked against
 closed forms (waveguides, cavities, beams, plates, bars) and against golden files (`crates/nyx-{dfs,sms,ems}/tests/golden`, `crates/geom/golden`); the physics
 crates' tests say what each is checked against. Brillouin scattering and the chips built on it were removed
 (`docs/history/adr/0024-brillouin-and-chips-removed.md`; the last state with them is the tag `sbs-last`; backward Stokes & optomechanics later returned per [analysis-optomech-uq-vf](docs/knowledge/features/analysis-optomech-uq-vf.md)).
+
+**Design and optimisation.** `sensitivity_run` evaluates a scalar or composite objective (`weighted_sum`, `smooth_min`) and its exact discrete-adjoint gradient with
+respect to named CAD parameters, material scalars, EME segment lengths and cellwise topology densities (Helmholtz filter, Heaviside projection), without
+finite-difference solve loops; `fd_check` compares it with central differences. `optimize_run` drives the same gradients with L-BFGS, nonlinear conjugate
+gradients or MMA (with volume-fraction constraints and projection-sharpness continuation), and can write a checkpoint. The FDTD solver has its own two-pass
+adjoint. See [`docs/api/sensitivity_run.md`](docs/api/sensitivity_run.md), [`docs/api/optimize_run.md`](docs/api/optimize_run.md) and the feature card
+[`docs/knowledge/features/multiphysics-adjoint-amr.md`](docs/knowledge/features/multiphysics-adjoint-amr.md).
+
+**Circuits and cQED.** The cQED analyses of `nyx-analysis` (capacitance matrix with upper and lower bounds, energy-participation ratios, Hamiltonian, TLS
+participation, network analysis with Touchstone files, piezo resonators, `uq_cqed`) and the circuit commands (`circuit_quantize`, `circuit_sweep`,
+`circuit_inspect`, `circuit_export`) turn field solutions into circuit models and quantised Hamiltonians. See
+[`docs/knowledge/features/analysis-cqed-circuit.md`](docs/knowledge/features/analysis-cqed-circuit.md).
 
 **Analyses.** Every optical mode study returns the Stokes parameters and the Poincare-sphere point of each mode, computed from the complex field the solver
 found (degree of polarization, ellipticity and orientation, TE and longitudinal shares, a class, and the resolved pair for degenerate modes): the `analyse`
@@ -182,7 +220,7 @@ shapes; several solutions become a temporal collection. A test resolves every re
 
 ## Limits
 
-* Linear materials only (no contact or nonlinear solids). Absorbing layers (complex coordinate stretching) are available for the wave modes and for solid
+* Solid mechanics is linear (no contact or nonlinear solids); nonlinear optics (chi2, chi3) is a study of `ems`. Absorbing layers (complex coordinate stretching) are available for the wave modes and for solid
   eigenfrequencies; low-reflecting boundaries need a search frequency (they make the problem quadratic) and cannot be combined with periodic conditions yet.
 * The 2D figure kinds (`gallery`, `components`) are drawn for mode studies with a vector field (displacement or electric field); sweep curves and the
   axisymmetric half plane are not drawn. The 3D kinds (`slice3d`, `cutaway3d`, `isosurface3d`, `mesh3d`, see `docs/api/figure.md`) draw an expression of a 3D result.
