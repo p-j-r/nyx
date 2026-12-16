@@ -321,7 +321,7 @@ jobs:
     needs: tier2_pr_merge
     if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.run_tier3)
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 210
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
@@ -567,23 +567,23 @@ jobs:
             build_jobs: "2"
             targets: "fuzz_nyx_storage::fuzz_nyx_storage_arbitrary_bytes_no_panic fuzz_nyx_storage::fuzz_nyx_storage_mutated_hdf5_images_and_budgets_no_panic"
           - pkg: nyx-script
-            build_jobs: "2"
+            build_jobs: "1"
             targets: "fuzz_script_trace::fuzz_trace_guard_and_formula_parse_no_panic fuzz_script_trace::fuzz_kernel_timeout_and_bounded_printer_no_panic"
           - pkg: nyx-engine
-            build_jobs: "2"
+            build_jobs: "1"
             targets: "fuzz_path_and_archive::fuzz_path_guard_and_material_validation_no_panic fuzz_path_and_archive::fuzz_archive_raw_and_crafted_zips_no_panic"
           - pkg: nyx-mcp
-            build_jobs: "2"
+            build_jobs: "1"
             targets: "fuzz_mcp_framing::fuzz_read_bounded_line_arbitrary_bytes_and_chunking fuzz_mcp_framing::fuzz_pump_reader_json_rpc_and_overload_invariants fuzz_mcp_framing::fuzz_session_name_backlog_and_session_cap_no_panic"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Ensure C++ compiler and GNU gold linker for libFuzzer + ASan
+      - name: Ensure C++ compiler and LLD linker for libFuzzer + ASan
         run: |
-          if ! command -v ld.gold >/dev/null 2>&1 || ! command -v c++ >/dev/null 2>&1; then
+          if ! command -v ld.lld >/dev/null 2>&1 || ! command -v c++ >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends binutils-gold g++
+            sudo apt-get install -y --no-install-recommends lld g++
           fi
 
       - name: Install Rust nightly for libFuzzer/ASan
@@ -624,6 +624,9 @@ jobs:
           opt-level = 1
           debug = false
           EOF
+          if [ ! -f /tmp/bolero-swap ]; then
+            sudo fallocate -l 8G /tmp/bolero-swap && sudo chmod 600 /tmp/bolero-swap && sudo mkswap /tmp/bolero-swap && sudo swapon /tmp/bolero-swap || true
+          fi
           df -h / && free -h
 
       - name: Run time-boxed (900s/target) Bolero LibFuzzer + ASan campaigns
@@ -637,7 +640,8 @@ jobs:
           CARGO_PROFILE_DEV_INCREMENTAL: "false"
           CARGO_PROFILE_FUZZ_CODEGEN_UNITS: "16"
           # Override `cargo-bolero 0.13.0`'s forced `-Clink-dead-code` flag so `rustc +nightly` does not monomorphize unreachable SIMD lanes in `pulp v0.22.3` (`error[E0080]: CheckSameSize`).
-          RUSTFLAGS: "-Clink-dead-code=no"
+          # Use LLD (`-fuse-ld=lld`) so heavy ASan+SanCov links fit comfortably in memory on 16 GB runners.
+          RUSTFLAGS: "-Clink-dead-code=no -Clink-arg=-fuse-ld=lld"
         run: |
           set -euo pipefail
           for target in ${TARGETS}; do
