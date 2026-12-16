@@ -94,6 +94,27 @@ impl<'a> Params<'a> {
         }
     }
 
+    /// Choice parameter with legacy JSON `bool` alias support (`false -> false_val`, `true -> true_val`).
+    pub fn choice_or_bool(&self, name: &str, false_val: &str, true_val: &str) -> Result<String, Error> {
+        let desc = self.desc(name)?;
+        match (self.given(name), &desc.kind) {
+            (Some(v), ParamKind::Choice { options, .. }) => {
+                if let Some(b) = v.as_bool() {
+                    return Ok(if b { true_val } else { false_val }.to_string());
+                }
+                let s = v.as_str().ok_or_else(|| {
+                    Error::invalid(format!("parameter '{name}' must be one of {}", options.join(", ")))
+                })?;
+                if !options.iter().any(|o| o == s) {
+                    return Err(Error::invalid(format!("'{s}' is not one of {}", options.join(", "))));
+                }
+                Ok(s.to_string())
+            }
+            (None, ParamKind::Choice { default, .. }) => Ok(default.clone()),
+            _ => self.text(name),
+        }
+    }
+
     pub fn vector(&self, name: &str) -> Result<Vec<f64>, Error> {
         let desc = self.desc(name)?;
         match (self.given(name), &desc.kind) {

@@ -178,7 +178,7 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
             y_range: None,
             port_modes: 0,
             port_z0_ohm: 50.0,
-            reconstruct_fields: true,
+            reconstruct_fields: nyx_ems::EmeFieldMode::ThreeD,
         },
         2,
     );
@@ -206,7 +206,7 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
         y_range: None,
         port_modes: 0,
         port_z0_ohm: 50.0,
-        reconstruct_fields: false,
+        reconstruct_fields: nyx_ems::EmeFieldMode::None,
     };
     let res_eme_5single = run(&ex3_3db, &p_eme_5single, &progress).expect("EME 1-segment 5-mode coupler solve");
     let dp_multi = DrivenPortData::of(&res_eme_multi).unwrap();
@@ -230,7 +230,7 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
         y_range: None,
         port_modes: 0,
         port_z0_ohm: 50.0,
-        reconstruct_fields: false,
+        reconstruct_fields: nyx_ems::EmeFieldMode::None,
     };
     let res_eme = run(&ex3_3db, &p_eme, &progress).expect("EME 1-segment 2-supermode coupler solve");
     let eme_data = EmeData::of(&res_eme).expect("EmeData");
@@ -316,7 +316,7 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
             y_range: None,
             port_modes: 0,
             port_z0_ohm: 50.0,
-            reconstruct_fields: false,
+            reconstruct_fields: nyx_ems::EmeFieldMode::None,
         },
         2,
     );
@@ -435,7 +435,7 @@ fn waveguide_step_and_adiabatic_taper_match_3d_driven_within_half_percent() {
             y_range: None,
             port_modes: 1,
             port_z0_ohm: 50.0,
-            reconstruct_fields: true,
+            reconstruct_fields: nyx_ems::EmeFieldMode::ThreeD,
         },
         2,
     );
@@ -539,7 +539,7 @@ fn waveguide_step_and_adiabatic_taper_match_3d_driven_within_half_percent() {
             y_range: None,
             port_modes: 1,
             port_z0_ohm: 50.0,
-            reconstruct_fields: false,
+            reconstruct_fields: nyx_ems::EmeFieldMode::None,
         },
         2,
     );
@@ -679,7 +679,7 @@ fn dbr_bragg_grating_1000_periods_binary_exponentiation_matches_abeles_tmm() {
                 y_range: None,
                 port_modes: 1,
                 port_z0_ohm: 50.0,
-                reconstruct_fields: false,
+                reconstruct_fields: nyx_ems::EmeFieldMode::None,
             },
             1,
         );
@@ -775,7 +775,7 @@ fn bent_waveguide_and_gyrotropic_biorthogonal_eme_and_network_touchstone() {
                 y_range: None,
                 port_modes: 1,
                 port_z0_ohm: 50.0,
-                reconstruct_fields: false,
+                reconstruct_fields: nyx_ems::EmeFieldMode::None,
             },
             2,
         );
@@ -808,7 +808,7 @@ fn bent_waveguide_and_gyrotropic_biorthogonal_eme_and_network_touchstone() {
             y_range: None,
             port_modes: 2,
             port_z0_ohm: 50.0,
-            reconstruct_fields: true,
+            reconstruct_fields: nyx_ems::EmeFieldMode::ThreeD,
         },
         2,
     );
@@ -917,7 +917,7 @@ fn repro_d1_1_eme_core_add_size_mmi() {
                 y_range: None,
                 port_modes: 2,
                 port_z0_ohm: 50.0,
-                reconstruct_fields: false,
+                reconstruct_fields: nyx_ems::EmeFieldMode::None,
             },
             2,
         );
@@ -990,7 +990,7 @@ fn repro_d1_2_unstructured_mmi_deduplicates_access_waveguides() {
             y_range: None,
             port_modes: 1,
             port_z0_ohm: 50.0,
-            reconstruct_fields: false,
+            reconstruct_fields: nyx_ems::EmeFieldMode::None,
         },
         1,
     );
@@ -1040,7 +1040,7 @@ fn d1_3_slice_mode_polarization_and_confinement_classification() {
             y_range: None,
             port_modes: 2,
             port_z0_ohm: 50.0,
-            reconstruct_fields: false,
+            reconstruct_fields: nyx_ems::EmeFieldMode::None,
         },
         2,
     );
@@ -1112,7 +1112,7 @@ fn d1_4_eme_length_sweep_peaks_and_omit_s_matrix() {
             y_range: None,
             port_modes: 1,
             port_z0_ohm: 50.0,
-            reconstruct_fields: false,
+            reconstruct_fields: nyx_ems::EmeFieldMode::None,
         },
         2,
     );
@@ -1178,7 +1178,7 @@ fn d2_1_eme_grating_coupled_mode_kappa_diagnostics() {
             y_range: None,
             port_modes: 1,
             port_z0_ohm: 50.0,
-            reconstruct_fields: false,
+            reconstruct_fields: nyx_ems::EmeFieldMode::None,
         },
         1,
     );
@@ -1274,7 +1274,7 @@ fn d2_1_eme_grating_coupled_mode_kappa_diagnostics() {
             y_range: None,
             port_modes: 1,
             port_z0_ohm: 50.0,
-            reconstruct_fields: false,
+            reconstruct_fields: nyx_ems::EmeFieldMode::None,
         },
         2,
     );
@@ -1359,7 +1359,7 @@ fn ws3_3_eme_taper_highest_guided_and_truncation_warnings() {
                 y_range: None,
                 port_modes: 1,
                 port_z0_ohm: 50.0,
-                reconstruct_fields: false,
+                reconstruct_fields: nyx_ems::EmeFieldMode::None,
             },
             1,
         );
@@ -1404,4 +1404,132 @@ fn ws3_3_eme_taper_highest_guided_and_truncation_warnings() {
         "expected eme_modes_above_n_target warning under Nearest with low n_target, log={:?}",
         res_near.log
     );
+}
+
+#[test]
+fn adaptive_taper_eme_refinement_and_simplex_guard() {
+    use femcore::mesh::cells::{CellMesh, CellType};
+
+    let lam0 = 1.55e-6;
+    let freq = C0 / lam0;
+    let z_grid = [0.0, 0.08e-6, 0.16e-6, 0.24e-6];
+    let x_base = [
+        -1.80e-6, -1.45e-6, -1.12e-6, -0.82e-6, -0.55e-6, -0.23e-6, -0.115e-6, 0.0, 0.115e-6, 0.23e-6, 0.55e-6,
+        0.82e-6, 1.12e-6, 1.45e-6, 1.80e-6,
+    ];
+    let sec_taper_base =
+        build_structured_2d_section(&x_base, &z_grid, |xc, _zc| if xc.abs() < 0.23e-6 { 2 } else { 1 });
+    let l_taper = 2.40e-6;
+    let taper_layers = vec![(Layer { thickness: l_taper, n: 12, domain_offset: 0, fill: None }, BTreeMap::new())];
+    let mut mesh3_taper = extrude_y_with_remap(&sec_taper_base, &taper_layers, 0.0).expect("extrude taper base");
+    let w_outer = 1.80e-6;
+    let hw0 = 0.23e-6;
+    let hw1 = 0.65e-6;
+    for v in 0..mesh3_taper.n_points() {
+        let x0 = mesh3_taper.points[3 * v];
+        let y = mesh3_taper.points[3 * v + 1];
+        let s = (y / l_taper).clamp(0.0, 1.0);
+        // Parabolic widening concentrates curvature/scattering along the taper
+        let hw_y = hw0 + (hw1 - hw0) * s * s;
+        let ax = x0.abs();
+        let x_new = if ax <= hw0 + 1e-12 {
+            x0 * (hw_y / hw0)
+        } else if ax < w_outer - 1e-12 {
+            let t_clad = (ax - hw0) / (w_outer - hw0);
+            x0.signum() * (hw_y + t_clad * (w_outer - hw_y))
+        } else {
+            x0
+        };
+        mesh3_taper.points[3 * v] = x_new;
+    }
+    mesh3_taper.check().expect("sloped parabolic taper mesh is valid");
+    tag_end_waveports(&mut mesh3_taper, 0.0, l_taper);
+    let ex_taper = Mesh::from_solver_mesh(&mesh3_taper).unwrap();
+
+    let taper_wps = vec![
+        WavePortBc { labels: vec![201], name: "in".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc {
+            labels: vec![202],
+            name: "out".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+        },
+    ];
+    let progress = femcore::progress::Progress::new();
+
+    // 1. Uniform baseline with N = 4 slices vs adaptive_taper with tight tolerance triggering interface bisection
+    let mut p_unif = Problem::new(
+        Study::Eme {
+            freq,
+            n_target: 2.5,
+            evanescent: false,
+            n_modes: 3,
+            grid: EmeGridSpec::Uniform { n_cells: 4, n_modes: None, bend_radius: None },
+            y_range: None,
+            port_modes: 1,
+            port_z0_ohm: 50.0,
+            reconstruct_fields: nyx_ems::EmeFieldMode::None,
+        },
+        2,
+    );
+    p_unif.materials.set(1, "eps_r", 2.56);
+    p_unif.materials.set(2, "eps_r", 6.25);
+    p_unif.waveports = taper_wps.clone();
+    let res_unif = run(&ex_taper, &p_unif, &progress).expect("uniform EME taper solve");
+    let data_unif = EmeData::of(&res_unif).unwrap();
+    assert_eq!(data_unif.total_segments, 4);
+
+    let mut p_adapt = p_unif.clone();
+    p_adapt.study = Study::Eme {
+        freq,
+        n_target: 2.5,
+        evanescent: false,
+        n_modes: 3,
+        grid: EmeGridSpec::AdaptiveTaper {
+            n_cells: 4,
+            adapt_tol: 1e-4,
+            max_adapt_passes: 3,
+            max_cells: 32,
+            n_modes: None,
+            bend_radius: None,
+        },
+        y_range: None,
+        port_modes: 1,
+        port_z0_ohm: 50.0,
+        reconstruct_fields: nyx_ems::EmeFieldMode::None,
+    };
+    let res_adapt = run(&ex_taper, &p_adapt, &progress).expect("adaptive_taper EME solve");
+    let data_adapt = EmeData::of(&res_adapt).unwrap();
+    assert!(
+        data_adapt.total_segments > 4 && data_adapt.total_segments <= 32,
+        "adaptive_taper should bisect high-scattering interfaces from 4 cells: got {}",
+        data_adapt.total_segments
+    );
+    let dp_adapt = DrivenPortData::of(&res_adapt).unwrap();
+    let s21_sq_adapt = c(dp_adapt.s_matrix[0][1][0][0], dp_adapt.s_matrix[0][1][0][1]).norm_sqr();
+    assert!(
+        s21_sq_adapt > 0.7 && s21_sq_adapt <= 1.0001,
+        "expected passive adiabatic transmission, got {s21_sq_adapt}"
+    );
+    assert!(data_adapt.unique_slices.len() <= data_adapt.total_segments, "slice deduplication tracks unique slices");
+    assert!(
+        res_adapt.log.first().is_some_and(|l| l.contains("segment(s)") && l.contains("BLAKE3 deduplicated")),
+        "expected EME cascade summary log line in {:?}",
+        res_adapt.log
+    );
+
+    // 2. Non-simplex (Prism) mesh must fail cleanly before EME assembly without panicking
+    let mut prism = CellMesh::<3>::new();
+    prism.points =
+        vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 1.0]];
+    prism.types.push(CellType::Prism);
+    prism.conn.extend_from_slice(&[0, 1, 2, 3, 4, 5]);
+    prism.offsets.push(6);
+    prism.label.push(1);
+    let non_simplex = Mesh::D3(prism);
+    let err = run(&non_simplex, &p_adapt, &progress).unwrap_err();
+    let msg = err.to_string().to_lowercase();
+    assert!(msg.contains("simplex") || msg.contains("eme"), "unexpected non-simplex EME error: {err}");
 }
