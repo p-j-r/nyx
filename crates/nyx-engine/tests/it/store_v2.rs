@@ -329,6 +329,7 @@ fn ws2_persistence_masks_filter_disk_without_mutating_ram() {
         "add_absorbing_layer",
         json!({ "name": "pml", "coord": "cartesian", "thickness": 2.0e-7, "layers": 2 }),
     );
+    call(&mut e, "add_pml_conditions", json!({ "physics": "ems", "auto_scale": true }));
     call(&mut e, "set_mesh", json!({ "h": 1.2e-7 }));
 
     call(&mut e, "store_save", json!({ "workspace": ws.to_str().unwrap(), "workflow": "masked" }));

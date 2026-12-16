@@ -333,7 +333,9 @@ fn tier_b_over_60k_ems_cavity_and_driven_match_residual_and_qoi_across_factor_th
                 max_hdm_solves: 4,
                 strict_prom_tol: false,
                 seed_freqs_hz: vec![],
-                solver: "auto".into(),
+                // Explicit complex-symmetric `LBL^T` direct factorization avoids `"auto"` -> `ams_fgmres`
+                // (`rtol = 1e-8`) while staying within the 7 GB macOS runner memory budget.
+                solver: "lblt".into(),
                 blr_tol: 0.0,
                 sweep_mode: "auto".into(),
                 aaa_tol: 1e-3,

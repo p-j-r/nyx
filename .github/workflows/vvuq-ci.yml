@@ -555,20 +555,25 @@ jobs:
     if: github.event_name == 'schedule' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.run_formal)
     # Pin Ubuntu 24.04 because Ubuntu 26.04 (rolling out under `ubuntu-latest`) dropped `binutils-gold`, which `cargo-bolero 0.13.0` requires (`-Clink-arg=-fuse-ld=gold`).
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
           - pkg: geom
+            build_jobs: "2"
             targets: "fuzz_gds::fuzz_gds_raw_bytes_no_panic fuzz_gds::fuzz_gds_structured_paths_rec_box_and_library_no_panic"
           - pkg: nyx-storage
+            build_jobs: "2"
             targets: "fuzz_nyx_storage::fuzz_nyx_storage_arbitrary_bytes_no_panic fuzz_nyx_storage::fuzz_nyx_storage_mutated_hdf5_images_and_budgets_no_panic"
           - pkg: nyx-script
+            build_jobs: "1"
             targets: "fuzz_script_trace::fuzz_trace_guard_and_formula_parse_no_panic fuzz_script_trace::fuzz_kernel_timeout_and_bounded_printer_no_panic"
           - pkg: nyx-engine
+            build_jobs: "1"
             targets: "fuzz_path_and_archive::fuzz_path_guard_and_material_validation_no_panic fuzz_path_and_archive::fuzz_archive_raw_and_crafted_zips_no_panic"
           - pkg: nyx-mcp
+            build_jobs: "1"
             targets: "fuzz_mcp_framing::fuzz_read_bounded_line_arbitrary_bytes_and_chunking fuzz_mcp_framing::fuzz_pump_reader_json_rpc_and_overload_invariants fuzz_mcp_framing::fuzz_session_name_backlog_and_session_cap_no_panic"
     steps:
       - name: Checkout repository
@@ -593,6 +598,12 @@ jobs:
         env:
           PKG: ${{ matrix.pkg }}
           TARGETS: ${{ matrix.targets }}
+          # Cap compile parallelism and use line-tables-only debuginfo (preserving file:line ASan stacks)
+          # so heavy crates (`nyx-script`, `nyx-engine`, `nyx-mcp`) do not OOM 16 GB runners under ASan + SanCov.
+          CARGO_BUILD_JOBS: ${{ matrix.build_jobs }}
+          CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+          CARGO_PROFILE_DEV_INCREMENTAL: "false"
+          CARGO_PROFILE_FUZZ_CODEGEN_UNITS: "16"
           # Override `cargo-bolero 0.13.0`'s forced `-Clink-dead-code` flag so `rustc +nightly` does not monomorphize unreachable SIMD lanes in `pulp v0.22.3` (`error[E0080]: CheckSameSize`).
           RUSTFLAGS: "-Clink-dead-code=no"
         run: |

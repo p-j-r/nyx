@@ -581,14 +581,20 @@ mod tests {
             .map(str::to_string)
             .collect();
         a.settle = 0;
+        let edit_at = Instant::now();
         a.script_step(&ctx);
         assert!(
             a.feedback.is_busy(),
             "feedback timer/trial mesh must be busy right after edit"
         );
 
-        // While inside the REST window (first 50 ms), `tab results` MUST NOT advance even after many fast ticks
+        // While inside the REST window (before `REST` expires), `tab results` MUST NOT advance even after many fast ticks.
+        // Avoid `sleep(2ms)` in a fixed 20-iteration loop: Windows's 15.6 ms timer tick stretches 20x2 ms past `REST` (200 ms).
+        let mut checked = 0usize;
         for _ in 0..20 {
+            if edit_at.elapsed() >= crate::feedback::REST / 2 {
+                break;
+            }
             a.poll();
             a.script_step(&ctx);
             assert_eq!(
@@ -597,8 +603,13 @@ mod tests {
                 "`tab results` must wait while feedback is busy"
             );
             assert_eq!(a.shell.current_mut().unwrap().tab, Tab::Geometry);
-            std::thread::sleep(Duration::from_millis(2));
+            checked += 1;
+            std::thread::yield_now();
         }
+        assert!(
+            checked > 0,
+            "expected to observe feedback busy inside the REST window"
+        );
 
         // Once the REST delay and background trial mesh complete, `tab results` executes with Ready size line
         let wait_t = Instant::now();
