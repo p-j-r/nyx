@@ -1269,7 +1269,11 @@ fn bug4_sheet3d_narrow_gap_steiner_locking() {
             );
         }
 
-        call(&mut e, "set_physics_params", json!({ "physics": "dfs", "params": { "solver": "direct" } }));
+        call(
+            &mut e,
+            "set_physics_params",
+            json!({ "physics": "dfs", "params": { "solver": "iterative", "amg_line_smooth": true, "tol": 1.0e-9 } }),
+        );
         call(
             &mut e,
             "set_material",
