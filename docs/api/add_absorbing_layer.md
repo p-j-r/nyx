@@ -17,7 +17,7 @@ Adds an outward zero-padding absorbing layer (`Op::Pml` with `mode = "Outward"`,
 | `mode` | text: `Inward`, `Outward`, `inward`, `outward` | no |  | growth mode, default "Outward" |
 | `name` | text | no |  | feature name; omit for pml1, pml2, ... |
 | `regions` | list of text | no |  | regions to extrude (empty: all) |
-| `sides` | list of text | no |  | active sides from ["XMin", "XMax", "YMin", "YMax", "ZMin", "ZMax"] (in 2D `(x, z)` cross-sections use XMin/XMax/ZMin/ZMax; empty: all) |
+| `sides` | list of text | no |  | active sides from ["XMin", "XMax", "YMin", "YMax", "ZMin", "ZMax"] (in 2D `(x, z)` cross-sections use XMin/XMax/ZMin/ZMax; in 3D and swept 3D waveguide meshes (`dim = 3` + `set_mesh(sweep=...)`) `YMin`/`YMax` add structured Prism/Hex propagation-end PMLs; empty: all) |
 | `thickness` | number or text | no |  | layer thickness in metres, or "auto" (default "auto") |
 | `window` | text or integer or null | no |  | optional window feature when mode is Inward |
 

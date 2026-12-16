@@ -227,11 +227,13 @@ impl DgtdData {
     }
 }
 
-/// Typed solver-specific extensions carried on [`SolveResult::extensions`] (`v2.3`).
+/// Typed solver-specific extensions carried on [`SolveResult::extensions`] (`v2.3+`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SolveExtensions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eme: Option<EmeData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eme_basis: Option<crate::eme_basis::EmeFieldBasis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dgtd: Option<DgtdData>,
 }
@@ -239,6 +241,6 @@ pub struct SolveExtensions {
 impl SolveExtensions {
     /// Returns `true` when no extension payload is populated.
     pub fn is_empty(&self) -> bool {
-        self.eme.is_none() && self.dgtd.is_none()
+        self.eme.is_none() && self.eme_basis.is_none() && self.dgtd.is_none()
     }
 }

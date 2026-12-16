@@ -663,6 +663,20 @@ fn run_workflow_store_fields_final_mutual_exclusion_and_store_cli_e2e() {
     if cfg!(feature = "hdf5") {
         assert_eq!(ujson["runs_with_h5"].as_u64(), Some(3));
         assert!(ujson["blobs_h5_bytes"].as_u64().unwrap_or(0) > 0);
+
+        // `nyx store prune --repack` losslessly rewrites surviving blobs into v5 `L4ShuffleDeflatePacked`.
+        let repack = nyx(&[
+            "store",
+            "prune",
+            ws.to_str().unwrap(),
+            "--repack",
+            "--yes",
+            "--json",
+        ]);
+        assert_eq!(repack.status.code(), Some(0), "{}", text(&repack.stderr));
+        let rjson: serde_json::Value =
+            serde_json::from_str(&text(&repack.stdout)).expect("store repack json");
+        assert_eq!(rjson["runs_affected"].as_u64(), Some(3));
     }
 
     // `nyx store prune --strip-fields --keep-last 1` strips old blobs and preserves all 4 runs

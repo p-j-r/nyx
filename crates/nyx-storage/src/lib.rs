@@ -12,12 +12,13 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 pub use reader::{
-    fuzz_walk_untrusted, read_results_v4, read_results_v4_summary, NyxReader, NyxSolutionData, NyxV3Summary,
+    fuzz_walk_untrusted, read_results_v4, read_results_v4_summary, read_results_v5, read_results_v5_summary, NyxReader,
+    NyxSolutionData, NyxV3Summary,
 };
 pub use sweep::{atomic_rename, atomic_write_bytes, SkippedSweepPoint, SweepCheckpoint, SweepPoint};
 pub use writer::{
     append_solved_mode_in_place, init_nyx_packed_streaming, write_nyx_packed, write_nyx_v3, write_results_v4,
-    write_results_v4_view,
+    write_results_v4_view, write_results_v5, write_results_v5_view,
 };
 pub use xdmf::{
     generate_direct_xdmf, generate_results_xdmf, generate_results_xdmf_mixed, viz_link_name, write_direct_xdmf,
@@ -27,35 +28,34 @@ pub use xdmf::{
 /// Dataset storage layout for FEM cell and nodal fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum FieldStorageLayout {
-    /// Legacy `nyx-results` per-mode, per-component datasets compressed with `gzip-3`.
-    /// Use only when strict structural compatibility with legacy per-field scripts is required.
-    L1LegacyGzip3,
-    /// Recommended Default: Packed 5D `[M, C, N_c, N_v, 2]` chunked per mode `[1, C, N_c, N_v, 2]`
-    /// with `Shuffle (id=2) + LZF (id=32000)`.
-    /// Delivers high compression on smooth P2 modes, fast writes, and native `h5py` compatibility.
-    #[default]
+    /// Packed 5D `[M, C, N_c, N_v, R]` or nodal 4D `[M, C, 2, N_dof]` chunked per mode
+    /// with `Shuffle (id=2) + LZF (id=32000)`. Fast sweep/scratch layout.
     L2ShuffleLzfPacked,
-    /// Maximum-speed scratch/hot-loop layout: Packed 5D `[M, C, N_c, N_v, 2]` contiguous uncompressed.
+    /// Maximum-speed scratch/hot-loop layout: Packed contiguous uncompressed.
     /// Enables single-positional-`pread` single-mode slicing.
     L3ContiguousPacked,
+    /// Default Clean-Slate v5 layout: Packed `[M, C, N_c, N_v, R]` or nodal 4D `[M, C, 2, N_dof]`
+    /// chunked per mode with `Shuffle (id=2) + Deflate(level=3)` via pure-Rust SIMD `zlib-rs`.
+    #[default]
+    L4ShuffleDeflatePacked,
 }
 
 impl FieldStorageLayout {
     /// Stable string identifier stored in HDF5 `/results/<physics>` `@field_layout` attributes.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::L1LegacyGzip3 => "L1LegacyGzip3",
             Self::L2ShuffleLzfPacked => "L2ShuffleLzfPacked",
             Self::L3ContiguousPacked => "L3ContiguousPacked",
+            Self::L4ShuffleDeflatePacked => "L4ShuffleDeflatePacked",
         }
     }
 
     /// Parses a `@field_layout` attribute string back into [`FieldStorageLayout`].
     pub fn parse(s: &str) -> Option<Self> {
         match s {
-            "L1LegacyGzip3" => Some(Self::L1LegacyGzip3),
             "L2ShuffleLzfPacked" => Some(Self::L2ShuffleLzfPacked),
             "L3ContiguousPacked" => Some(Self::L3ContiguousPacked),
+            "L4ShuffleDeflatePacked" => Some(Self::L4ShuffleDeflatePacked),
             _ => None,
         }
     }
@@ -271,6 +271,69 @@ impl CellFieldRecord {
     }
 }
 
+/// Descriptor for a derived nodal visualization field omitted on disk and reconstructed lazily on read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OmittedDerivedField {
+    pub name: String,
+    pub unit: String,
+    pub kind: String,
+    pub scale: f64,
+    pub orig_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_order: Option<u8>,
+}
+
+/// Scalar gauge metadata persisted as HDF5 attributes (`@rot_re`, `@rot_im`, `@y_is_quadrature`, `@viz_omitted_json`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SolutionVizGauge {
+    pub rot_re: f64,
+    pub rot_im: f64,
+    pub y_is_quadrature: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted: Vec<OmittedDerivedField>,
+}
+
+/// Serialized 2D unique-slice modal basis payload stored under `/results/<physics>/eme_basis/slice_<s>`.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct EmeBasisSliceRecord {
+    pub order: usize,
+    pub n_modes: usize,
+    pub n_edge_dofs: usize,
+    pub n_scalar_dofs: usize,
+    pub points: Vec<f64>,
+    pub cells: Vec<u32>,
+    pub cell_labels: Vec<i32>,
+    pub neff_fwd: Vec<[f64; 2]>,
+    pub neff_bwd: Vec<[f64; 2]>,
+    pub beta_fwd: Vec<[f64; 2]>,
+    pub beta_bwd: Vec<[f64; 2]>,
+    pub et: Vec<f64>,
+    pub phi: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mui_wafer: Vec<f64>,
+}
+
+/// Serialized propagation segment modal amplitude entry stored under `/results/<physics>/eme_basis/segments`.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct EmeBasisSegmentRecord {
+    pub y_mesh_lo: f64,
+    pub y_mesh_hi: f64,
+    pub length_m: f64,
+    pub unique_slice: usize,
+    pub n_modes: usize,
+    pub a_seg: Vec<[f64; 2]>,
+    pub b_seg: Vec<[f64; 2]>,
+}
+
+/// Generative EME modal field basis stored natively under `/results/<physics>/eme_basis`.
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+pub struct EmeBasisRecord {
+    pub freq_hz: f64,
+    pub order: usize,
+    pub slices: Vec<EmeBasisSliceRecord>,
+    pub segments: Vec<EmeBasisSegmentRecord>,
+}
+
 /// Single solution entry inside a solved physics group (`solution_<k>`).
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct SolutionRecord {
@@ -279,6 +342,8 @@ pub struct SolutionRecord {
     pub eigenvalue: Option<[f64; 2]>,
     pub fields: Vec<FieldRecord>,
     pub cell_fields: Vec<CellFieldRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viz_gauge: Option<SolutionVizGauge>,
 }
 
 /// All datasets and metadata for one solved physics (`/results/<physics>`).
@@ -296,12 +361,12 @@ pub struct PhysicsResultRecord {
     pub error_budget_json: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_scalars_json: Option<Vec<u8>>,
-    /// Polynomial order used to sample `/results/<physics>/{points,cells}` (`None` falls back to `order`).
+    /// Polynomial order used to sample `/results/<physics>/{points,dof_cells}` (`None` falls back to `order`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_sample_order: Option<u8>,
     /// Flattened `[dofs, dim]` coordinates for `/results/<physics>/points` (empty when omitted).
     pub dof_points: Vec<f64>,
-    /// Flattened `[n_cells, cell_nloc]` connectivity for `/results/<physics>/cells` (empty when omitted).
+    /// Flattened `[n_cells, cell_nloc]` connectivity (`u32::MAX` padded) for `/results/<physics>/dof_cells`.
     pub dof_cells: Vec<u32>,
     /// Number of local DOFs per cell for `dof_cells`.
     pub cell_nloc: usize,
@@ -311,6 +376,9 @@ pub struct PhysicsResultRecord {
     /// Optional serialized [`nyx_physics::SolveExtensions`] payload stored at `/results/<physics>/extensions_json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extensions_json: Option<Vec<u8>>,
+    /// Optional generative EME modal field basis stored natively at `/results/<physics>/eme_basis`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eme_basis: Option<EmeBasisRecord>,
     pub solutions: Vec<SolutionRecord>,
 }
 
@@ -352,6 +420,16 @@ impl MeshView<'_> {
     pub fn is_mixed(&self) -> bool {
         !self.cell_types.is_empty()
     }
+
+    /// Number of cells in either pure-simplex or native mixed representation.
+    #[inline]
+    pub fn n_cells(&self) -> usize {
+        if self.is_mixed() {
+            self.cell_types.len()
+        } else {
+            self.cells_shape[0]
+        }
+    }
 }
 
 /// Borrowed provenance metadata view used by [`write_results_v4_view`].
@@ -389,7 +467,7 @@ pub struct CellFieldView<'a> {
     pub sample_order: Option<u8>,
 }
 
-/// Borrowed single-solution view used by [`write_results_v4_view`].
+/// Borrowed single-solution view used by [`write_results_v5_view`].
 #[derive(Clone, Debug)]
 pub struct SolutionView<'a> {
     pub label: &'a str,
@@ -397,9 +475,10 @@ pub struct SolutionView<'a> {
     pub eigenvalue: Option<[f64; 2]>,
     pub fields: Vec<FieldView<'a>>,
     pub cell_fields: Vec<CellFieldView<'a>>,
+    pub viz_gauge: Option<&'a SolutionVizGauge>,
 }
 
-/// Borrowed per-physics result view used by [`write_results_v4_view`].
+/// Borrowed per-physics result view used by [`write_results_v5_view`].
 #[derive(Clone, Debug)]
 pub struct PhysicsResultView<'a> {
     pub physics: &'a str,
@@ -419,6 +498,7 @@ pub struct PhysicsResultView<'a> {
     pub dof_cells: &'a [u32],
     pub cell_nloc: usize,
     pub mesh: Option<MeshView<'a>>,
+    pub eme_basis: Option<&'a EmeBasisRecord>,
     pub solutions: Vec<SolutionView<'a>>,
 }
 
@@ -511,6 +591,7 @@ impl SolutionRecord {
             eigenvalue: self.eigenvalue,
             fields: self.fields.iter().map(FieldRecord::as_view).collect(),
             cell_fields: self.cell_fields.iter().map(CellFieldRecord::as_view).collect(),
+            viz_gauge: self.viz_gauge.as_ref(),
         }
     }
 }
@@ -547,6 +628,7 @@ impl PhysicsResultRecord {
             dof_cells: &self.dof_cells,
             cell_nloc: self.cell_nloc,
             mesh: self.mesh.as_ref().map(MeshData::as_view),
+            eme_basis: self.eme_basis.as_ref(),
             solutions: self.solutions.iter().map(SolutionRecord::as_view).collect(),
         }
     }
@@ -626,6 +708,18 @@ pub struct PackedComponentMeta {
     pub sample_order: Option<u8>,
 }
 
+/// Metadata for a single continuous nodal component stored in `/results/<physics>/nodal_fields_meta`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackedNodalMeta {
+    pub name: String,
+    pub unit: String,
+    pub has_im: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_order: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_field_order: Option<usize>,
+}
+
 /// Exact 0-ULP (`to_bits()`) comparison of two `f64` slices.
 pub fn assert_f64_bits_eq(context: &str, actual: &[f64], expected: &[f64]) -> Result<()> {
     if actual.len() != expected.len() {
@@ -654,13 +748,13 @@ mod tests {
     #[test]
     fn layout_string_round_trip() {
         for l in [
-            FieldStorageLayout::L1LegacyGzip3,
             FieldStorageLayout::L2ShuffleLzfPacked,
             FieldStorageLayout::L3ContiguousPacked,
+            FieldStorageLayout::L4ShuffleDeflatePacked,
         ] {
             assert_eq!(FieldStorageLayout::parse(l.as_str()), Some(l));
         }
-        assert_eq!(FieldStorageLayout::default(), FieldStorageLayout::L2ShuffleLzfPacked);
+        assert_eq!(FieldStorageLayout::default(), FieldStorageLayout::L4ShuffleDeflatePacked);
         assert_eq!(FieldStorageLayout::parse("unknown"), None);
     }
 

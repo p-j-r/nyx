@@ -57,7 +57,13 @@ pub(super) fn check(
     let this = job;
     check_factor(factor)?;
     this.limits.validate()?;
-    this.project.spec(physics).ok_or_else(|| Error::invalid(format!("the project has no problem for '{physics}'")))?;
+    let spec = this
+        .project
+        .spec(physics)
+        .ok_or_else(|| Error::invalid(format!("the project has no problem for '{physics}'")))?;
+    if spec.physics == "ems" && spec.study.kind == "eme" {
+        return check_eme(this, progress, physics, factor, tolerance);
+    }
     let targets = vec![physics.to_string()];
     let t0 = std::time::Instant::now();
     let scale_sizes = this.limits.scale_sizes;
@@ -656,4 +662,312 @@ pub(super) fn check(
         });
     }
     Ok(out)
+}
+
+fn scale_eme_study_params(params: &mut Value, mult: usize) -> Result<(), Error> {
+    if !params.is_object() {
+        *params = json!({});
+    }
+    let Some(obj) = params.as_object_mut() else {
+        return Err(Error::invalid("eme study params must be an object"));
+    };
+    obj.insert("reconstruct_fields".into(), json!("none"));
+    if mult <= 1 {
+        return Ok(());
+    }
+    let has_grid_json = obj.get("grid_json").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+    if has_grid_json {
+        #[cfg(feature = "ems")]
+        {
+            let raw = obj["grid_json"].as_str().unwrap_or("");
+            let spec: nyx_ems::EmeGridSpec = serde_json::from_str(raw)
+                .map_err(|e| Error::invalid(format!("eme convergence_check: invalid 'grid_json': {e}")))?;
+            let scaled = spec.refine_slices(mult);
+            let txt = serde_json::to_string(&scaled).map_err(|e| {
+                Error::invalid(format!("eme convergence_check: failed to serialize scaled grid_json: {e}"))
+            })?;
+            obj.insert("grid_json".into(), json!(txt));
+            return Ok(());
+        }
+        #[cfg(not(feature = "ems"))]
+        {
+            return Err(Error::unsupported("eme convergence_check requires the `ems` feature"));
+        }
+    }
+
+    let kind = obj.get("grid_kind").and_then(Value::as_str).unwrap_or("uniform");
+    let scale_lengths = |map: &mut serde_json::Map<String, Value>| -> Result<(), Error> {
+        let Some(arr) = map.get("lengths").and_then(Value::as_array) else {
+            return Err(Error::invalid("eme convergence_check: 'explicit' grid_kind requires non-empty 'lengths'"));
+        };
+        if arr.is_empty() {
+            return Err(Error::invalid("eme convergence_check: 'explicit' grid_kind requires non-empty 'lengths'"));
+        }
+        let mut out = Vec::with_capacity(arr.len().saturating_mul(mult));
+        for item in arr {
+            let l = item
+                .as_f64()
+                .filter(|x| *x > 0.0 && x.is_finite())
+                .ok_or_else(|| Error::invalid("eme convergence_check: lengths entries must be positive finite"))?;
+            let sub = l / (mult as f64);
+            for _ in 0..mult {
+                out.push(json!(sub));
+            }
+        }
+        map.insert("lengths".into(), Value::Array(out));
+        Ok(())
+    };
+
+    match kind {
+        "uniform" | "" => {
+            let base_n = obj.get("n_cells").and_then(Value::as_u64).unwrap_or(10).max(1) as usize;
+            obj.insert("n_cells".into(), json!(base_n.saturating_mul(mult)));
+        }
+        "adaptive_taper" => {
+            let base_n = obj.get("n_cells").and_then(Value::as_u64).unwrap_or(10).max(2) as usize;
+            let base_max = obj.get("max_cells").and_then(Value::as_u64).unwrap_or(256).max(base_n as u64) as usize;
+            let base_tol = obj.get("adapt_tol").and_then(Value::as_f64).unwrap_or(1e-3);
+            obj.insert("n_cells".into(), json!(base_n.saturating_mul(mult)));
+            obj.insert("max_cells".into(), json!(base_max.saturating_mul(mult)));
+            obj.insert("adapt_tol".into(), json!((base_tol / (mult as f64)).clamp(1e-7, 0.99)));
+        }
+        "explicit" => scale_lengths(obj)?,
+        "periodic_subgrid" => {
+            if obj.get("lengths").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+                scale_lengths(obj)?;
+            } else {
+                let base_n = obj.get("n_cells").and_then(Value::as_u64).unwrap_or(10).max(1) as usize;
+                obj.insert("n_cells".into(), json!(base_n.saturating_mul(mult)));
+            }
+        }
+        other => {
+            return Err(Error::invalid(format!(
+                "eme convergence_check: unsupported grid_kind '{other}' without 'grid_json'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn extract_eme_s21_r_p1(res: &SolveResult) -> Result<(f64, f64), Error> {
+    let dpd = nyx_physics::DrivenPortData::of(res);
+    let r_p1 = res
+        .scalar("R_p1")
+        .or_else(|| dpd.as_ref().and_then(|d| d.s_matrix.first()?.first()?.first()).map(|c| c[0] * c[0] + c[1] * c[1]))
+        .ok_or_else(|| Error::invalid("EME solve did not produce `R_p1` / `DrivenPortData` S11"))?;
+    let s21_sq = res
+        .scalar("T_21")
+        .or_else(|| dpd.as_ref().and_then(|d| d.s_matrix.first()?.get(1)?.first()).map(|c| c[0] * c[0] + c[1] * c[1]))
+        .ok_or_else(|| {
+            Error::invalid(
+                "EME slice-refinement convergence_check requires at least 2 exposed terminal ports (`T_21` / S21)",
+            )
+        })?;
+    Ok((s21_sq, r_p1))
+}
+
+fn check_eme(
+    job: &ConvergenceJob,
+    progress: &Arc<Progress>,
+    physics: &str,
+    factor: f64,
+    tolerance: Option<f64>,
+) -> Result<Value, Error> {
+    let t0 = std::time::Instant::now();
+    let mults = job.limits.slice_multipliers.clone().unwrap_or_else(|| vec![1, 2, 4]);
+    let targets = vec![physics.to_string()];
+    let mut base_project = job.project.clone();
+    force_single_adapt_pass(&mut base_project);
+
+    let model = {
+        let _stage = femcore::progress::stage("EME convergence check: building fixed 3D mesh");
+        job.mesh_inline(&base_project)?
+    };
+    if !model.mesh().is_pure_simplex() {
+        return Err(Error::unsupported("EME requires a pure-simplex mesh without Quad, Prism, or Hex cells"));
+    }
+    let mesh_cells = model.mesh().n_cells() as u64;
+    if let Some(max) = job.limits.max_cells.filter(|&m| mesh_cells > m) {
+        return Err(Error::invalid(format!(
+            "the EME 3D mesh has {mesh_cells} cells, more than max_cells {max}: the check was not started"
+        )));
+    }
+
+    struct EmeLevel {
+        mult: usize,
+        total_segments: u64,
+        unique_slices: u64,
+        s21_sq: f64,
+        r_p1: f64,
+        max_alg_res: f64,
+        worker_isolated: bool,
+        seconds: f64,
+        dofs: usize,
+    }
+
+    let mut levels = Vec::with_capacity(mults.len());
+    for &mult in &mults {
+        let _stage = femcore::progress::stage(format!("EME convergence check: solving {mult}x axial slices"));
+        let mut sub_proj = base_project.clone();
+        {
+            let sp = sub_proj.need_spec(physics)?;
+            scale_eme_study_params(&mut sp.study.params, mult)?;
+        }
+        let (_, r, used_worker) = job.solve_grid(sub_proj, model.clone(), &targets, physics, progress, false)?;
+        let has_3d_or_basis = r.solutions.iter().any(|s| !s.cell_fields.is_empty())
+            || r.extensions.as_ref().and_then(|e| e.eme_basis.as_ref()).is_some();
+        if has_3d_or_basis {
+            return Err(Error::invalid(
+                "internal: EME convergence_check expected reconstruct_fields = \"none\" with no field reconstruction",
+            ));
+        }
+        let (s21_sq, r_p1) = extract_eme_s21_r_p1(&r)?;
+        let total_segments = r.scalar("total_segments").map(|x| x.round().max(1.0) as u64).unwrap_or(mult as u64);
+        let unique_slices = r.scalar("unique_slices").map(|x| x.round().max(1.0) as u64).unwrap_or(total_segments);
+        let max_alg_res = r.diagnostics.as_ref().map(|d| d.max_algebraic_residual).unwrap_or(0.0);
+        levels.push(EmeLevel {
+            mult,
+            total_segments,
+            unique_slices,
+            s21_sq,
+            r_p1,
+            max_alg_res,
+            worker_isolated: used_worker,
+            seconds: r.seconds,
+            dofs: r.dofs,
+        });
+    }
+
+    let n_lvls = levels.len();
+    let prev = &levels[n_lvls - 2];
+    let fine = &levels[n_lvls - 1];
+    let rel_s21 = (fine.s21_sq - prev.s21_sq).abs() / fine.s21_sq.abs().max(prev.s21_sq.abs()).max(1e-12);
+    let abs_r = (fine.r_p1 - prev.r_p1).abs();
+    let max_rel_delta = rel_s21.max(abs_r);
+    let (worst_quantity, _) = if rel_s21 >= abs_r { ("s21_sq", rel_s21) } else { ("r_p1", abs_r) };
+
+    let r21 = if fine.total_segments > prev.total_segments && prev.total_segments > 0 {
+        (fine.total_segments as f64) / (prev.total_segments as f64)
+    } else {
+        (fine.mult as f64) / (prev.mult as f64)
+    };
+    let obs_order = if n_lvls >= 3 {
+        let c_lvl = &levels[n_lvls - 3];
+        let r32 = if prev.total_segments > c_lvl.total_segments && c_lvl.total_segments > 0 {
+            (prev.total_segments as f64) / (c_lvl.total_segments as f64)
+        } else {
+            (prev.mult as f64) / (c_lvl.mult as f64)
+        };
+        let phi = [fine.s21_sq, prev.s21_sq, c_lvl.s21_sq];
+        if (phi[0] - phi[1]).abs() > 1e-12 && (phi[1] - phi[2]).abs() > 1e-12 && r21 > 1.0 && r32 > 1.0 {
+            roache_gci(phi, r21, r32, 2.0)
+                .ok()
+                .and_then(|rep| rep.observed_order)
+                .filter(|&p| p.is_finite() && (0.5..=4.0).contains(&p))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let p_ext = obs_order.unwrap_or(2.0);
+    let rp = r21.powf(p_ext);
+    let richardson_s21_sq =
+        if rp > 1.0 + 1e-12 { ((rp * fine.s21_sq - prev.s21_sq) / (rp - 1.0)).max(0.0) } else { fine.s21_sq };
+
+    let default_tol = tolerance.unwrap_or(1e-2);
+    let converged_bool = max_rel_delta <= default_tol;
+    let max_alg_res = levels.iter().map(|l| l.max_alg_res).fold(0.0_f64, f64::max);
+    let any_worker = levels.iter().any(|l| l.worker_isolated);
+
+    let s21_vals: Vec<f64> = levels.iter().map(|l| l.s21_sq).collect();
+    let r_p1_vals: Vec<f64> = levels.iter().map(|l| l.r_p1).collect();
+    let coarse = &levels[0];
+    let med_opt = (n_lvls >= 3).then(|| &levels[n_lvls - 2]);
+
+    let mut row_s21 = json!({
+        "quantity": "scalar T_21",
+        "coarse": coarse.s21_sq,
+        "refined": fine.s21_sq,
+        "difference": fine.s21_sq - prev.s21_sq,
+        "relative": rel_s21,
+        "converged": tolerance.map_or(rel_s21 <= default_tol, |t| rel_s21 <= t),
+    });
+    let mut row_r = json!({
+        "quantity": "scalar R_p1",
+        "coarse": coarse.r_p1,
+        "refined": fine.r_p1,
+        "difference": fine.r_p1 - prev.r_p1,
+        "relative": abs_r,
+        "converged": tolerance.map_or(abs_r <= default_tol, |t| abs_r <= t),
+    });
+    if let Some(m) = med_opt {
+        row_s21["medium"] = json!(m.s21_sq);
+        row_r["medium"] = json!(m.r_p1);
+    }
+    let rows = vec![row_s21, row_r];
+
+    let mut cells_json = json!({ "coarse": coarse.total_segments, "refined": fine.total_segments });
+    let mut unknowns_json = json!({ "coarse": coarse.dofs, "refined": fine.dofs });
+    if let Some(m) = med_opt {
+        cells_json["medium"] = json!(m.total_segments);
+        unknowns_json["medium"] = json!(m.dofs);
+    }
+
+    let level_reports: Vec<Value> = levels
+        .iter()
+        .map(|l| {
+            json!({
+                "multiplier": l.mult,
+                "total_segments": l.total_segments,
+                "unique_slices": l.unique_slices,
+                "s21_sq": l.s21_sq,
+                "r_p1": l.r_p1,
+                "dofs": l.dofs,
+                "seconds": l.seconds,
+                "reconstruct_fields": "none",
+            })
+        })
+        .collect();
+
+    let spatial_estimate = SpatialErrorEstimate {
+        method: "eme_slice_refinement".into(),
+        rel_bound: max_rel_delta,
+        is_epistemic_bound: false,
+        observed_order: obs_order,
+        refinement_ratio: Some(r21),
+        safety_factor: None,
+        extrapolated_scalars_only: None,
+    };
+
+    Ok(json!({
+        "physics": physics,
+        "study": "eme",
+        "mode": "eme_slice_refinement",
+        "factor": factor,
+        "grids": n_lvls.min(3),
+        "slice_multipliers": mults,
+        "reconstruct_fields": "none",
+        "tolerance": tolerance,
+        "s21_sq": s21_vals,
+        "r_p1": r_p1_vals,
+        "max_rel_delta": max_rel_delta,
+        "richardson_s21_sq": richardson_s21_sq,
+        "converged": converged_bool,
+        "worst_relative": max_rel_delta,
+        "worst_quantity": worst_quantity,
+        "quantities": rows.len(),
+        "matching": "index",
+        "r_eff": r21,
+        "cells": cells_json,
+        "mesh_cells": mesh_cells,
+        "unknowns": unknowns_json,
+        "max_algebraic_residual": max_alg_res,
+        "worker_isolated": any_worker,
+        "seconds": t0.elapsed().as_secs_f64(),
+        "levels": level_reports,
+        "rows": rows,
+        "spatial_error_estimate": spatial_estimate,
+        "note": "EME slice-refinement convergence keeps the 3D simplex mesh fixed, forces reconstruct_fields = \"none\", and compares S21^2 and R_p1 across axial slice multipliers.",
+    }))
 }

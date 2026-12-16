@@ -480,10 +480,75 @@ fn synthesize_projected_norms(fields: &mut Vec<ViewField>, min_dofs: usize) {
                 for v in &mut sq {
                     *v = v.sqrt();
                 }
-                fields.insert(first_idx + offset, ViewField::projected(mag_name, unit, sq));
+                fields.insert(
+                    first_idx + offset,
+                    ViewField::projected(mag_name, unit.clone(), sq),
+                );
                 offset += 1;
             }
         }
+        if fam == "E" && !fields.iter().any(|f| f.name == "|Exz|") {
+            let get_pair = |axis: &str| {
+                let re_f = fields
+                    .iter()
+                    .find(|f| f.family == "E" && f.component == axis && f.part != FieldPart::Im)?;
+                let n = re_f.len_hint();
+                if n < min_dofs {
+                    return None;
+                }
+                let im_f = fields.iter().find(|f| {
+                    f.family == "E"
+                        && f.component == axis
+                        && f.part == FieldPart::Im
+                        && f.len_hint() == n
+                });
+                Some((re_f.values().to_vec(), im_f.map(|f| f.values().to_vec())))
+            };
+            if let (Some((rx, ix)), Some((rz, iz))) = (get_pair("x"), get_pair("z")) {
+                if rx.len() == rz.len() {
+                    let xz: Vec<f64> = (0..rx.len())
+                        .map(|k| {
+                            let vx = rx[k] * rx[k] + ix.as_ref().map_or(0.0, |v| v[k] * v[k]);
+                            let vz = rz[k] * rz[k] + iz.as_ref().map_or(0.0, |v| v[k] * v[k]);
+                            (vx + vz).sqrt()
+                        })
+                        .collect();
+                    fields.insert(
+                        first_idx + offset,
+                        ViewField::projected("|Exz|".into(), unit.clone(), xz),
+                    );
+                    offset += 1;
+                }
+            }
+        }
+    }
+    for (target_mag, fam, comp) in [("|Ey|", "E", "y"), ("|uy|", "u", "y"), ("|phi|", "phi", "")] {
+        if fields.iter().any(|f| f.name == target_mag) {
+            continue;
+        }
+        let Some(re_idx) = fields
+            .iter()
+            .position(|f| f.family == fam && f.component == comp && f.part != FieldPart::Im)
+        else {
+            continue;
+        };
+        let n = fields[re_idx].len_hint();
+        if n < min_dofs {
+            continue;
+        }
+        let Some(im_idx) = fields.iter().position(|f| {
+            f.family == fam && f.component == comp && f.part == FieldPart::Im && f.len_hint() == n
+        }) else {
+            continue;
+        };
+        let unit = fields[re_idx].unit.clone();
+        let mag: Vec<f64> = fields[re_idx]
+            .values()
+            .iter()
+            .zip(fields[im_idx].values())
+            .map(|(&r, &i)| r.hypot(i))
+            .collect();
+        fields.insert(re_idx, ViewField::projected(target_mag.into(), unit, mag));
     }
 }
 

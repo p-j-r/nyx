@@ -30,6 +30,7 @@ use femcore::fem_mixed::{
 };
 use femcore::mesh::mixed::{cell_local_quad_faces, cell_local_tri_faces, FacetType, MixedDiscretisation, QUAD_EDGES};
 use femcore::transfer::{SourceMesh, TransferIndex, TransferOptions};
+use nyx_physics::eme_basis::{EmeFieldBasis, EmeFieldEvaluator};
 use nyx_physics::{CellField, DrivenPortData, Error, FieldFrame, Mesh, SolveResult};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -319,13 +320,17 @@ impl FieldSelection {
     }
 }
 
-/// Interpolates the selected per-cell complex fields at any point of a cell of `MixedDiscretisation`.
+enum SamplerSource<'a> {
+    Cells { space: LagrangeSpace, nloc: usize, e: [&'a CellField; 3], h: Option<[&'a CellField; 3]> },
+    EmeBasis { eval: EmeFieldEvaluator<'a> },
+}
+
+/// Interpolates the selected per-cell complex fields or analytical [`EmeFieldBasis`] at any point.
 pub struct CellSampler<'a> {
     disc: MixedDiscretisation,
-    space: LagrangeSpace,
-    nloc: usize,
-    e: [&'a CellField; 3],
-    h: Option<[&'a CellField; 3]>,
+    source: SamplerSource<'a>,
+    e_names: [String; 3],
+    h_names: Vec<String>,
     value: Option<f64>,
 }
 
@@ -333,7 +338,10 @@ impl<'a> CellSampler<'a> {
     /// The sampler of solution `sel.solution` of `result`; `H` is optional (only the magnetic-current aperture and the
     /// E-only overlap work without it).
     pub fn new(mesh: &Mesh, result: &'a SolveResult, sel: &FieldSelection) -> Result<CellSampler<'a>, Error> {
-        if mesh.dim() != 3 {
+        let basis_opt = (sel.solution == 0 && sel.e_names == ["Ex", "Ey", "Ez"])
+            .then(|| result.extensions.as_ref().and_then(|ext| ext.eme_basis.as_ref()))
+            .flatten();
+        if mesh.dim() != 3 && !(result.dim == 3 && basis_opt.is_some()) {
             return Err(Error::Unsupported("the far-field and beam-overlap analyses need a 3D result".into()));
         }
         let sol = result.solutions.get(sel.solution).ok_or_else(|| {
@@ -345,6 +353,23 @@ impl<'a> CellSampler<'a> {
         })?;
         let names: Vec<&str> = sol.cell_fields.iter().map(|f| f.name.as_str()).collect();
         let find = |n: &str| sol.cell_fields.iter().find(|f| f.name == n);
+        if find(&sel.e_names[0]).is_none() {
+            if let Some(basis) = basis_opt {
+                let eval = EmeFieldEvaluator::new(basis)?;
+                let disc = if mesh.n_cells() > 0 && mesh.dim() == 3 {
+                    crate::resolve_result_mixed(mesh, result)?
+                } else {
+                    MixedDiscretisation::empty(3)
+                };
+                return Ok(CellSampler {
+                    disc,
+                    source: SamplerSource::EmeBasis { eval },
+                    e_names: sel.e_names.clone(),
+                    h_names: sel.h_names.to_vec(),
+                    value: sol.value,
+                });
+            }
+        }
         let need = |n: &str| {
             find(n).ok_or_else(|| {
                 Error::invalid(format!(
@@ -374,15 +399,43 @@ impl<'a> CellSampler<'a> {
                 )));
             }
         }
-        Ok(CellSampler { disc, space, nloc, e, h, value: sol.value })
+        let h_names = if h.is_some() { sel.h_names.to_vec() } else { Vec::new() };
+        Ok(CellSampler {
+            disc,
+            source: SamplerSource::Cells { space, nloc, e, h },
+            e_names: sel.e_names.clone(),
+            h_names,
+            value: sol.value,
+        })
     }
 
     /// The discretised mesh the per-cell fields live on.
     pub fn disc(&self) -> &MixedDiscretisation {
         &self.disc
     }
+    /// Bounding box `(min3, max3)` of the sampled volume (or [`EmeFieldBasis`] when `/mesh` is empty).
+    pub fn bbox(&self) -> ([f64; 3], [f64; 3]) {
+        if self.disc.n_cells() > 0 {
+            return self.disc.bbox();
+        }
+        if let SamplerSource::EmeBasis { eval } = &self.source {
+            if let Some(b) = eval.basis().bbox() {
+                return b;
+            }
+        }
+        self.disc.bbox()
+    }
+    fn scratch_nloc(&self) -> usize {
+        match &self.source {
+            SamplerSource::Cells { nloc, .. } => *nloc,
+            SamplerSource::EmeBasis { .. } => 8,
+        }
+    }
     pub fn has_h(&self) -> bool {
-        self.h.is_some()
+        match &self.source {
+            SamplerSource::Cells { h, .. } => h.is_some(),
+            SamplerSource::EmeBasis { .. } => true,
+        }
     }
     /// The real value of the solution (its frequency in Hz for a driven study).
     pub fn solution_value(&self) -> Option<f64> {
@@ -390,13 +443,14 @@ impl<'a> CellSampler<'a> {
     }
     /// The names of the E and H fields used.
     pub fn field_names(&self) -> (Vec<String>, Vec<String>) {
-        (self.e.iter().map(|f| f.name.clone()).collect(), self.h.iter().flatten().map(|f| f.name.clone()).collect())
+        (self.e_names.to_vec(), self.h_names.clone())
     }
 
     /// `(E, H)` in cell `cell` at reference coordinates `xi` (H is zero when the result carries none).
     pub fn eval(&self, cell: usize, xi: &[f64; 3]) -> (CVec3, CVec3) {
-        let mut nf = Vec::with_capacity(self.nloc);
-        let mut dxi = Vec::with_capacity(self.nloc);
+        let cap = self.scratch_nloc();
+        let mut nf = Vec::with_capacity(cap);
+        let mut dxi = Vec::with_capacity(cap);
         self.eval_with_scratch(cell, xi, &mut nf, &mut dxi)
     }
 
@@ -407,23 +461,47 @@ impl<'a> CellSampler<'a> {
         nf: &mut Vec<f64>,
         dxi: &mut Vec<[f64; 3]>,
     ) -> (CVec3, CVec3) {
-        lagrange_shape_into(self.disc.cell_type(cell), self.space, xi, nf, dxi);
-        let base = cell * self.nloc;
-        let val = |f: &CellField| {
-            let mut z = C64::ZERO;
-            for (a, &na) in nf.iter().enumerate() {
-                let i = base + a;
-                z.re += na * f.re.get(i).copied().unwrap_or(0.0);
-                z.im += na * f.im.get(i).copied().unwrap_or(0.0);
+        match &self.source {
+            SamplerSource::Cells { space, nloc, e, h } => {
+                lagrange_shape_into(self.disc.cell_type(cell), *space, xi, nf, dxi);
+                let base = cell * *nloc;
+                let val = |f: &CellField| {
+                    let mut z = C64::ZERO;
+                    for (a, &na) in nf.iter().enumerate() {
+                        let i = base + a;
+                        z.re += na * f.re.get(i).copied().unwrap_or(0.0);
+                        z.im += na * f.im.get(i).copied().unwrap_or(0.0);
+                    }
+                    z
+                };
+                let ev = [val(e[0]), val(e[1]), val(e[2])];
+                let hv = match h {
+                    Some(hf) => [val(hf[0]), val(hf[1]), val(hf[2])],
+                    None => [C64::ZERO; 3],
+                };
+                (ev, hv)
             }
-            z
-        };
-        let e = [val(self.e[0]), val(self.e[1]), val(self.e[2])];
-        let h = match &self.h {
-            Some(h) => [val(h[0]), val(h[1]), val(h[2])],
-            None => [C64::ZERO; 3],
-        };
-        (e, h)
+            SamplerSource::EmeBasis { eval } => {
+                lagrange_shape_into(self.disc.cell_type(cell), LagrangeSpace::Order1, xi, nf, dxi);
+                let v = self.disc.cell(cell);
+                let mut x = [0.0; 3];
+                for (a, &na) in nf.iter().enumerate() {
+                    if let Some(&vi) = v.get(a) {
+                        let p = self.vtx(vi);
+                        for k in 0..3 {
+                            x[k] += na * p[k];
+                        }
+                    }
+                }
+                match eval.eval_eh(x) {
+                    Some((ev, hv)) => (
+                        [C64::new(ev[0].re, ev[0].im), C64::new(ev[1].re, ev[1].im), C64::new(ev[2].re, ev[2].im)],
+                        [C64::new(hv[0].re, hv[0].im), C64::new(hv[1].re, hv[1].im), C64::new(hv[2].re, hv[2].im)],
+                    ),
+                    None => ([C64::ZERO; 3], [C64::ZERO; 3]),
+                }
+            }
+        }
     }
 
     fn vtx(&self, i: u32) -> [f64; 3] {
@@ -577,8 +655,8 @@ impl CellSampler<'_> {
         if valid_cells.is_empty() {
             return 0.0;
         }
-        let mut nf = Vec::with_capacity(self.nloc);
-        let mut dxi = Vec::with_capacity(self.nloc);
+        let mut nf = Vec::with_capacity(self.scratch_nloc());
+        let mut dxi = Vec::with_capacity(self.scratch_nloc());
         let mut area_acc = 0.0;
 
         if verts.len() == 3 {
@@ -850,8 +928,24 @@ impl CellSampler<'_> {
         let pts = plane_grid_points(axis, pos, lo, hi, nuv);
         let mut outside = 0;
         let mut area = 0.0;
-        let mut nf = Vec::with_capacity(self.nloc);
-        let mut dxi = Vec::with_capacity(self.nloc);
+        let mut nf = Vec::with_capacity(self.scratch_nloc());
+        let mut dxi = Vec::with_capacity(self.scratch_nloc());
+        if let SamplerSource::EmeBasis { eval } = &self.source {
+            for (x, w) in pts {
+                match eval.eval_eh(x) {
+                    Some((ev, hv)) => {
+                        let e =
+                            [C64::new(ev[0].re, ev[0].im), C64::new(ev[1].re, ev[1].im), C64::new(ev[2].re, ev[2].im)];
+                        let h =
+                            [C64::new(hv[0].re, hv[0].im), C64::new(hv[1].re, hv[1].im), C64::new(hv[2].re, hv[2].im)];
+                        out.push(SurfaceSample { x, w, n, e, h });
+                        area += w;
+                    }
+                    None => outside += 1,
+                }
+            }
+            return (area, nuv[0] * nuv[1], outside);
+        }
         for (x, w) in pts {
             match loc.locate(x) {
                 Some((c, xi)) => {
@@ -869,6 +963,11 @@ impl CellSampler<'_> {
     pub(crate) fn default_h(&self) -> f64 {
         let edges = &self.disc.edges;
         if edges.is_empty() {
+            if let SamplerSource::EmeBasis { eval } = &self.source {
+                if let Some((lo, hi)) = eval.basis().bbox() {
+                    return 0.05 * ((hi[0] - lo[0]).min(hi[2] - lo[2])).max(1e-9);
+                }
+            }
             return 1.0;
         }
         let mut s = 0.0;
@@ -1011,7 +1110,7 @@ pub fn sample_surface(sampler: &CellSampler, spec: &SurfaceSpec) -> Result<Sampl
             let target = 2.0 * (ext[0] * ext[1] + ext[1] * ext[2] + ext[2] * ext[0]);
             out.target_area = Some(target);
             let tol = 1e-8 * norm3(ext);
-            let fm = if *sampling != Sampling::Grid { face_map(disc) } else { HashMap::new() };
+            let fm = if *sampling != Sampling::Grid && disc.n_cells() > 0 { face_map(disc) } else { HashMap::new() };
             let planes = |out: &mut SampledSurface, grid: Option<(&Locator, f64)>| {
                 for axis in 0..3 {
                     let (iu, iv) = uv_axes(axis);
@@ -1038,7 +1137,7 @@ pub fn sample_surface(sampler: &CellSampler, spec: &SurfaceSpec) -> Result<Sampl
                     }
                 }
             };
-            if *sampling != Sampling::Grid {
+            if *sampling != Sampling::Grid && disc.n_cells() > 0 {
                 planes(&mut out, None);
             }
             let covered = (out.area - target).abs() <= 1e-3 * target;
@@ -1052,7 +1151,7 @@ pub fn sample_surface(sampler: &CellSampler, spec: &SurfaceSpec) -> Result<Sampl
         SurfaceSpec::Plane { axis, position, normal_sign, lo, hi, sampling, h } => {
             let axis = (*axis).min(2);
             let (iu, iv) = uv_axes(axis);
-            let (blo, bhi) = disc.bbox();
+            let (blo, bhi) = sampler.bbox();
             let plo = lo.unwrap_or([blo[iu], blo[iv]]);
             let phi = hi.unwrap_or([bhi[iu], bhi[iv]]);
             if !(phi[0] > plo[0] && phi[1] > plo[1]) {
@@ -1063,7 +1162,7 @@ pub fn sample_surface(sampler: &CellSampler, spec: &SurfaceSpec) -> Result<Sampl
             out.target_area = Some(target);
             out.half_space_normal = Some(scale3(unit_axis(axis), sign));
             let tol = 1e-8 * norm3(sub3(bhi, blo));
-            if *sampling != Sampling::Grid {
+            if *sampling != Sampling::Grid && disc.n_cells() > 0 {
                 let (a, n) =
                     sampler.plane_faces(&face_map(disc), axis, *position, plo, phi, sign, tol, &mut out.samples);
                 out.area = a;
@@ -1594,13 +1693,14 @@ fn rows(v: &[f64], ncol: usize) -> Vec<Vec<f64>> {
     v.chunks(ncol.max(1)).map(|r| r.to_vec()).collect()
 }
 
-/// Whether `result` carries 3D per-cell `E` fields (and so the far-field analysis applies).
+/// Whether `result` carries 3D per-cell `E` fields or [`EmeFieldBasis`] (and so the far-field analysis applies).
 pub fn farfield_applies(result: &SolveResult) -> bool {
     result.dim == 3
-        && result.solutions.iter().any(|s| {
-            s.cell_fields.iter().any(|f| f.name == "Ex" || f.name == "Esx")
-                && s.cell_fields.iter().any(|f| f.name.starts_with('H'))
-        })
+        && (EmeFieldBasis::of(result).is_some()
+            || result.solutions.iter().any(|s| {
+                s.cell_fields.iter().any(|f| f.name == "Ex" || f.name == "Esx")
+                    && s.cell_fields.iter().any(|f| f.name.starts_with('H'))
+            }))
 }
 
 fn box_spec_from_value(v: &Value) -> Result<SurfaceSpec, Error> {
@@ -1882,7 +1982,7 @@ pub fn farfield_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -
 
     let mut surf = sample_surface(&sampler, &spec)?;
     if !sym_planes.is_empty() {
-        let (blo, bhi) = sampler.disc().bbox();
+        let (blo, bhi) = sampler.bbox();
         let ext = norm3(sub3(bhi, blo)).max(1.0e-12);
         let sym_tol = 1.0e-6 * ext;
         surf.samples.retain(|s| {
@@ -1951,21 +2051,23 @@ pub fn farfield_with_params(mesh: &Mesh, result: &SolveResult, params: &Value) -
     let domain_props = crate::mode_volume::parse_domain_props(params, &domain_names, &outside);
     let mut u_elec = 0.0_f64;
     let mut u_mag = 0.0_f64;
-    let nloc = sampler.e[0].nloc;
-    crate::mode_volume::for_each_vol_quad_point(sampler.disc(), sampler.space, false, |ci, sh, wt, _pt| {
-        let dom = sampler.disc().cell_labels[ci];
-        let (eps_r, skipped) =
-            domain_props.get(&dom).map_or((medium.eps_r, outside.contains(&dom)), |p| (p.eps_r, p.is_pml));
-        if skipped {
-            return;
-        }
-        let e2 = crate::mode_volume::eval_e_norm_sq(sampler.e, ci * nloc, sh);
-        u_elec += 0.25 * EPS0 * eps_r * e2 * wt;
-        if let Some(h) = sampler.h {
-            let h2 = crate::mode_volume::eval_e_norm_sq(h, ci * nloc, sh);
-            u_mag += 0.25 * MU0 * medium.mu_r * h2 * wt;
-        }
-    })?;
+    if let SamplerSource::Cells { space, nloc, e, h } = &sampler.source {
+        let nloc = *nloc;
+        crate::mode_volume::for_each_vol_quad_point(sampler.disc(), *space, false, |ci, sh, wt, _pt| {
+            let dom = sampler.disc().cell_labels[ci];
+            let (eps_r, skipped) =
+                domain_props.get(&dom).map_or((medium.eps_r, outside.contains(&dom)), |p| (p.eps_r, p.is_pml));
+            if skipped {
+                return;
+            }
+            let e2 = crate::mode_volume::eval_e_norm_sq(*e, ci * nloc, sh);
+            u_elec += 0.25 * EPS0 * eps_r * e2 * wt;
+            if let Some(h) = *h {
+                let h2 = crate::mode_volume::eval_e_norm_sq(h, ci * nloc, sh);
+                u_mag += 0.25 * MU0 * medium.mu_r * h2 * wt;
+            }
+        })?;
+    }
     let u_stored_j = sym_mult * if sampler.has_h() { u_elec + u_mag } else { 2.0 * u_elec };
     let omega_rad_s = 2.0 * PI * medium.freq_hz;
     let q_rad_farfield = (u_stored_j > 0.0 && p_ff > 0.0).then_some(omega_rad_s * u_stored_j / p_ff);
