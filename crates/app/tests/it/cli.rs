@@ -712,18 +712,37 @@ fn ws21_version_vv_material_paths_and_embedded_isolation_precedence() {
     std::fs::create_dir_all(&bin_dir).unwrap();
     let exe_name = if cfg!(windows) { "nyx.exe" } else { "nyx" };
     let isolated_exe = bin_dir.join(exe_name);
-    std::fs::copy(env!("CARGO_BIN_EXE_nyx"), &isolated_exe).unwrap();
+    if std::fs::hard_link(env!("CARGO_BIN_EXE_nyx"), &isolated_exe).is_err() {
+        std::fs::copy(env!("CARGO_BIN_EXE_nyx"), &isolated_exe).unwrap();
+    }
 
     let ws_dir = dir.join("workspace");
     std::fs::create_dir_all(&ws_dir).unwrap();
 
-    let paths_out = Command::new(&isolated_exe)
-        .args(["material", "paths", "--json"])
-        .current_dir(&dir)
-        .env("NYX_MATERIALS", "")
-        .env("NYX_WORKSPACE", &ws_dir)
-        .output()
-        .expect("isolated nyx material paths");
+    let run_isolated = |args: &[&str], nyx_materials: &std::ffi::OsStr, label: &str| {
+        for attempt in 0..10u64 {
+            match Command::new(&isolated_exe)
+                .args(args)
+                .current_dir(&dir)
+                .env("NYX_MATERIALS", nyx_materials)
+                .env("NYX_WORKSPACE", &ws_dir)
+                .output()
+            {
+                Ok(out) => return out,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 9 => {
+                    std::thread::sleep(std::time::Duration::from_millis(15 * (attempt + 1)));
+                }
+                Err(e) => panic!("{label}: {e}"),
+            }
+        }
+        unreachable!()
+    };
+
+    let paths_out = run_isolated(
+        &["material", "paths", "--json"],
+        std::ffi::OsStr::new(""),
+        "isolated nyx material paths",
+    );
     assert_eq!(
         paths_out.status.code(),
         Some(0),
@@ -751,13 +770,11 @@ fn ws21_version_vv_material_paths_and_embedded_isolation_precedence() {
 
     // Embedded `air`, `silicon`, and `sapphire` must resolve cleanly with zero missing-directory noise.
     for mat in ["air", "silicon", "sapphire"] {
-        let show = Command::new(&isolated_exe)
-            .args(["material", "show", mat, "--json"])
-            .current_dir(&dir)
-            .env("NYX_MATERIALS", "")
-            .env("NYX_WORKSPACE", &ws_dir)
-            .output()
-            .expect("isolated nyx material show");
+        let show = run_isolated(
+            &["material", "show", mat, "--json"],
+            std::ffi::OsStr::new(""),
+            "isolated nyx material show",
+        );
         assert_eq!(
             show.status.code(),
             Some(0),
@@ -783,13 +800,11 @@ fn ws21_version_vv_material_paths_and_embedded_isolation_precedence() {
         "format = 2\nname = \"silicon\"\n[dielectric]\neps_r = 10.1\n",
     )
     .unwrap();
-    let show_inst = Command::new(&isolated_exe)
-        .args(["material", "show", "silicon", "--json"])
-        .current_dir(&dir)
-        .env("NYX_MATERIALS", "")
-        .env("NYX_WORKSPACE", &ws_dir)
-        .output()
-        .unwrap();
+    let show_inst = run_isolated(
+        &["material", "show", "silicon", "--json"],
+        std::ffi::OsStr::new(""),
+        "isolated nyx material show install_root",
+    );
     let v_inst: serde_json::Value = serde_json::from_str(&text(&show_inst.stdout)).unwrap();
     assert!(
         v_inst.to_string().contains("10.1"),
@@ -801,13 +816,11 @@ fn ws21_version_vv_material_paths_and_embedded_isolation_precedence() {
         "format = 2\nname = \"silicon\"\n[dielectric]\neps_r = 20.2\n",
     )
     .unwrap();
-    let show_env = Command::new(&isolated_exe)
-        .args(["material", "show", "silicon", "--json"])
-        .current_dir(&dir)
-        .env("NYX_MATERIALS", &env_mats)
-        .env("NYX_WORKSPACE", &ws_dir)
-        .output()
-        .unwrap();
+    let show_env = run_isolated(
+        &["material", "show", "silicon", "--json"],
+        env_mats.as_os_str(),
+        "isolated nyx material show NYX_MATERIALS",
+    );
     let v_env: serde_json::Value = serde_json::from_str(&text(&show_env.stdout)).unwrap();
     assert!(
         v_env.to_string().contains("20.2"),
@@ -819,13 +832,11 @@ fn ws21_version_vv_material_paths_and_embedded_isolation_precedence() {
         "format = 2\nname = \"silicon\"\n[dielectric]\neps_r = 30.3\n",
     )
     .unwrap();
-    let show_ws = Command::new(&isolated_exe)
-        .args(["material", "show", "silicon", "--json"])
-        .current_dir(&dir)
-        .env("NYX_MATERIALS", &env_mats)
-        .env("NYX_WORKSPACE", &ws_dir)
-        .output()
-        .unwrap();
+    let show_ws = run_isolated(
+        &["material", "show", "silicon", "--json"],
+        env_mats.as_os_str(),
+        "isolated nyx material show workspace",
+    );
     let v_ws: serde_json::Value = serde_json::from_str(&text(&show_ws.stdout)).unwrap();
     assert!(
         v_ws.to_string().contains("30.3"),

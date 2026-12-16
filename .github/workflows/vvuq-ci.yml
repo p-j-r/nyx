@@ -567,13 +567,13 @@ jobs:
             build_jobs: "2"
             targets: "fuzz_nyx_storage::fuzz_nyx_storage_arbitrary_bytes_no_panic fuzz_nyx_storage::fuzz_nyx_storage_mutated_hdf5_images_and_budgets_no_panic"
           - pkg: nyx-script
-            build_jobs: "1"
+            build_jobs: "2"
             targets: "fuzz_script_trace::fuzz_trace_guard_and_formula_parse_no_panic fuzz_script_trace::fuzz_kernel_timeout_and_bounded_printer_no_panic"
           - pkg: nyx-engine
-            build_jobs: "1"
+            build_jobs: "2"
             targets: "fuzz_path_and_archive::fuzz_path_guard_and_material_validation_no_panic fuzz_path_and_archive::fuzz_archive_raw_and_crafted_zips_no_panic"
           - pkg: nyx-mcp
-            build_jobs: "1"
+            build_jobs: "2"
             targets: "fuzz_mcp_framing::fuzz_read_bounded_line_arbitrary_bytes_and_chunking fuzz_mcp_framing::fuzz_pump_reader_json_rpc_and_overload_invariants fuzz_mcp_framing::fuzz_session_name_backlog_and_session_cap_no_panic"
     steps:
       - name: Checkout repository
@@ -593,6 +593,38 @@ jobs:
 
       - name: Install pinned cargo-bolero
         run: cargo +nightly install --locked cargo-bolero --version 0.13.0
+
+      - name: Configure low-memory Bolero ASan build profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p "${cargo_home}"
+          cat >> "${cargo_home}/config.toml" <<'EOF'
+
+          # Keep full ASan + SanCov instrumentation on workspace fuzz targets while avoiding
+          # opt-level=3 + full DWARF2 debuginfo on 700+ transitive dependencies (OOM / >2h compile).
+          [profile.dev]
+          opt-level = 1
+          debug = "line-tables-only"
+          incremental = false
+          codegen-units = 16
+
+          [profile.dev.package."*"]
+          opt-level = 1
+          debug = false
+
+          [profile.fuzz]
+          opt-level = 1
+          debug = "line-tables-only"
+          incremental = false
+          codegen-units = 16
+
+          [profile.fuzz.package."*"]
+          opt-level = 1
+          debug = false
+          EOF
+          df -h / && free -h
 
       - name: Run time-boxed (900s/target) Bolero LibFuzzer + ASan campaigns
         env:
