@@ -669,6 +669,7 @@ pub(crate) fn solve_floquet_mixed_ex(
         solved.dim,
         if solved.converged { "" } else { " (not every pair converged; those are omitted)" }
     )];
+    scalars.push(crate::pml::sms_field_frame(d, Vec::new()).scalar());
     let mut diag = crate::diag::SmsDiag::new(solved.solver_kind);
     diag.record_mode_residuals(solved.solver_kind, solved.residuals.clone(), solved.converged, Some(solved.restarts));
     let (diagnostics, error_budget) = diag.finish();
@@ -939,6 +940,7 @@ fn floquet_fields_ex(
         solved.dim,
         if solved.converged { "" } else { " (not every pair converged; those are omitted)" }
     )];
+    scalars.push(crate::pml::sms_field_frame(d, Vec::new()).scalar());
     let mut diag = crate::diag::SmsDiag::new(solved.solver_kind);
     diag.record_mode_residuals(solved.solver_kind, solved.residuals.clone(), solved.converged, Some(solved.restarts));
     let (diagnostics, error_budget) = diag.finish();

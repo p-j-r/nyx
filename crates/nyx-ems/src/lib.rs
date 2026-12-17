@@ -100,10 +100,10 @@ pub use modes::{
 };
 pub use modes_complex::{
     assemble_modes_complex, assemble_modes_complex_mixed, assemble_modes_complex_with_bcs,
-    biorthogonal_poynting_overlap, classify_mode_class, compute_nrps_report, filter_and_sort_guided_modes,
-    mode_fields_complex, mode_fields_complex_cells, read_mode_freq_hz, solve_mode_pairs_complex, solve_modes_complex,
-    solve_waveguide_complex, solve_waveguide_complex_mixed, GuidedModeFilter, ModeAssemblyC, ModesC, NrpsModePair,
-    NrpsOptions, NrpsReport, WaveguideModeClass,
+    best_backward_mode_overlap_index, biorthogonal_poynting_overlap, classify_mode_class, compute_nrps_report,
+    filter_and_sort_guided_modes, mode_fields_complex, mode_fields_complex_cells, read_mode_freq_hz,
+    solve_mode_pairs_complex, solve_modes_complex, solve_waveguide_complex, solve_waveguide_complex_mixed,
+    GuidedModeFilter, ModeAssemblyC, ModesC, NrpsModePair, NrpsOptions, NrpsReport, WaveguideModeClass,
 };
 pub use nonlinear::{
     assemble_nonlinear_driven, assemble_nonlinear_modes, chi2_domains_from_problem_specs, chi2_domains_from_problems,

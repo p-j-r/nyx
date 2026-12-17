@@ -47,7 +47,7 @@ jobs:
   tier1_pr_fast:
     name: "Tier 1: PR Fast Gate (${{ matrix.os }})"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       PROFILE_ARGS: ${{ github.event_name == 'pull_request' && '--profile ci' || '--release' }}
     strategy:

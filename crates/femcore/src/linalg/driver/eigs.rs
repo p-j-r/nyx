@@ -1510,6 +1510,25 @@ impl ComplexEigsSession {
         self.fac.as_ref().map_or(0, |f| f.stats().numeric_count)
     }
 
+    pub fn has_factorization(&self) -> bool {
+        self.fac.is_some()
+    }
+
+    pub fn eff_sigma(&self) -> C64 {
+        self.effective_sigma
+    }
+
+    pub fn solve_shifted_transpose_block_in_place(
+        &self,
+        rhs: &mut [C64],
+        nrhs: usize,
+    ) -> Result<(), SolverError> {
+        self.fac
+            .as_ref()
+            .ok_or(SolverError::NotFactored)?
+            .solve_transpose_block_in_place(rhs, nrhs)
+    }
+
     pub fn solve(&mut self, nev: usize) -> Result<CEigPairs, String> {
         self.solve_with_tol(nev, self.tol)
     }
@@ -1883,6 +1902,25 @@ impl QuadraticComplexEigsSession {
 
     pub fn factor_numeric_count(&self) -> usize {
         self.fac.as_ref().map_or(0, |f| f.stats().numeric_count)
+    }
+
+    pub fn has_factorization(&self) -> bool {
+        self.fac.is_some()
+    }
+
+    pub fn eff_sigma(&self) -> C64 {
+        self.eff_sigma
+    }
+
+    pub fn solve_shifted_transpose_block_in_place(
+        &self,
+        rhs: &mut [C64],
+        nrhs: usize,
+    ) -> Result<(), SolverError> {
+        self.fac
+            .as_ref()
+            .ok_or(SolverError::NotFactored)?
+            .solve_transpose_block_in_place(rhs, nrhs)
     }
 
     pub fn solve(&mut self, nev: usize) -> Result<CEigPairs, String> {

@@ -893,6 +893,51 @@ pub(crate) fn real_quad_norm(m1: &Csr, u: &[C], n1: usize, d: usize) -> f64 {
     acc
 }
 
+pub(crate) fn sms_field_frame(dim: usize, outside: Vec<i32>) -> nyx_physics::FieldFrame {
+    if dim == 2 {
+        nyx_physics::FieldFrame { lateral: 0, normal: 2, propagation: 1, left_handed: true, outside }
+    } else {
+        nyx_physics::FieldFrame { lateral: 0, normal: 1, propagation: 2, left_handed: false, outside }
+    }
+}
+
+#[inline]
+pub(crate) fn complex_quad_form(a: &CCsr, u: &[C]) -> C {
+    let au = a.matvec(u);
+    u.iter().zip(&au).map(|(ui, aui)| ui.conj() * *aui).sum()
+}
+
+/// Computes `d_pml_ratio = 1 / q_leak_pml = (Im(u^H K_pml_undamped u) - Re(omega^2) Im(u^H M_pml u)) / (omega_r^2 Re(u^H M_all u))`.
+pub(crate) fn compute_pml_dissipation_ratio(
+    f: C,
+    k_pml_undamped: Option<&CCsr>,
+    m_pml: Option<&CCsr>,
+    m_all: Option<&CCsr>,
+    u_mech: &[C],
+    u_full: &[C],
+) -> Option<f64> {
+    let (kp, mp, ma) = (k_pml_undamped?, m_pml?, m_all?);
+    let omega_r = 2.0 * std::f64::consts::PI * f.re;
+    if !(omega_r.is_finite() && omega_r > 0.0) {
+        return None;
+    }
+    let omega = c(omega_r, 2.0 * std::f64::consts::PI * f.im);
+    let omega_sq_re = (omega * omega).re;
+    let uk = complex_quad_form(kp, u_full);
+    let um_p = complex_quad_form(mp, u_mech);
+    let um_a = complex_quad_form(ma, u_mech);
+    let denom = omega_r * omega_r * um_a.re;
+    if !(denom.is_finite() && denom > 0.0) {
+        return None;
+    }
+    let ratio = (uk.im - omega_sq_re * um_p.im) / denom;
+    if ratio.is_finite() && ratio > 0.0 {
+        Some(ratio)
+    } else {
+        None
+    }
+}
+
 pub fn solve_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult, String> {
     let t0 = Instant::now();
     crate::solid::check_labels_pub(mesh, &spec.bcs)?;
@@ -1103,91 +1148,97 @@ pub fn solve_solid_pml_mixed(
         db: Vec<C>,
     }
 
-    let (mut kfull, mfull) = assemble_pml_km_pair(
-        n,
-        nc,
-        d,
-        max_nd,
-        |ci| &k_flat[k_ptrs[ci]..k_ptrs[ci + 1]],
-        |ci| !spec.inactive.contains(&mixed.cell_labels[ci]),
-        || Scratch {
-            vals: Vec::new(),
-            dxi: Vec::new(),
-            sn: Vec::new(),
-            sdn: Vec::new(),
-            gc: Vec::new(),
-            b: Vec::new(),
-            db: Vec::new(),
-        },
-        |ci, ke, me, s| {
-            let dom = mixed.cell_labels[ci];
-            let ct = mixed.cell_type(ci);
-            let iso = IsoparametricCell::from_mesh(mixed, ci);
-            let in_pml = resolved.contains(dom);
-            let deg = if in_pml || iso.curved { 2 * order + 4 } else { 2 * order + 2 };
-            let rule = quad_rule_mixed(ct, deg);
-            let cdofs = dof_map.cell_dofs(ci);
-            let nloc = cdofs.len();
-            let nd = d * nloc;
-            let mut dm = [0.0_f64; 36];
-            let ns = d_matrix_into(c6.get_cell(&mixed.cell_labels, ci), d, spec.plane, &mut dm);
-            let rho_c = *rho.get_cell(&mixed.cell_labels, ci);
+    let run_km = |eta_scale: f64, only_pml: bool| -> (CCsr, CCsr) {
+        assemble_pml_km_pair(
+            n,
+            nc,
+            d,
+            max_nd,
+            |ci| &k_flat[k_ptrs[ci]..k_ptrs[ci + 1]],
+            |ci| {
+                let dom = mixed.cell_labels[ci];
+                !spec.inactive.contains(&dom) && (!only_pml || resolved.contains(dom))
+            },
+            || Scratch {
+                vals: Vec::new(),
+                dxi: Vec::new(),
+                sn: Vec::new(),
+                sdn: Vec::new(),
+                gc: Vec::new(),
+                b: Vec::new(),
+                db: Vec::new(),
+            },
+            |ci, ke, me, s| {
+                let dom = mixed.cell_labels[ci];
+                let ct = mixed.cell_type(ci);
+                let iso = IsoparametricCell::from_mesh(mixed, ci);
+                let in_pml = resolved.contains(dom);
+                let deg = if in_pml || iso.curved { 2 * order + 4 } else { 2 * order + 2 };
+                let rule = quad_rule_mixed(ct, deg);
+                let cdofs = dof_map.cell_dofs(ci);
+                let nloc = cdofs.len();
+                let nd = d * nloc;
+                let mut dm = [0.0_f64; 36];
+                let ns = d_matrix_into(c6.get_cell(&mixed.cell_labels, ci), d, spec.plane, &mut dm);
+                let rho_c = *rho.get_cell(&mixed.cell_labels, ci);
 
-            s.gc.resize(nloc * d, c(0.0, 0.0));
-            s.b.resize(ns * nd, c(0.0, 0.0));
-            s.db.resize(ns * nd, c(0.0, 0.0));
+                s.gc.resize(nloc * d, c(0.0, 0.0));
+                s.b.resize(ns * nd, c(0.0, 0.0));
+                s.db.resize(ns * nd, c(0.0, 0.0));
 
-            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
-                let jg = iso.eval_into(xi, &mut s.sn, &mut s.sdn);
-                lagrange_shape_into(ct, space, xi, &mut s.vals, &mut s.dxi);
-                let x_w = femcore::section::wafer_point(&jg.x[..d], d);
-                let (jp, loss) = resolved.eval_jacobian(dom, x_w, d, false);
+                for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                    let jg = iso.eval_into(xi, &mut s.sn, &mut s.sdn);
+                    lagrange_shape_into(ct, space, xi, &mut s.vals, &mut s.dxi);
+                    let x_w = femcore::section::wafer_point(&jg.x[..d], d);
+                    let (jp, loss) = resolved.eval_jacobian(dom, x_w, d, false);
 
-                for a in 0..nloc {
-                    let gp = jg.map_grad(s.dxi[a]);
-                    for i in 0..d {
-                        let mut acc = c(0.0, 0.0);
-                        for k in 0..d {
-                            acc += jp.j_inv[k][i] * gp[k];
+                    for a in 0..nloc {
+                        let gp = jg.map_grad(s.dxi[a]);
+                        for i in 0..d {
+                            let mut acc = c(0.0, 0.0);
+                            for k in 0..d {
+                                acc += jp.j_inv[k][i] * gp[k];
+                            }
+                            s.gc[a * d + i] = acc;
                         }
-                        s.gc[a * d + i] = acc;
                     }
-                }
-                b_matrix_c(&s.gc, nloc, d, &mut s.b);
+                    b_matrix_c(&s.gc, nloc, d, &mut s.b);
 
-                let w_phys = wq * jg.det.abs() * thk;
-                let w_k = jp.det * loss * c(1.0, eta_s[ci]) * w_phys;
-                let w_m = jp.det * (w_phys * rho_c);
+                    let w_phys = wq * jg.det.abs() * thk;
+                    let w_k = jp.det * loss * c(1.0, eta_scale * eta_s[ci]) * w_phys;
+                    let w_m = jp.det * (w_phys * rho_c);
 
-                for r in 0..ns {
-                    for j in 0..nd {
-                        let mut acc = c(0.0, 0.0);
-                        for t in 0..ns {
-                            acc += s.b[t * nd + j] * dm[r * ns + t];
+                    for r in 0..ns {
+                        for j in 0..nd {
+                            let mut acc = c(0.0, 0.0);
+                            for t in 0..ns {
+                                acc += s.b[t * nd + j] * dm[r * ns + t];
+                            }
+                            s.db[r * nd + j] = acc;
                         }
-                        s.db[r * nd + j] = acc;
                     }
-                }
-                for i in 0..nd {
-                    for j in i..nd {
-                        let mut acc = c(0.0, 0.0);
-                        for r in 0..ns {
-                            acc += s.b[r * nd + i] * s.db[r * nd + j];
+                    for i in 0..nd {
+                        for j in i..nd {
+                            let mut acc = c(0.0, 0.0);
+                            for r in 0..ns {
+                                acc += s.b[r * nd + i] * s.db[r * nd + j];
+                            }
+                            ke[i * nd + j] += acc * w_k;
                         }
-                        ke[i * nd + j] += acc * w_k;
+                    }
+                    for a in 0..nloc {
+                        let wa = w_m * s.vals[a];
+                        for bb in a..nloc {
+                            me[a * nloc + bb] += wa * s.vals[bb];
+                        }
                     }
                 }
-                for a in 0..nloc {
-                    let wa = w_m * s.vals[a];
-                    for bb in a..nloc {
-                        me[a * nloc + bb] += wa * s.vals[bb];
-                    }
-                }
-            }
-            mirror_upper_c(nd, ke);
-            mirror_upper_c(nloc, me);
-        },
-    );
+                mirror_upper_c(nd, ke);
+                mirror_upper_c(nloc, me);
+            },
+        )
+    };
+    let (mut kfull, mfull) = run_km(1.0, false);
     let pml_cells: Vec<bool> = (0..nc).map(|ci| resolved.contains(mixed.cell_labels[ci])).collect();
     let prestress_vm = if spec.prestress {
         let (k_sigma, vm_max) =
@@ -1236,6 +1287,15 @@ pub fn solve_solid_pml_mixed(
     let any_pml = mixed.cell_labels.iter().any(|&dom| resolved.contains(dom));
     let has_interior =
         (0..nc).any(|ci| !resolved.contains(mixed.cell_labels[ci]) && *rho.get_cell(&mixed.cell_labels, ci) > 0.0);
+    let mut pml_domains: Vec<i32> = mixed.cell_labels.iter().copied().filter(|dom| resolved.contains(*dom)).collect();
+    pml_domains.sort_unstable();
+    pml_domains.dedup();
+    let (k_pml_undamped, m_pml_full, m_all_full) = if has_interior && any_pml {
+        let (kp, mp) = run_km(0.0, true);
+        (Some(kp), Some(mp), Some(mfull))
+    } else {
+        (None, None, None)
+    };
     let rho_all_t: Vec<f64> = (0..nc).map(|ci| *rho.get_cell(&mixed.cell_labels, ci) * thk).collect();
     let rho_pml_t: Vec<f64> =
         (0..nc).map(|ci| if resolved.contains(mixed.cell_labels[ci]) { rho_all_t[ci] } else { 0.0 }).collect();
@@ -1263,6 +1323,10 @@ pub fn solve_solid_pml_mixed(
         m1_l2_interior: Some(m1_l2_interior),
         any_pml,
         has_interior,
+        pml_domains,
+        k_pml_undamped,
+        m_pml_full,
+        m_all_full,
     };
     let solved = solve_pml_modes(&asm)?;
     let r = pml_fields_mixed(mixed, &dof_map, &asm, &solved)?;
@@ -1291,6 +1355,10 @@ pub struct PmlAssembly {
     pub(crate) m1_l2_interior: Option<Csr>,
     pub(crate) any_pml: bool,
     pub(crate) has_interior: bool,
+    pub(crate) pml_domains: Vec<i32>,
+    pub(crate) k_pml_undamped: Option<CCsr>,
+    pub(crate) m_pml_full: Option<CCsr>,
+    pub(crate) m_all_full: Option<CCsr>,
 }
 
 /// Stage 2 output: eigenvalue index and complex frequency (Hz) of every mode sorted by real part, the free-dof vectors.
@@ -1366,126 +1434,132 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
     }
 
     let c6_ref = CellRef::Slice(&st.c6);
-    let (mut kfull, mfull) = assemble_pml_km_pair(
-        n,
-        nc,
-        d,
-        max_nd,
-        |ci| &k_flat[k_ptrs[ci]..k_ptrs[ci + 1]],
-        |ci| !spec.inactive.contains(&mesh.cell_labels[ci]),
-        || Scratch {
-            grad: vec![0.0; nloc * d],
-            gc: vec![c(0.0, 0.0); nloc * d],
-            b: vec![c(0.0, 0.0); 6 * nd],
-            db: vec![c(0.0, 0.0); 6 * nd],
-        },
-        |ci, ke, me, s| {
-            let dom = mesh.cell_labels[ci];
-            let mut dm = [0.0_f64; 36];
-            let ns = d_matrix_into(c6_ref.get_cell(&mesh.cell_labels, ci), d, spec.plane, &mut dm);
-            let rho_c = *rho.get_cell(&mesh.cell_labels, ci);
-            let vol_thk = geo.vol[ci] * thk;
+    let run_km = |eta_scale: f64, only_pml: bool| -> (CCsr, CCsr) {
+        assemble_pml_km_pair(
+            n,
+            nc,
+            d,
+            max_nd,
+            |ci| &k_flat[k_ptrs[ci]..k_ptrs[ci + 1]],
+            |ci| {
+                let dom = mesh.cell_labels[ci];
+                !spec.inactive.contains(&dom) && (!only_pml || resolved.contains(dom))
+            },
+            || Scratch {
+                grad: vec![0.0; nloc * d],
+                gc: vec![c(0.0, 0.0); nloc * d],
+                b: vec![c(0.0, 0.0); 6 * nd],
+                db: vec![c(0.0, 0.0); 6 * nd],
+            },
+            |ci, ke, me, s| {
+                let dom = mesh.cell_labels[ci];
+                let mut dm = [0.0_f64; 36];
+                let ns = d_matrix_into(c6_ref.get_cell(&mesh.cell_labels, ci), d, spec.plane, &mut dm);
+                let rho_c = *rho.get_cell(&mesh.cell_labels, ci);
+                let vol_thk = geo.vol[ci] * thk;
 
-            if resolved.contains(dom) {
-                let cv = mesh.cell(ci);
-                for q in 0..re_pml.w.len() {
-                    shape_gradients(&re_pml, &geo, ci, q, &mut s.grad);
-                    let lam = simplex_barycentric(&re_pml, q, d, order);
-                    let mut x_phys = [0.0; 3];
-                    for corner in 0..=d {
-                        let pt = mesh.point(cv[corner] as usize);
-                        for k in 0..d {
-                            x_phys[k] += lam[corner] * pt[k];
-                        }
-                    }
-                    let x_w = femcore::section::wafer_point(&x_phys[..d], d);
-                    let (jac, loss) = resolved.eval_jacobian(dom, x_w, d, false);
-
-                    for a in 0..nloc {
-                        for i in 0..d {
-                            let mut acc = c(0.0, 0.0);
+                if resolved.contains(dom) {
+                    let cv = mesh.cell(ci);
+                    for q in 0..re_pml.w.len() {
+                        shape_gradients(&re_pml, &geo, ci, q, &mut s.grad);
+                        let lam = simplex_barycentric(&re_pml, q, d, order);
+                        let mut x_phys = [0.0; 3];
+                        for corner in 0..=d {
+                            let pt = mesh.point(cv[corner] as usize);
                             for k in 0..d {
-                                acc += jac.j_inv[k][i] * s.grad[a * d + k];
+                                x_phys[k] += lam[corner] * pt[k];
                             }
-                            s.gc[a * d + i] = acc;
                         }
-                    }
-                    b_matrix_c(&s.gc, nloc, d, &mut s.b);
-                    let w_k = jac.det * loss * c(1.0, eta_s[ci]) * (re_pml.w[q] * vol_thk);
-                    let w_m = jac.det * (re_pml.w[q] * vol_thk * rho_c);
+                        let x_w = femcore::section::wafer_point(&x_phys[..d], d);
+                        let (jac, loss) = resolved.eval_jacobian(dom, x_w, d, false);
 
-                    for r in 0..ns {
-                        for j in 0..nd {
-                            let mut acc = c(0.0, 0.0);
-                            for t in 0..ns {
-                                acc += s.b[t * nd + j] * dm[r * ns + t];
+                        for a in 0..nloc {
+                            for i in 0..d {
+                                let mut acc = c(0.0, 0.0);
+                                for k in 0..d {
+                                    acc += jac.j_inv[k][i] * s.grad[a * d + k];
+                                }
+                                s.gc[a * d + i] = acc;
                             }
-                            s.db[r * nd + j] = acc;
+                        }
+                        b_matrix_c(&s.gc, nloc, d, &mut s.b);
+                        let w_k = jac.det * loss * c(1.0, eta_scale * eta_s[ci]) * (re_pml.w[q] * vol_thk);
+                        let w_m = jac.det * (re_pml.w[q] * vol_thk * rho_c);
+
+                        for r in 0..ns {
+                            for j in 0..nd {
+                                let mut acc = c(0.0, 0.0);
+                                for t in 0..ns {
+                                    acc += s.b[t * nd + j] * dm[r * ns + t];
+                                }
+                                s.db[r * nd + j] = acc;
+                            }
+                        }
+                        for i in 0..nd {
+                            for j in i..nd {
+                                let mut acc = c(0.0, 0.0);
+                                for r in 0..ns {
+                                    acc += s.b[r * nd + i] * s.db[r * nd + j];
+                                }
+                                ke[i * nd + j] += acc * w_k;
+                            }
+                        }
+                        let nv = &re_pml.n[q];
+                        for a in 0..nloc {
+                            let wa = w_m * nv[a];
+                            for bb in a..nloc {
+                                me[a * nloc + bb] += wa * nv[bb];
+                            }
                         }
                     }
+                    mirror_upper_c(nd, ke);
+                    mirror_upper_c(nloc, me);
+                } else {
+                    for q in 0..re.w.len() {
+                        shape_gradients(&re, &geo, ci, q, &mut s.grad);
+                        for a in 0..nloc {
+                            for k in 0..d {
+                                s.gc[a * d + k] = c(s.grad[a * d + k], 0.0);
+                            }
+                        }
+                        b_matrix_c(&s.gc, nloc, d, &mut s.b);
+                        for r in 0..ns {
+                            for j in 0..nd {
+                                let mut acc = c(0.0, 0.0);
+                                for t in 0..ns {
+                                    acc += s.b[t * nd + j] * dm[r * ns + t];
+                                }
+                                s.db[r * nd + j] = acc;
+                            }
+                        }
+                        for i in 0..nd {
+                            for j in i..nd {
+                                let mut acc = c(0.0, 0.0);
+                                for r in 0..ns {
+                                    acc += s.b[r * nd + i] * s.db[r * nd + j];
+                                }
+                                ke[i * nd + j] += acc * re.w[q];
+                            }
+                        }
+                    }
+                    let vol_loss = c(vol_thk, vol_thk * eta_scale * eta_s[ci]);
                     for i in 0..nd {
-                        for j in i..nd {
-                            let mut acc = c(0.0, 0.0);
-                            for r in 0..ns {
-                                acc += s.b[r * nd + i] * s.db[r * nd + j];
-                            }
-                            ke[i * nd + j] += acc * w_k;
+                        ke[i * nd + i] *= vol_loss;
+                        for j in (i + 1)..nd {
+                            let v = ke[i * nd + j] * vol_loss;
+                            ke[i * nd + j] = v;
+                            ke[j * nd + i] = v;
                         }
                     }
-                    let nv = &re_pml.n[q];
-                    for a in 0..nloc {
-                        let wa = w_m * nv[a];
-                        for bb in a..nloc {
-                            me[a * nloc + bb] += wa * nv[bb];
-                        }
+                    let scale_m = c(rho_c * vol_thk, 0.0);
+                    for idx in 0..(nloc * nloc) {
+                        me[idx] = scale_m * mloc[idx];
                     }
                 }
-                mirror_upper_c(nd, ke);
-                mirror_upper_c(nloc, me);
-            } else {
-                for q in 0..re.w.len() {
-                    shape_gradients(&re, &geo, ci, q, &mut s.grad);
-                    for a in 0..nloc {
-                        for k in 0..d {
-                            s.gc[a * d + k] = c(s.grad[a * d + k], 0.0);
-                        }
-                    }
-                    b_matrix_c(&s.gc, nloc, d, &mut s.b);
-                    for r in 0..ns {
-                        for j in 0..nd {
-                            let mut acc = c(0.0, 0.0);
-                            for t in 0..ns {
-                                acc += s.b[t * nd + j] * dm[r * ns + t];
-                            }
-                            s.db[r * nd + j] = acc;
-                        }
-                    }
-                    for i in 0..nd {
-                        for j in i..nd {
-                            let mut acc = c(0.0, 0.0);
-                            for r in 0..ns {
-                                acc += s.b[r * nd + i] * s.db[r * nd + j];
-                            }
-                            ke[i * nd + j] += acc * re.w[q];
-                        }
-                    }
-                }
-                let vol_loss = c(vol_thk, vol_thk * eta_s[ci]);
-                for i in 0..nd {
-                    ke[i * nd + i] *= vol_loss;
-                    for j in (i + 1)..nd {
-                        let v = ke[i * nd + j] * vol_loss;
-                        ke[i * nd + j] = v;
-                        ke[j * nd + i] = v;
-                    }
-                }
-                let scale_m = c(rho_c * vol_thk, 0.0);
-                for idx in 0..(nloc * nloc) {
-                    me[idx] = scale_m * mloc[idx];
-                }
-            }
-        },
-    );
+            },
+        )
+    };
+    let (mut kfull, mfull) = run_km(1.0, false);
     let pml_cells: Vec<bool> = (0..nc).map(|ci| resolved.contains(mesh.cell_labels[ci])).collect();
     let prestress_vm = if spec.prestress {
         let (k_sigma, vm_max) = crate::solid::assemble_eigen_prestress_simplex(mesh, spec, &pml_cells, &outer_clamped)?;
@@ -1538,6 +1612,15 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
     let any_pml = mesh.cell_labels.iter().any(|&dom| resolved.contains(dom));
     let has_interior =
         (0..nc).any(|ci| !resolved.contains(mesh.cell_labels[ci]) && *rho.get_cell(&mesh.cell_labels, ci) > 0.0);
+    let mut pml_domains: Vec<i32> = mesh.cell_labels.iter().copied().filter(|dom| resolved.contains(*dom)).collect();
+    pml_domains.sort_unstable();
+    pml_domains.dedup();
+    let (k_pml_undamped, m_pml_full, m_all_full) = if has_interior && any_pml {
+        let (kp, mp) = run_km(0.0, true);
+        (Some(kp), Some(mp), Some(mfull))
+    } else {
+        (None, None, None)
+    };
     let rho_all_t: Vec<f64> = (0..nc).map(|ci| *rho.get_cell(&mesh.cell_labels, ci) * thk).collect();
     let rho_pml_t: Vec<f64> =
         (0..nc).map(|ci| if resolved.contains(mesh.cell_labels[ci]) { rho_all_t[ci] } else { 0.0 }).collect();
@@ -1565,6 +1648,10 @@ pub fn assemble_solid_pml(mesh: &Discretisation, spec: &Problem) -> Result<PmlAs
         m1_l2_interior: Some(m1_l2_interior),
         any_pml,
         has_interior,
+        pml_domains,
+        k_pml_undamped,
+        m_pml_full,
+        m_all_full,
     })
 }
 
@@ -1621,6 +1708,7 @@ pub(crate) fn push_pml_mode_scalars_and_label(
     phys_mass_norm: f64,
     any_pml: bool,
     has_interior: bool,
+    d_pml_ratio: Option<f64>,
     scalars: &mut Vec<(String, Scalar)>,
     mode_scalars: &mut Vec<nyx_physics::ModeScalarMeta>,
     unstable_count: &mut usize,
@@ -1686,6 +1774,17 @@ pub(crate) fn push_pml_mode_scalars_and_label(
             format!("P_pml {} (W)", j + 1),
             Scalar::Num(p_pml),
         );
+        if let Some(ratio) = d_pml_ratio {
+            nyx_physics::push_mode_scalar(
+                scalars,
+                mode_scalars,
+                j,
+                "pml dissipation ratio",
+                "",
+                format!("pml dissipation ratio {}", j + 1),
+                Scalar::Num(ratio),
+            );
+        }
     }
     (label, f.re)
 }
@@ -1763,6 +1862,18 @@ pub fn pml_fields(mesh: &Discretisation, asm: &PmlAssembly, solved: &PmlSolve) -
             _ => (0.0, 0.0),
         };
 
+        let d_pml_ratio = if asm.has_interior && asm.any_pml {
+            compute_pml_dissipation_ratio(
+                raw_f,
+                asm.k_pml_undamped.as_ref(),
+                asm.m_pml_full.as_ref(),
+                asm.m_all_full.as_ref(),
+                &u,
+                &u,
+            )
+        } else {
+            None
+        };
         let (fields, cells) = crate::solid::complex_mode_fields(mesh, order, &u);
         let (label, f_re) = push_pml_mode_scalars_and_label(
             j,
@@ -1771,6 +1882,7 @@ pub fn pml_fields(mesh: &Discretisation, asm: &PmlAssembly, solved: &PmlSolve) -
             phys_mass_norm,
             asm.any_pml,
             asm.has_interior,
+            d_pml_ratio,
             &mut scalars,
             &mut mode_scalars,
             &mut unstable_count,
@@ -1786,6 +1898,7 @@ pub fn pml_fields(mesh: &Discretisation, asm: &PmlAssembly, solved: &PmlSolve) -
             eigenvalue: Some([f_re, raw_f.im]),
         });
     }
+    scalars.push(sms_field_frame(d, asm.pml_domains.clone()).scalar());
     let log = finish_pml_log(asm, solved, unstable_count, &mut scalars);
     let mut diag = crate::diag::SmsDiag::new("shift_invert_complex");
     diag.record_mode_residuals(
@@ -1847,6 +1960,18 @@ fn pml_fields_mixed(
             _ => (0.0, 0.0),
         };
 
+        let d_pml_ratio = if asm.has_interior && asm.any_pml {
+            compute_pml_dissipation_ratio(
+                raw_f,
+                asm.k_pml_undamped.as_ref(),
+                asm.m_pml_full.as_ref(),
+                asm.m_all_full.as_ref(),
+                &u,
+                &u,
+            )
+        } else {
+            None
+        };
         let (fields, cell_fields) = crate::solid::complex_mode_fields_mixed(mixed, dof_map, order, &u);
         let (label, f_re) = push_pml_mode_scalars_and_label(
             j,
@@ -1855,6 +1980,7 @@ fn pml_fields_mixed(
             phys_mass_norm,
             asm.any_pml,
             asm.has_interior,
+            d_pml_ratio,
             &mut scalars,
             &mut mode_scalars,
             &mut unstable_count,
@@ -1864,6 +1990,7 @@ fn pml_fields_mixed(
         }
         solutions.push(Solution { label, fields, cell_fields, value: Some(f_re), eigenvalue: Some([f_re, raw_f.im]) });
     }
+    scalars.push(sms_field_frame(d, asm.pml_domains.clone()).scalar());
     let log = finish_pml_log(asm, solved, unstable_count, &mut scalars);
     let mut diag = crate::diag::SmsDiag::new("shift_invert_complex");
     diag.record_mode_residuals(

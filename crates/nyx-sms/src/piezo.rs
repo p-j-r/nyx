@@ -2133,6 +2133,18 @@ fn build_eigen_result(
                 }
                 _ => (0.0, 0.0),
             };
+            let d_pml_ratio = if asm.has_interior && asm.has_pml {
+                crate::pml::compute_pml_dissipation_ratio(
+                    raw_f,
+                    asm.k_pml_undamped.as_ref(),
+                    asm.m_pml_full.as_ref(),
+                    asm.m_all_full.as_ref(),
+                    u_raw,
+                    vec_full,
+                )
+            } else {
+                None
+            };
             crate::pml::push_pml_mode_scalars_and_label(
                 j,
                 raw_f,
@@ -2140,6 +2152,7 @@ fn build_eigen_result(
                 phys_mass_norm,
                 asm.has_pml,
                 asm.has_interior,
+                d_pml_ratio,
                 &mut scalars,
                 &mut mode_scalars,
                 &mut unstable_count,
@@ -2267,6 +2280,7 @@ fn build_eigen_result(
         ));
     }
     log.push(format!("coupled piezo factorization backend: {:?}", solved.backend));
+    scalars.push(crate::pml::sms_field_frame(d, asm.pml_domains.clone()).scalar());
     if report_complex && (unstable_count > 0 || (asm.has_interior && asm.has_pml)) {
         scalars.push(("unstable_modes".into(), Scalar::Num(unstable_count as f64)));
     }

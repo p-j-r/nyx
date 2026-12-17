@@ -293,6 +293,10 @@ pub struct PiezoEigenAssembly {
     pub has_damping: bool,
     pub has_pml: bool,
     pub has_interior: bool,
+    pub pml_domains: Vec<i32>,
+    pub(crate) k_pml_undamped: Option<CCsr>,
+    pub(crate) m_pml_full: Option<CCsr>,
+    pub(crate) m_all_full: Option<CCsr>,
     pub n_modes: usize,
     pub f_search: f64,
     pub n_pairs: usize,
@@ -2725,6 +2729,25 @@ fn assemble_damping_mech_mixed_ref(
     c_uu_c
 }
 
+fn pml_undamped_piezo_mats_for_submesh(mats: &[PiezoCellMat], pml_cells: &[bool]) -> Vec<PiezoCellMat> {
+    mats.iter()
+        .zip(pml_cells)
+        .map(|(m, &in_pml)| {
+            let mut out = *m;
+            out.eta_s_eff = 0.0;
+            out.eta = [[0.0; 6]; 6];
+            out.eps_im = [[0.0; 3]; 3];
+            if !in_pml {
+                out.c6 = [[0.0; 6]; 6];
+                out.e = [[0.0; 6]; 3];
+                out.eps_re = [[0.0; 3]; 3];
+                out.rho = 0.0;
+            }
+            out
+        })
+        .collect()
+}
+
 /// Extracts a sub-block CSR `a[rows, cols]` where `rows`, `cols` are ascending local indices.
 pub(crate) fn sub_csr<T: femcore::linalg::scalar::Scalar>(
     a: &femcore::linalg::csr::Csr<T>,
@@ -2898,7 +2921,40 @@ pub fn assemble_piezo_eigen_simplex(mesh: &SimplexMesh, spec: &Problem) -> Resul
     };
 
     let pml_cells: Vec<bool> = (0..mesh.n_cells()).map(|ci| resolved_pml.contains(mesh.cell_labels[ci])).collect();
+    let mut pml_domains: Vec<i32> =
+        (0..mesh.n_cells()).filter(|&ci| pml_cells[ci]).map(|ci| mesh.cell_labels[ci]).collect();
+    pml_domains.sort_unstable();
+    pml_domains.dedup();
     let has_interior = pml_cells.iter().zip(&rho).any(|(&p, &r)| !p && r > 0.0);
+    let (k_pml_undamped, m_pml_full, m_all_full) = if any_pml && has_interior {
+        let pml_mats = pml_undamped_piezo_mats_for_submesh(&mats, &pml_cells);
+        let kp = assemble_piezo_complex_simplex_ref(
+            mesh,
+            CellRef::Slice(&pml_mats),
+            order,
+            spec.plane,
+            spec.thickness,
+            &resolved_pml,
+        );
+        let rho_pml: Vec<f64> = rho.iter().zip(&pml_cells).map(|(&r, &p)| if p { r } else { 0.0 }).collect();
+        let mp = constraints.restrict_mech_csr(&assemble_pml_mass_simplex_ref(
+            mesh,
+            CellRef::Slice(&rho_pml),
+            order,
+            spec.thickness,
+            &resolved_pml,
+        ));
+        let ma = constraints.restrict_mech_csr(&assemble_pml_mass_simplex_ref(
+            mesh,
+            CellRef::Slice(&rho),
+            order,
+            spec.thickness,
+            &resolved_pml,
+        ));
+        (Some(kp), Some(mp), Some(ma))
+    } else {
+        (None, None, None)
+    };
     let (m1_phys_all, m1_phys_pml) = if any_pml {
         let rho_all_t: Vec<f64> = rho.iter().map(|&r| r * thk).collect();
         let rho_pml_t: Vec<f64> = rho.iter().zip(&pml_cells).map(|(&r, &p)| if p { r * thk } else { 0.0 }).collect();
@@ -2930,6 +2986,10 @@ pub fn assemble_piezo_eigen_simplex(mesh: &SimplexMesh, spec: &Problem) -> Resul
         has_damping,
         has_pml: any_pml,
         has_interior,
+        pml_domains,
+        k_pml_undamped,
+        m_pml_full,
+        m_all_full,
         n_modes,
         f_search,
         n_pairs: spec.periodic.len(),
@@ -3095,7 +3155,40 @@ pub fn assemble_piezo_eigen_mixed(
     };
 
     let pml_cells: Vec<bool> = (0..mixed.n_cells()).map(|ci| resolved_pml.contains(mixed.cell_labels[ci])).collect();
+    let mut pml_domains: Vec<i32> =
+        (0..mixed.n_cells()).filter(|&ci| pml_cells[ci]).map(|ci| mixed.cell_labels[ci]).collect();
+    pml_domains.sort_unstable();
+    pml_domains.dedup();
     let has_interior = pml_cells.iter().zip(&rho).any(|(&p, &r)| !p && r > 0.0);
+    let (k_pml_undamped, m_pml_full, m_all_full) = if any_pml && has_interior {
+        let pml_mats = pml_undamped_piezo_mats_for_submesh(&mats, &pml_cells);
+        let kp = assemble_piezo_complex_mixed_ref(
+            mixed,
+            dof_map,
+            CellRef::Slice(&pml_mats),
+            spec.plane,
+            spec.thickness,
+            &resolved_pml,
+        );
+        let rho_pml: Vec<f64> = rho.iter().zip(&pml_cells).map(|(&r, &p)| if p { r } else { 0.0 }).collect();
+        let mp = constraints.restrict_mech_csr(&assemble_pml_mass_mixed_ref(
+            mixed,
+            dof_map,
+            CellRef::Slice(&rho_pml),
+            spec.thickness,
+            &resolved_pml,
+        ));
+        let ma = constraints.restrict_mech_csr(&assemble_pml_mass_mixed_ref(
+            mixed,
+            dof_map,
+            CellRef::Slice(&rho),
+            spec.thickness,
+            &resolved_pml,
+        ));
+        (Some(kp), Some(mp), Some(ma))
+    } else {
+        (None, None, None)
+    };
     let (m1_phys_all, m1_phys_pml) = if any_pml {
         let rho_all_t: Vec<f64> = rho.iter().map(|&r| r * thk).collect();
         let rho_pml_t: Vec<f64> = rho.iter().zip(&pml_cells).map(|(&r, &p)| if p { r * thk } else { 0.0 }).collect();
@@ -3127,6 +3220,10 @@ pub fn assemble_piezo_eigen_mixed(
         has_damping,
         has_pml: any_pml,
         has_interior,
+        pml_domains,
+        k_pml_undamped,
+        m_pml_full,
+        m_all_full,
         n_modes,
         f_search,
         n_pairs: spec.periodic.len(),

@@ -4275,6 +4275,9 @@
         "b_0_t": {
           "type": "number"
         },
+        "cut": {
+          "type": "string"
+        },
         "e_field": {
           "type": "number"
         },
@@ -4296,6 +4299,9 @@
         },
         "frequency": {
           "type": "number"
+        },
+        "guide_along": {
+          "type": "string"
         },
         "mu_c_ev": {
           "type": "number"
@@ -4319,6 +4325,30 @@
       "type": "object"
     },
     "title": "Evaluate a material at temperature, frequency and wavelength"
+  },
+  {
+    "access": "read",
+    "name": "crystal_euler",
+    "schema": {
+      "additionalProperties": false,
+      "properties": {
+        "cut": {
+          "type": "string"
+        },
+        "guide_along": {
+          "type": "string"
+        },
+        "material": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "material",
+        "cut"
+      ],
+      "type": "object"
+    },
+    "title": "Resolve a crystal wafer cut to Bunge Z-X-Z Euler angles"
   },
   {
     "access": "read",
