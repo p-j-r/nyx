@@ -213,7 +213,8 @@ pub fn golden(dir: &std::path::Path, name: &str, r: &SolveResult, tol: f64) {
 }
 
 /// The fields stage hands out the same quantities as the plot fields before the average over the cells at a node: every cell field has the
-/// name of a plot field (or its `Re ` version) and its node average is that plot field.
+/// name of a plot field (or its `Re ` version) and its node average is that plot field, except auxiliary `*_bwd` backward-transpose cell
+/// fields (`WS-4.1`), which are dimension- and finiteness-checked without requiring a plot field.
 pub fn cell_fields_reproduce_the_plot_fields(mesh: &crate::Discretisation, r: &SolveResult) {
     for sol in &r.solutions {
         if sol.cell_fields.is_empty() {
@@ -226,6 +227,11 @@ pub fn cell_fields_reproduce_the_plot_fields(mesh: &crate::Discretisation, r: &S
             assert_eq!(f.nloc, mesh.nloc(ord));
             assert_eq!(f.re.len(), mesh.n_cells() * f.nloc, "{}", f.name);
             assert!(f.im.is_empty() || f.im.len() == f.re.len(), "{}", f.name);
+            if f.name.ends_with("_bwd") {
+                assert!(f.re.iter().all(|v| v.is_finite()), "{} has non-finite re", f.name);
+                assert!(f.im.iter().all(|v| v.is_finite()), "{} has non-finite im", f.name);
+                continue;
+            }
             let plot = find(&f.name).or_else(|| find(&format!("Re {}", f.name))).unwrap_or_else(|| {
                 panic!("cell field {} has no plot field in {:?}", f.name, flat.iter().map(|p| &p.0).collect::<Vec<_>>())
             });
@@ -274,6 +280,10 @@ pub fn cell_fields_reproduce_the_plot_fields_mixed(mixed: &femcore::mesh::mixed:
                         assert!(f.im[idx].is_nan(), "{} cell {mc} trailing slot {a} im must be NaN", f.name);
                     }
                 }
+            }
+            // Auxiliary backward-transpose cell fields (`WS-4.1`) intentionally have no plot fields.
+            if f.name.ends_with("_bwd") {
+                continue;
             }
             let plot = find(&f.name).or_else(|| find(&format!("Re {}", f.name))).unwrap_or_else(|| {
                 panic!("cell field {} has no plot field in {:?}", f.name, flat.iter().map(|p| &p.0).collect::<Vec<_>>())
