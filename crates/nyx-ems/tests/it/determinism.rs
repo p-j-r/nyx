@@ -127,8 +127,26 @@ fn tier_a_named_cases() -> Vec<(&'static str, Vec<u64>)> {
             2,
         );
         p_drv.waveports = vec![
-            WavePortBc { labels: vec![2], name: "wp1".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
-            WavePortBc { labels: vec![5], name: "wp2".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
+            WavePortBc {
+                labels: vec![2],
+                name: "wp1".into(),
+                mode: 1,
+                n_eff_guess: None,
+                z0_ohm: None,
+                tem: false,
+                interior: false,
+                direction: None,
+            },
+            WavePortBc {
+                labels: vec![5],
+                name: "wp2".into(),
+                mode: 1,
+                n_eff_guess: None,
+                z0_ohm: None,
+                tem: false,
+                interior: false,
+                direction: None,
+            },
         ];
         let r_drv = common::solve(&m_drv, &p_drv).unwrap();
         push_solve_bits(&mut out, &r_drv);
@@ -343,8 +361,26 @@ fn tier_b_over_60k_ems_cavity_and_driven_match_residual_and_qoi_across_factor_th
             2,
         );
         p_drv.waveports = vec![
-            WavePortBc { labels: vec![2], name: "wp1".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
-            WavePortBc { labels: vec![5], name: "wp2".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: false },
+            WavePortBc {
+                labels: vec![2],
+                name: "wp1".into(),
+                mode: 1,
+                n_eff_guess: None,
+                z0_ohm: None,
+                tem: false,
+                interior: false,
+                direction: None,
+            },
+            WavePortBc {
+                labels: vec![5],
+                name: "wp2".into(),
+                mode: 1,
+                n_eff_guess: None,
+                z0_ohm: None,
+                tem: false,
+                interior: false,
+                direction: None,
+            },
         ];
         let r_drv = common::solve(&mesh, &p_drv).unwrap();
         let drv_res = r_drv.diagnostics.as_ref().unwrap().max_algebraic_residual;

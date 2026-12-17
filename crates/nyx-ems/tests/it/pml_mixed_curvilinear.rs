@@ -1119,6 +1119,8 @@ fn driven_3d_mixed_pml_prom_conserves_radiated_power_and_supports_subbands() {
         n_eff_guess: None,
         z0_ohm: None,
         tem: false,
+        interior: false,
+        direction: None,
     });
 
     let progress = Arc::new(femcore::progress::Progress::new());

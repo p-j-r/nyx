@@ -1287,7 +1287,7 @@ impl Physics for Ems {
             BcDesc {
                 kind: "waveport".into(),
                 name: "Waveguide boundary port".into(),
-                doc: "2D boundary-mode waveguide or electrostatic TEM port on an exterior face in a 3D driven, EME, or DGTD study.".into(),
+                doc: "2D boundary-mode waveguide or electrostatic TEM port on an exterior face (or unilateral Huygens interior cross-section when interior=true) in a 3D driven, EME, or DGTD study.".into(),
                 applies: Applies::Boundary,
                 params: vec![
                     ParamDesc::text("name", "Port name", "", "unique port identifier").required(),
@@ -1296,6 +1296,8 @@ impl Physics for Ems {
                     ParamDesc::number("z0_ohm", "Reference circuit impedance", "Ohm", 0.0, "optional circuit reference impedance Z_0 for DrivenPortData and S->Z/Y conversion (0 or null uses TEM Laplace Z_0 when tem=true or modal wave impedance otherwise)").range(Some(0.0), None),
                     ParamDesc::number("Z_0", "Reference circuit impedance alias", "Ohm", 0.0, "optional alias for z0_ohm").range(Some(0.0), None),
                     ParamDesc::boolean("tem", "TEM mode", false, "solve the 2D electrostatic Laplace problem between disjoint port conductors for a TEM / quasi-TEM mode and compute characteristic impedance Z_0 = sqrt(L'/C')"),
+                    ParamDesc::boolean("interior", "Interior unilateral Huygens port", false, "embed a unilateral Huygens surface equivalence port on an interior cross-section inside PML/domain boundaries (omits the exterior Robin DtN condition)"),
+                    ParamDesc::numbers("direction", "Propagation direction", "", "optional unit launch propagation vector [dx, dy, dz] pointing into the downstream DUT half-space (required when interior=true)"),
                 ],
             },
             BcDesc {

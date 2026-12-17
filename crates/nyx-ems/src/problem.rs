@@ -932,6 +932,8 @@ pub struct WavePortBc {
     pub n_eff_guess: Option<f64>,
     pub z0_ohm: Option<f64>,
     pub tem: bool,
+    pub interior: bool,
+    pub direction: Option<[f64; 3]>,
 }
 
 /// Connection topology of a lumped passive sheet element.
@@ -2426,6 +2428,25 @@ impl Problem {
                         wp.name
                     ));
                 }
+            }
+            if let Some(dir) = wp.direction {
+                let dnorm2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+                if !dir[0].is_finite()
+                    || !dir[1].is_finite()
+                    || !dir[2].is_finite()
+                    || !dnorm2.is_finite()
+                    || dnorm2 <= 0.0
+                {
+                    return Err(format!(
+                        "waveport '{}' parameter 'direction' must be a finite non-zero 3-vector (got {dir:?})",
+                        wp.name
+                    ));
+                }
+            } else if wp.interior {
+                return Err(format!(
+                    "waveport '{}' with interior=true requires a finite non-zero 'direction' propagation vector [dx, dy, dz]",
+                    wp.name
+                ));
             }
         }
         for sh in &self.sheet_2d {
@@ -4774,7 +4795,44 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     None
                 };
                 let tem = if p.has("tem") { p.boolean("tem")? } else { false };
-                waveports.push(WavePortBc { labels: r.labels, name, mode, n_eff_guess, z0_ohm, tem });
+                let interior = if p.has("interior") { p.boolean("interior")? } else { false };
+                let direction = if p.has("direction") {
+                    let dir_vec = p.numbers("direction")?;
+                    if dir_vec.len() != 3 {
+                        return Err(Error::invalid(format!(
+                            "waveport '{name}': direction must have 3 components (got {})",
+                            dir_vec.len()
+                        )));
+                    }
+                    if dir_vec.iter().any(|v| !v.is_finite()) {
+                        return Err(Error::invalid(format!(
+                            "waveport '{name}': direction vector components must be finite (got {dir_vec:?})"
+                        )));
+                    }
+                    let dnorm = (dir_vec[0] * dir_vec[0] + dir_vec[1] * dir_vec[1] + dir_vec[2] * dir_vec[2]).sqrt();
+                    if !(dnorm > 0.0 && dnorm.is_finite()) {
+                        return Err(Error::invalid(format!(
+                            "waveport '{name}': direction vector must be non-zero (got {dir_vec:?})"
+                        )));
+                    }
+                    Some([dir_vec[0] / dnorm, dir_vec[1] / dnorm, dir_vec[2] / dnorm])
+                } else if interior {
+                    return Err(Error::invalid(format!(
+                        "waveport '{name}': interior=true requires a non-zero 'direction' propagation vector [dx, dy, dz]"
+                    )));
+                } else {
+                    None
+                };
+                waveports.push(WavePortBc {
+                    labels: r.labels,
+                    name,
+                    mode,
+                    n_eff_guess,
+                    z0_ohm,
+                    tem,
+                    interior,
+                    direction,
+                });
             }
             "sheet_2d" => {
                 if matches!(study, Study::PlanarIe(_)) {

@@ -451,6 +451,8 @@ fn poynting_power_balance_1w_waveport_section() {
         n_eff_guess: None,
         z0_ohm: None,
         tem: false,
+        interior: false,
+        direction: None,
     });
     p.waveports.push(WavePortBc {
         labels: vec![5],
@@ -459,6 +461,8 @@ fn poynting_power_balance_1w_waveport_section() {
         n_eff_guess: None,
         z0_ohm: None,
         tem: false,
+        interior: false,
+        direction: None,
     });
 
     let res = common::solve(&mesh, &p).unwrap();
@@ -995,6 +999,8 @@ fn vertex_cell_permutation_dimensional_scaling_and_floquet_symmetry() {
             n_eff_guess: None,
             z0_ohm: None,
             tem: false,
+            interior: false,
+            direction: None,
         });
         pd.waveports.push(WavePortBc {
             labels: vec![5],
@@ -1003,6 +1009,8 @@ fn vertex_cell_permutation_dimensional_scaling_and_floquet_symmetry() {
             n_eff_guess: None,
             z0_ohm: None,
             tem: false,
+            interior: false,
+            direction: None,
         });
         pd
     };

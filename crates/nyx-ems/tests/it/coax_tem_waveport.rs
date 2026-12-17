@@ -55,8 +55,26 @@ fn square_coax_problem(
         "missing boundary '{p2_name}'; available: {:?}",
         g.labels.boundaries.iter().map(|b| &b.name).collect::<Vec<_>>()
     );
-    p.waveports.push(WavePortBc { labels: b1, name: "p1".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem });
-    p.waveports.push(WavePortBc { labels: b2, name: "p2".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem });
+    p.waveports.push(WavePortBc {
+        labels: b1,
+        name: "p1".into(),
+        mode: 1,
+        n_eff_guess: None,
+        z0_ohm: None,
+        tem,
+        interior: false,
+        direction: None,
+    });
+    p.waveports.push(WavePortBc {
+        labels: b2,
+        name: "p2".into(),
+        mode: 1,
+        n_eff_guess: None,
+        z0_ohm: None,
+        tem,
+        interior: false,
+        direction: None,
+    });
     p
 }
 
@@ -236,6 +254,8 @@ fn inhomogeneous_half_filled_coax_quasi_tem_matches_exact_split_permittivity() {
         n_eff_guess: None,
         z0_ohm: None,
         tem: true,
+        interior: false,
+        direction: None,
     });
     p.waveports.push(WavePortBc {
         labels: p2_lbls,
@@ -244,6 +264,8 @@ fn inhomogeneous_half_filled_coax_quasi_tem_matches_exact_split_permittivity() {
         n_eff_guess: None,
         z0_ohm: None,
         tem: true,
+        interior: false,
+        direction: None,
     });
 
     let res = solve_driven(&g.mesh, &p).expect("inhomogeneous quasi-TEM solves");
@@ -351,8 +373,26 @@ fn waveport_tem_and_coplanarity_error_guards() {
     let mut p_wg = Problem::new(driven_study_1pt(10.0e9), 1);
     p_wg.materials.default.insert("eps_r".into(), 1.0);
     p_wg.waveports = vec![
-        WavePortBc { labels: vec![2], name: "p1".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: true },
-        WavePortBc { labels: vec![5], name: "p2".into(), mode: 1, n_eff_guess: None, z0_ohm: None, tem: true },
+        WavePortBc {
+            labels: vec![2],
+            name: "p1".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: None,
+            tem: true,
+            interior: false,
+            direction: None,
+        },
+        WavePortBc {
+            labels: vec![5],
+            name: "p2".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: None,
+            tem: true,
+            interior: false,
+            direction: None,
+        },
     ];
     let err_tem = solve_driven(&wg, &p_wg).unwrap_err();
     assert!(
@@ -382,6 +422,8 @@ fn waveport_tem_and_coplanarity_error_guards() {
         n_eff_guess: None,
         z0_ohm: None,
         tem: false,
+        interior: false,
+        direction: None,
     }];
     let err_s = solve_driven(&wg, &p_copl).unwrap_err();
     for needle in ["facets are not coplanar", "/", "mean normal =", "worst facet #", "deg", "tol"] {

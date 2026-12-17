@@ -480,7 +480,16 @@ fn fem_seeded_mode_source_and_monitor_waveguide_step_and_splitter_vs_driven() {
     p_drv.materials.set(2, "eps_r", 12.11);
     p_drv.materials.set(3, "eps_r", 2.085);
     p_drv.waveports = vec![
-        WavePortBc { labels: vec![201], name: "in".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc {
+            labels: vec![201],
+            name: "in".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
         WavePortBc {
             labels: vec![202],
             name: "out".into(),
@@ -488,6 +497,8 @@ fn fem_seeded_mode_source_and_monitor_waveguide_step_and_splitter_vs_driven() {
             n_eff_guess: None,
             z0_ohm: Some(50.0),
             tem: false,
+            interior: false,
+            direction: None,
         },
     ];
     let res_drv = run(&ex_drv, &p_drv, &progress).expect("3D driven SOI step solve");
@@ -646,9 +657,36 @@ fn fem_seeded_mode_source_and_monitor_waveguide_step_and_splitter_vs_driven() {
     p_sp_drv.materials.set(2, "eps_r", 6.25);
     p_sp_drv.pmc = vec![99];
     p_sp_drv.waveports = vec![
-        WavePortBc { labels: vec![201], name: "p1".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
-        WavePortBc { labels: vec![202], name: "p2".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
-        WavePortBc { labels: vec![203], name: "p3".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc {
+            labels: vec![201],
+            name: "p1".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
+        WavePortBc {
+            labels: vec![202],
+            name: "p2".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
+        WavePortBc {
+            labels: vec![203],
+            name: "p3".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
     ];
     let res_sp_drv = run(&ex_sp_drv, &p_sp_drv, &progress).expect("3D driven Y-splitter solve");
     let dp_sp_drv = DrivenPortData::of(&res_sp_drv).unwrap();

@@ -35,6 +35,7 @@ mod fr43_td_gpu;
 mod golden;
 mod group_index_and_scalars;
 mod gyrotropic;
+mod huygens_interior_port;
 mod kicq_cpw_bcs;
 mod lumped_branch_pi_sparam;
 mod maxwell_estimator;

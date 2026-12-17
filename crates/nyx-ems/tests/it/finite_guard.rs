@@ -69,6 +69,8 @@ fn a_valid_problem_still_solves() {
         n_eff_guess: Some(1.0),
         z0_ohm: Some(50.0),
         tem: false,
+        interior: false,
+        direction: None,
     });
     assert!(quoted.check_finite().is_ok());
 }
@@ -499,6 +501,8 @@ fn nan_and_infinite_boundary_conditions_are_refused() {
                 n_eff_guess: Some(bad),
                 z0_ohm: None,
                 tem: false,
+                interior: false,
+                direction: None,
             },
             WavePortBc {
                 labels: vec![3],
@@ -507,6 +511,8 @@ fn nan_and_infinite_boundary_conditions_are_refused() {
                 n_eff_guess: None,
                 z0_ohm: Some(bad),
                 tem: false,
+                interior: false,
+                direction: None,
             },
         ] {
             let mut p = valid_emw_problem();

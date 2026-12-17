@@ -160,10 +160,46 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
     let ex3_3db = Mesh::from_solver_mesh(&mesh3_3db).expect("exchange mesh");
 
     let waveports = vec![
-        WavePortBc { labels: vec![101], name: "p1".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
-        WavePortBc { labels: vec![102], name: "p2".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
-        WavePortBc { labels: vec![103], name: "p3".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
-        WavePortBc { labels: vec![104], name: "p4".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc {
+            labels: vec![101],
+            name: "p1".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
+        WavePortBc {
+            labels: vec![102],
+            name: "p2".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
+        WavePortBc {
+            labels: vec![103],
+            name: "p3".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
+        WavePortBc {
+            labels: vec![104],
+            name: "p4".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
     ];
 
     // Solve EME with 6 segments & 5 modes (`TE_{1..5, 0}` guided + box modes) to verify BLAKE3 deduplication (`unique_slices == 1`)
@@ -280,6 +316,8 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
             n_eff_guess: None,
             z0_ohm: Some(50.0),
             tem: false,
+            interior: false,
+            direction: None,
         },
         WavePortBc {
             labels: vec![101, 102],
@@ -288,6 +326,8 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
             n_eff_guess: None,
             z0_ohm: Some(50.0),
             tem: false,
+            interior: false,
+            direction: None,
         },
         WavePortBc {
             labels: vec![103, 104],
@@ -296,6 +336,8 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
             n_eff_guess: None,
             z0_ohm: Some(50.0),
             tem: false,
+            interior: false,
+            direction: None,
         },
         WavePortBc {
             labels: vec![103, 104],
@@ -304,6 +346,8 @@ fn directional_coupler_beat_length_and_3d_driven_agreement() {
             n_eff_guess: None,
             z0_ohm: Some(50.0),
             tem: false,
+            interior: false,
+            direction: None,
         },
     ];
     let mut p_eme_super = Problem::new(
@@ -408,7 +452,16 @@ fn waveguide_step_and_adiabatic_taper_match_3d_driven_within_half_percent() {
     let ex_step = Mesh::from_solver_mesh(&mesh3_step).unwrap();
 
     let step_wps = vec![
-        WavePortBc { labels: vec![201], name: "in".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc {
+            labels: vec![201],
+            name: "in".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
         WavePortBc {
             labels: vec![202],
             name: "out".into(),
@@ -416,6 +469,8 @@ fn waveguide_step_and_adiabatic_taper_match_3d_driven_within_half_percent() {
             n_eff_guess: None,
             z0_ohm: Some(50.0),
             tem: false,
+            interior: false,
+            direction: None,
         },
     ];
 
@@ -518,7 +573,16 @@ fn waveguide_step_and_adiabatic_taper_match_3d_driven_within_half_percent() {
     let ex_taper = Mesh::from_solver_mesh(&mesh3_taper).unwrap();
 
     let taper_wps = vec![
-        WavePortBc { labels: vec![201], name: "in".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc {
+            labels: vec![201],
+            name: "in".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
         WavePortBc {
             labels: vec![202],
             name: "out".into(),
@@ -526,6 +590,8 @@ fn waveguide_step_and_adiabatic_taper_match_3d_driven_within_half_percent() {
             n_eff_guess: None,
             z0_ohm: Some(50.0),
             tem: false,
+            interior: false,
+            direction: None,
         },
     ];
 
@@ -1119,10 +1185,46 @@ fn d1_4_eme_length_sweep_peaks_and_omit_s_matrix() {
     p.materials.set(1, "eps_r", 2.89);
     p.materials.set(2, "eps_r", 6.25);
     p.waveports = vec![
-        WavePortBc { labels: vec![101], name: "p1".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
-        WavePortBc { labels: vec![102], name: "p2".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
-        WavePortBc { labels: vec![103], name: "p3".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
-        WavePortBc { labels: vec![104], name: "p4".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc {
+            labels: vec![101],
+            name: "p1".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
+        WavePortBc {
+            labels: vec![102],
+            name: "p2".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
+        WavePortBc {
+            labels: vec![103],
+            name: "p3".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
+        WavePortBc {
+            labels: vec![104],
+            name: "p4".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
     ];
 
     let res = run(&ex3, &p, &femcore::progress::Progress::new()).expect("coupler EME");
@@ -1447,7 +1549,16 @@ fn adaptive_taper_eme_refinement_and_simplex_guard() {
     let ex_taper = Mesh::from_solver_mesh(&mesh3_taper).unwrap();
 
     let taper_wps = vec![
-        WavePortBc { labels: vec![201], name: "in".into(), mode: 1, n_eff_guess: None, z0_ohm: Some(50.0), tem: false },
+        WavePortBc {
+            labels: vec![201],
+            name: "in".into(),
+            mode: 1,
+            n_eff_guess: None,
+            z0_ohm: Some(50.0),
+            tem: false,
+            interior: false,
+            direction: None,
+        },
         WavePortBc {
             labels: vec![202],
             name: "out".into(),
@@ -1455,6 +1566,8 @@ fn adaptive_taper_eme_refinement_and_simplex_guard() {
             n_eff_guess: None,
             z0_ohm: Some(50.0),
             tem: false,
+            interior: false,
+            direction: None,
         },
     ];
     let progress = femcore::progress::Progress::new();
