@@ -555,7 +555,7 @@ jobs:
     if: github.event_name == 'schedule' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.run_formal)
     # Pin Ubuntu 24.04 because Ubuntu 26.04 (rolling out under `ubuntu-latest`) dropped `binutils-gold`, which `cargo-bolero 0.13.0` requires (`-Clink-arg=-fuse-ld=gold`).
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:

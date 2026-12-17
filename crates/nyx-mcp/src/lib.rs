@@ -302,7 +302,7 @@ pub fn read_bounded_line<R: BufRead>(
             } else if buf_out.is_empty() {
                 BoundedLine::Eof
             } else {
-                if buf_out.last() == Some(&b'\r') {
+                while buf_out.last() == Some(&b'\r') {
                     buf_out.pop();
                 }
                 match String::from_utf8(buf_out) {
@@ -319,7 +319,7 @@ pub fn read_bounded_line<R: BufRead>(
                 BoundedLine::TooLarge(buf_out.len().saturating_add(nl))
             } else {
                 buf_out.extend_from_slice(&avail[..nl]);
-                if buf_out.last() == Some(&b'\r') {
+                while buf_out.last() == Some(&b'\r') {
                     buf_out.pop();
                 }
                 match String::from_utf8(buf_out) {

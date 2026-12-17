@@ -367,3 +367,44 @@ fn reserved_stems_batch_cap_and_multi_slice_output_truncation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn read_bounded_line_strips_repeated_trailing_cr() {
+    let mut r1 = BufReader::with_capacity(1, Cursor::new(b"\r\r"));
+    let BoundedLine::Line(s1) = read_bounded_line(&mut r1, 64).unwrap() else {
+        panic!("expected Line for EOF-terminated CR pair");
+    };
+    assert_eq!(s1, "");
+    assert!(!s1.ends_with('\r') && !s1.ends_with('\n'));
+    assert!(matches!(
+        read_bounded_line(&mut r1, 64).unwrap(),
+        BoundedLine::Eof
+    ));
+
+    let mut r2 = BufReader::with_capacity(1, Cursor::new(b"abc\r\r\n"));
+    let BoundedLine::Line(s2) = read_bounded_line(&mut r2, 64).unwrap() else {
+        panic!("expected Line for CRLF with repeated CR");
+    };
+    assert_eq!(s2, "abc");
+    assert!(!s2.ends_with('\r') && !s2.ends_with('\n'));
+    assert!(matches!(
+        read_bounded_line(&mut r2, 64).unwrap(),
+        BoundedLine::Eof
+    ));
+
+    let mut r3 = BufReader::with_capacity(1, Cursor::new(b"\r\r\r\nxyz\r\r"));
+    let BoundedLine::Line(s3a) = read_bounded_line(&mut r3, 64).unwrap() else {
+        panic!("expected first Line for leading CRs before LF");
+    };
+    assert_eq!(s3a, "");
+    assert!(!s3a.ends_with('\r') && !s3a.ends_with('\n'));
+    let BoundedLine::Line(s3b) = read_bounded_line(&mut r3, 64).unwrap() else {
+        panic!("expected second Line for EOF-terminated trailing CRs");
+    };
+    assert_eq!(s3b, "xyz");
+    assert!(!s3b.ends_with('\r') && !s3b.ends_with('\n'));
+    assert!(matches!(
+        read_bounded_line(&mut r3, 64).unwrap(),
+        BoundedLine::Eof
+    ));
+}
