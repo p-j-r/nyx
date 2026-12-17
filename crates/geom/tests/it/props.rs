@@ -247,6 +247,39 @@ proptest! {
     }
 }
 
+#[test]
+fn pinched_polyhedral_overlay_stays_closed_and_balanced() {
+    let boxes = [
+        (0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.0, 0u8),
+        (0.0, 0.0, 0.0, 2.3583325074187433, 0.5, 0.5, 67.84422923797655, 2u8),
+        (0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 42.40803838021728, 0u8),
+    ];
+    let mut m = Model::new_3d();
+    let ids: Vec<FeatureId> = boxes
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y, z, a, b, c, deg, ax))| {
+            let bx = m.box_(&format!("b{i}"), (x, y, z), (x + a, y + b, z + c));
+            let axis = [Axis::X, Axis::Y, Axis::Z][ax as usize];
+            m.transform(
+                &format!("t{i}"),
+                bx,
+                vec![TStep::Rotate { axis, deg: deg.into(), about: [x.into(), y.into(), z.into()] }],
+            )
+        })
+        .collect();
+    let mut regs: Vec<(String, FeatureId)> = ids.iter().enumerate().map(|(i, &id)| (format!("R{i}"), id)).collect();
+    let diff = m.difference("d", ids[0], &ids[1..2]);
+    regs.push(("X".into(), diff));
+    let regs: Vec<(&str, FeatureId)> = regs.iter().map(|(n, i)| (n.as_str(), *i)).collect();
+    m.overlay(&regs);
+    let ev = m.eval(Tier::Complex).unwrap();
+    ev.complex().check().unwrap();
+    for r in ev.regions() {
+        assert!(r.measure >= 0.0);
+    }
+}
+
 mod vvuq_expansion {
     use geom::error::GeomError;
     use geom::eval::Tier;

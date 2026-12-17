@@ -367,7 +367,7 @@ fn solve_q1_r1_gds_via_engine(gds_path: &str, sec: &Q1R1Section, h_mesh: f64) ->
             "physics": "ems",
             "study": "cavity",
             "order": 2,
-            "study_params": { "n_modes": 2, "f_search": 5.8e9 }
+            "study_params": { "n_modes": 2, "f_search": 5.8e9, "solver": "mixed_fp32" }
         }),
     );
     cmd(&mut e, "set_material", json!({ "physics": "ems", "region": "Si", "material": { "eps_r": g.eps_r_sapphire } }));

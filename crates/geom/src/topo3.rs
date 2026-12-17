@@ -225,7 +225,7 @@ impl Complex {
 
     /// Topology checks of a 3D complex: every edge is shared by at least two distinct faces (except free rims of open sheets),
     /// the edges around every face form closed directed boundary loops matching its exact perimeter, and every non-sheet
-    /// shell around an edge pairs half-edges in opposite directions (2-manifold per shell).
+    /// shell around an edge has balanced opposite half-edge orientations (`fwd == bwd >= 1`, permitting pinched multi-wedge 2-cycles).
     pub(crate) fn check_topology3(&self) -> Result<(), String> {
         let scale = self.regions.iter().map(|r| r.bbox.diagonal()).fold(0.0, f64::max).max(1e-300);
         let tol_s = 32.0 * self.tol + 1e-10 * scale;
@@ -529,9 +529,11 @@ impl Complex {
             }
         }
 
-        // Verify 2-manifold shell edge pairing: per shell (Option<u32>), every undirected edge is shared by
-        // exactly two half-edges of opposite orientation (+1 and -1). Zero-thickness interior sheets with
-        // `first == second` are two-sided internal baffles embedded inside one region and do not bound a 3D shell.
+        // Verify balanced shell half-edge pairing: per shell (`Option<u32>`), every undirected edge must have
+        // balanced opposite half-edge orientations (`fwd == bwd >= 1`, matching `complex.rs` and `surface3.rs::watertight_check()`),
+        // permitting valid pinched multi-wedge edges (`2k` balanced half-edges) while rejecting open boundaries, odd-valence
+        // edges, and misoriented faces. Zero-thickness interior sheets with `first == second` are two-sided internal baffles
+        // embedded inside one region and do not bound a 3D shell.
         for (ei, dirs) in edge_face_dir.iter().enumerate() {
             let mut per_shell: BTreeMap<Option<u32>, Vec<i8>> = BTreeMap::new();
             for &(fi, dir_on_face) in dirs {
@@ -543,7 +545,9 @@ impl Complex {
                 per_shell.entry(f.second).or_default().push(-dir_on_face);
             }
             for (shell, hs) in per_shell {
-                if hs.len() != 2 || hs[0] + hs[1] != 0 {
+                let fwd = hs.iter().filter(|&&h| h == 1).count();
+                let bwd = hs.iter().filter(|&&h| h == -1).count();
+                if fwd == 0 || fwd != bwd || fwd + bwd != hs.len() {
                     let sname = shell.map_or_else(|| "void".to_string(), |r| self.regions[r as usize].name.clone());
                     return Err(format!(
                         "edge '{}' is non-manifold or misoriented on shell '{sname}': half-edge orientations {hs:?}",
@@ -636,5 +640,33 @@ mod tests {
             .unwrap();
         non_manifold.edges3[ei_h].faces.pop();
         assert!(non_manifold.check().is_err(), "edge missing half-edge partner must fail check_topology3");
+    }
+
+    #[test]
+    fn pinched_shell_edge_balanced_orientations_pass_and_unbalanced_fail() {
+        let mut m = Model::new_3d();
+        let a = m.box_("a", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));
+        let b = m.box_("b", (1.0, 1.0, 0.0), (2.0, 2.0, 1.0));
+        let u = m.union("u", &[a, b]);
+        m.overlay(&[("pinched", u)]);
+        let ev = m.eval(Tier::Complex).unwrap();
+        let cx = ev.complex().clone();
+        cx.check().unwrap();
+
+        let ei_pinched = cx
+            .edges3
+            .iter()
+            .position(|e| e.faces.len() >= 4)
+            .expect("edge-sharing union must produce a 4-face pinched edge");
+
+        let mut broken = cx.clone();
+        broken.edges3[ei_pinched].faces.pop();
+        assert!(broken.check().is_err(), "odd/unbalanced 3 half-edges must fail check_topology3");
+
+        let mut flipped = cx;
+        let fi = flipped.edges3[ei_pinched].faces[0] as usize;
+        let f = &mut flipped.faces[fi];
+        std::mem::swap(&mut f.first, &mut f.second);
+        assert!(flipped.check().is_err(), "misoriented pinched half-edge must fail check_topology3");
     }
 }
