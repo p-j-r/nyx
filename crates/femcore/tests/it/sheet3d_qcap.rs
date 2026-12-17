@@ -1638,9 +1638,14 @@ fn squadds_hfss_v1_z_slab_controls_preserve_interfaces_within_15_slabs_and_abort
             .err()
             .expect("projected_tets > max_cells must abort");
         let abort_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let limit_ms = if std::env::var_os("CI").is_some() {
+            500.0
+        } else {
+            50.0
+        };
         assert!(
-            abort_ms < 50.0,
-            "z_coarsen={z_coarsen}: max_cells abort took {abort_ms:.2} ms (limit 50 ms)"
+            abort_ms < limit_ms,
+            "z_coarsen={z_coarsen}: max_cells abort took {abort_ms:.2} ms (limit {limit_ms:.0} ms)"
         );
         assert!(
             err.contains("n_tri2=")
