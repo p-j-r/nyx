@@ -212,6 +212,12 @@ pub fn golden(dir: &std::path::Path, name: &str, r: &SolveResult, tol: f64) {
     );
 }
 
+/// Auxiliary backward-transpose per-cell fields (`WS-4.1`) stored for coupled reciprocal SBS overlap
+/// without emitting duplicate nodal plot fields.
+fn is_auxiliary_bwd_cell_field(name: &str) -> bool {
+    matches!(name, "Ex_bwd" | "Ey_bwd" | "Ez_bwd" | "Hx_bwd" | "Hy_bwd" | "Hz_bwd")
+}
+
 /// The fields stage hands out the same quantities as the plot fields before the average over the cells at a node: every cell field has the
 /// name of a plot field (or its `Re ` version) and its node average is that plot field.
 pub fn cell_fields_reproduce_the_plot_fields(mesh: &crate::Discretisation, r: &SolveResult) {
@@ -226,6 +232,19 @@ pub fn cell_fields_reproduce_the_plot_fields(mesh: &crate::Discretisation, r: &S
             assert_eq!(f.nloc, mesh.nloc(ord));
             assert_eq!(f.re.len(), mesh.n_cells() * f.nloc, "{}", f.name);
             assert!(f.im.is_empty() || f.im.len() == f.re.len(), "{}", f.name);
+            if is_auxiliary_bwd_cell_field(&f.name) {
+                assert!(
+                    f.re.iter().all(|v| v.is_finite()),
+                    "auxiliary cell field {} re contains non-finite value",
+                    f.name
+                );
+                assert!(
+                    f.im.iter().all(|v| v.is_finite()),
+                    "auxiliary cell field {} im contains non-finite value",
+                    f.name
+                );
+                continue;
+            }
             let plot = find(&f.name).or_else(|| find(&format!("Re {}", f.name))).unwrap_or_else(|| {
                 panic!("cell field {} has no plot field in {:?}", f.name, flat.iter().map(|p| &p.0).collect::<Vec<_>>())
             });
@@ -275,6 +294,9 @@ pub fn cell_fields_reproduce_the_plot_fields_mixed(mixed: &femcore::mesh::mixed:
                     }
                 }
             }
+            if is_auxiliary_bwd_cell_field(&f.name) {
+                continue;
+            }
             let plot = find(&f.name).or_else(|| find(&format!("Re {}", f.name))).unwrap_or_else(|| {
                 panic!("cell field {} has no plot field in {:?}", f.name, flat.iter().map(|p| &p.0).collect::<Vec<_>>())
             });
@@ -287,6 +309,21 @@ pub fn cell_fields_reproduce_the_plot_fields_mixed(mixed: &femcore::mesh::mixed:
                 "node average of mixed cell field {} differs from the plot field by {worst:e} (scale {scale:e})",
                 f.name
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_auxiliary_bwd_cell_field;
+
+    #[test]
+    fn auxiliary_bwd_cell_field_allowlist_matches_exact_names() {
+        for name in ["Ex_bwd", "Ey_bwd", "Ez_bwd", "Hx_bwd", "Hy_bwd", "Hz_bwd"] {
+            assert!(is_auxiliary_bwd_cell_field(name), "{name} should be recognized");
+        }
+        for name in ["Ex", "Ey", "Ez", "Hx", "Re Ex_bwd", "foo_bwd", ""] {
+            assert!(!is_auxiliary_bwd_cell_field(name), "{name} must not bypass plot-field check");
         }
     }
 }
