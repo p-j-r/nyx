@@ -141,6 +141,60 @@ fn golden_pec_guide_with_a_pml() {
     golden(&dir(), "emw_pml_x", &r, 1e-3);
 }
 
+/// Compares two golden JSON values recursively with scaled floating-point tolerance (`tol`),
+/// recursing into JSON-encoded object/array string scalars (e.g. `waveport_modes`) so ULP
+/// differences across architectures do not fail stringified structured scalars.
+fn cmp_golden_value(path: &str, want: &Value, got: &Value, scale: f64, tol: f64, out: &mut Vec<String>) {
+    match (want, got) {
+        (Value::Number(a), Value::Number(b)) => {
+            let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+            let sc = scale.max(a.abs()).max(1e-300);
+            if (a - b).abs() > tol * sc {
+                out.push(format!("{path}: {a:e} against {b:e}"));
+            }
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            if a.len() != b.len() {
+                out.push(format!("{path}: len {} against {}", a.len(), b.len()));
+                return;
+            }
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                cmp_golden_value(&format!("{path}[{i}]"), x, y, scale, tol, out);
+            }
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            // Legacy golden snapshots written before `testkit::record` added `"l2"` lack `"l2"` on field stats.
+            let legacy_no_l2 = !a.contains_key("l2") && b.contains_key("l2");
+            let mut ka: Vec<_> = a.keys().collect();
+            let mut kb: Vec<_> = b.keys().filter(|k| !(legacy_no_l2 && k.as_str() == "l2")).collect();
+            ka.sort();
+            kb.sort();
+            if ka != kb {
+                out.push(format!("{path}: keys {ka:?} against {kb:?}"));
+                return;
+            }
+            let sc = a.get("max").and_then(|v| v.as_f64()).unwrap_or(scale);
+            for k in a.keys() {
+                cmp_golden_value(&format!("{path}.{k}"), &a[k], &b[k], sc, tol, out);
+            }
+        }
+        (Value::String(a), Value::String(b)) if a != b => {
+            match (serde_json::from_str::<Value>(a), serde_json::from_str::<Value>(b)) {
+                (Ok(ja), Ok(jb)) if matches!(ja, Value::Object(_) | Value::Array(_)) => {
+                    cmp_golden_value(path, &ja, &jb, scale, tol, out);
+                }
+                _ => out.push(format!("{path}: {want} against {got}")),
+            }
+        }
+        (Value::String(_), Value::String(_)) => {}
+        _ => {
+            if want != got {
+                out.push(format!("{path}: {want} against {got}"));
+            }
+        }
+    }
+}
+
 fn check_or_write_new_value_golden(name: &str, got: &Value, tol: f64) {
     let path = dir().join(format!("{name}.json"));
     if std::env::var("NYX_WRITE_NEW_GOLDEN").is_ok_and(|v| v == "1") {
@@ -150,48 +204,7 @@ fn check_or_write_new_value_golden(name: &str, got: &Value, tol: f64) {
     let want: Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("missing {path:?}"))).unwrap();
     let mut diffs = Vec::new();
-    fn cmp(path: &str, want: &Value, got: &Value, scale: f64, tol: f64, out: &mut Vec<String>) {
-        match (want, got) {
-            (Value::Number(a), Value::Number(b)) => {
-                let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
-                let sc = scale.max(a.abs()).max(1e-300);
-                if (a - b).abs() > tol * sc {
-                    out.push(format!("{path}: {a:e} against {b:e}"));
-                }
-            }
-            (Value::Array(a), Value::Array(b)) => {
-                if a.len() != b.len() {
-                    out.push(format!("{path}: len {} against {}", a.len(), b.len()));
-                    return;
-                }
-                for (i, (x, y)) in a.iter().zip(b).enumerate() {
-                    cmp(&format!("{path}[{i}]"), x, y, scale, tol, out);
-                }
-            }
-            (Value::Object(a), Value::Object(b)) => {
-                // Legacy golden snapshots written before `testkit::record` added `"l2"` lack `"l2"` on field stats.
-                let legacy_no_l2 = !a.contains_key("l2") && b.contains_key("l2");
-                let mut ka: Vec<_> = a.keys().collect();
-                let mut kb: Vec<_> = b.keys().filter(|k| !(legacy_no_l2 && k.as_str() == "l2")).collect();
-                ka.sort();
-                kb.sort();
-                if ka != kb {
-                    out.push(format!("{path}: keys {ka:?} against {kb:?}"));
-                    return;
-                }
-                let sc = a.get("max").and_then(|v| v.as_f64()).unwrap_or(scale);
-                for k in a.keys() {
-                    cmp(&format!("{path}.{k}"), &a[k], &b[k], sc, tol, out);
-                }
-            }
-            _ => {
-                if want != got {
-                    out.push(format!("{path}: {want} against {got}"));
-                }
-            }
-        }
-    }
-    cmp(name, &want, got, 1.0, tol, &mut diffs);
+    cmp_golden_value(name, &want, got, 1.0, tol, &mut diffs);
     assert!(diffs.is_empty(), "{name}: {} golden mismatches:\n{}", diffs.len(), diffs.join("\n"));
 }
 
@@ -379,4 +392,132 @@ fn r22_optical_modes_are_well_conditioned_and_converged() {
             );
         }
     }
+}
+
+#[test]
+fn cmp_golden_value_handles_embedded_json_scalars_with_float_tol() {
+    let want_wp = json!({
+        "ports": [
+            {
+                "beta_rad_per_m": 158.2374557084947,
+                "c_per_m": null,
+                "conductor_loops": 1,
+                "facets": 46,
+                "kind": "guided",
+                "l_per_m": null,
+                "max_eigen_residual": 8.120628045031358e-12,
+                "min_mode_overlap": 1.0000000000000002,
+                "mode": 1,
+                "n_eff": 0.7550055183046964,
+                "n_out": [0.0, -1.0, 0.0],
+                "name": "p1",
+                "u_hat": [1.0, 0.0, 0.0],
+                "v_hat": [0.0, 0.0, -1.0],
+                "z0_ohm": 498.9769006029095,
+                "z0_source": "wave_impedance",
+                "z_wave_ohm": 498.9769006029095
+            },
+            {
+                "beta_rad_per_m": 158.2374557084947,
+                "c_per_m": null,
+                "conductor_loops": 1,
+                "facets": 46,
+                "kind": "guided",
+                "l_per_m": null,
+                "max_eigen_residual": 8.120628045031358e-12,
+                "min_mode_overlap": 1.0000000000000002,
+                "mode": 1,
+                "n_eff": 0.7550055183046964,
+                "n_out": [0.0, 1.0, 0.0],
+                "name": "p2",
+                "u_hat": [1.0, 0.0, 0.0],
+                "v_hat": [0.0, 0.0, -1.0],
+                "z0_ohm": 498.9769006029095,
+                "z0_source": "wave_impedance",
+                "z_wave_ohm": 498.9769006029095
+            }
+        ]
+    });
+    let got_arm64_wp = json!({
+        "ports": [
+            {
+                "beta_rad_per_m": 158.23745570849437,
+                "c_per_m": null,
+                "conductor_loops": 1,
+                "facets": 46,
+                "kind": "guided",
+                "l_per_m": null,
+                "max_eigen_residual": 8.1176837191717e-12,
+                "min_mode_overlap": 0.9999999999999997,
+                "mode": 1,
+                "n_eff": 0.7550055183046965,
+                "n_out": [0.0, -1.0, 0.0],
+                "name": "p1",
+                "u_hat": [1.0, 0.0, 0.0],
+                "v_hat": [0.0, 0.0, -1.0],
+                "z0_ohm": 498.9769006029094,
+                "z0_source": "wave_impedance",
+                "z_wave_ohm": 498.9769006029094
+            },
+            {
+                "beta_rad_per_m": 158.23745570849437,
+                "c_per_m": null,
+                "conductor_loops": 1,
+                "facets": 46,
+                "kind": "guided",
+                "l_per_m": null,
+                "max_eigen_residual": 8.1176837191717e-12,
+                "min_mode_overlap": 0.9999999999999997,
+                "mode": 1,
+                "n_eff": 0.7550055183046965,
+                "n_out": [0.0, 1.0, 0.0],
+                "name": "p2",
+                "u_hat": [1.0, 0.0, 0.0],
+                "v_hat": [0.0, 0.0, -1.0],
+                "z0_ohm": 498.9769006029094,
+                "z0_source": "wave_impedance",
+                "z_wave_ohm": 498.9769006029094
+            }
+        ]
+    });
+
+    let want = Value::String(want_wp.to_string());
+    let got_arm64 = Value::String(got_arm64_wp.to_string());
+    let mut diffs = Vec::new();
+    cmp_golden_value("emw_driven_3d_prom.v1.result.scalars.waveport_modes", &want, &got_arm64, 1.0, 1e-9, &mut diffs);
+    assert!(diffs.is_empty(), "ULP drift inside JSON scalar should pass: {diffs:?}");
+
+    let mut drifted_wp = want_wp.clone();
+    drifted_wp["ports"][0]["beta_rad_per_m"] = json!(158.2374557084947 + 1.0e-4);
+    let mut drift_diffs = Vec::new();
+    cmp_golden_value("wp_drift", &want, &Value::String(drifted_wp.to_string()), 1.0, 1e-9, &mut drift_diffs);
+    assert_eq!(drift_diffs.len(), 1, "genuine numeric drift must fail: {drift_diffs:?}");
+
+    let mut kind_wp = want_wp;
+    kind_wp["ports"][0]["kind"] = json!("evanescent");
+    let mut kind_diffs = Vec::new();
+    cmp_golden_value("wp_kind", &want, &Value::String(kind_wp.to_string()), 1.0, 1e-9, &mut kind_diffs);
+    assert_eq!(kind_diffs.len(), 1, "string field change inside JSON must fail: {kind_diffs:?}");
+
+    let mut plain_diffs = Vec::new();
+    cmp_golden_value(
+        "plain",
+        &Value::String("alpha".into()),
+        &Value::String("beta".into()),
+        1.0,
+        1e-9,
+        &mut plain_diffs,
+    );
+    assert_eq!(plain_diffs.len(), 1, "plain non-JSON strings must compare literally");
+
+    let mut plain_ok_diffs = Vec::new();
+    cmp_golden_value(
+        "plain_ok",
+        &Value::String("alpha".into()),
+        &Value::String("alpha".into()),
+        1.0,
+        1e-9,
+        &mut plain_ok_diffs,
+    );
+    assert!(plain_ok_diffs.is_empty());
 }
