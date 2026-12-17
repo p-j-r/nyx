@@ -321,7 +321,7 @@ jobs:
     needs: tier2_pr_merge
     if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.run_tier3)
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 210
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
@@ -555,7 +555,7 @@ jobs:
     if: github.event_name == 'schedule' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.run_formal)
     # Pin Ubuntu 24.04 because Ubuntu 26.04 (rolling out under `ubuntu-latest`) dropped `binutils-gold`, which `cargo-bolero 0.13.0` requires (`-Clink-arg=-fuse-ld=gold`).
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -579,11 +579,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Ensure C++ compiler and GNU gold linker for libFuzzer + ASan
+      - name: Ensure C++ compiler and LLD linker for libFuzzer + ASan
         run: |
-          if ! command -v ld.gold >/dev/null 2>&1 || ! command -v c++ >/dev/null 2>&1; then
+          if ! command -v ld.lld >/dev/null 2>&1 || ! command -v c++ >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends binutils-gold g++
+            sudo apt-get install -y --no-install-recommends lld g++
           fi
 
       - name: Install Rust nightly for libFuzzer/ASan
@@ -593,6 +593,41 @@ jobs:
 
       - name: Install pinned cargo-bolero
         run: cargo +nightly install --locked cargo-bolero --version 0.13.0
+
+      - name: Configure low-memory Bolero ASan build profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p "${cargo_home}"
+          cat >> "${cargo_home}/config.toml" <<'EOF'
+
+          # Keep full ASan + SanCov instrumentation on workspace fuzz targets while avoiding
+          # opt-level=3 + full DWARF2 debuginfo on 700+ transitive dependencies (OOM / >2h compile).
+          [profile.dev]
+          opt-level = 1
+          debug = "line-tables-only"
+          incremental = false
+          codegen-units = 16
+
+          [profile.dev.package."*"]
+          opt-level = 1
+          debug = false
+
+          [profile.fuzz]
+          opt-level = 1
+          debug = "line-tables-only"
+          incremental = false
+          codegen-units = 16
+
+          [profile.fuzz.package."*"]
+          opt-level = 1
+          debug = false
+          EOF
+          if [ ! -f /tmp/bolero-swap ]; then
+            sudo fallocate -l 8G /tmp/bolero-swap && sudo chmod 600 /tmp/bolero-swap && sudo mkswap /tmp/bolero-swap && sudo swapon /tmp/bolero-swap || true
+          fi
+          df -h / && free -h
 
       - name: Run time-boxed (900s/target) Bolero LibFuzzer + ASan campaigns
         env:
@@ -605,7 +640,8 @@ jobs:
           CARGO_PROFILE_DEV_INCREMENTAL: "false"
           CARGO_PROFILE_FUZZ_CODEGEN_UNITS: "16"
           # Override `cargo-bolero 0.13.0`'s forced `-Clink-dead-code` flag so `rustc +nightly` does not monomorphize unreachable SIMD lanes in `pulp v0.22.3` (`error[E0080]: CheckSameSize`).
-          RUSTFLAGS: "-Clink-dead-code=no"
+          # Use LLD (`-fuse-ld=lld`) so heavy ASan+SanCov links fit comfortably in memory on 16 GB runners.
+          RUSTFLAGS: "-Clink-dead-code=no -Clink-arg=-fuse-ld=lld"
         run: |
           set -euo pipefail
           for target in ${TARGETS}; do
