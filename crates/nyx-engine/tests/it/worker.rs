@@ -550,12 +550,13 @@ fn cancel_kills_persistent_worker_and_respawns_for_next_job() {
     e.call("set_mesh", &json!({ "h": 0.003, "sweep": [{ "domain_offset": 0, "n": 8, "thickness": 0.03 }] })).unwrap();
     let id = e.call("solve_run", &json!({ "isolate": true, "wait": false })).unwrap()["job"].as_u64().unwrap();
     let started = Instant::now();
-    while e.jobs().info(id).is_some_and(|i| i.stage.is_empty() && i.state == JobState::Running) {
-        assert!(started.elapsed() < Duration::from_secs(30), "the isolated solve never reported a stage");
+    while e.jobs().info(id).is_some_and(|i| !i.stage.starts_with("solving ") && i.state == JobState::Running) {
+        assert!(started.elapsed() < Duration::from_secs(30), "the isolated solve never entered solving stage");
         std::thread::sleep(Duration::from_millis(2));
     }
-    std::thread::sleep(Duration::from_millis(80));
-    assert_eq!(e.jobs().info(id).unwrap().state, JobState::Running, "solve finished before cancel could fire");
+    let info = e.jobs().info(id).unwrap();
+    assert_eq!(info.state, JobState::Running, "solve finished before cancel could fire (stage: {})", info.stage);
+    assert!(info.stage.starts_with("solving "), "expected worker solving stage before cancel, got '{}'", info.stage);
     assert!(e.jobs().cancel(id));
     let asked = Instant::now();
     let err = e.wait(id).unwrap_err();
