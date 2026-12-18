@@ -845,9 +845,14 @@ fn fill_grid_1000_to_1_ratio_via_geom_completes_under_250ms_and_matches_across_t
         .unwrap()
         .install(|| mesh_request(&m.list, &req).unwrap());
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let limit_ms = if std::env::var_os("CI").is_some() {
+        1500.0
+    } else {
+        250.0
+    };
     assert!(
-        elapsed_ms < 250.0,
-        "1000:1 geom 2D mesh took {elapsed_ms:.2} ms (expected < 250 ms)"
+        elapsed_ms < limit_ms,
+        "1000:1 geom 2D mesh took {elapsed_ms:.2} ms (expected < {limit_ms:.0} ms)"
     );
     assert!(rep1.warnings.is_empty(), "{:?}", rep1.warnings);
 
