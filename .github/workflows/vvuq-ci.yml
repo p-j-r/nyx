@@ -82,7 +82,6 @@ jobs:
               - 'docs/ux/tokens.json'
               - 'tools/vvuq_ci.*'
               - 'tools/vvuq_telemetry.py'
-              - '.github/workflows/release.yml'
               - '.github/workflows/vvuq-ci.yml'
               - 'docs/knowledge/**'
               - 'website/site-prep/**'
@@ -104,6 +103,8 @@ jobs:
               - 'crates/nyx-script/src/stubs.rs'
               - 'crates/nyx-mcp/**'
               - '.github/workflows/release.yml'
+              - 'tools/vvuq_release_gate.py'
+              - 'tools/test_vvuq_release_gate.py'
 
       - name: Install pinned Rust toolchain (1.99.1)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
@@ -122,6 +123,36 @@ jobs:
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true' || steps.changes.outputs.python == 'true'
         shell: bash
         run: PYTHONPATH=python/src python -m unittest discover -s python/tests/unit -v
+
+      - name: VVUQ release-gate unit tests
+        if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true' || steps.changes.outputs.python == 'true'
+        shell: bash
+        run: python -m unittest discover -s tools -p "test_vvuq_release_gate.py" -v
+
+      - name: Build and smoke-test pure-Python nyx-photonics wheel and sdist (Linux)
+        if: runner.os == 'Linux' && (github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true' || steps.changes.outputs.python == 'true')
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import tomllib
+          from pathlib import Path
+
+          cargo_ver = tomllib.loads(Path("Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
+          py_ver = tomllib.loads(Path("python/pyproject.toml").read_text("utf-8"))["project"]["version"]
+          if cargo_ver != py_ver:
+              raise SystemExit(f"Version mismatch: Cargo.toml={cargo_ver} vs python/pyproject.toml={py_ver}")
+          print(f"Verified package version consistency: {py_ver}")
+          PY
+          python -m pip install --quiet build==1.2.2.post1 setuptools==78.1.0 wheel==0.45.1
+          rm -rf /tmp/nyx-ci-dist-python /tmp/nyx-ci-wheel-venv
+          python -m build --no-isolation python --outdir /tmp/nyx-ci-dist-python
+          test -n "$(ls /tmp/nyx-ci-dist-python/nyx_photonics-*-py3-none-any.whl 2>/dev/null)"
+          test -n "$(ls /tmp/nyx-ci-dist-python/nyx_photonics-*.tar.gz 2>/dev/null)"
+          python -m venv /tmp/nyx-ci-wheel-venv
+          /tmp/nyx-ci-wheel-venv/bin/python -m pip install --quiet --no-deps /tmp/nyx-ci-dist-python/nyx_photonics-*.whl
+          /tmp/nyx-ci-wheel-venv/bin/python -c "import pathlib, tomllib, nyx; assert hasattr(nyx, 'Session') and hasattr(nyx, 'SliceGrid') and hasattr(nyx, 'connect'); assert nyx.__version__ == tomllib.loads(pathlib.Path('python/pyproject.toml').read_text('utf-8'))['project']['version']"
+          rm -rf /tmp/nyx-ci-dist-python /tmp/nyx-ci-wheel-venv
 
       - name: Install pinned Python h5py & numpy for HDF5 interop tests
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'

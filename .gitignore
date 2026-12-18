@@ -13,6 +13,8 @@ temp_untitled_*
 *.py
 !/tools/vvuq_telemetry.py
 !/tools/verify_tutorials_and_benchmarks.py
+!/tools/vvuq_release_gate.py
+!/tools/test_vvuq_release_gate.py
 # Python stdio RPC client package & tests (AGPL-3.0-only OR LicenseRef-nyx-Commercial)
 !/python/pyproject.toml
 !/python/README.md
