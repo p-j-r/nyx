@@ -140,7 +140,7 @@ class TestSelfContainedAndPackaging(unittest.TestCase):
             for mod in top_level_imports:
                 self.assertIn(mod, stdlib_names, f"non-stdlib top-level import: {mod}")
 
-        self.assertEqual(nyx.__version__, "0.5.0")
+        self.assertEqual(nyx.__version__, "0.8.0")
         self.assertTrue((SRC_ROOT / "nyx" / "py.typed").is_file())
         pyi_path = SRC_ROOT / "nyx" / "__init__.pyi"
         pyi_src = pyi_path.read_text(encoding="utf-8")
