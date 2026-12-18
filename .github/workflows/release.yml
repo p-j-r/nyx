@@ -10,6 +10,10 @@ on:
         description: "Release version override (defaults to Cargo.toml version + short commit)"
         type: string
         default: ""
+      force_vvuq:
+        description: "Force full VVUQ 3-Tier Release Gate even if an ancestor already passed on the same VVUQ tree digest"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -278,9 +282,39 @@ jobs:
           path: release-out/*
           if-no-files-found: error
 
+  vvuq_gate:
+    name: "VVUQ Release Gate Reuse Check"
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run_vvuq: ${{ steps.check.outputs.run_vvuq }}
+      verified_run_url: ${{ steps.check.outputs.verified_run_url }}
+      verified_sha: ${{ steps.check.outputs.verified_sha }}
+      tree_digest: ${{ steps.check.outputs.tree_digest }}
+    steps:
+      - name: Checkout repository (with history for ancestor tree-hash check)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 50
+
+      - name: Check for existing passing VVUQ Tier 1-3 gate on identical VVUQ tree digest
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          FORCE_VVUQ: ${{ inputs.force_vvuq || 'false' }}
+        run: python3 tools/vvuq_release_gate.py
+
   vvuq:
     name: "VVUQ 3-Tier Release Gate"
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [vvuq_gate]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.vvuq_gate.outputs.run_vvuq == 'true'
     uses: ./.github/workflows/vvuq-ci.yml
     with:
       run_tier3: true
@@ -288,8 +322,12 @@ jobs:
 
   publish:
     name: "Checksums & GitHub Release"
-    needs: [build, vvuq]
-    if: always() && needs.build.result == 'success' && (needs.vvuq.result == 'success' || needs.vvuq.result == 'skipped')
+    needs: [build, vvuq_gate, vvuq]
+    if: >-
+      always() &&
+      needs.build.result == 'success' &&
+      (needs.vvuq_gate.result == 'success' || needs.vvuq_gate.result == 'skipped') &&
+      (needs.vvuq.result == 'success' || (needs.vvuq.result == 'skipped' && (github.event_name != 'push' || needs.vvuq_gate.outputs.run_vvuq == 'false')))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
