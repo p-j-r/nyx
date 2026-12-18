@@ -327,7 +327,7 @@ jobs:
           test -n "$(ls dist-python/nyx_photonics-*.tar.gz 2>/dev/null)"
           python -m venv /tmp/nyx-wheel-venv
           /tmp/nyx-wheel-venv/bin/python -m pip install --quiet --no-deps dist-python/nyx_photonics-*.whl
-          /tmp/nyx-wheel-venv/bin/python -c "import nyx; assert hasattr(nyx, 'Session') and hasattr(nyx, 'Array2D')"
+          /tmp/nyx-wheel-venv/bin/python -c "import pathlib, tomllib, nyx; assert hasattr(nyx, 'Session') and hasattr(nyx, 'SliceGrid') and hasattr(nyx, 'connect'); assert nyx.__version__ == tomllib.loads(pathlib.Path('python/pyproject.toml').read_text('utf-8'))['project']['version']"
           rm -rf /tmp/nyx-wheel-venv
 
       - name: Download all platform release artifacts
