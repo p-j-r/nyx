@@ -2,7 +2,7 @@
 
 **Add a physics to the project** · access `edit`: changes the project
 
-Adds a problem for a physics (a project loads one to three). The study defaults to the first the physics lists.
+Adds a problem for a physics (a project loads one to three). The study defaults to the first the physics lists. For `ems` `study = "fdtd"`, pass a JSON-encoded `FdtdStudyConfig` string in `study_params.config_json` (`grid`, `boundaries.faces`, `sources` with `kind`: `mode_source` | `plane_wave` | `gaussian_beam` | `tfsf` | `point_dipole` and `waveform.kind`: `gaussian_pulse` | `ricker` | `continuous_wave`, `monitors` with `kind`: `field_monitor` | `flux_monitor` | `mode_monitor` | `diffraction_monitor` | `field_time_monitor`, `run_time_s`, `dispersive_domains`, `resonance_finder`; see `docs/FDTD.md`).
 
 ## Arguments
 

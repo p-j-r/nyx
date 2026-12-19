@@ -60,7 +60,7 @@ fn a_plate_pressed_from_above_moves_down_in_z_and_is_stressed_in_z_and_y() {
     );
     assert!(mean(&r, "uz") < 0.0, "the plate is pushed down: {}", mean(&r, "uz"));
     assert!(mean(&r, "Szz") < 0.0 && mean(&r, "Syy").abs() < 1e-15, "2D plane strain: Szz < 0, Syy == 0");
-    // plane strain: sigma_zz = -1 MPa, and the out-of-plane stress is sigma_yy = nu (sigma_xx + sigma_zz), about -0.3 MPa (sigma_xx is not
+    // plane strain: szz = -1 MPa, and the out-of-plane stress is syy = nu (sxx + szz), about -0.3 MPa (sxx is not
     // zero near the clamped bottom)
     assert!((mean(&r, "szz") / -1e6 - 1.0).abs() < 0.02, "{}", mean(&r, "szz"));
     assert!(mean(&r, "syy") < -0.2e6 && mean(&r, "syy") > -0.45e6, "{}", mean(&r, "syy"));

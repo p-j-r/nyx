@@ -81,7 +81,7 @@ fn cantilever_eigenfrequencies_match_beam_theory() {
 #[test]
 fn stress_at_triangle_centroids_is_uniaxial() {
     // roller supports (ux = 0 on the left, uy = 0 at the bottom) and 1 MPa on the right: sigma_xx = 1 MPa in every
-    // triangle, plane strain adds sigma_zz = nu sigma_xx
+    // triangle, plane strain adds sigma_yy = nu sigma_xx
     let mesh = common::rect(1.0, 0.2, 10, 2);
     let nu = 0.3;
     for (plane, name) in planes() {
@@ -117,7 +117,7 @@ fn stress_at_triangle_centroids_is_uniaxial() {
 #[test]
 fn thermal_expansion_of_a_free_bar() {
     // bar 1 x 0.1, E 70e9, nu 0.33, alpha 23e-6, uniform 393.15 K, reference 293.15 K, roller supports only (free to
-    // expand): u = a (x, y) with a = alpha dT (plane stress) or (1 + nu) alpha dT (plane strain, sigma_zz = -E alpha dT)
+    // expand): u = a (x, z) with a = alpha dT (plane stress) or (1 + nu) alpha dT (plane strain, sigma_yy = -E alpha dT)
     let mesh = common::rect(1.0, 0.1, 10, 2);
     let (e, nu, alpha, dt) = (70e9, 0.33, 23e-6, 100.0);
     for (plane, name) in planes() {

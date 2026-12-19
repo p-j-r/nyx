@@ -706,3 +706,101 @@ fn add_pml_conditions_emits_infinite_element_for_dfs_and_static_sms() {
     assert_eq!(r_sms["kind"], "infinite_element", "{r_sms}");
     e.call("check_project", &json!({})).unwrap();
 }
+
+#[test]
+fn soi_fdtd_pulse_propagates_te0_wavepacket_with_physical_group_index() {
+    let (mut e, _) = solved("21_soi_fdtd_pulse");
+    let p1 = e
+        .call("analyse", &json!({ "analysis": "fdtd_time_monitor", "physics": "ems", "params": { "name": "probe_1" } }))
+        .unwrap();
+    let p2 = e
+        .call("analyse", &json!({ "analysis": "fdtd_time_monitor", "physics": "ems", "params": { "name": "probe_2" } }))
+        .unwrap();
+
+    let centroid_and_peak = |rep: &Value| -> (f64, f64, usize) {
+        let mon = &rep["monitor"];
+        let ts = mon["times_s"].as_array().expect("times_s");
+        let vs = mon["values"].as_array().expect("values");
+        assert_eq!(ts.len(), vs.len());
+        let mut num = 0.0_f64;
+        let mut den = 0.0_f64;
+        let mut peak = 0.0_f64;
+        for (t_v, y_v) in ts.iter().zip(vs.iter()) {
+            let t = t_v.as_f64().unwrap();
+            let y = y_v.as_f64().unwrap();
+            let w = y * y;
+            num += t * w;
+            den += w;
+            peak = peak.max(y.abs());
+        }
+        assert!(den > 0.0 && peak > 0.0, "expected non-zero pulse waveform: {mon}");
+        (num / den, peak, ts.len())
+    };
+
+    let (t1, peak1, n1) = centroid_and_peak(&p1);
+    let (t2, peak2, n2) = centroid_and_peak(&p2);
+    assert_eq!(n1, n2);
+    assert!(n1 > 200, "expected resolved time trace, got {n1} samples");
+    // Guided TE0 wavepacket maintains strong confinement between y = 2.0 um and y = 4.5 um
+    assert!(peak2 > 0.55 * peak1 && peak2 < 1.35 * peak1, "peak1={peak1:.4e}, peak2={peak2:.4e}");
+
+    let dy = 4.5e-6 - 2.0e-6;
+    let ng_env = 299_792_458.0 * (t2 - t1) / dy;
+    // 500 x 300 nm SOI TE0 waveguide structural group index at 1550 nm (n_Si=3.4757, n_SiO2=1.444) is ~4.20
+    assert!(
+        (3.6..=4.8).contains(&ng_env),
+        "expected SOI TE0 envelope group index n_g in [3.6, 4.8] (~4.2), got n_g={ng_env:.4} (t1={t1:.3e} s, t2={t2:.3e} s)"
+    );
+
+    // Cross-check spectral phase-slope group index via `fdtd_time_monitor` DFT around f0 = c0 / 1.55 um
+    let f0 = 299_792_458.0 / 1.55e-6;
+    let df = 1.5e12;
+    let freqs = json!([f0 - df, f0, f0 + df]);
+    let s1 = e
+        .call(
+            "analyse",
+            &json!({ "analysis": "fdtd_time_monitor", "physics": "ems", "params": { "name": "probe_1", "freqs_hz": freqs } }),
+        )
+        .unwrap();
+    let s2 = e
+        .call(
+            "analyse",
+            &json!({ "analysis": "fdtd_time_monitor", "physics": "ems", "params": { "name": "probe_2", "freqs_hz": freqs } }),
+        )
+        .unwrap();
+    let rel_phase = |k: usize| -> f64 {
+        let a = &s1["normalized"][k];
+        let b = &s2["normalized"][k];
+        let (a_re, a_im) = (a[0].as_f64().unwrap(), a[1].as_f64().unwrap());
+        let (b_re, b_im) = (b[0].as_f64().unwrap(), b[1].as_f64().unwrap());
+        // arg(H2 / H1) = arg(H2 * conj(H1)) under exp(+j omega t) -> -beta(f) * dy
+        let re = b_re * a_re + b_im * a_im;
+        let im = b_im * a_re - b_re * a_im;
+        im.atan2(re)
+    };
+    let unwrap_step = |dphi: f64| -> f64 {
+        let mut d = dphi;
+        let two_pi = 2.0 * std::f64::consts::PI;
+        while d > std::f64::consts::PI {
+            d -= two_pi;
+        }
+        while d < -std::f64::consts::PI {
+            d += two_pi;
+        }
+        d
+    };
+    let phi_lo = rel_phase(0);
+    let phi_mid = rel_phase(1);
+    let phi_hi = rel_phase(2);
+    let dphi_df = (unwrap_step(phi_hi - phi_mid) + unwrap_step(phi_mid - phi_lo)) / (2.0 * df);
+    let ng_spec = -299_792_458.0 * dphi_df / (2.0 * std::f64::consts::PI * dy);
+    println!(
+        "21_soi_fdtd_pulse: samples={n1}, t1={:.3} fs, t2={:.3} fs, peak1={peak1:.3e}, peak2={peak2:.3e}, ng_env={ng_env:.4}, ng_spec={ng_spec:.4}",
+        t1 * 1e15,
+        t2 * 1e15
+    );
+    assert!(
+        (3.6..=4.8).contains(&ng_spec) && (ng_spec - ng_env).abs() < 0.35,
+        "spectral n_g={ng_spec:.4} should agree with envelope n_g={ng_env:.4}"
+    );
+}

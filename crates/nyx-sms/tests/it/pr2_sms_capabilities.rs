@@ -339,11 +339,11 @@ fn g5_1_generalized_plane_strain_cu_tsv_closed_form() {
     assert!((p_cu - p_exact).abs() / p_exact.abs() < 1e-2, "Cu pressure {p_cu:.4e} vs {p_exact:.4e}");
     assert!(
         (szz_cu - szz_cu_exact).abs() / szz_cu_exact.abs() < 1e-2,
-        "Cu sigma_zz {szz_cu:.4e} vs {szz_cu_exact:.4e}"
+        "Cu sigma_yy {szz_cu:.4e} vs {szz_cu_exact:.4e}"
     );
     assert!(
         (szz_si - szz_si_exact).abs() / szz_si_exact.abs() < 1.5e-2,
-        "Si sigma_zz {szz_si:.4e} vs {szz_si_exact:.4e}"
+        "Si sigma_yy {szz_si:.4e} vs {szz_si_exact:.4e}"
     );
     assert!(
         net_fz.abs() / abs_fz < 1e-10,

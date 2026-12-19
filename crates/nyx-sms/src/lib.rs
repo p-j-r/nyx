@@ -613,7 +613,7 @@ impl Physics for Sms {
                 "Plane assumption (2D)",
                 &["strain", "stress", "generalized"],
                 "strain",
-                "strain: plane strain (eps_zz = 0); stress: plane stress (sigma_zz = 0); generalized: uniform out-of-plane eps_z (static) or 3-displacement (ux, uz, uy) with d/dy = 0 (eigenfrequency)",
+                "wafer (x, z) cross-section with out-of-plane axis y -- strain: plane strain (eps_yy = 0); stress: plane stress (sigma_yy = 0); generalized: uniform out-of-plane eps_yy (static) or 3-displacement (ux, uz, uy) with d/dy = 0 (eigenfrequency)",
             ),
             ParamDesc::number("thickness", "Thickness (2D plane stress)", "m", 1.0, "")
                 .range(Some(f64::MIN_POSITIVE), None),
