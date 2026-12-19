@@ -4358,6 +4358,154 @@ mod ws3_2_tests {
         }
     }
 
+    /// N6: order-2 waveguide assembly produces mathematically-zero couplings (`int N_v N_m dA = 0`
+    /// between a P2 vertex and an adjacent mid-edge node) that must not break the Hermitian structure
+    /// required by `hermitian_inertia`; checked at `q = 0` and `q != 0` on Ruiz-equilibrated `(K, M)`.
+    #[test]
+    fn ws3_2_order2_lossless_window_mode_count_matches_dense_eigh_across_windows() {
+        let rect = femcore::testkit::rect(2.0e-6, 1.0e-6, 4, 2);
+        for q in [0.0, 2.0e6] {
+            let mut base = Problem::new(Study::Modes { n_modes: 12, f_search: 0.0, wavevector: q }, 2);
+            base.materials.default.insert("E".into(), 169.0e9);
+            base.materials.default.insert("nu".into(), 0.22);
+            base.materials.default.insert("rho".into(), 2329.0);
+            base.bcs.push(Bc { labels: vec![3], kind: BcKind::Fixed { fixed: [true, true, true], values: [0.0; 3] } });
+
+            let asm_ref = assemble_cross_section(&rect, &base, CrossSection::Waveguide(q)).unwrap();
+            // Exact structural symmetry (an exact `0.0` dropped on one side only is the N6 failure)
+            // and Hermitian values up to the summation order of duplicate COO entries.
+            for (name, a) in [("K", &asm_ref.kf), ("M", &asm_ref.mf)] {
+                let tol = 1e-13 * a.values().iter().map(|v| v.norm()).fold(0.0, f64::max);
+                for r in 0..a.nrows() {
+                    let (cols, vals) = a.row(r);
+                    for (&col, &v) in cols.iter().zip(vals) {
+                        let (tc, tv) = a.row(col as usize);
+                        let vt = tc.iter().position(|&x| x as usize == r).map(|p| tv[p]);
+                        assert!(
+                            vt.is_some_and(|vt| (vt - v.conj()).norm() <= tol),
+                            "order-2 {name}(q = {q}) not Hermitian at ({r}, {col}): {v} vs {vt:?}"
+                        );
+                    }
+                }
+            }
+            let exact_fs = exact_hermitian_freqs_hz(&asm_ref.kf, &asm_ref.mf);
+            assert!(exact_fs.len() >= 10, "expected >= 10 DOFs on coarse order-2 waveguide mesh");
+
+            let windows = [
+                (0.0, exact_fs[0] * 0.5),
+                (exact_fs[0] * 0.9, 0.5 * (exact_fs[2] + exact_fs[3])),
+                (0.5 * (exact_fs[1] + exact_fs[2]), 0.5 * (exact_fs[5] + exact_fs[6])),
+                (0.5 * (exact_fs[2] + exact_fs[3]), 0.5 * (exact_fs[7] + exact_fs[8])),
+            ];
+            for (f_lo, f_hi) in windows {
+                let expected_cnt = exact_fs.iter().filter(|&&f| f >= f_lo && f <= f_hi).count();
+                let mut prob = base.clone();
+                prob.min_freq_hz = f_lo;
+                prob.max_freq_hz = Some(f_hi);
+                prob.count_modes_in_window = true;
+                prob.eigen_solver = "krylov".into();
+
+                let res = solve_waveguide_modes(&rect, &prob).unwrap();
+                assert_eq!(
+                    res.scalar("window_mode_count"),
+                    Some(expected_cnt as f64),
+                    "order-2 (q = {q}) Sylvester window_mode_count mismatch on [{f_lo:.3e}, {f_hi:.3e}]"
+                );
+                let method = res.scalars.iter().find_map(|(k, v)| match (k == "window_count_method", v) {
+                    (true, Scalar::Text(s)) => Some(s.as_str()),
+                    _ => None,
+                });
+                assert_eq!(method, Some("sylvester_inertia"));
+                assert_eq!(res.solutions.len(), expected_cnt);
+            }
+        }
+    }
+
+    /// N6: order-2 PML waveguide counts the window through the lossless physical skeleton
+    /// (`physical_skeleton_inertia`) instead of failing in `hermitian_inertia`.
+    #[test]
+    fn ws3_2_order2_pml_physical_skeleton_count_matches_core_only_count() {
+        let mut rect = femcore::testkit::rect(4.0e-6, 2.0e-6, 4, 2);
+        for k in 0..rect.n_points() {
+            rect.points[k * 2] -= 2.0e-6;
+        }
+        let rect_work = femcore::adapt::work::SimplexMesh::<2> {
+            points: (0..rect.n_points())
+                .map(|i| {
+                    let p = rect.point(i);
+                    [p[0], p[1]]
+                })
+                .collect(),
+            cells: rect.cells.clone(),
+            cell_label: vec![1; rect.n_cells()],
+            facets: rect.facets.clone(),
+            facet_label: rect.facet_labels.clone(),
+        };
+        let mut pml_spec = PmlSpec::<2>::uniform(0.0, 0);
+        pml_spec.thickness = [[1.0e-6, 1.0e-6], [0.0, 0.0]];
+        pml_spec.layers = [[1, 1], [0, 0]];
+        pml_spec.outer_label = Some(20);
+        let built = build_pml(&rect_work, &pml_spec).unwrap();
+        let mesh = Mesh::D2(built.mesh);
+        let md = discretise_mixed(&mesh).unwrap();
+
+        let q = 1.5e6;
+        let material = |p: &mut Problem| {
+            p.materials.default.insert("E".into(), 169.0e9);
+            p.materials.default.insert("nu".into(), 0.22);
+            p.materials.default.insert("rho".into(), 2329.0);
+        };
+        let mut p_phys = Problem::new(Study::Modes { n_modes: 8, f_search: 0.0, wavevector: q }, 2);
+        material(&mut p_phys);
+        let r_phys = solve_waveguide_modes(&rect, &p_phys).unwrap();
+        let f_lo = r_phys.solutions[0].eigenvalue.unwrap()[0] * 0.85;
+        let f_hi = r_phys.solutions[5].eigenvalue.unwrap()[0] * 1.10;
+
+        let mut p_core = p_phys.clone();
+        p_core.min_freq_hz = f_lo;
+        p_core.max_freq_hz = Some(f_hi);
+        p_core.count_modes_in_window = true;
+        let core_cnt = solve_waveguide_modes(&rect, &p_core).unwrap().scalar("window_mode_count").unwrap();
+
+        let mut p = Problem::new(Study::Modes { n_modes: 2, f_search: 0.5 * (f_lo + f_hi), wavevector: q }, 2);
+        material(&mut p);
+        p.min_freq_hz = f_lo;
+        p.max_freq_hz = Some(f_hi);
+        p.count_modes_in_window = true;
+        for dom in md.domain_labels() {
+            if let Some((code, _)) = pml_spec.decode(dom) {
+                p.materials.pml.insert(
+                    dom,
+                    Pml {
+                        x: if code[0] < 0 {
+                            PmlDir::Minus
+                        } else if code[0] > 0 {
+                            PmlDir::Plus
+                        } else {
+                            PmlDir::Off
+                        },
+                        y: PmlDir::Off,
+                        z: PmlDir::Off,
+                        coord: PmlCoord::Cartesian,
+                        profile: PmlProfile::Rational { curvature: 0.85 },
+                        order: 2.0,
+                        strength: 2.5,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let res = solve_waveguide_modes_mixed(&mesh, &md, &p).unwrap();
+        let method = res.scalars.iter().find_map(|(k, v)| match (k == "window_count_method", v) {
+            (true, Scalar::Text(s)) => Some(s.as_str()),
+            _ => None,
+        });
+        assert_eq!(method, Some("physical_skeleton_inertia"));
+        let ref_cnt = res.scalar("physical_reference_window_count").unwrap();
+        assert!(ref_cnt >= 5.0, "expected order-2 physical skeleton count >= 5, got {ref_cnt}");
+        assert_eq!(ref_cnt, core_cnt, "order-2 physical skeleton count must match the core-only Sylvester count");
+    }
+
     #[test]
     fn ws3_2_pml_under_requested_warns_via_physical_skeleton_count() {
         let mut rect = femcore::testkit::rect(4.0e-6, 2.0e-6, 8, 4);
