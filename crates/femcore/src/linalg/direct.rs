@@ -1115,6 +1115,74 @@ fn csc_bad_diag_col<T: Scalar>(n: usize, col_ptr: &[u32], vals: &[T]) -> usize {
     0
 }
 
+/// Deterministic two-sided power-of-2 unsymmetric Ruiz equilibration for full CSC matrices (`ADR 11`).
+/// Scales rows by `d_r` and columns by `d_c` (exact powers of `2`) so row/column infinity norms
+/// approach `1.0` without introducing mantissa rounding error.
+fn csc_equilibrate_power2<T: Scalar>(
+    n: usize,
+    col_ptr: &[u32],
+    row_idx: &[u32],
+    vals: &[T],
+) -> (Vec<f64>, Vec<f64>, bool) {
+    let mut dr = vec![1.0_f64; n];
+    let mut dc = vec![1.0_f64; n];
+    if n == 0 {
+        return (dr, dc, false);
+    }
+    let mut rmax = vec![0.0_f64; n];
+    let mut cmax = vec![0.0_f64; n];
+    let mut changed = false;
+    let pow2_inv_sqrt = |v: f64| -> f64 {
+        let exp = (-0.5 * v.log2()).round() as i32;
+        2.0_f64.powi(exp.clamp(-40, 40))
+    };
+    for _pass in 0..8 {
+        rmax.fill(0.0);
+        cmax.fill(0.0);
+        for c in 0..n {
+            let dc_c = dc[c];
+            let start = col_ptr[c] as usize;
+            let end = col_ptr[c + 1] as usize;
+            let mut cm = 0.0_f64;
+            for k in start..end {
+                let r = row_idx[k] as usize;
+                let m = vals[k].modulus() * dr[r] * dc_c;
+                if m.is_finite() {
+                    if m > rmax[r] {
+                        rmax[r] = m;
+                    }
+                    if m > cm {
+                        cm = m;
+                    }
+                }
+            }
+            cmax[c] = cm;
+        }
+        let mut pass_changed = false;
+        for i in 0..n {
+            if rmax[i] > 1e-300 && (rmax[i] < 0.5 || rmax[i] > 2.0) {
+                let step = pow2_inv_sqrt(rmax[i]);
+                if step != 1.0 {
+                    dr[i] = (dr[i] * step).clamp(2.0_f64.powi(-45), 2.0_f64.powi(45));
+                    pass_changed = true;
+                }
+            }
+            if cmax[i] > 1e-300 && (cmax[i] < 0.5 || cmax[i] > 2.0) {
+                let step = pow2_inv_sqrt(cmax[i]);
+                if step != 1.0 {
+                    dc[i] = (dc[i] * step).clamp(2.0_f64.powi(-45), 2.0_f64.powi(45));
+                    pass_changed = true;
+                }
+            }
+        }
+        changed |= pass_changed;
+        if !pass_changed {
+            break;
+        }
+    }
+    (dr, dc, changed)
+}
+
 fn record_cholesky_diagnostics<T: FaerScalar>(
     sym: &SymbolicCholesky<u32>,
     l_values: &[T],
@@ -2436,6 +2504,8 @@ pub struct ShiftedFactorization<T: FaerScalar> {
     sym_llt_ord: FillOrdering,
     sym_lblt_plan: Option<SymLbltPlan>,
     lu_num: NumericLu<u32, T::Elem>,
+    lu_row_scale: Vec<f64>,
+    lu_col_scale: Vec<f64>,
     llt_vals: Vec<T>,
     lblt_subdiag: Vec<T>,
     lblt_perm_fwd: Vec<u32>,
@@ -2512,6 +2582,8 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             sym_llt_ord: FillOrdering::Amd,
             sym_lblt_plan: None,
             lu_num: NumericLu::new(),
+            lu_row_scale: Vec::new(),
+            lu_col_scale: Vec::new(),
             llt_vals: Vec::new(),
             lblt_subdiag: Vec::new(),
             lblt_perm_fwd: Vec::new(),
@@ -2605,6 +2677,8 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         self.sym_lu = None;
         self.sym_lu_est_nnz = 0;
         self.lu_num = NumericLu::new();
+        self.lu_row_scale = Vec::new();
+        self.lu_col_scale = Vec::new();
     }
 
     /// Replaces the *values* of `A` (and `B`) without redoing the symbolic analysis, for matrices
@@ -3218,11 +3292,100 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         Ok(true)
     }
 
+    /// Probes a factored COLAMD `LU` on `(col_ptr, row_idx, vals)` with a deterministic vector,
+    /// running up to 3 compensated-residual iterative-refinement steps if single-shot accuracy
+    /// fails due to ill-conditioning before rejecting the factorization as singular.
+    /// Returns `(ok, used_ir, cond_lb)`.
+    fn probe_lu_residual(&self, vals: &[T], scale: f64) -> (bool, bool, f64) {
+        let n = self.n;
+        if n == 0 {
+            return (true, false, 1.0);
+        }
+        let Some(sym) = self.sym_lu.as_deref() else {
+            return (false, false, f64::INFINITY);
+        };
+        let Some(full) = self.full.as_ref() else {
+            return (false, false, f64::INFINITY);
+        };
+        let solve_par = self.threads.solve.par();
+        let solve_lu = |v: &mut [T]| {
+            let xm = MatMut::from_column_major_slice_mut(T::faer_slice_mut(v), n, 1);
+            let mut smem = MemBuffer::new(sym.solve_in_place_scratch::<T::Elem>(1, solve_par));
+            LuRef::new_unchecked(sym, &self.lu_num).solve_in_place_with_conj(
+                Conj::No,
+                xm,
+                solve_par,
+                MemStack::new(&mut smem),
+            );
+            clear_upper_vector_state();
+        };
+
+        let mut p = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = (((i.wrapping_mul(2654435761) ^ 0x5a5a_a5a5) % 10007) as f64 / 5003.5) - 1.0;
+            p.push(T::from_f64(v));
+        }
+        let p_norm = vecops::norm2(&p).max(1e-300);
+        let mut x = p.clone();
+        solve_lu(&mut x);
+        if !x.iter().all(|v| v.is_finite()) {
+            return (false, false, f64::INFINITY);
+        }
+        let mut r = vec![T::ZERO; n];
+        csc_residual_vals(n, &full.col_ptr, &full.row_idx, vals, &p, &x, &mut r);
+        let mut r_norm = vecops::norm2(&r);
+        let mut x_norm = vecops::norm2(&x);
+        let mut rel_err = r_norm / p_norm;
+        let mut bw_err = r_norm / (scale * x_norm + p_norm).max(1e-300);
+        let mut cond_lb = (scale * x_norm) / p_norm;
+        let acceptable = |bw: f64, rel: f64, cond: f64| {
+            bw.is_finite() && rel.is_finite() && bw <= 1e-6 && !(rel > 1e-2 && cond > 1e14)
+        };
+        if acceptable(bw_err, rel_err, cond_lb) {
+            return (true, false, cond_lb);
+        }
+        if !bw_err.is_finite() || !rel_err.is_finite() || bw_err > 1e-3 {
+            return (false, false, cond_lb);
+        }
+
+        // Up to 3 compensated-residual IR steps rescue ill-conditioned non-singular matrices
+        // (`cond_lb > 1e14` inflating `rel_err = bw_err * cond_lb`), while genuinely singular
+        // matrices cannot reduce the component of `p` in `ker(A^T)`.
+        let mut dx = vec![T::ZERO; n];
+        let mut x_prev = vec![T::ZERO; n];
+        for _ in 0..3 {
+            dx.copy_from_slice(&r);
+            solve_lu(&mut dx);
+            if !dx.iter().all(|v| v.is_finite()) {
+                break;
+            }
+            x_prev.copy_from_slice(&x);
+            vecops::axpy(T::ONE, &dx, &mut x);
+            csc_residual_vals(n, &full.col_ptr, &full.row_idx, vals, &p, &x, &mut r);
+            let r_next = vecops::norm2(&r);
+            if !r_next.is_finite() || r_next > r_norm * (1.0 + 1e-12) {
+                x.copy_from_slice(&x_prev);
+                break;
+            }
+            r_norm = r_next;
+            x_norm = vecops::norm2(&x);
+            rel_err = r_norm / p_norm;
+            bw_err = r_norm / (scale * x_norm + p_norm).max(1e-300);
+            cond_lb = (scale * x_norm) / p_norm;
+            if acceptable(bw_err, rel_err, cond_lb) && rel_err <= 1e-4 {
+                return (true, true, cond_lb);
+            }
+        }
+        (false, false, cond_lb)
+    }
+
     fn do_colamd_lu(&mut self, sigma: T, full_vals: &[T]) -> Result<(), SolverError> {
         let n = self.n;
         // Explicitly drop all symmetric LBLT/Cholesky factor buffers BEFORE allocating COLAMD LU
         // so peak RAM never holds both factorisations simultaneously (`FR-33`).
         self.release_lblt_buffers();
+        self.lu_row_scale.clear();
+        self.lu_col_scale.clear();
         if self.sym_lu.is_none() {
             let t0 = Instant::now();
             let sym_sym = self.tmap.as_ref().is_some_and(|t| t.structurally_symmetric);
@@ -3320,11 +3483,10 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             full.row_idx.len()
         };
         let lu_scratch = sym.factorize_numeric_lu_scratch::<T::Elem>(par, Default::default());
-        self.check_factor_budget(
-            budget_nnz
-                .saturating_mul(std::mem::size_of::<T>())
-                .saturating_add(lu_scratch.size_bytes()),
-        )?;
+        let budget_est = budget_nnz
+            .saturating_mul(std::mem::size_of::<T>())
+            .saturating_add(lu_scratch.size_bytes());
+        self.check_factor_budget(budget_est)?;
         let (res, numeric_secs) = maybe_on_factor_pool(self.threads.factor, par, || {
             let t0 = Instant::now();
             let mut mem = MemBuffer::new(lu_scratch);
@@ -3342,56 +3504,72 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         match res {
             Ok(_) => {
                 // `faer` partial-pivoting LU returns `Ok` even when a column pivot is numerically 0
-                // (`0.recip() -> inf`); guard via a deterministic probe residual before accepting.
-                let solve_par = self.threads.solve.par();
-                let (probe_ok, probe_cond) = if n == 0 {
-                    (true, 1.0)
-                } else {
-                    let mut p = Vec::with_capacity(n);
-                    for i in 0..n {
-                        let v = (((i.wrapping_mul(2654435761) ^ 0x5a5a_a5a5) % 10007) as f64
-                            / 5003.5)
-                            - 1.0;
-                        p.push(T::from_f64(v));
-                    }
-                    let p_norm = vecops::norm2(&p).max(1e-300);
-                    let mut x = p.clone();
-                    let xm = MatMut::from_column_major_slice_mut(T::faer_slice_mut(&mut x), n, 1);
-                    let mut smem =
-                        MemBuffer::new(sym.solve_in_place_scratch::<T::Elem>(1, solve_par));
-                    LuRef::new_unchecked(sym, &self.lu_num).solve_in_place_with_conj(
-                        Conj::No,
-                        xm,
-                        solve_par,
-                        MemStack::new(&mut smem),
-                    );
-                    clear_upper_vector_state();
-                    if !x.iter().all(|v| v.is_finite()) {
-                        (false, f64::INFINITY)
-                    } else {
-                        let mut r = vec![T::ZERO; n];
-                        csc_residual_vals(
-                            n,
-                            &full.col_ptr,
-                            &full.row_idx,
-                            full_vals,
-                            &p,
-                            &x,
-                            &mut r,
-                        );
-                        let r_norm = vecops::norm2(&r);
-                        let x_norm = vecops::norm2(&x);
-                        let rel_err = r_norm / p_norm;
-                        let bw_err = r_norm / (scale * x_norm + p_norm).max(1e-300);
-                        let cond_lb = (scale * x_norm) / p_norm;
-                        let ok = bw_err.is_finite()
-                            && rel_err.is_finite()
-                            && bw_err <= 1e-6
-                            && !(rel_err > 1e-2 && cond_lb > 1e14);
-                        (ok, cond_lb)
-                    }
-                };
+                // (`0.recip() -> inf`); guard via deterministic probe + IR + equilibration rescue.
+                let (mut probe_ok, mut probe_ir, mut probe_cond) =
+                    self.probe_lu_residual(full_vals, scale);
                 if !probe_ok {
+                    let (dr, dc, scale_changed) =
+                        csc_equilibrate_power2(n, &full.col_ptr, &full.row_idx, full_vals);
+                    if scale_changed {
+                        // Drop the unscaled numeric LU buffer before building `scaled_vals` to
+                        // keep peak memory minimal on 7 GB CI runners.
+                        self.lu_num = NumericLu::new();
+                        let mut scaled_vals = full_vals.to_vec();
+                        for c in 0..n {
+                            let dc_c = dc[c];
+                            let start = full.col_ptr[c] as usize;
+                            let end = full.col_ptr[c + 1] as usize;
+                            for k in start..end {
+                                let r = full.row_idx[k] as usize;
+                                scaled_vals[k] = scaled_vals[k].scale(dr[r] * dc_c);
+                            }
+                        }
+                        let scaled_scale = csc_one_norm(n, &full.col_ptr, &scaled_vals);
+                        let sym = self
+                            .sym_lu
+                            .as_deref()
+                            .ok_or(SolverError::InvalidArgument("symbolic LU factor missing"))?;
+                        let full = self.full.as_ref().ok_or(SolverError::InvalidArgument(
+                            "full matrix pattern missing for LU",
+                        ))?;
+                        let scaled_mat = SparseColMatRef::new(
+                            Self::pattern(full, n),
+                            T::faer_slice(&scaled_vals),
+                        );
+                        let (eq_res, eq_secs) =
+                            maybe_on_factor_pool(self.threads.factor, par, || {
+                                let t0 = Instant::now();
+                                let mut mem = MemBuffer::new(lu_scratch);
+                                let eq_res = sym.factorize_numeric_lu::<T::Elem>(
+                                    &mut self.lu_num,
+                                    scaled_mat,
+                                    par,
+                                    MemStack::new(&mut mem),
+                                    Default::default(),
+                                );
+                                clear_upper_vector_state();
+                                (eq_res, t0.elapsed().as_secs_f64())
+                            });
+                        self.stats.numeric_secs_last += eq_secs;
+                        if eq_res.is_ok() {
+                            let (ok2, ir2, cond2) =
+                                self.probe_lu_residual(&scaled_vals, scaled_scale);
+                            if ok2 {
+                                probe_ok = true;
+                                probe_ir = ir2;
+                                probe_cond = cond2;
+                                self.lu_row_scale = dr;
+                                self.lu_col_scale = dc;
+                            }
+                        }
+                    }
+                }
+                if !probe_ok {
+                    self.lu_row_scale.clear();
+                    self.lu_col_scale.clear();
+                    let full = self.full.as_ref().ok_or(SolverError::InvalidArgument(
+                        "full matrix pattern missing for LU",
+                    ))?;
                     let bad_col = csc_bad_diag_col(n, &full.col_ptr, full_vals);
                     self.diagnostics
                         .first_bad_pivot_index
@@ -3405,8 +3583,10 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                 self.diagnostics.pivot_growth = probe_cond.max(1.0);
                 self.diagnostics.pivot_ratio = probe_cond.max(diag_ratio);
                 self.sigma = sigma;
-                let init_ir =
-                    deterministic_factor_env() || self.diagnostics.is_anomalous_pivot_growth();
+                let init_ir = deterministic_factor_env()
+                    || self.diagnostics.is_anomalous_pivot_growth()
+                    || probe_ir
+                    || !self.lu_row_scale.is_empty();
                 self.first_rhs_checked.store(false, Ordering::Relaxed);
                 self.refine_latched.store(init_ir, Ordering::Relaxed);
                 self.refine_solves = init_ir;
@@ -3758,6 +3938,15 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                 }
             }
             ActiveFactor::ColamdLu => {
+                let scaled = !self.lu_row_scale.is_empty();
+                if scaled {
+                    for c in 0..nrhs {
+                        let col = &mut rhs[c * n..(c + 1) * n];
+                        for (x, &s) in col.iter_mut().zip(&self.lu_row_scale) {
+                            *x = x.scale(s);
+                        }
+                    }
+                }
                 let m = MatMut::from_column_major_slice_mut(
                     T::faer_slice_mut(&mut rhs[..n * nrhs]),
                     n,
@@ -3771,6 +3960,14 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                     par,
                     MemStack::new(&mut mem),
                 );
+                if scaled {
+                    for c in 0..nrhs {
+                        let col = &mut rhs[c * n..(c + 1) * n];
+                        for (x, &s) in col.iter_mut().zip(&self.lu_col_scale) {
+                            *x = x.scale(s);
+                        }
+                    }
+                }
             }
             ActiveFactor::Krylov | ActiveFactor::None => return Err(SolverError::NotFactored),
         }
@@ -3824,6 +4021,15 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                 return self.solve_factor_only_in_place(rhs, nrhs);
             }
             ActiveFactor::ColamdLu => {
+                let scaled = !self.lu_col_scale.is_empty();
+                if scaled {
+                    for c in 0..nrhs {
+                        let col = &mut rhs[c * n..(c + 1) * n];
+                        for (x, &s) in col.iter_mut().zip(&self.lu_col_scale) {
+                            *x = x.scale(s);
+                        }
+                    }
+                }
                 let m = MatMut::from_column_major_slice_mut(
                     T::faer_slice_mut(&mut rhs[..n * nrhs]),
                     n,
@@ -3838,6 +4044,14 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                     par,
                     MemStack::new(&mut mem),
                 );
+                if scaled {
+                    for c in 0..nrhs {
+                        let col = &mut rhs[c * n..(c + 1) * n];
+                        for (x, &s) in col.iter_mut().zip(&self.lu_row_scale) {
+                            *x = x.scale(s);
+                        }
+                    }
+                }
             }
             ActiveFactor::Krylov | ActiveFactor::None => return Err(SolverError::NotFactored),
         }
@@ -4238,7 +4452,11 @@ impl<T: FaerScalar> ShiftedSolver<T> for ShiftedFactorization<T> {
                         ) => {
                             self.release_lblt_buffers();
                             self.release_lu_buffers();
-                            self.try_krylov_fallback(sigma, true)
+                            match self.try_krylov_fallback(sigma, true) {
+                                Ok(()) => Ok(()),
+                                Err(SolverError::Cancelled) => Err(SolverError::Cancelled),
+                                Err(_) => Err(SolverError::OutOfMemory),
+                            }
                         }
                         (SolverError::OutOfMemory, SingularRecovery::PerturbShift) => {
                             Err(SolverError::OutOfMemory)
@@ -5778,6 +5996,195 @@ mod tests {
             assert!(
                 (*got - *want).norm() < 1e-12,
                 "SymLblt transpose mismatch: {got:?} vs {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn colamd_lu_equilibrates_and_refines_mixed_scale_nonsingular_systems() {
+        // Mixed-scale nonsymmetric system mimicking Nedelec transverse/longitudinal/border contrast
+        // (row scale contrast > 1e16 so unscaled single-shot `cond_lb > 1e14` and row-pivoting
+        // imbalance would falsely trigger `Singular` without IR + equilibration).
+        let n = 12usize;
+        let mut trips = Vec::new();
+        for i in 0..n {
+            let row_scale = if i < 6 {
+                1.0e10
+            } else if i < 10 {
+                1.0e-6
+            } else {
+                1.0
+            };
+            let diag = if i == 11 {
+                row_scale * 2.5
+            } else {
+                row_scale * (4.0 + 0.1 * i as f64)
+            };
+            trips.push((i, i, diag));
+            if i + 1 < n {
+                let off_s = if i == 5 { 1.0 } else { row_scale };
+                trips.push((i, i + 1, off_s * 0.75));
+                trips.push((
+                    i + 1,
+                    i,
+                    -0.35
+                        * if i + 1 < 6 {
+                            1.0e10
+                        } else if i + 1 < 10 {
+                            1.0e-6
+                        } else {
+                            1.0
+                        },
+                ));
+            }
+        }
+        // Cross-scale couplings with per-row dynamic range <= 1e10 (exact in f64) while overall
+        // matrix contrast exceeds 1e16.
+        trips.push((0, 8, 0.4));
+        trips.push((8, 0, 0.6));
+        trips.push((1, 11, 0.3));
+        trips.push((11, 1, 0.25));
+        let a = Csr::from_triplets(n, n, &trips).unwrap();
+
+        let x_true: Vec<f64> = (0..n)
+            .map(|i| 1.0 + 0.13 * (i as f64) - 0.5 * ((i % 3) as f64))
+            .collect();
+        let rhs = a.matvec(&x_true);
+
+        let mut fac = ShiftedFactorization::new(&a, None, Definiteness::General).unwrap();
+        fac.force_general_lu = true;
+        fac.recovery = SingularRecovery::Disabled;
+        fac.set_shift(0.0).unwrap();
+        assert_eq!(fac.stats().backend, FactorBackend::LuColamd);
+
+        let mut x = rhs.clone();
+        fac.solve_block_in_place(&mut x, 1).unwrap();
+        for (i, (&got, &want)) in x.iter().zip(&x_true).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-10,
+                "real mixed-scale LU forward mismatch at {i}: got {got}, want {want}"
+            );
+        }
+
+        // Verify transpose solve on the same equilibrated/refined COLAMD LU factor
+        let a_t = a.transpose();
+        let rhs_t = a_t.matvec(&x_true);
+        let mut xt = rhs_t;
+        fac.solve_transpose_block_in_place(&mut xt, 1).unwrap();
+        for (i, (&got, &want)) in xt.iter().zip(&x_true).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-10,
+                "real mixed-scale LU transpose mismatch at {i}: got {got}, want {want}"
+            );
+        }
+
+        // Complex mixed-scale nonsymmetric system (Nedelec + port-like scaling contrast)
+        let mut ctrips = Vec::new();
+        for i in 0..n {
+            let s = if i < 6 { 1.0e9 } else { 1.0e-7 };
+            ctrips.push((i, i, C64::new(s * (3.5 + 0.2 * i as f64), s * 0.4)));
+            if i + 1 < n {
+                ctrips.push((i, i + 1, C64::new(-s * 0.6, s * 0.15)));
+                let sn = if i + 1 < 6 { 1.0e9 } else { 1.0e-7 };
+                ctrips.push((i + 1, i, C64::new(sn * 0.4, -sn * 0.2)));
+            }
+        }
+        ctrips.push((0, 9, C64::new(1.0e9 * 0.25, -1.0e9 * 0.1)));
+        ctrips.push((9, 0, C64::new(1.0e-7 * 0.35, 1.0e-7 * 0.05)));
+        let ac = Csr::from_triplets(n, n, &ctrips).unwrap();
+        let xc_true: Vec<C64> = (0..n)
+            .map(|i| C64::new(0.8 + 0.1 * i as f64, -0.3 + 0.07 * i as f64))
+            .collect();
+        let rc = ac.matvec(&xc_true);
+        let mut fac_c = ShiftedFactorization::new(&ac, None, Definiteness::General).unwrap();
+        fac_c.force_general_lu = true;
+        fac_c.recovery = SingularRecovery::Disabled;
+        fac_c.set_shift(C64::ZERO).unwrap();
+        let mut xc = rc;
+        fac_c.solve_block_in_place(&mut xc, 1).unwrap();
+        for (i, (&got, &want)) in xc.iter().zip(&xc_true).enumerate() {
+            assert!(
+                (got - want).norm() < 1e-10,
+                "complex mixed-scale LU mismatch at {i}: got {got:?}, want {want:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn colamd_lu_still_rejects_genuinely_singular_matrices() {
+        // 1. Structurally singular (zero row/col)
+        let s1 = Csr::from_triplets(3, 3, &[(0, 0, 2.0f64), (1, 1, 3.0)]).unwrap();
+        let mut f1 = ShiftedFactorization::new(&s1, None, Definiteness::General).unwrap();
+        f1.force_general_lu = true;
+        f1.recovery = SingularRecovery::Disabled;
+        assert_eq!(f1.set_shift(0.0), Err(SolverError::Singular));
+
+        // 2. Numerically singular (proportional rows across mixed scales)
+        let s2 = Csr::from_triplets(
+            4,
+            4,
+            &[
+                (0, 0, 1.0e8f64),
+                (0, 1, 2.0e8),
+                (1, 0, 1.0e-8),
+                (1, 1, 2.0e-8),
+                (2, 2, 4.0),
+                (3, 3, 5.0),
+            ],
+        )
+        .unwrap();
+        let mut f2 = ShiftedFactorization::new(&s2, None, Definiteness::General).unwrap();
+        f2.force_general_lu = true;
+        f2.recovery = SingularRecovery::Disabled;
+        assert_eq!(f2.set_shift(0.0), Err(SolverError::Singular));
+
+        // 3. Rank-deficient with machine-epsilon perturbation (`bw_err` tiny, `rel_err` O(1))
+        let s3 = Csr::from_triplets(
+            4,
+            4,
+            &[
+                (0, 0, 2.0f64),
+                (0, 1, 1.0),
+                (1, 0, 1.0),
+                (1, 1, 2.0),
+                (2, 2, 1.0),
+                (2, 3, 1.0),
+                (3, 2, 1.0),
+                (3, 3, 1.0 + 1e-16),
+            ],
+        )
+        .unwrap();
+        let mut f3 = ShiftedFactorization::new(&s3, None, Definiteness::General).unwrap();
+        f3.force_general_lu = true;
+        f3.recovery = SingularRecovery::Disabled;
+        assert_eq!(f3.set_shift(0.0), Err(SolverError::Singular));
+    }
+
+    #[test]
+    fn oom_with_failing_krylov_fallback_preserves_out_of_memory() {
+        // Singular matrix whose Jacobi-GMRES fallback fails: `OutOfMemory` must NOT be masked as `Singular`.
+        let singular = Csr::from_triplets(
+            3,
+            3,
+            &[
+                (0, 0, 2.0f64),
+                (0, 1, 1.0),
+                (1, 0, 2.0),
+                (1, 1, 1.0),
+                (2, 2, 3.0),
+            ],
+        )
+        .unwrap();
+        for rec in [SingularRecovery::Auto, SingularRecovery::IterativeFallback] {
+            let mut fac =
+                ShiftedFactorization::new(&singular, None, Definiteness::General).unwrap();
+            fac.force_general_lu = true;
+            fac.recovery = rec;
+            fac.max_factor_bytes = Some(1);
+            assert_eq!(
+                fac.set_shift(0.0),
+                Err(SolverError::OutOfMemory),
+                "recovery {rec:?} masked OutOfMemory"
             );
         }
     }
