@@ -1425,9 +1425,11 @@ pub struct OptomechanicsReport {
     pub gamma_b_hz: Option<f64>,
     /// Intrinsic material quality factor $Q_{\text{visc}}$ on non-PML physical domains from structural + cryogenic + viscous damping (`None` when lossless).
     pub q_visc: Option<f64>,
-    /// Fraction $f_{\text{visc}} = \operatorname{clamp}(Q_m / Q_{\text{visc}}, 0, 1)$ of acoustic energy damped locally into heat vs lost to PML/anchor radiation.
+    /// Fraction $f_{\text{visc}} = \operatorname{clamp}(Q_m / Q_{\text{visc}}, 0, 1)$ of acoustic energy damped locally into heat vs lost to PML/anchor radiation
+    /// (`None` when `q_mech_source` is `"explicit_option"`: an override is not a solved total $Q_m$).
     pub f_visc: Option<f64>,
-    /// Acoustic leakage / anchor quality factor $Q_{\text{leak}}$ separating PML radiation from local viscous loss (`None` when undamped closed box).
+    /// Acoustic leakage / anchor quality factor $Q_{\text{leak}}$ separating PML radiation from local viscous loss (`None` when undamped closed box,
+    /// and not derived from an explicit `q_mech` override; only `"pml_dissipation"` is reported then).
     pub q_leak: Option<f64>,
     /// Direct PML dissipation leakage quality factor $Q_{\text{leak,pml}} = 1 / d_{\text{pml}}$ exported by `nyx-sms` when PML is present.
     pub q_leak_pml: Option<f64>,
@@ -3714,7 +3716,10 @@ fn optomechanics_with_stokes_meshes_core(
     }
     let gamma_b_rad_s = (!is_rigid_body && q_from_loss && q_mech > 0.0).then_some(omega_mech / q_mech);
     let gamma_b_hz = gamma_b_rad_s.map(|g| g / (2.0 * PI));
-    let f_visc = q_visc.and_then(|qv| q_from_loss.then(|| (q_mech / qv).clamp(0.0, 1.0)));
+    // N7: an explicit `q_mech` normalises the gain; it is not a solved total Q, so the viscous fraction and the leakage that would be split off
+    // it are not known (`pml_dissipation` comes from the solver and stays).
+    let q_from_eigenvalue = q_from_loss && q_mech_source != "explicit_option";
+    let f_visc = q_visc.and_then(|qv| q_from_eigenvalue.then(|| (q_mech / qv).clamp(0.0, 1.0)));
     let q_leak_pml = exact_scalar(mech_result, &format!("pml dissipation ratio {}", opts.mechanical_mode_index + 1))
         .filter(|&r| r.is_finite() && r > 0.0)
         .map(|r| 1.0 / r)
@@ -3723,11 +3728,11 @@ fn optomechanics_with_stokes_meshes_core(
         (None, None)
     } else if let Some(qp) = q_leak_pml {
         (Some(qp), Some("pml_dissipation".to_string()))
-    } else if q_visc.is_none() && q_from_loss && (any_mech_pml || layer_fraction.is_some_and(|lf| lf > 0.0)) {
+    } else if q_visc.is_none() && q_from_eigenvalue && (any_mech_pml || layer_fraction.is_some_and(|lf| lf > 0.0)) {
         (Some(q_mech), Some("lossless_pml_eigenvalue".to_string()))
     } else if let Some(qv) = q_visc.filter(|&q| q > 0.0) {
         let diff = (1.0 / q_mech) - (1.0 / qv);
-        if q_from_loss && q_mech > 0.0 && diff >= 0.05 / q_mech {
+        if q_from_eigenvalue && q_mech > 0.0 && diff >= 0.05 / q_mech {
             (Some(1.0 / diff), Some("eigenvalue_minus_visc".to_string()))
         } else {
             (None, None)
@@ -5501,6 +5506,110 @@ mod tests {
         assert_eq!(scan["best_mode"]["mechanical_mode_index"].as_u64(), Some(1));
         assert_eq!(scan["best_mode"]["mechanical_mode"].as_u64(), Some(2));
         assert!(scan["best_mode"]["sbs_gain_w_inv_m_inv"].as_f64().is_some_and(|g| g > 0.0 && g.is_finite()));
+    }
+
+    #[test]
+    fn n7_explicit_q_mech_override_does_not_derive_q_leak_or_f_visc() {
+        // A free-standing viscoelastic silicon wire without PML: `q_mech` normalises the gain (`q_mech: 1.0` gives G_B / Q_m), it is not a
+        // solved total Q, so no leakage is split off it and no viscous fraction is derived from it (N7).
+        let mut p11 = [[0.0_f64; 6]; 6];
+        p11[0][0] = 0.1;
+        let l = 1.0e-6;
+        let mut cm2 = CellMesh::<2>::new();
+        cm2.points = vec![[0.0, 0.0], [l, 0.0], [l, l], [0.0, l]];
+        cm2.push_cell(CellType::Quad, &[0, 1, 2, 3], 1);
+        let md2 = MixedDiscretisation::from_cell_mesh(&cm2).unwrap();
+        let stride = md2.max_lagrange_nloc(LagrangeSpace::Order1);
+        let nc = md2.n_cells();
+        let mut ex = vec![0.0; nc * stride];
+        let mut ux = vec![0.0; nc * stride];
+        for ci in 0..nc {
+            for (a, &vi) in md2.cell(ci).iter().enumerate() {
+                ex[ci * stride + a] = 1.0e5;
+                ux[ci * stride + a] = 1.0e-3 * md2.point(vi as usize)[0];
+            }
+        }
+        let z = vec![0.0; nc * stride];
+        let field = |name: &str, unit: &str, re: &[f64]| CellField {
+            name: name.into(),
+            unit: unit.into(),
+            nloc: stride,
+            re: re.to_vec(),
+            im: vec![],
+            sample_order: Some(1),
+        };
+        let opt_res = SolveResult {
+            physics: "ems".into(),
+            study: "modes".into(),
+            dim: 2,
+            order: 1,
+            solutions: vec![Solution {
+                value: Some(2.4),
+                eigenvalue: Some([2.4, 0.0]),
+                cell_fields: vec![field("Ex", "V/m", &ex), field("Ey", "V/m", &z), field("Ez", "V/m", &z)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // a lossless mechanical eigenvalue (no `Q1`, no imaginary part): the total Q is not reported by the solve
+        let mech_res = SolveResult {
+            physics: "sms".into(),
+            study: "modes".into(),
+            dim: 2,
+            order: 1,
+            solutions: vec![Solution {
+                value: Some(10.0e9),
+                eigenvalue: Some([10.0e9, 0.0]),
+                cell_fields: vec![field("ux", "m", &ux), field("uy", "m", &z), field("uz", "m", &z)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut eta6 = [[0.0_f64; 6]; 6];
+        for (i, row) in eta6.iter_mut().enumerate() {
+            row[i] = if i < 3 { 6.0e-4 } else { 3.0e-4 };
+        }
+        let mut opts = OptomechanicsOptions {
+            length_m: 1.0,
+            optical_freq_hz: Some(200.0e12),
+            opt_domain_names: [(1, "Core".into())].into_iter().collect(),
+            mech_domain_names: [(1, "Core".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        opts.domain_materials.insert(
+            "Core".into(),
+            OptomechanicsDomainMat {
+                eps_r: iso_tensor(12.0),
+                photoelastic: Some(p11),
+                rho: 2330.0,
+                c6: Some(femcore::material::isotropic_stiffness(169.0e9, 0.28)),
+                eta6: Some(eta6),
+                ..Default::default()
+            },
+        );
+        let mesh = Mesh::D2(cm2);
+
+        // without an override: Q_m is the viscous Q, all of the loss is viscous, nothing leaks
+        let rep = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &mech_res, &opts).unwrap();
+        assert!(!rep.is_rigid_body);
+        let q_visc = rep.q_visc.expect("a viscoelastic wire has a viscous Q");
+        assert!(q_visc > 0.0 && q_visc.is_finite(), "q_visc = {q_visc}");
+        assert_eq!(rep.q_mech_source, "viscous_intrinsic");
+        assert_eq!(rep.q_mech, q_visc);
+        assert_eq!(rep.f_visc, Some(1.0));
+        assert_eq!(rep.q_leak, None);
+        assert_eq!(rep.q_leak_source, None);
+
+        // with `q_mech: 1.0`: the override is used for the gain, but neither the leakage nor the viscous fraction comes from it
+        opts.q_mech = Some(1.0);
+        let rep_ov = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &mech_res, &opts).unwrap();
+        assert_eq!(rep_ov.q_mech_source, "explicit_option");
+        assert_eq!(rep_ov.q_mech, 1.0);
+        assert_eq!(rep_ov.q_visc, Some(q_visc), "q_visc does not depend on the override");
+        assert_eq!(rep_ov.q_leak, None, "q_leak must not be derived from an explicit q_mech");
+        assert_eq!(rep_ov.q_leak_source, None);
+        assert_eq!(rep_ov.f_visc, None, "f_visc must not be derived from an explicit q_mech");
+        assert_eq!(rep_ov.q_leak_pml, None);
     }
 
     #[test]

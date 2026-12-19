@@ -55,14 +55,79 @@ fn accumulate_waveguide_qpoint(
             db[s * nd + j] = acc;
         }
     }
+    let mirror = element_block_symmetry(dm, beta, beta_h, w_k, &gx_gz[..nloc]);
     for i in 0..nd {
-        for j in 0..nd {
+        let j0 = if mirror == BlockSymmetry::None { 0 } else { i };
+        for j in j0..nd {
             let mut acc = c(0.0, 0.0);
             for s in 0..6 {
                 let bh = b0[s * nd + i] + beta_h * b1[s * nd + i];
                 acc += bh * db[s * nd + j];
             }
-            ke[i * nd + j] += acc * w_k;
+            match mirror {
+                BlockSymmetry::None => ke[i * nd + j] += acc * w_k,
+                BlockSymmetry::Hermitian => {
+                    if j == i {
+                        ke[i * nd + i] += c(acc.re, 0.0) * w_k;
+                    } else {
+                        ke[i * nd + j] += acc * w_k;
+                        ke[j * nd + i] += acc.conj() * w_k;
+                    }
+                }
+                BlockSymmetry::Symmetric => {
+                    ke[i * nd + j] += acc * w_k;
+                    if j != i {
+                        ke[j * nd + i] += acc * w_k;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exact symmetry of one quadrature-point contribution `w_k (B0 + beta_h B1)^T D (B0 + beta B1)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BlockSymmetry {
+    /// No exploitable symmetry (complex PML stretching at `q != 0`, or a non-symmetric `D`).
+    None,
+    /// Real gradients, real weight, `beta_h = conj(beta)` and symmetric real `D`: the block is Hermitian.
+    Hermitian,
+    /// `q = 0` (`beta = beta_h = 0`) with symmetric `D`: the block `w_k B0^T D B0` is complex symmetric
+    /// even under complex PML stretching.
+    Symmetric,
+}
+
+/// Classifies the symmetry of a waveguide quadrature-point block so that only its upper triangle is
+/// computed and the lower triangle mirrored exactly. Mirroring keeps floating-point non-associativity
+/// from producing an exact `0.0` at `(i, j)` and a `~1e-32` residue at `(j, i)` for mathematically
+/// zero order-2 couplings, which `push_block` (dropping exact zeros) would turn into a structurally
+/// unsymmetric pattern and a failed Hermitian `LBL^H` / Sylvester-inertia factorisation (N6).
+fn element_block_symmetry(dm: &M6, beta: C, beta_h: C, w_k: C, gx_gz: &[(C, C)]) -> BlockSymmetry {
+    let d_sym = (0..6).all(|s| (0..s).all(|t| dm[s][t] == dm[t][s]));
+    if !d_sym {
+        return BlockSymmetry::None;
+    }
+    let real_grad = gx_gz.iter().all(|(gx, gz)| gx.im == 0.0 && gz.im == 0.0);
+    if real_grad && w_k.im == 0.0 && beta_h == beta.conj() {
+        BlockSymmetry::Hermitian
+    } else if beta == c(0.0, 0.0) && beta_h == c(0.0, 0.0) {
+        BlockSymmetry::Symmetric
+    } else {
+        BlockSymmetry::None
+    }
+}
+
+/// Adds the consistent mass contribution `w_m N_a N_b` of one quadrature point, computing the upper
+/// triangle only and mirroring it so the element mass block is exactly (complex) symmetric.
+#[inline]
+fn accumulate_mass_qpoint(nloc: usize, w_m: C, vals: &[f64], me: &mut [C]) {
+    for a in 0..nloc {
+        let wa = w_m * vals[a];
+        me[a * nloc + a] += wa * vals[a];
+        for bb in (a + 1)..nloc {
+            let v = wa * vals[bb];
+            me[a * nloc + bb] += v;
+            me[bb * nloc + a] += v;
         }
     }
 }
@@ -220,7 +285,9 @@ pub(crate) fn assemble_waveguide_damped_simplex(
             }
             let w_da = re.w[qp] * vol;
             let w_eta = jac.det * w_da;
-            let w_k = w_eta * loss * c(1.0, eta_cell);
+            // The cell-constant loss factor `(1 + i eta_s)` is applied once per cell below so the
+            // quadrature-point block keeps its exact Hermitian symmetry outside PMLs.
+            let w_k = w_eta * loss;
             accumulate_waveguide_qpoint(
                 nloc, dm, beta, beta_h, w_k, &re.n[qp], &gx_gz, &mut b0, &mut b1, &mut db, &mut ke,
             );
@@ -232,13 +299,11 @@ pub(crate) fn assemble_waveguide_damped_simplex(
                 }
             }
             let w_m = jac.det * (w_da * rho[ci]);
-            let nv = &re.n[qp];
-            for a in 0..nloc {
-                let wa = w_m * nv[a];
-                for bb in 0..nloc {
-                    me[a * nloc + bb] += wa * nv[bb];
-                }
-            }
+            accumulate_mass_qpoint(nloc, w_m, &re.n[qp], &mut me);
+        }
+        if eta_cell != 0.0 {
+            let eta_fac = c(1.0, eta_cell);
+            ke.iter_mut().for_each(|x| *x *= eta_fac);
         }
         mesh.cell_dofs(ci, order, &mut scratch);
         full.clear();
@@ -344,7 +409,8 @@ pub(crate) fn assemble_waveguide_damped_mixed(
             }
             let w_da = wq * jg.det.abs();
             let w_eta = jac.det * w_da;
-            let w_k = w_eta * loss * c(1.0, eta_cell);
+            // `(1 + i eta_s)` is applied once per cell below (see the simplex assembler).
+            let w_k = w_eta * loss;
             accumulate_waveguide_qpoint(nloc, dm, beta, beta_h, w_k, &vals, &gx_gz, &mut b0, &mut b1, &mut db, &mut ke);
             if cell_has_eta {
                 if let Some(em) = visc_m {
@@ -354,12 +420,11 @@ pub(crate) fn assemble_waveguide_damped_mixed(
                 }
             }
             let w_m = jac.det * (w_da * rho[ci]);
-            for a in 0..nloc {
-                let wa = w_m * vals[a];
-                for bb in 0..nloc {
-                    me[a * nloc + bb] += wa * vals[bb];
-                }
-            }
+            accumulate_mass_qpoint(nloc, w_m, &vals, &mut me);
+        }
+        if eta_cell != 0.0 {
+            let eta_fac = c(1.0, eta_cell);
+            ke.iter_mut().for_each(|x| *x *= eta_fac);
         }
 
         full.clear();
@@ -755,13 +820,7 @@ pub(crate) fn assemble_waveguide_piezo_simplex(
             );
             if mat.mech_active && mat.rho != 0.0 {
                 let w_m = jac.det * (re.w[qp] * vol * mat.rho);
-                let nv = &re.n[qp];
-                for a in 0..nloc {
-                    let wa = w_m * nv[a];
-                    for bb in 0..nloc {
-                        me[a * nloc + bb] += wa * nv[bb];
-                    }
-                }
+                accumulate_mass_qpoint(nloc, w_m, &re.n[qp], &mut me);
             }
         }
         mesh.cell_dofs(ci, order, &mut scratch);
@@ -882,12 +941,7 @@ pub(crate) fn assemble_waveguide_piezo_mixed(
             );
             if mat.mech_active && mat.rho != 0.0 {
                 let w_m = jac.det * (w_da * mat.rho);
-                for a in 0..nloc {
-                    let wa = w_m * vals[a];
-                    for bb in 0..nloc {
-                        me[a * nloc + bb] += wa * vals[bb];
-                    }
-                }
+                accumulate_mass_qpoint(nloc, w_m, &vals, &mut me);
             }
         }
         push_waveguide_piezo_cell(

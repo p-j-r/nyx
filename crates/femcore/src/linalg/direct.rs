@@ -584,7 +584,10 @@ pub(crate) fn assemble<T: Scalar>(
 
 /// The lower-triangle union pattern of symmetric/Hermitian `A` and `B` in O(nnz) without sorting: column `c` of the lower triangle
 /// conjugates entries from row `c` of the CSR strictly above the diagonal (`A[r, c] = conj(A[c, r])` for `r > c`), merged with
-/// the rows of `B` (or the identity). Falls back to [`assemble`] when a row is not sorted.
+/// the rows of `B` (or the identity). Falls back to [`assemble`] when a row is not sorted. Only the upper triangle of the CSR is
+/// read, so a structurally unmatched lower-triangle entry (an assembly round-off residue whose mirror was an exact, dropped `0.0`)
+/// is ignored and an unmatched upper-triangle residue is mirrored into the lower triangle: both perturb a Hermitian input only by
+/// the residue's (negligible) magnitude.
 pub(crate) fn assemble_lower_sorted<T: Scalar>(
     a: &Csr<T>,
     b: Option<&Csr<T>>,
@@ -662,10 +665,30 @@ pub(crate) fn assemble_lower_sorted<T: Scalar>(
 
 /// Cached transpose topology of the full CSC matrix `A`: `t_map[k]` is the entry index in `A^T`
 /// corresponding to entry `k` of `A`, and `structurally_symmetric` is true iff `A` and `A^T` have
-/// identical CSC patterns.
+/// identical CSC patterns (in which case `t_map[k]` is also the index in `A` of the mirrored entry).
+/// For structurally unsymmetric patterns, `mirror[k]` holds the index in `A` of the mirrored entry
+/// `(c, r)` of entry `k = (r, c)`, or [`NO_MIRROR`] when `(c, r)` is not stored (`mirror` is empty
+/// for structurally symmetric patterns).
 struct TransposeMap {
     t_map: Vec<usize>,
     structurally_symmetric: bool,
+    mirror: Vec<usize>,
+}
+
+/// Sentinel in [`TransposeMap::mirror`] for an entry whose transposed position is not stored.
+const NO_MIRROR: usize = usize::MAX;
+
+impl TransposeMap {
+    /// Index in `A` of the transposed entry of entry `k`, or `None` when it is structurally absent.
+    #[inline]
+    fn mirror_of(&self, k: usize) -> Option<usize> {
+        if self.structurally_symmetric {
+            Some(self.t_map[k])
+        } else {
+            let m = self.mirror[k];
+            (m != NO_MIRROR).then_some(m)
+        }
+    }
 }
 
 fn build_transpose_map<T: Scalar>(asm: &Assembled<T>, n: usize) -> TransposeMap {
@@ -693,9 +716,36 @@ fn build_transpose_map<T: Scalar>(asm: &Assembled<T>, n: usize) -> TransposeMap 
         }
     }
     let structurally_symmetric = col_ptr == asm.col_ptr && row_idx == asm.row_idx;
+    // Structurally unsymmetric (e.g. an exact `0.0` dropped on one side of a mathematically zero
+    // order-2 coupling and a `~1e-32` residue kept on the other): locate each mirrored entry in `A`
+    // itself so numerically Hermitian/symmetric matrices can still be recognised (N6).
+    let mirror = if structurally_symmetric {
+        Vec::new()
+    } else {
+        let mut mirror = vec![NO_MIRROR; nnz];
+        for c in 0..n {
+            let start = asm.col_ptr[c] as usize;
+            let end = asm.col_ptr[c + 1] as usize;
+            for k in start..end {
+                let r = asm.row_idx[k] as usize;
+                let (rs, re) = (asm.col_ptr[r] as usize, asm.col_ptr[r + 1] as usize);
+                let col_r = &asm.row_idx[rs..re];
+                let found = if col_r.windows(2).all(|w| w[0] < w[1]) {
+                    col_r.binary_search(&(c as u32)).ok()
+                } else {
+                    col_r.iter().position(|&x| x as usize == c)
+                };
+                if let Some(p) = found {
+                    mirror[k] = rs + p;
+                }
+            }
+        }
+        mirror
+    };
     TransposeMap {
         t_map,
         structurally_symmetric,
+        mirror,
     }
 }
 
@@ -3437,28 +3487,32 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             .tmap
             .as_ref()
             .ok_or(SolverError::InvalidArgument("transpose map missing for LU"))?;
-        let is_struct_sym = tmap.structurally_symmetric;
-        let (is_herm, is_cplx_sym) = if is_struct_sym {
-            let max_v = vals.iter().map(|v| v.modulus()).fold(0.0f64, f64::max);
-            let tol = 1e-12 * max_v.max(1e-300);
-            let herm = vals
-                .iter()
-                .enumerate()
-                .all(|(k, &v)| (v - vals[tmap.t_map[k]].conj()).modulus() <= tol);
-            let sym = if !T::IS_COMPLEX {
-                herm
-            } else if herm {
-                false
-            } else {
-                vals.iter()
-                    .enumerate()
-                    .all(|(k, &v)| (v - vals[tmap.t_map[k]]).modulus() <= tol)
-            };
-            (herm, sym)
-        } else {
-            (false, false)
+        // Hermitian / complex-symmetric detection: every mirrored pair must agree within `tol` and,
+        // for a structurally unsymmetric pattern, every entry without a stored mirror must itself be
+        // `<= tol` (it then pairs with an implicit zero). `extract_lower` keeps only `r >= c`, so an
+        // unmatched `<= tol` upper entry is dropped and an unmatched `<= tol` lower entry implies an
+        // upper entry of the same negligible size: the `LBL^H`/`LBL^T` factor sees a matrix within
+        // `tol` of `A - sigma B`, and the probe/refinement residuals still use the full values.
+        let max_v = vals.iter().map(|v| v.modulus()).fold(0.0f64, f64::max);
+        let tol = 1e-12 * max_v.max(1e-300);
+        let pairs_match = |conj: bool| {
+            (0..vals.len()).all(|k| match tmap.mirror_of(k) {
+                Some(t) => {
+                    let vt = if conj { vals[t].conj() } else { vals[t] };
+                    (vals[k] - vt).modulus() <= tol
+                }
+                None => vals[k].modulus() <= tol,
+            })
         };
-        Ok((vals, is_herm, is_cplx_sym))
+        let herm = pairs_match(true);
+        let is_cplx_sym = if !T::IS_COMPLEX {
+            herm
+        } else if herm {
+            false
+        } else {
+            pairs_match(false)
+        };
+        Ok((vals, herm, is_cplx_sym))
     }
 
     fn do_lu(&mut self, sigma: T) -> Result<(), SolverError> {
@@ -5720,6 +5774,198 @@ mod tests {
             1,
             "replace_matrices must reuse symbolic LBL^H"
         );
+    }
+
+    /// Hermitian tridiagonal test pencil plus one structurally unmatched `(r, c)` entry `extra`
+    /// (its mirror `(c, r)` is not stored, like an exact `0.0` dropped by `push_block` on one side
+    /// of a mathematically zero order-2 coupling).
+    fn herm_tridiag_with_unmatched<T: Scalar>(
+        n: usize,
+        off: T,
+        extra: (usize, usize, T),
+    ) -> Csr<T> {
+        let mut trips = Vec::new();
+        for i in 0..n {
+            trips.push((i, i, T::from_f64(4.0 + 0.25 * i as f64)));
+            if i + 1 < n {
+                trips.push((i, i + 1, off));
+                trips.push((i + 1, i, off.conj()));
+            }
+        }
+        trips.push(extra);
+        Csr::from_triplets(n, n, &trips).unwrap()
+    }
+
+    #[test]
+    fn hermitian_inertia_accepts_structurally_unmatched_negligible_entry() {
+        // N6: a `1e-30` entry in one triangle with no stored mirror must not reject the pencil as
+        // non-Hermitian (structurally unsymmetric, numerically Hermitian within `1e-12 * max|v|`).
+        let n = 12;
+        let m = crate::linalg::csr::mass_1d(n, 1.0);
+        // Shifts avoid exact zero diagonal pivots of `A - sigma M` (`sigma = 6 + 0.375 i`).
+        let shifts = [3.0, 4.6, 5.3, 6.9];
+        let inertia = |a: &Csr<f64>, sigma: f64| {
+            let mut fac = ShiftedFactorization::new(a, Some(&m), Definiteness::General).unwrap();
+            fac.hermitian_inertia(sigma)
+        };
+        let clean = herm_tridiag_with_unmatched(n, -1.0, (0, 0, 0.0));
+        for (r, c) in [(0usize, 5usize), (7, 2)] {
+            let a = herm_tridiag_with_unmatched(n, -1.0, (r, c, 1e-30));
+            {
+                let fac = ShiftedFactorization::new(&a, Some(&m), Definiteness::General).unwrap();
+                let tmap = fac.tmap.as_ref().unwrap();
+                assert!(
+                    !tmap.structurally_symmetric,
+                    "({r}, {c}) must make the union pattern unsymmetric"
+                );
+                let full = fac.full.as_ref().unwrap();
+                let unmatched = (0..full.row_idx.len())
+                    .filter(|&k| tmap.mirror_of(k).is_none())
+                    .count();
+                assert_eq!(
+                    unmatched, 1,
+                    "exactly the injected entry has no stored mirror"
+                );
+            }
+            for sigma in shifts {
+                let want = inertia(&clean, sigma);
+                let got = inertia(&a, sigma);
+                assert_eq!(
+                    got, want,
+                    "inertia mismatch at sigma = {sigma} for ({r}, {c})"
+                );
+                assert!(
+                    got.is_ok(),
+                    "near-Hermitian pencil must factor with LBL^H at sigma = {sigma}: {got:?}"
+                );
+            }
+            let res = sturm_count_hermitian(&a, Some(&m), 3.0, 6.9).unwrap();
+            assert_eq!(
+                res.count,
+                sturm_count_hermitian(&clean, Some(&m), 3.0, 6.9)
+                    .unwrap()
+                    .count
+            );
+        }
+
+        // Complex Hermitian pencil: unmatched negligible upper-triangle entry, LBL^H path selected by `set_shift`.
+        let m_c = m.to_complex();
+        let a_c =
+            herm_tridiag_with_unmatched(n, C64::new(-1.0, 0.3), (1, 6, C64::new(1e-30, -1e-30)));
+        let clean_c = herm_tridiag_with_unmatched(n, C64::new(-1.0, 0.3), (0, 0, C64::ZERO));
+        let mut fac_c = ShiftedFactorization::new(&a_c, Some(&m_c), Definiteness::General).unwrap();
+        let mut fac_clean =
+            ShiftedFactorization::new(&clean_c, Some(&m_c), Definiteness::General).unwrap();
+        for sigma in shifts {
+            assert_eq!(
+                fac_c.hermitian_inertia(C64::new(sigma, 0.0)).unwrap(),
+                fac_clean.hermitian_inertia(C64::new(sigma, 0.0)).unwrap()
+            );
+        }
+        fac_c.set_shift(C64::new(4.6, 0.0)).unwrap();
+        assert!(
+            matches!(
+                fac_c.stats().backend,
+                FactorBackend::LbltAmd | FactorBackend::LbltNd
+            ),
+            "near-Hermitian pencil must stay on LBL^H, got {:?}",
+            fac_c.stats().backend
+        );
+        let b = random_vector::<C64>(n, 99);
+        let mut x = b.clone();
+        fac_c.solve_block_in_place(&mut x, 1).unwrap();
+        let mut ax = vec![C64::ZERO; n];
+        let mut mx = vec![C64::ZERO; n];
+        a_c.spmv(&x, &mut ax);
+        m_c.spmv(&x, &mut mx);
+        let err = ax
+            .iter()
+            .zip(&mx)
+            .zip(&b)
+            .map(|((p, q), r)| (*p - C64::new(4.6, 0.0) * *q - *r).norm_sqr())
+            .sum::<f64>()
+            .sqrt();
+        assert!(
+            err < 1e-12 * vecops::norm2(&b),
+            "near-Hermitian LBL^H solve residual {err:e}"
+        );
+
+        // Complex-symmetric pencil with an unmatched negligible entry stays on LBL^T.
+        let mut trips = Vec::new();
+        for i in 0..n {
+            trips.push((i, i, C64::new(4.0 + 0.25 * i as f64, 0.1)));
+            if i + 1 < n {
+                trips.push((i, i + 1, C64::new(-1.0, 0.2)));
+                trips.push((i + 1, i, C64::new(-1.0, 0.2)));
+            }
+        }
+        trips.push((9, 3, C64::new(-1e-30, 1e-30)));
+        let a_s = Csr::from_triplets(n, n, &trips).unwrap();
+        let mut fac_s = ShiftedFactorization::new(&a_s, Some(&m_c), Definiteness::General).unwrap();
+        fac_s.set_shift(C64::new(4.6, 0.0)).unwrap();
+        assert!(
+            matches!(
+                fac_s.stats().backend,
+                FactorBackend::LbltAmd | FactorBackend::LbltNd
+            ),
+            "near-complex-symmetric pencil must stay on LBL^T, got {:?}",
+            fac_s.stats().backend
+        );
+
+        // A non-negligible unmatched entry is still rejected.
+        let bad = herm_tridiag_with_unmatched(n, -1.0, (0, 5, 1e-3));
+        let mut fac_bad = ShiftedFactorization::new(&bad, Some(&m), Definiteness::General).unwrap();
+        assert!(matches!(
+            fac_bad.hermitian_inertia(4.6),
+            Err(SolverError::InvalidArgument(_))
+        ));
+        // ... and so is a matched pair that is not Hermitian.
+        let mut skew = herm_tridiag_with_unmatched(n, -1.0, (5, 0, 1e-3));
+        skew = Csr::axpby(
+            1.0,
+            &skew,
+            1.0,
+            &herm_tridiag_with_unmatched(n, 0.0, (0, 5, 2e-3)),
+        );
+        let mut fac_skew =
+            ShiftedFactorization::new(&skew, Some(&m), Definiteness::General).unwrap();
+        assert!(matches!(
+            fac_skew.hermitian_inertia(4.6),
+            Err(SolverError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn positive_definite_lower_assembly_tolerates_unmatched_negligible_entries() {
+        // `assemble_lower_sorted` reads only the CSR upper triangle: an unmatched `1e-30` lower entry is
+        // ignored and an unmatched upper one is mirrored; Cholesky solves stay accurate either way.
+        let n = 10;
+        for extra in [(6usize, 1usize, 1e-30), (1, 6, 1e-30)] {
+            let a = herm_tridiag_with_unmatched(n, -1.0, extra);
+            let mut fac =
+                ShiftedFactorization::new(&a, None, Definiteness::PositiveDefinite).unwrap();
+            fac.set_shift(0.0).unwrap();
+            assert!(
+                matches!(fac.stats().used, Used::Cholesky),
+                "expected Cholesky, got {:?}",
+                fac.stats().used
+            );
+            let b = random_vector::<f64>(n, 7);
+            let mut x = b.clone();
+            fac.solve_block_in_place(&mut x, 1).unwrap();
+            let mut ax = vec![0.0; n];
+            a.spmv(&x, &mut ax);
+            let err = ax
+                .iter()
+                .zip(&b)
+                .map(|(p, q)| (p - q).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            assert!(
+                err < 1e-12 * vecops::norm2(&b),
+                "PD solve residual {err:e} for unmatched {extra:?}"
+            );
+        }
     }
 
     #[test]

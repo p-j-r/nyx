@@ -866,6 +866,7 @@ impl Engine {
         for imp in me.study_imports(&spec.study.kind) {
             for other in &project.physics {
                 if other.physics != id
+                    && crate::solve::is_active_import_edge(&other.physics, &other.study.kind)
                     && self
                         .registry
                         .get(&other.physics)
@@ -1178,13 +1179,7 @@ impl Engine {
                     if other.physics == cur {
                         continue;
                     }
-                    if imp.role == "strain"
-                        && other.physics == "sms"
-                        && matches!(
-                            other.study.kind.as_str(),
-                            "eigenfrequency" | "modes" | "axisymmetric_eigenfrequency"
-                        )
-                    {
+                    if !crate::solve::is_active_import_edge(&other.physics, &other.study.kind) {
                         continue;
                     }
                     let lib = self.library().ok();

@@ -56,6 +56,16 @@ fn select_solution(result: &SolveResult, slot: nyx_physics::DefaultSolution) -> 
     }
 }
 
+/// Whether an import of a physics is actually fed by `exporter_physics` running `exporter_study` (N5).
+///
+/// The registry links roles by name only, but a modal `sms` study (`eigenfrequency`, `modes`, `axisymmetric_eigenfrequency`) exports the
+/// shape of a vibration mode (`strain`, `displacement`, and for a piezoelectric solid `electric_field`), of arbitrary amplitude: it is not the
+/// static strain or bias field a downstream optical solve takes. The solve skips such a link, so the problem key (staleness) and the upstream
+/// seeding must skip it too. A static or driven `sms` study still feeds them (photoelastic index change, electro-optic bias).
+pub(crate) fn is_active_import_edge(exporter_physics: &str, exporter_study: &str) -> bool {
+    !(exporter_physics == "sms" && matches!(exporter_study, "eigenfrequency" | "modes" | "axisymmetric_eigenfrequency"))
+}
+
 fn exported_entry<'r>(
     registry: &Registry,
     physics: &str,
@@ -2097,10 +2107,7 @@ pub(crate) fn build_solve_ctx_with_project<'a>(
         let matches: Vec<_> = done
             .iter()
             .filter_map(|(o, r)| {
-                if imp.role == "strain"
-                    && o == "sms"
-                    && matches!(r.study.as_str(), "eigenfrequency" | "modes" | "axisymmetric_eigenfrequency")
-                {
+                if !is_active_import_edge(o, &r.study) {
                     return None;
                 }
                 exported_entry(registry, o, project.and_then(|pr| pr.spec(o)), Some(library), r, &imp.role)
