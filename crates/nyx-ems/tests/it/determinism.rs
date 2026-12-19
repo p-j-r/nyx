@@ -460,3 +460,66 @@ fn tier_b_over_60k_ems_cavity_and_driven_match_residual_and_qoi_across_factor_th
         assert!(rel < 1e-10, "driven |S21|[{k}] relative drift {rel:.3e} >= 1e-10 ({s1} vs {s4})");
     }
 }
+
+/// `P2`: the Tier B driven waveguide (`> 100k` Nedelec DOFs) through explicit general COLAMD `LU` (`solver: "direct"`) used to be
+/// rejected as singular by the post-factor probe although `LBL^T` solves it to `3.5e-14`. It must now solve accurately and agree
+/// with `LBL^T` on `|S21|`.
+#[test]
+#[ignore = "Tier B (>100k DOFs) general-LU false-singularity regression (~3.3 GB peak); run in Tier 3 with -- --ignored"]
+fn tier_b_driven_general_lu_has_no_false_singularity_and_matches_lblt() {
+    let (a, l, b): (f64, f64, f64) = (0.04, 0.03, 0.02);
+    let mesh = common::block(a, l, b, 15, 11, 9);
+    let driven = |solver: &str| {
+        let mut p = Problem::new(
+            Study::Driven {
+                f_min: 8.5e9,
+                f_max: 9.5e9,
+                n_points: 2,
+                freqs_hz: None,
+                prom_tol: None,
+                max_hdm_solves: 4,
+                strict_prom_tol: false,
+                seed_freqs_hz: vec![],
+                solver: solver.into(),
+                blr_tol: 0.0,
+                sweep_mode: "auto".into(),
+                aaa_tol: 1e-3,
+            },
+            2,
+        );
+        p.waveports = [(2, "wp1"), (5, "wp2")]
+            .into_iter()
+            .map(|(label, name)| WavePortBc {
+                labels: vec![label],
+                name: name.into(),
+                mode: 1,
+                n_eff_guess: None,
+                z0_ohm: None,
+                tem: false,
+                interior: false,
+                direction: None,
+            })
+            .collect();
+        let t0 = std::time::Instant::now();
+        let r = common::solve(&mesh, &p).unwrap_or_else(|e| panic!("solver {solver:?} failed: {e}"));
+        let res = r.diagnostics.as_ref().unwrap().max_algebraic_residual;
+        let s21: Vec<f64> =
+            DrivenPortData::of(&r).unwrap().s_matrix.iter().map(|m| m[1][0][0].hypot(m[1][0][1])).collect();
+        eprintln!(
+            "solver {solver}: dofs {} residual {res:.3e} |S21| {s21:?} in {:.2} s",
+            r.dofs,
+            t0.elapsed().as_secs_f64()
+        );
+        (r.dofs, res, s21)
+    };
+    let (n_lu, res_lu, s21_lu) = driven("direct");
+    assert!(n_lu > 100_000, "Tier B driven system must exceed 100k DOFs, got {n_lu}");
+    assert!(res_lu < 1e-10, "general LU residual {res_lu:.3e} >= 1e-10");
+    let (_, res_lblt, s21_lblt) = driven("lblt");
+    assert!(res_lblt < 1e-10, "LBL^T residual {res_lblt:.3e} >= 1e-10");
+    assert_eq!(s21_lu.len(), s21_lblt.len());
+    for (k, (&x, &y)) in s21_lu.iter().zip(&s21_lblt).enumerate() {
+        let rel = (x - y).abs() / y.abs().max(1e-12);
+        assert!(rel < 1e-8, "|S21|[{k}] general LU {x} vs LBL^T {y} (relative {rel:.3e})");
+    }
+}
