@@ -3753,6 +3753,14 @@ fn pad_complex_top_left(k: &CCsr, size: usize) -> CCsr {
     pad.to_csr()
 }
 
+fn piezo_mech_inactive(spec: &Problem, by_dom: &BTreeMap<i32, crate::piezo_mat::PiezoCellMat>) -> Vec<i32> {
+    let mut inactive = spec.inactive.clone();
+    inactive.extend(by_dom.iter().filter(|(_, m)| !m.mech_active).map(|(&dom, _)| dom));
+    inactive.sort_unstable();
+    inactive.dedup();
+    inactive
+}
+
 fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Result<SolveResult, String> {
     if mesh.dim != 2 {
         return Err("a waveguide cross-section model needs a 2D mesh".into());
@@ -3765,7 +3773,8 @@ fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Resul
     check_labels(mesh, &spec.bcs)?;
     let mut spec_owned = None;
     let spec = crate::solid::maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;
-    let (_by_dom, mats) = crate::piezo_mat::resolve_piezo_mats_simplex(mesh, spec, true)?;
+    let (by_dom, mats) = crate::piezo_mat::resolve_piezo_mats_simplex(mesh, spec, true)?;
+    let mech_inactive = piezo_mech_inactive(spec, &by_dom);
     let resolved = if spec.materials.has_pml() {
         Some(ResolvedPmlDomains::from_simplex(mesh, spec, false, f_search)?)
     } else {
@@ -3774,7 +3783,7 @@ fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Resul
 
     let n1 = mesh.n_dofs(order);
     let cond_domains = spec.conductor_domains();
-    let mech_untouched = untouched_dofs(mesh, order, 3, &spec.inactive);
+    let mech_untouched = untouched_dofs(mesh, order, 3, &mech_inactive);
     let elec_untouched = untouched_dofs(mesh, order, 1, &cond_domains);
     let pml_clamped =
         resolved.as_ref().map_or_else(Vec::new, |r| outer_clamped_dofs_simplex(mesh, order, spec, r, false, 0.0));
@@ -3808,9 +3817,11 @@ fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Resul
         crate::waveguide::assemble_waveguide_piezo_simplex(mesh, &mats, order, q, resolved.as_ref())?;
     let (mut prestress_vm, mut prestress_mats) = (None, None);
     if spec.prestress {
+        let mut prestress_spec = spec.clone();
+        prestress_spec.inactive = mech_inactive;
         let k_el_uu = crate::piezo_asm::sub_csr(&k_full, 0, 3 * n1, 0, 3 * n1);
         let (k_sigma, vm_max) =
-            crate::solid::assemble_waveguide_prestress_simplex(mesh, spec, q, &pml_cells, &pml_clamped)?;
+            crate::solid::assemble_waveguide_prestress_simplex(mesh, &prestress_spec, q, &pml_cells, &pml_clamped)?;
         let ks_pad = pad_complex_top_left(&k_sigma, 4 * n1);
         k_full = CCsr::axpby(c(1.0, 0.0), &k_full, c(1.0, 0.0), &ks_pad);
         prestress_vm = Some(vm_max);
@@ -3901,7 +3912,8 @@ fn solve_waveguide_piezo_mixed(
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(mixed, space);
     let n1 = dof_map.n_dofs;
-    let (_by_dom, mats) = crate::piezo_mat::resolve_piezo_mats_mixed(mixed, spec, true)?;
+    let (by_dom, mats) = crate::piezo_mat::resolve_piezo_mats_mixed(mixed, spec, true)?;
+    let mech_inactive = piezo_mech_inactive(spec, &by_dom);
     let resolved = if spec.materials.has_pml() {
         Some(ResolvedPmlDomains::from_mixed(mixed, spec, false, f_search)?)
     } else {
@@ -3909,7 +3921,7 @@ fn solve_waveguide_piezo_mixed(
     };
 
     let cond_domains = spec.conductor_domains();
-    let mech_untouched = crate::solid::mixed_untouched_dofs(mixed, &dof_map, 3, &spec.inactive);
+    let mech_untouched = crate::solid::mixed_untouched_dofs(mixed, &dof_map, 3, &mech_inactive);
     let elec_untouched = crate::solid::mixed_untouched_dofs(mixed, &dof_map, 1, &cond_domains);
     let pml_clamped =
         resolved.as_ref().map_or_else(Vec::new, |r| outer_clamped_dofs_mixed(mixed, &dof_map, spec, r, false, 0.0));
@@ -3942,12 +3954,14 @@ fn solve_waveguide_piezo_mixed(
         crate::waveguide::assemble_waveguide_piezo_mixed(mixed, &dof_map, &mats, q, resolved.as_ref())?;
     let (mut prestress_vm, mut prestress_mats) = (None, None);
     if spec.prestress {
+        let mut prestress_spec = spec.clone();
+        prestress_spec.inactive = mech_inactive;
         let k_el_uu = crate::piezo_asm::sub_csr(&k_full, 0, 3 * n1, 0, 3 * n1);
         let (k_sigma, vm_max) = crate::solid::assemble_waveguide_prestress_mixed(
             raw_mesh,
             mixed,
             &dof_map,
-            spec,
+            &prestress_spec,
             q,
             &pml_cells,
             &pml_clamped,
@@ -4041,7 +4055,8 @@ fn solve_axisymmetric_piezo(mesh: &Discretisation, spec: &Problem, m: f64) -> Re
     check_labels(mesh, &spec.bcs)?;
     let mut spec_owned = None;
     let spec = crate::solid::maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;
-    let (_by_dom, mut mats) = crate::piezo_mat::resolve_piezo_mats_simplex(mesh, spec, true)?;
+    let (by_dom, mut mats) = crate::piezo_mat::resolve_piezo_mats_simplex(mesh, spec, true)?;
+    let mech_inactive = piezo_mech_inactive(spec, &by_dom);
     let mut diagnostics = crate::axisym::average_axisym_piezo_mats(&mut mats, &mesh.cell_labels)?;
     let resolved = if spec.materials.has_pml() {
         Some(ResolvedPmlDomains::from_simplex(mesh, spec, true, f_search)?)
@@ -4051,7 +4066,7 @@ fn solve_axisymmetric_piezo(mesh: &Discretisation, spec: &Problem, m: f64) -> Re
 
     let n1 = mesh.n_dofs(order);
     let cond_domains = spec.conductor_domains();
-    let mech_untouched = untouched_dofs(mesh, order, 3, &spec.inactive);
+    let mech_untouched = untouched_dofs(mesh, order, 3, &mech_inactive);
     let elec_untouched = untouched_dofs(mesh, order, 1, &cond_domains);
     let axis_tol = crate::axisym::axis_tolerance(mesh);
     let pml_clamped =
@@ -4164,7 +4179,8 @@ fn solve_axisymmetric_piezo_mixed(
     let space = if order == 1 { LagrangeSpace::Order1 } else { LagrangeSpace::Order2Serendipity };
     let dof_map = MixedLagrangeDofMap::new(mixed, space);
     let n1 = dof_map.n_dofs;
-    let (_by_dom, mut mats) = crate::piezo_mat::resolve_piezo_mats_mixed(mixed, spec, true)?;
+    let (by_dom, mut mats) = crate::piezo_mat::resolve_piezo_mats_mixed(mixed, spec, true)?;
+    let mech_inactive = piezo_mech_inactive(spec, &by_dom);
     let mut diagnostics = crate::axisym::average_axisym_piezo_mats(&mut mats, &mixed.cell_labels)?;
     let resolved = if spec.materials.has_pml() {
         Some(ResolvedPmlDomains::from_mixed(mixed, spec, true, f_search)?)
@@ -4173,7 +4189,7 @@ fn solve_axisymmetric_piezo_mixed(
     };
 
     let cond_domains = spec.conductor_domains();
-    let mech_untouched = crate::solid::mixed_untouched_dofs(mixed, &dof_map, 3, &spec.inactive);
+    let mech_untouched = crate::solid::mixed_untouched_dofs(mixed, &dof_map, 3, &mech_inactive);
     let elec_untouched = crate::solid::mixed_untouched_dofs(mixed, &dof_map, 1, &cond_domains);
     let axis_tol = crate::axisym::axis_tolerance_mixed(mixed);
     let pml_clamped =

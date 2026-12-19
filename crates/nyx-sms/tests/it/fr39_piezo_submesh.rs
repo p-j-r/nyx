@@ -5,7 +5,9 @@
 
 use femcore::material::Library;
 use femcore::mesh::cells::{CellMesh, CellType};
-use nyx_physics::{BcSpec, Ctx, Error, LabelResolver, MaterialAssign, Mesh, Physics, ProblemSpec, Scalar, SolveResult};
+use nyx_physics::{
+    BcSpec, Ctx, Error, LabelResolver, MaterialAssign, Mesh, Physics, ProblemSpec, PropValue, Scalar, SolveResult,
+};
 use nyx_sms::Sms;
 use serde_json::json;
 use std::collections::HashMap;
@@ -445,4 +447,267 @@ fn piezo_submesh_3d_hex_mixed_and_driven_sweep() {
     let e_field = sol.field("E").expect("3D driven piezo electric field E");
     assert_eq!(e_field.components.len(), 3);
     assert!(e_field.values.iter().all(|v| v.is_finite()));
+}
+
+/// Builds a 2D solid-only mesh `[0, lx] x [0, lz_piezo]` matching the piezo sub-region of
+/// [`two_domain_piezo_air_2d`] (same node coordinates and cell subdivision) for exact eigenvalue comparison.
+fn solid_only_piezo_2d(lx: f64, lz_piezo: f64, nx: usize, nz_piezo: usize, use_quads: bool) -> Mesh {
+    let mut cm = CellMesh::<2>::new();
+    let vid = |i: usize, j: usize| (j * (nx + 1) + i) as u32;
+    for j in 0..=nz_piezo {
+        let z = lz_piezo * (j as f64) / (nz_piezo as f64);
+        for i in 0..=nx {
+            let x = lx * (i as f64) / (nx as f64);
+            cm.points.push([x, z]);
+        }
+    }
+    for j in 0..nz_piezo {
+        for i in 0..nx {
+            let (v00, v10, v11, v01) = (vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1));
+            if use_quads {
+                cm.push_cell(CellType::Quad, &[v00, v10, v11, v01], 1);
+            } else {
+                cm.push_cell(CellType::Tri, &[v00, v10, v11], 1);
+                cm.push_cell(CellType::Tri, &[v00, v11, v01], 1);
+            }
+        }
+    }
+    for j in 0..nz_piezo {
+        cm.push_facet(&[vid(0, j), vid(0, j + 1)], 1);
+        cm.push_facet(&[vid(nx, j), vid(nx, j + 1)], 5);
+    }
+    for i in 0..nx {
+        cm.push_facet(&[vid(i, 0), vid(i + 1, 0)], 2);
+        cm.push_facet(&[vid(i, nz_piezo), vid(i + 1, nz_piezo)], 3);
+    }
+    Mesh::D2(cm)
+}
+
+/// N8 regression (simplex & mixed): prestressed piezoelectric waveguide `modes` with a meshed
+/// phi-only `Air` region outside `u_domains` (and auto-detected phi-only `Air`) must exclude `Air`
+/// from the static prestress equilibrium solve and match the solid-only mesh eigenvalues.
+#[test]
+fn prestressed_piezo_waveguide_modes_with_phi_only_air_matches_solid_only() {
+    let lib = mat_lib();
+    let (lx, lz_piezo, lz_air) = (2.0e-6, 0.8e-6, 0.8e-6);
+    let (nx, nz_piezo, nz_air) = (4, 3, 3);
+    let q_wv = 3.0e6;
+
+    let ln_stressed = || MaterialAssign::Override {
+        material: "lithium_niobate".into(),
+        euler_deg: None,
+        overrides: [("residual_stress".into(), PropValue::Diag([1.5e9, 3.0e9, 0.0]))].into(),
+    };
+    let air_phi_only = || MaterialAssign::Props([("eps_r".into(), 1.0)].into());
+
+    for use_quads in [false, true] {
+        let mesh_solid = solid_only_piezo_2d(lx, lz_piezo, nx, nz_piezo, use_quads);
+        let mesh_air = two_domain_piezo_air_2d(lx, lz_piezo, lz_air, nx, nz_piezo, nz_air, use_quads);
+
+        let resolver_solid = MapResolver {
+            doms: [("LN".into(), vec![1])].into(),
+            bnds: [
+                ("left".into(), vec![1]),
+                ("bottom".into(), vec![2]),
+                ("interface".into(), vec![3]),
+                ("right".into(), vec![5]),
+            ]
+            .into(),
+        };
+        let resolver_air = MapResolver {
+            doms: [("LN".into(), vec![1]), ("Air".into(), vec![2])].into(),
+            bnds: [
+                ("left".into(), vec![1]),
+                ("bottom".into(), vec![2]),
+                ("interface".into(), vec![3]),
+                ("top_air".into(), vec![4]),
+                ("right".into(), vec![5]),
+            ]
+            .into(),
+        };
+
+        // Case 1: clamped bottom (triggers static equilibrium solve with traction-free LN/Air interface)
+        // and Case 2: free-standing (no mechanical fixed BCs; untouched Air DOFs must not trigger a singular solve).
+        for clamped_bottom in [true, false] {
+            let mut bcs = vec![
+                BcSpec { on: "bottom".into(), kind: "ground".into(), params: json!({}) },
+                BcSpec { on: "interface".into(), kind: "ground".into(), params: json!({}) },
+            ];
+            if clamped_bottom {
+                bcs.push(BcSpec {
+                    on: "bottom".into(),
+                    kind: "fixed".into(),
+                    params: json!({ "ux": 0.0, "uy": 0.0, "uz": 0.0 }),
+                });
+            }
+
+            let make_spec = |with_air: bool, explicit_u_domains: bool, prestress: bool| {
+                let mut s = ProblemSpec::new("sms", 1, "modes");
+                s.params = if with_air && explicit_u_domains {
+                    json!({ "piezoelectric": "on", "plane": "strain", "u_domains": ["LN"] })
+                } else {
+                    json!({ "piezoelectric": "on", "plane": "strain" })
+                };
+                s.study.params = json!({
+                    "n_modes": 3,
+                    "wavevector": q_wv,
+                    "f_search": 0.0,
+                    "prestress": prestress,
+                });
+                s.materials.insert("LN".into(), ln_stressed());
+                if with_air {
+                    s.materials.insert("Air".into(), air_phi_only());
+                }
+                s.bcs = bcs.clone();
+                s
+            };
+
+            let mut ctx_s0 = Ctx::new(&resolver_solid);
+            ctx_s0.library = Some(lib.clone());
+            let res_solid_unpre = Sms
+                .solve(&mesh_solid, &make_spec(false, false, false), &mut ctx_s0)
+                .expect("solid-only unstressed piezo waveguide solve");
+
+            let mut ctx_s1 = Ctx::new(&resolver_solid);
+            ctx_s1.library = Some(lib.clone());
+            let res_solid = Sms
+                .solve(&mesh_solid, &make_spec(false, false, true), &mut ctx_s1)
+                .expect("solid-only prestressed piezo waveguide solve");
+
+            let mut ctx_a1 = Ctx::new(&resolver_air);
+            ctx_a1.library = Some(lib.clone());
+            let res_air_explicit = Sms
+                .solve(&mesh_air, &make_spec(true, true, true), &mut ctx_a1)
+                .expect("LN+Air explicit u_domains prestressed piezo waveguide solve");
+
+            let mut ctx_a2 = Ctx::new(&resolver_air);
+            ctx_a2.library = Some(lib.clone());
+            let res_air_auto = Sms
+                .solve(&mesh_air, &make_spec(true, false, true), &mut ctx_a2)
+                .expect("LN+Air auto phi-only prestressed piezo waveguide solve");
+
+            // Confirm prestress actually shifts the spectrum compared to the unstressed baseline.
+            let f1_unpre = num_scalar(&res_solid_unpre, "f re 1 (Hz)");
+            let f1_pre = num_scalar(&res_solid, "f re 1 (Hz)");
+            assert!(
+                f1_pre > f1_unpre * 1.005,
+                "expected tensile prestress to stiffen mode 1 (use_quads={use_quads}, clamped={clamped_bottom}): {f1_pre:.6e} vs {f1_unpre:.6e}"
+            );
+
+            // Confirm max prestress von Mises matches solid-only.
+            let vm_solid = num_scalar(&res_solid, "max prestress von Mises (Pa)");
+            let vm_air = num_scalar(&res_air_explicit, "max prestress von Mises (Pa)");
+            assert!(vm_solid > 1.0e8, "expected non-trivial prestress von Mises, got {vm_solid:.3e}");
+            assert!(
+                (vm_air - vm_solid).abs() / vm_solid < 1e-10,
+                "von Mises mismatch LN+Air vs solid-only (use_quads={use_quads}, clamped={clamped_bottom}): {vm_air:.6e} vs {vm_solid:.6e}"
+            );
+
+            // Confirm all 3 eigenvalues of LN+Air (both explicit `u_domains` and auto-detected phi-only)
+            // match the solid-only mesh to high precision.
+            for mode in 1..=3 {
+                let key = format!("f re {mode} (Hz)");
+                let f_sol = num_scalar(&res_solid, &key);
+                let f_exp = num_scalar(&res_air_explicit, &key);
+                let f_auto = num_scalar(&res_air_auto, &key);
+                assert!(
+                    (f_exp - f_sol).abs() / f_sol < 1e-9,
+                    "mode {mode} mismatch explicit u_domains vs solid-only (use_quads={use_quads}, clamped={clamped_bottom}): {f_exp:.9e} vs {f_sol:.9e}"
+                );
+                assert_eq!(
+                    f_exp.to_bits(),
+                    f_auto.to_bits(),
+                    "explicit u_domains vs auto phi-only differed on mode {mode} (use_quads={use_quads}, clamped={clamped_bottom})"
+                );
+            }
+        }
+
+        // Case 3: open-circuit LN in Air (phi genuinely extends into Air across the ungrounded interface).
+        let open_spec = |explicit_u_domains: bool, prestress: bool| {
+            let mut s = ProblemSpec::new("sms", 1, "modes");
+            s.params = if explicit_u_domains {
+                json!({ "piezoelectric": "on", "plane": "strain", "u_domains": ["LN"] })
+            } else {
+                json!({ "piezoelectric": "on", "plane": "strain" })
+            };
+            s.study.params = json!({
+                "n_modes": 2,
+                "wavevector": q_wv,
+                "f_search": 0.0,
+                "prestress": prestress,
+            });
+            s.materials.insert("LN".into(), ln_stressed());
+            s.materials.insert("Air".into(), air_phi_only());
+            s.bcs = vec![
+                BcSpec {
+                    on: "bottom".into(),
+                    kind: "fixed".into(),
+                    params: json!({ "ux": 0.0, "uy": 0.0, "uz": 0.0 }),
+                },
+                BcSpec { on: "bottom".into(), kind: "ground".into(), params: json!({}) },
+                BcSpec { on: "top_air".into(), kind: "ground".into(), params: json!({}) },
+            ];
+            s
+        };
+        let mut ctx_o0 = Ctx::new(&resolver_air);
+        ctx_o0.library = Some(lib.clone());
+        let res_open_0 = Sms.solve(&mesh_air, &open_spec(true, false), &mut ctx_o0).expect("open-circuit unstressed");
+        let mut ctx_o1 = Ctx::new(&resolver_air);
+        ctx_o1.library = Some(lib.clone());
+        let res_open_1 = Sms.solve(&mesh_air, &open_spec(true, true), &mut ctx_o1).expect("open-circuit prestressed");
+        let mut ctx_o2 = Ctx::new(&resolver_air);
+        ctx_o2.library = Some(lib.clone());
+        let res_open_auto =
+            Sms.solve(&mesh_air, &open_spec(false, true), &mut ctx_o2).expect("open-circuit prestressed auto");
+        let f_o0 = num_scalar(&res_open_0, "f re 1 (Hz)");
+        let f_o1 = num_scalar(&res_open_1, "f re 1 (Hz)");
+        let f_o2 = num_scalar(&res_open_auto, "f re 1 (Hz)");
+        assert!(f_o1 > f_o0 * 1.005, "open-circuit LN-in-Air must stiffen with prestress: {f_o1:.6e} vs {f_o0:.6e}");
+        assert_eq!(
+            f_o1.to_bits(),
+            f_o2.to_bits(),
+            "open-circuit explicit u_domains vs auto phi-only must match bit-for-bit"
+        );
+    }
+}
+
+/// N8 UX diagnostic: missing `'E'` / `'nu'` / `'rho'` errors at the `nyx-sms` boundary must include
+/// the human region name (e.g. `"Air (domain 2)"`) and hint at `exclude_domains` / `u_domains`.
+#[test]
+fn missing_mechanical_property_error_includes_region_name_and_hint() {
+    let lib = mat_lib();
+    let mesh = two_domain_piezo_air_2d(2.0e-6, 1.0e-6, 1.0e-6, 2, 2, 2, false);
+    let resolver = MapResolver {
+        doms: [("LN".into(), vec![1]), ("Air".into(), vec![2])].into(),
+        bnds: [("bottom".into(), vec![2])].into(),
+    };
+
+    // Missing 'E' on pure-elastic solve with an active Air region
+    let mut spec_e = ProblemSpec::new("sms", 1, "modes");
+    spec_e.params = json!({ "piezoelectric": "off" });
+    spec_e.study.params = json!({ "n_modes": 1, "wavevector": 1.0e6, "f_search": 0.0 });
+    spec_e.materials.insert("LN".into(), MaterialAssign::Named("lithium_niobate".into()));
+    spec_e.materials.insert("Air".into(), MaterialAssign::Props([("eps_r".into(), 1.0)].into()));
+    let mut ctx_e = Ctx::new(&resolver);
+    ctx_e.library = Some(lib.clone());
+    let err_e = Sms.solve(&mesh, &spec_e, &mut ctx_e).unwrap_err().to_string();
+    assert!(err_e.contains("Air (domain 2)"), "expected region name in error, got: {err_e}");
+    assert!(err_e.contains("has no value for 'E'"), "expected missing property in error, got: {err_e}");
+    assert!(
+        err_e.contains("exclude_domains") && err_e.contains("u_domains"),
+        "expected exclude_domains/u_domains hint in error, got: {err_e}"
+    );
+
+    // Missing 'rho' on a region with E and nu set
+    let mut spec_rho = spec_e.clone();
+    spec_rho.materials.insert("Air".into(), MaterialAssign::Props([("E".into(), 70e9), ("nu".into(), 0.2)].into()));
+    let mut ctx_rho = Ctx::new(&resolver);
+    ctx_rho.library = Some(lib);
+    let err_rho = Sms.solve(&mesh, &spec_rho, &mut ctx_rho).unwrap_err().to_string();
+    assert!(err_rho.contains("Air (domain 2)"), "expected region name in error, got: {err_rho}");
+    assert!(err_rho.contains("has no value for 'rho'"), "expected missing rho in error, got: {err_rho}");
+    assert!(
+        err_rho.contains("exclude_domains") && err_rho.contains("u_domains"),
+        "expected exclude_domains/u_domains hint in error, got: {err_rho}"
+    );
 }
