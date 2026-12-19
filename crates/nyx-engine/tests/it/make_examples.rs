@@ -496,30 +496,119 @@ fn cavity_3d_spherical_pml() -> B {
     b
 }
 
+/// 3D silicon-on-insulator wire waveguide pulse propagation with a `mode_source` pulse and two `field_time_monitor` probes (`N10`).
+fn soi_fdtd_pulse() -> B {
+    let um = 1e-6;
+    let f0 = 299_792_458.0 / 1.55e-6;
+    let mut b = B::new(
+        "3D silicon-on-insulator wire waveguide pulse propagation and group delay (EM waves, 3D FDTD)",
+        3,
+        0.35 * um,
+    );
+    b.c(
+        "add_box",
+        json!({ "name": "clad", "min": [-0.95 * um, 0.0, -0.75 * um], "max": [0.95 * um, 6.0 * um, 1.05 * um] }),
+    );
+    b.c("add_box", json!({ "name": "core", "min": [-0.25 * um, 0.0, 0.0], "max": [0.25 * um, 6.0 * um, 0.30 * um] }));
+    b.overlay(&[("clad", "clad"), ("Si", "core")]);
+
+    let cpml = json!({
+        "kind": "cpml",
+        "layers": 8,
+        "order": 3.5,
+        "kappa_max": 4.0,
+        "alpha_max": 0.05,
+        "target_reflection": 1.0e-8
+    });
+    let fdtd_cfg = json!({
+        "run_time_s": 130.0e-15,
+        "courant": 0.95,
+        "shutoff_energy_ratio": 0.0,
+        "subpixel": "polarized",
+        "grid": {
+            "auto": { "wavelength_min_m": 1.55e-6, "min_steps_per_wave": 12.0 },
+            "uniform_dl": [0.05 * um, 0.05 * um, 0.05 * um]
+        },
+        "boundaries": {
+            "faces": [cpml.clone(), cpml.clone(), cpml.clone(), cpml.clone(), cpml.clone(), cpml]
+        },
+        "sources": [{
+            "kind": "mode_source",
+            "name": "te0_in",
+            "axis": 1,
+            "position_m": 1.0 * um,
+            "direction": 1.0,
+            "mode_index": 1,
+            "waveform": {
+                "kind": "gaussian_pulse",
+                "f0_hz": f0,
+                "fwidth_hz": 25.0e12,
+                "amplitude": 1.0,
+                "phase_rad": 0.0,
+                "peak_offset_sigma": 4.5
+            }
+        }],
+        "monitors": [
+            {
+                "kind": "field_time_monitor",
+                "name": "probe_1",
+                "position": [0.0, 2.0 * um, 0.15 * um],
+                "component": 0,
+                "sample_stride": 1
+            },
+            {
+                "kind": "field_time_monitor",
+                "name": "probe_2",
+                "position": [0.0, 4.5 * um, 0.15 * um],
+                "component": 0,
+                "sample_stride": 1
+            }
+        ]
+    });
+    b.physics(
+        "ems",
+        "fdtd",
+        json!({
+            "wavelength_min": 1.55e-6,
+            "config_json": serde_json::to_string(&fdtd_cfg).unwrap()
+        }),
+        1,
+    );
+    b.material("ems", "clad", json!("silica"));
+    b.material("ems", "Si", json!("silicon"));
+    b
+}
+
 #[test]
 #[ignore = "writes examples/ at the repository root"]
 fn write_the_examples() {
-    if std::env::var("NYX_WRITE_EXAMPLES").as_deref() != Ok("1") {
+    let Some(which) = std::env::var("NYX_WRITE_EXAMPLES").ok().filter(|s| !s.is_empty()) else {
         return;
-    }
-    capacitor().save("01_capacitor");
-    cantilever().save("02_cantilever");
-    heated_plate().save("03_heated_plate");
-    thermal_bar().save("04_thermal_bar");
-    block_cantilever().save("05_block_cantilever");
-    waveguide().save("06_wr90_waveguide");
-    loaded_waveguide().save("07_loaded_waveguide");
-    sapphire_cantilever().save("08_sapphire_cantilever");
-    pml_slab().save("09_pml_slab");
-    plate_with_hole().save("10_plate_with_hole");
-    anchor_loss().save("11_anchor_loss");
-    drilled_plate().save("12_drilled_plate");
-    sos_strip().save("13_silicon_on_sapphire");
-    box_cavity().save("14_box_cavity");
-    soi_wire().save("15_soi_wire");
-    soi_hybrid_wire().save("16_soi_hybrid_wire");
-    disk_anchor_loss().save("17_disk_anchor_loss");
-    wgm_cylindrical_pml().save("18_wgm_cylindrical_pml");
-    sphere_axisym_pml().save("19_sphere_axisym_pml");
-    cavity_3d_spherical_pml().save("20_cavity_3d_spherical_pml");
+    };
+    let save_if = |name: &str, build: fn() -> B| {
+        if which == "1" || which == name {
+            build().save(name);
+        }
+    };
+    save_if("01_capacitor", capacitor);
+    save_if("02_cantilever", cantilever);
+    save_if("03_heated_plate", heated_plate);
+    save_if("04_thermal_bar", thermal_bar);
+    save_if("05_block_cantilever", block_cantilever);
+    save_if("06_wr90_waveguide", waveguide);
+    save_if("07_loaded_waveguide", loaded_waveguide);
+    save_if("08_sapphire_cantilever", sapphire_cantilever);
+    save_if("09_pml_slab", pml_slab);
+    save_if("10_plate_with_hole", plate_with_hole);
+    save_if("11_anchor_loss", anchor_loss);
+    save_if("12_drilled_plate", drilled_plate);
+    save_if("13_silicon_on_sapphire", sos_strip);
+    save_if("14_box_cavity", box_cavity);
+    save_if("15_soi_wire", soi_wire);
+    save_if("16_soi_hybrid_wire", soi_hybrid_wire);
+    save_if("17_disk_anchor_loss", disk_anchor_loss);
+    save_if("18_wgm_cylindrical_pml", wgm_cylindrical_pml);
+    save_if("19_sphere_axisym_pml", sphere_axisym_pml);
+    save_if("20_cavity_3d_spherical_pml", cavity_3d_spherical_pml);
+    save_if("21_soi_fdtd_pulse", soi_fdtd_pulse);
 }

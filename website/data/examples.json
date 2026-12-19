@@ -1,5 +1,5 @@
 {
-  "count": 18,
+  "count": 19,
   "categories": [
     "Diffusion & Thermal",
     "Electromagnetics",
@@ -291,6 +291,22 @@
         "air*"
       ],
       "plate": "figures/cavity_3d_cutaway.png"
+    },
+    {
+      "id": "21_soi_fdtd_pulse",
+      "slug": "21-soi-fdtd-pulse",
+      "title": "3D silicon-on-insulator wire waveguide pulse propagation and group delay (EM waves, 3D FDTD)",
+      "category": "Electromagnetics",
+      "physics": "ems",
+      "study": "fdtd",
+      "description": "3D ems `fdtd` study, P1 elements across regions [Si, clad].",
+      "file": "examples/21_soi_fdtd_pulse.nyx.json",
+      "command": "nyx --batch examples/21_soi_fdtd_pulse.nyx.json",
+      "domains": [
+        "Si",
+        "clad"
+      ],
+      "plate": null
     }
   ]
 }

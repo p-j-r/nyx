@@ -313,7 +313,7 @@ class Session:
     def add_physics(self, *, physics: Any, order: Any = ..., study: Any = ..., study_params: Any = ...) -> Any:
         """Add a physics to the project
 
-        Adds a problem for a physics (a project loads one to three). The study defaults to the first the physics lists.
+        Adds a problem for a physics (a project loads one to three). The study defaults to the first the physics lists. For `ems` `study = "fdtd"`, pass a JSON-encoded `FdtdStudyConfig` string in `study_params.config_json` (`grid`, `boundaries.faces`, `sources` with `kind`: `mode_source` | `plane_wave` | `gaussian_beam` | `tfsf` | `point_dipole` and `waveform.kind`: `gaussian_pulse` | `ricker` | `continuous_wave`, `monitors` with `kind`: `field_monitor` | `flux_monitor` | `mode_monitor` | `diffraction_monitor` | `field_time_monitor`, `run_time_s`, `dispersive_domains`, `resonance_finder`; see `docs/FDTD.md`).
 
         order: element order, default 1
 
@@ -325,6 +325,8 @@ class Session:
         ...
     def set_study(self, *, kind: Any, physics: Any, order: Any = ..., params: Any = ...) -> Any:
         """Set the study of a physics
+
+        Sets the active study kind, parameters, and element order of a loaded physics. For `ems` `kind = "fdtd"`, pass a JSON-encoded `FdtdStudyConfig` string in `params.config_json` (top-level keys `run_time_s`, `max_steps`, `courant`, `shutoff_energy_ratio`, `grid`, `boundaries`, `sources`, `monitors`, `dispersive_domains`, `resonance_finder`, with `sources[].kind` in `mode_source` | `plane_wave` | `gaussian_beam` | `tfsf` | `point_dipole` and `monitors[].kind` in `field_monitor` | `flux_monitor` | `mode_monitor` | `diffraction_monitor` | `field_time_monitor`; see `docs/FDTD.md`).
 
         kind: study kind
 
@@ -1196,15 +1198,15 @@ class Session:
     def slice_grid(self, *, expr: Any, bounds: Any = ..., nx: Any = ..., ny: Any = ..., offset: Any = ..., origin: Any = ..., physics: Any = ..., plane: Any = ..., solution: Any = ..., u: Any = ..., v: Any = ..., wavelength: Any = ...) -> Any:
         """Values of an expression on a 2D regular grid
 
-        Evaluates an expression across a regular `ny x nx` grid in mesh coordinates (2D wafer `(x, z)` or a 2D slice plane in 3D via `plane`/`offset` or `origin`/`u`/`v`), returning `values` in row-major `[ny, nx]` order with coordinates and an `inside` mask.
+        Evaluates an expression across a regular `ny x nx` grid in mesh coordinates (2D wafer `(x, z)` or a 2D slice plane in 3D via `plane`/`offset` or `origin`/`u`/`v`), returning `values` in row-major `[ny, nx]` order with coordinates and an `inside` mask. Each axis accepts `2` to `1024` samples subject to a total point cap `nx * ny <= 16384` for JSON `slice_grid` (`nx * ny <= 262144` via binary RPC `array`).
 
         bounds: optional [[u0, v0], [u1, v1]] corners (metres) clipping the 2D plane
 
         expr: a formula text such as "abs2(Ex)" (see integrate), a handle, a field name, a number or {op, args}
 
-        nx: number of grid samples along u (default 64, 2 to 1024)
+        nx: number of grid samples along u (default 64, 2 to 1024; total nx * ny <= 16384 in JSON slice_grid, or <= 262144 via binary RPC array)
 
-        ny: number of grid samples along v (default 64, 2 to 1024)
+        ny: number of grid samples along v (default 64, 2 to 1024; total nx * ny <= 16384 in JSON slice_grid, or <= 262144 via binary RPC array)
 
         offset: on a 3D mesh with `plane`, coordinate along the plane normal in metres (default mid-plane of mesh bounds)
 

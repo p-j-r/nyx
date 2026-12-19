@@ -4,6 +4,7 @@
 |---|---|---|
 | [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md) | what the program does, from mesh to picture, and what each log line means | current |
 | [`MATERIALS.md`](MATERIALS.md) | the material library and the TOML format | current |
+| [`FDTD.md`](FDTD.md) | `ems::fdtd` `config_json` wire schema (`grid`, `boundaries`, `sources`, `monitors`, ADE poles) and 3D waveguide pulse example | current |
 | [`HOST_SETUP.md`](HOST_SETUP.md) | connecting an AI host to nyx and what costs time | current |
 | [`api/`](api) | one page per engine command, generated from the command catalogue (never edited by hand) | current |
 | [`scripting-samples/`](scripting-samples) | sample `*.nys` scripts | current |

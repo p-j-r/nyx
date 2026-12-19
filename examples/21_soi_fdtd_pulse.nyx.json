@@ -1,0 +1,103 @@
+{
+  "active": "ems",
+  "format": 1,
+  "geometry": {
+    "dim": 3,
+    "features": [
+      {
+        "id": 1,
+        "name": "clad",
+        "op": {
+          "Box": {
+            "max": [
+              9.499999999999999e-7,
+              6e-6,
+              1.05e-6
+            ],
+            "min": [
+              -9.499999999999999e-7,
+              0.0,
+              -7.5e-7
+            ]
+          }
+        },
+        "origin": "Code",
+        "suppressed": false,
+        "tags": []
+      },
+      {
+        "id": 2,
+        "name": "core",
+        "op": {
+          "Box": {
+            "max": [
+              2.5e-7,
+              6e-6,
+              3e-7
+            ],
+            "min": [
+              -2.5e-7,
+              0.0,
+              0.0
+            ]
+          }
+        },
+        "origin": "Code",
+        "suppressed": false,
+        "tags": []
+      },
+      {
+        "id": 3,
+        "name": "regions",
+        "op": {
+          "Overlay": {
+            "naming": "Feature",
+            "pins": [],
+            "regions": [
+              {
+                "input": 1,
+                "kind": "Material",
+                "name": "clad",
+                "pinned_id": null
+              },
+              {
+                "input": 2,
+                "kind": "Material",
+                "name": "Si",
+                "pinned_id": null
+              }
+            ]
+          }
+        },
+        "origin": "Code",
+        "suppressed": false,
+        "tags": []
+      }
+    ],
+    "format": 1,
+    "params": []
+  },
+  "mesh": {
+    "h": 3.5e-7
+  },
+  "physics": [
+    {
+      "bcs": [],
+      "format": 1,
+      "materials": {
+        "Si": "silicon",
+        "clad": "silica"
+      },
+      "order": 1,
+      "physics": "ems",
+      "study": {
+        "kind": "fdtd",
+        "params": {
+          "config_json": "{\"boundaries\":{\"faces\":[{\"alpha_max\":0.05,\"kappa_max\":4.0,\"kind\":\"cpml\",\"layers\":8,\"order\":3.5,\"target_reflection\":1e-8},{\"alpha_max\":0.05,\"kappa_max\":4.0,\"kind\":\"cpml\",\"layers\":8,\"order\":3.5,\"target_reflection\":1e-8},{\"alpha_max\":0.05,\"kappa_max\":4.0,\"kind\":\"cpml\",\"layers\":8,\"order\":3.5,\"target_reflection\":1e-8},{\"alpha_max\":0.05,\"kappa_max\":4.0,\"kind\":\"cpml\",\"layers\":8,\"order\":3.5,\"target_reflection\":1e-8},{\"alpha_max\":0.05,\"kappa_max\":4.0,\"kind\":\"cpml\",\"layers\":8,\"order\":3.5,\"target_reflection\":1e-8},{\"alpha_max\":0.05,\"kappa_max\":4.0,\"kind\":\"cpml\",\"layers\":8,\"order\":3.5,\"target_reflection\":1e-8}]},\"courant\":0.95,\"grid\":{\"auto\":{\"min_steps_per_wave\":12.0,\"wavelength_min_m\":1.55e-6},\"uniform_dl\":[5e-8,5e-8,5e-8]},\"monitors\":[{\"component\":0,\"kind\":\"field_time_monitor\",\"name\":\"probe_1\",\"position\":[0.0,2e-6,1.5e-7],\"sample_stride\":1},{\"component\":0,\"kind\":\"field_time_monitor\",\"name\":\"probe_2\",\"position\":[0.0,4.5e-6,1.5e-7],\"sample_stride\":1}],\"run_time_s\":1.3e-13,\"shutoff_energy_ratio\":0.0,\"sources\":[{\"axis\":1,\"direction\":1.0,\"kind\":\"mode_source\",\"mode_index\":1,\"name\":\"te0_in\",\"position_m\":1e-6,\"waveform\":{\"amplitude\":1.0,\"f0_hz\":193414489032258.06,\"fwidth_hz\":25000000000000.0,\"kind\":\"gaussian_pulse\",\"peak_offset_sigma\":4.5,\"phase_rad\":0.0}}],\"subpixel\":\"polarized\"}",
+          "wavelength_min": 1.55e-6
+        }
+      }
+    }
+  ],
+  "title": "3D silicon-on-insulator wire waveguide pulse propagation and group delay (EM waves, 3D FDTD)"
+}

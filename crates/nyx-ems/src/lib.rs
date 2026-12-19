@@ -866,7 +866,7 @@ impl Physics for Ems {
                         "config_json",
                         "FDTD configuration JSON",
                         "",
-                        "optional serialized FdtdStudyConfig JSON specifying sources, monitors, layer refinements, overrides, ADE poles, and boundaries",
+                        "optional serialized FdtdStudyConfig JSON (see docs/FDTD.md and examples/21_soi_fdtd_pulse.nyx.json). Top-level keys: run_time_s, max_steps, courant, shutoff_energy_ratio, polarization_2d, subpixel, conformal_pec, dm_min_edge_frac, outside_is_pec, pec_domains, dispersive_domains ({'<dom_id>': {eps_inf, poles: [{omega_0, gamma, strength}]}}), grid ({auto, uniform_dl, explicit_vertices, bounds_override, layer_refinements, override_boxes, snap_planes, max_fdtd_cells}), boundaries ({faces: [x_minus, x_plus, y_minus, y_plus, z_minus, z_plus]} with kind 'cpml' | 'absorber' | 'pec' | 'pmc' | 'periodic'), sources (kind 'mode_source' | 'plane_wave' | 'gaussian_beam' | 'tfsf' | 'point_dipole' with waveform.kind 'gaussian_pulse' | 'ricker' | 'continuous_wave'), monitors (kind 'field_monitor' | 'flux_monitor' | 'mode_monitor' | 'diffraction_monitor' | 'field_time_monitor'), port_z0_ohm, backend, precision, nonlinear, gpu_min_cells, resonance_finder",
                     ),
                     ParamDesc::choice(
                         "backend",

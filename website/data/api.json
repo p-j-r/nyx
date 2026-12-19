@@ -1,6 +1,6 @@
 {
   "command_count": 155,
-  "catalog_hash": "b3:afb7f842a885b8a8258c066512abdd03",
+  "catalog_hash": "b3:bbe47511ec4d7832bb23b7be70b8d6ec",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -1515,7 +1515,7 @@
       "category": "Physics & Materials",
       "access": "edit",
       "summary": "Add a physics to the project",
-      "description": "Adds a problem for a physics (a project loads one to three). The study defaults to the first the physics lists.",
+      "description": "Adds a problem for a physics (a project loads one to three). The study defaults to the first the physics lists. For `ems` `study = \"fdtd\"`, pass a JSON-encoded `FdtdStudyConfig` string in `study_params.config_json` (`grid`, `boundaries.faces`, `sources` with `kind`: `mode_source` | `plane_wave` | `gaussian_beam` | `tfsf` | `point_dipole` and `waveform.kind`: `gaussian_pulse` | `ricker` | `continuous_wave`, `monitors` with `kind`: `field_monitor` | `flux_monitor` | `mode_monitor` | `diffraction_monitor` | `field_time_monitor`, `run_time_s`, `dispersive_domains`, `resonance_finder`; see `docs/FDTD.md`).",
       "signature": "add_physics(physics: text: `dfs`, `ems`, `sms`, [order: integer], [study: text], [study_params: object])",
       "arguments": [
         {
@@ -7846,7 +7846,7 @@
       "category": "Physics & Materials",
       "access": "edit",
       "summary": "Set the study of a physics",
-      "description": "",
+      "description": "Sets the active study kind, parameters, and element order of a loaded physics. For `ems` `kind = \"fdtd\"`, pass a JSON-encoded `FdtdStudyConfig` string in `params.config_json` (top-level keys `run_time_s`, `max_steps`, `courant`, `shutoff_energy_ratio`, `grid`, `boundaries`, `sources`, `monitors`, `dispersive_domains`, `resonance_finder`, with `sources[].kind` in `mode_source` | `plane_wave` | `gaussian_beam` | `tfsf` | `point_dipole` and `monitors[].kind` in `field_monitor` | `flux_monitor` | `mode_monitor` | `diffraction_monitor` | `field_time_monitor`; see `docs/FDTD.md`).",
       "signature": "set_study(kind: text, physics: text: `dfs`, `ems`, `sms`, [order: integer], [params: object])",
       "arguments": [
         {
@@ -7886,7 +7886,7 @@
       "category": "Engine",
       "access": "read",
       "summary": "Values of an expression on a 2D regular grid",
-      "description": "Evaluates an expression across a regular `ny x nx` grid in mesh coordinates (2D wafer `(x, z)` or a 2D slice plane in 3D via `plane`/`offset` or `origin`/`u`/`v`), returning `values` in row-major `[ny, nx]` order with coordinates and an `inside` mask.",
+      "description": "Evaluates an expression across a regular `ny x nx` grid in mesh coordinates (2D wafer `(x, z)` or a 2D slice plane in 3D via `plane`/`offset` or `origin`/`u`/`v`), returning `values` in row-major `[ny, nx]` order with coordinates and an `inside` mask. Each axis accepts `2` to `1024` samples subject to a total point cap `nx * ny <= 16384` for JSON `slice_grid` (`nx * ny <= 262144` via binary RPC `array`).",
       "signature": "slice_grid(expr: text or number or object or list of any, [bounds: list of 2 (list of 2 (number))], [nx: integer], [ny: integer], [offset: number], [origin: list of number], [physics: text: `dfs`, `ems`, `sms`], [plane: text: `xy`, `xz`, `yz`], [solution: integer], [u: list of number], [v: list of number], [wavelength: number])",
       "arguments": [
         {
@@ -7908,14 +7908,14 @@
           "type": "integer",
           "required": false,
           "default": null,
-          "description": "number of grid samples along u (default 64, 2 to 1024)"
+          "description": "number of grid samples along u (default 64, 2 to 1024; total nx * ny <= 16384 in JSON slice_grid, or <= 262144 via binary RPC array)"
         },
         {
           "name": "ny",
           "type": "integer",
           "required": false,
           "default": null,
-          "description": "number of grid samples along v (default 64, 2 to 1024)"
+          "description": "number of grid samples along v (default 64, 2 to 1024; total nx * ny <= 16384 in JSON slice_grid, or <= 262144 via binary RPC array)"
         },
         {
           "name": "offset",
