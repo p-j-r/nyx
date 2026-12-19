@@ -241,7 +241,7 @@ fn kirsch_plate_with_circular_hole_matches_scf_3_with_finite_width_correction() 
         .unwrap();
     let szz = r.solutions[0].flat("szz").unwrap();
     let kt_front = szz[idx_front] / sigma0;
-    assert!((kt_front - (-1.0)).abs() < 0.12, "Kirsch stagnation sigma_zz(a,0)/sigma0 = {kt_front:.4} vs -1.0");
+    assert!((kt_front - (-1.0)).abs() < 0.12, "Kirsch stagnation szz(a,0)/sigma0 = {kt_front:.4} vs -1.0");
 }
 
 #[test]

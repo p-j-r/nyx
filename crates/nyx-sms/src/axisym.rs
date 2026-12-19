@@ -1469,7 +1469,7 @@ fn axisym_b4(nloc: usize, nv: &[f64], grad: &[f64], r: f64, b: &mut [f64]) {
     for a in 0..nloc {
         let gr = grad[a * 2];
         let gz = grad[a * 2 + 1];
-        // Strain ordering: [eps_rr, eps_zz, eps_tt, gamma_rz], DOFs: [u_r(0..nloc), u_z(nloc..2*nloc)]
+        // Strain ordering: [S_rr, S_zz, S_tt, gamma_rz], DOFs: [u_r(0..nloc), u_z(nloc..2*nloc)]
         b[a] = gr;
         b[nd + nloc + a] = gz;
         b[2 * nd + a] = nv[a] * inv_r;

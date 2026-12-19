@@ -26,7 +26,7 @@ pub(crate) fn check_simplex_straight(mesh: &femcore::mesh::SimplexMesh) -> Resul
 pub enum Plane {
     Strain,
     Stress,
-    /// 2D generalized plane strain: one global out-of-plane normal strain scalar `eps_z` enforcing `int sigma_zz dA = 0`.
+    /// 2D generalized plane strain (wafer `(x, z)` cross-section, out-of-plane axis `y`): one global out-of-plane normal strain scalar `eps_yy` (result scalar `"eps_z"`) enforcing `int sigma_yy dA = 0`.
     Generalized,
 }
 

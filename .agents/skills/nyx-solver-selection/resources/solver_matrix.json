@@ -1941,7 +1941,7 @@
           "sweep_axis": "Z (for planar OMC slabs)",
           "solver": "auto | amg_lobpcg | mixed_fp32"
         },
-        "notes": "Always restrict sms to solid domains via set_mesh(physics='sms', active_domains=[...]) when sharing geometry with air/vacuum EM domains. For planar 3D OMC slabs with thin acute slots, use sweep_axis='Z' conformal prisms instead of non-swept mesh_geom_3d. Direct 3D shift-invert consumes ~80 kB/DOF: use symmetry/roller BCs (explicit normal or auto-averaged on oblique facets) or pinned/fixed clamps, switch solver to 'amg_lobpcg' / 'mixed_fp32', pass prestress=True (residual_stress or static_slot), and set min_freq_hz to drop rigid-body modes or damping='off' to omit intrinsic [viscoelastic] loss."
+        "notes": "Always restrict sms to solid domains via set_mesh(physics='sms', active_domains=[...]) when sharing geometry with air/vacuum EM domains. For planar 3D OMC slabs with thin acute slots, use sweep_axis='Z' conformal prisms instead of non-swept mesh_geom_3d. Direct 3D shift-invert consumes ~80 kB/DOF: use symmetry/roller BCs (explicit normal or auto-averaged on oblique facets) or pinned/fixed clamps, switch solver to 'amg_lobpcg' / 'mixed_fp32', pass prestress=True (internal static equilibrium + residual_stress), and set min_freq_hz to drop rigid-body modes or damping='off' to omit intrinsic [viscoelastic] loss."
       },
       "conditions": [
         {
