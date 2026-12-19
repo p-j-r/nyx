@@ -1173,7 +1173,9 @@ pub fn build(scene: &Scene, cache: &mut Cache) -> GeomResult<Complex> {
     // planes of all faces (O(F_raw log P_planes) quantized spatial BTreeMap deduplication)
     let mut planes: Vec<Plane> = vec![];
     let mut owners: Vec<Vec<(usize, usize, f64)>> = vec![];
+    let mut owner_bboxes: Vec<Vec<(usize, Aabb)>> = vec![];
     let mut plane_buckets: BTreeMap<(i64, i64, i64, i64), Vec<usize>> = BTreeMap::new();
+    let merge_tol = 1e-12 * diag;
     let w_n = 1e-2_f64;
     let delta_n = 1.5e-5_f64; // > sqrt(2 * 1e-10) ≈ 1.4142e-5
     let w_d = (64.0 * tol).max(1e-300);
@@ -1182,13 +1184,16 @@ pub fn build(scene: &Scene, cache: &mut Cache) -> GeomResult<Complex> {
             if f.ring.iter().any(|q| (dot3(f.n, *q) - f.d).abs() > 8.0 * tol) {
                 return Err(GeomError(format!("a face of '{}' is not planar within the tolerance", p.name)));
             }
+            let mut f_bbox = Aabb::EMPTY;
+            for &q in &f.ring {
+                f_bbox.grow(q);
+            }
+            let f_bbox_pad = f_bbox.pad(band);
             let flip = (0..3).find(|&k| f.n[k].abs() > 1e-9).is_some_and(|k| f.n[k] < 0.0);
             let (n, d, sgn) = if flip { (mul3(f.n, -1.0), -f.d, -1.0) } else { (f.n, f.d, 1.0) };
             let d_rel = d - dot3(n, c0);
-            // Since |Δn| < 1.42e-5 and |q.d - d| <= tol, |(q.d - q.n·c0) - d_rel| <= tol + |Δn| * |c0|;
-            // bucketing directly on `d - dot3(n, [0,0,0])` = `d` shifted by fixed scalar `dot3([1,1,1], c0)` avoids Δn*c0 coupling!
-            // Even simpler: bucket on `d` directly when |d| is moderate, or `d_rel` with slack `tol + 1.5e-5 * norm3(c0)`.
-            let d_slack = tol + delta_n * norm3(c0);
+            // Since |Δn| < 1.42e-5 and |q.d - d| <= band, |(q.d - q.n·c0) - d_rel| <= band + |Δn| * |c0|.
+            let d_slack = band + delta_n * norm3(c0);
             let w_dr = (64.0 * d_slack).max(w_d);
             let nx0 = ((n[0] - delta_n) / w_n).floor() as i64;
             let nx1 = ((n[0] + delta_n) / w_n).floor() as i64;
@@ -1206,8 +1211,21 @@ pub fn build(scene: &Scene, cache: &mut Cache) -> GeomResult<Complex> {
                             if let Some(bucket) = plane_buckets.get(&(nx, ny, nz, kd)) {
                                 for &cand_pid in bucket {
                                     let q = &planes[cand_pid];
-                                    if dot3(q.n, n) > 1.0 - 1e-10 && (q.d - d).abs() <= tol {
-                                        found_pid = Some(found_pid.map_or(cand_pid, |cur| cur.min(cand_pid)));
+                                    if dot3(q.n, n) > 1.0 - 1e-10 {
+                                        let dd = (q.d - d).abs();
+                                        if dd <= merge_tol {
+                                            found_pid = Some(found_pid.map_or(cand_pid, |cur| cur.min(cand_pid)));
+                                        } else if dd <= band {
+                                            if let Some((oi, _)) = owner_bboxes[cand_pid]
+                                                .iter()
+                                                .find(|&&(oi, ref obb)| oi != i && f_bbox_pad.overlaps(obb))
+                                            {
+                                                return Err(GeomError(format!(
+                                                    "faces of '{}' and '{}' lie on parallel planes {:.3e} m apart, close to but not within the tolerance {:.1e} m: make them coplanar or move them apart",
+                                                    prims[*oi].name, p.name, dd, merge_tol
+                                                )));
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1221,6 +1239,7 @@ pub fn build(scene: &Scene, cache: &mut Cache) -> GeomResult<Complex> {
                 let new_pid = planes.len();
                 planes.push(Plane { n, d, o: mul3(n, d), u, v: cross3(n, u) });
                 owners.push(vec![]);
+                owner_bboxes.push(vec![]);
                 let key = (
                     (n[0] / w_n).floor() as i64,
                     (n[1] / w_n).floor() as i64,
@@ -1231,6 +1250,7 @@ pub fn build(scene: &Scene, cache: &mut Cache) -> GeomResult<Complex> {
                 new_pid
             });
             owners[pid].push((i, j, sgn));
+            owner_bboxes[pid].push((i, f_bbox));
         }
     }
     let nsr = scene.regions.len();
@@ -1634,7 +1654,16 @@ pub fn build(scene: &Scene, cache: &mut Cache) -> GeomResult<Complex> {
                 .collect();
             fs.sort_unstable();
             fs.dedup();
+            if fs.is_empty() {
+                continue;
+            }
             if fs.len() < 2 {
+                if (w[1] - w[0]) > 2.0 * tol {
+                    return Err(GeomError(
+                        "polyhedral faces graze within the geometric tolerance at a shallow angle; move or rotate near-grazing features apart"
+                            .into(),
+                    ));
+                }
                 continue;
             }
             match pieces.last_mut() {
