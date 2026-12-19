@@ -113,3 +113,44 @@ fn the_complex_mode_solver_with_pml_returns_the_polarization_of_the_guided_mode(
     assert!(!frame.outside.is_empty(), "the absorbing layers are left out of the analysis: {frame:?}");
     assert!(!r.scalars.iter().any(|(n, _)| n.starts_with("polarization")));
 }
+
+/// `P1`: a refined lossless SOI strip waveguide (> 40,000 free unknowns, exercising the `n > 40_000`
+/// basis cap and thick-Ritz restart path in `arnoldi_real`) must converge in bounded cycles with
+/// clean algebraic residuals instead of thrashing.
+#[test]
+fn lossless_soi_strip_over_40k_unknowns_converges_cleanly_in_arnoldi_real() {
+    let um = 1e-6;
+    let rect = common::part;
+    let parts = [
+        rect(-2.0 * um, -2.0 * um, 2.0 * um, 0.0, 1, None),
+        rect(-2.0 * um, 0.0, 2.0 * um, 2.0 * um, 2, None),
+        rect(-0.25 * um, 0.0, 0.25 * um, 0.22 * um, 3, Some(40e-9)),
+    ];
+    let mesh = common::parts_mesh(&parts, 100e-9);
+    let mut spec = common::emw();
+    spec.order = 2;
+    spec.materials.set(1, "eps_r", 1.444_f64.powi(2));
+    spec.materials.set(1, "mu_r", 1.0);
+    spec.materials.set(2, "eps_r", 1.444_f64.powi(2));
+    spec.materials.set(2, "mu_r", 1.0);
+    spec.materials.set(3, "eps_r", 3.475_f64.powi(2));
+    spec.materials.set(3, "mu_r", 1.0);
+    spec.study = Study::Modes { freq: 299_792_458.0 / 1.55e-6, n_target: 2.9, evanescent: false, n_modes: 4 };
+    let r = common::solve(&mesh, &spec).unwrap();
+    let diag = r.diagnostics.as_ref().expect("solver diagnostics");
+    assert!(diag.converged, "arnoldi_real did not converge: {diag:?}");
+    assert!(diag.restarts.unwrap_or(usize::MAX) <= 80, "too many cycles: {:?}", diag.restarts);
+    assert!(
+        diag.max_algebraic_residual < 1e-8,
+        "max_algebraic_residual {:.3e} too high: {:?}",
+        diag.max_algebraic_residual,
+        diag.per_mode_residuals
+    );
+    assert!(
+        diag.per_mode_residuals.iter().take(3).all(|&res| res < 1e-9),
+        "leading mode residuals too high: {:?}",
+        diag.per_mode_residuals
+    );
+    let te0 = common::neff(&r.solutions[0]).0;
+    assert!((te0 - 2.438).abs() < 0.02, "unexpected TE0 neff = {te0}");
+}

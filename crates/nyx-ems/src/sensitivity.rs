@@ -29,8 +29,9 @@ use crate::modes_complex::{
 use crate::nonlinear::{
     assemble_nonlinear_driven, assemble_nonlinear_modes, build_harmonic_drive_rhs, compute_port_outputs,
     compute_stored_energy_3d, eval_chi2_residual_and_jacobian, eval_chi3_residual_and_jacobian,
-    eval_nonlinear_mode_bordered, solve_nonlinear_driven_system, solve_nonlinear_modes_continuation, Chi2CouplingMode,
-    NonlinearDrivenAssembly, NonlinearProcess,
+    eval_nonlinear_mode_bordered, nonlinear_modes_structural_scaling, solve_bordered_mode_system,
+    solve_nonlinear_driven_system, solve_nonlinear_modes_continuation, BorderedModeJacobian, Chi2CouplingMode,
+    NonlinearDrivenAssembly, NonlinearProcess, NONLINEAR_MODES_RUIZ_PASSES,
 };
 use crate::problem::{decode, Problem, Study, Symmetry};
 use crate::Ems;
@@ -2818,10 +2819,11 @@ fn nonlinear_modes_sensitivity(
     let u_ref_0: Vec<C> = u_cur.iter().map(|&z| z / u_norm).collect();
     let au_scale_0 = ma.a.matvec(&u_cur).iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1.0);
     let p_scale_0 = au_scale_0 / step.power_w.max(1e-30);
+    let gauge_scale_0 = au_scale_0 / u_norm.max(1.0);
 
-    let pat = &asm.bordered_pattern;
+    let pat = &asm.uu_pattern;
     let mut res_0 = vec![0.0; n_sys];
-    let mut jv = pat.zero_values();
+    let mut jac = BorderedModeJacobian::zero(pat);
     eval_nonlinear_mode_bordered(
         &disc,
         &asm,
@@ -2830,10 +2832,14 @@ fn nonlinear_modes_sensitivity(
         &u_ref_0,
         step.power_w,
         p_scale_0,
+        gauge_scale_0,
         &mut res_0,
-        Some(&mut jv),
+        Some(&mut jac),
     );
-    let j_bord = pat.into_csr(jv);
+    // Same exact power-of-two two-sided equilibration and sparse J_uu + 2x2 Schur solve as the forward Newton
+    // step (N9): J^T lam = g  <=>  (D_r J D_c)^T mu = D_c g with lam = D_r mu.
+    let (mut d_r, mut d_c) = nonlinear_modes_structural_scaling(&asm);
+    jac.equilibrate_two_sided(pat, &mut d_r, &mut d_c, NONLINEAR_MODES_RUIZ_PASSES);
 
     let (objective, weight) = match target_neff {
         Some(t) => (0.5 * (step.neff.re - t).powi(2), step.neff.re - t),
@@ -2845,8 +2851,13 @@ fn nonlinear_modes_sensitivity(
     aux_scalars.insert("power_w".into(), step.power_w);
 
     let mut rhs_adj = vec![0.0_f64; n_sys];
-    rhs_adj[n_real] = weight / k0;
-    let lam_bord = solve_real_transpose_adjoint(&j_bord, &rhs_adj)?;
+    rhs_adj[n_real] = weight / k0 * d_c[n_real];
+    let mut fac_adj = None;
+    let mut lam_bord =
+        solve_bordered_mode_system(pat, &jac, &rhs_adj, true, &mut fac_adj).map_err(Error::from_kernel)?;
+    for (l, &dr) in lam_bord.iter_mut().zip(&d_r) {
+        *l *= dr;
+    }
 
     let char_len = {
         let (lo, hi) = disc.bbox();
@@ -2886,8 +2897,30 @@ fn nonlinear_modes_sensitivity(
 
         let mut rp = vec![0.0; n_sys];
         let mut rm = vec![0.0; n_sys];
-        eval_nonlinear_mode_bordered(&d_p, &asm_p, &u_cur, beta_cur, &u_ref_0, step.power_w, p_scale_0, &mut rp, None);
-        eval_nonlinear_mode_bordered(&d_m, &asm_m, &u_cur, beta_cur, &u_ref_0, step.power_w, p_scale_0, &mut rm, None);
+        eval_nonlinear_mode_bordered(
+            &d_p,
+            &asm_p,
+            &u_cur,
+            beta_cur,
+            &u_ref_0,
+            step.power_w,
+            p_scale_0,
+            gauge_scale_0,
+            &mut rp,
+            None,
+        );
+        eval_nonlinear_mode_bordered(
+            &d_m,
+            &asm_m,
+            &u_cur,
+            beta_cur,
+            &u_ref_0,
+            step.power_w,
+            p_scale_0,
+            gauge_scale_0,
+            &mut rm,
+            None,
+        );
         let inv_2h = 1.0 / (2.0 * h);
         let g: f64 =
             lam_bord.iter().zip(rp.iter().zip(&rm)).map(|(&li, (&rpi, &rmi))| -li * (rpi - rmi) * inv_2h).sum();

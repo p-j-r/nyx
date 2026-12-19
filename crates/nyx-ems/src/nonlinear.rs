@@ -47,9 +47,11 @@ use femcore::fem::{geometry, quad_rule, shape, CurvedTet};
 use femcore::fem_mixed::{lagrange_nloc, lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace};
 use femcore::fields::{local_bary, node_average, CellFields};
 use femcore::linalg::csr::{c, RCsr, C};
-use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver};
-use femcore::linalg::linop::Preconditioner;
+use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver, SingularRecovery};
+use femcore::linalg::ksp::{Gmres, GmresOptions, PcSide, Tolerances};
+use femcore::linalg::linop::{FnOperator, Preconditioner};
 use femcore::linalg::snes::{jfnk, newton, JfnkOptions, LineSearch, NewtonOptions};
+use femcore::linalg::vecops;
 use femcore::material::{Chi3, Library, QpmSpec, HBAR};
 use femcore::optical::{cell_materials, EpsC, MuC};
 use nyx_physics::{
@@ -422,6 +424,175 @@ impl StaticRealPattern {
     pub fn into_csr(&self, vals: Vec<f64>) -> RCsr {
         RCsr::from_raw(self.nrows, self.ncols, self.indptr.clone(), self.indices.clone(), vals)
     }
+}
+
+/// Bordered `(n_real + 2) x (n_real + 2)` Jacobian for 2D `Study::NonlinearModes` stored with a purely
+/// sparse `n_real x n_real` interior block `uu_vals` (on `NonlinearModesAssembly::uu_pattern`) plus explicit
+/// dense border slices `c_cols` (`n_real x 2`), `g_rows` (`2 x n_real`), and `d_2x2` (`2 x 2`).
+///
+/// Keeping the two dense border rows/columns out of `ShiftedFactorization` avoids catastrophic COLAMD
+/// fill-in and symbolic LU OOM on refined order-2 meshes (N9).
+pub(crate) struct BorderedModeJacobian {
+    pub uu_vals: Vec<f64>,
+    pub c_cols: [Vec<f64>; 2],
+    pub g_rows: [Vec<f64>; 2],
+    pub d_2x2: [[f64; 2]; 2],
+}
+
+impl BorderedModeJacobian {
+    pub(crate) fn zero(uu_pat: &StaticRealPattern) -> Self {
+        let n_real = uu_pat.nrows;
+        Self {
+            uu_vals: uu_pat.zero_values(),
+            c_cols: [vec![0.0; n_real], vec![0.0; n_real]],
+            g_rows: [vec![0.0; n_real], vec![0.0; n_real]],
+            d_2x2: [[0.0; 2]; 2],
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.uu_vals.fill(0.0);
+        self.c_cols[0].fill(0.0);
+        self.c_cols[1].fill(0.0);
+        self.g_rows[0].fill(0.0);
+        self.g_rows[1].fill(0.0);
+        self.d_2x2 = [[0.0; 2]; 2];
+    }
+
+    /// Deterministic two-sided (unsymmetric) Ruiz infinity-norm equilibration across the full
+    /// `(n_real + 2) x (n_real + 2)` bordered Jacobian `(uu_vals, c_cols, g_rows, d_2x2)`: on return
+    /// every block is scaled to $\mathbf{D}_r \mathbf{J} \mathbf{D}_c$, where `d_r` / `d_c` enter as
+    /// structural initial scalings and leave as the accumulated diagonal factors.
+    ///
+    /// Every factor is rounded to the nearest power of two, so scaling is exact in IEEE-754 binary floating
+    /// point and all sweeps run serially in fixed index order (bit-identical across thread counts, ADR 11).
+    pub(crate) fn equilibrate_two_sided(
+        &mut self,
+        uu_pat: &StaticRealPattern,
+        d_r: &mut [f64],
+        d_c: &mut [f64],
+        passes: usize,
+    ) {
+        let n_real = uu_pat.nrows;
+        let n_sys = n_real + 2;
+        debug_assert_eq!(self.uu_vals.len(), uu_pat.indices.len());
+        debug_assert_eq!(d_r.len(), n_sys);
+        debug_assert_eq!(d_c.len(), n_sys);
+
+        for dr in d_r.iter_mut() {
+            *dr = pow2_nearest(*dr);
+        }
+        for dc in d_c.iter_mut() {
+            *dc = pow2_nearest(*dc);
+        }
+
+        for r in 0..n_real {
+            let dr = d_r[r];
+            for p in uu_pat.indptr[r]..uu_pat.indptr[r + 1] {
+                self.uu_vals[p] *= dr * d_c[uu_pat.indices[p]];
+            }
+            self.c_cols[0][r] *= dr * d_c[n_real];
+            self.c_cols[1][r] *= dr * d_c[n_real + 1];
+        }
+        for b in 0..2 {
+            let dr = d_r[n_real + b];
+            for col in 0..n_real {
+                self.g_rows[b][col] *= dr * d_c[col];
+            }
+            for b2 in 0..2 {
+                self.d_2x2[b][b2] *= dr * d_c[n_real + b2];
+            }
+        }
+
+        let mut row_s = vec![1.0_f64; n_sys];
+        let mut col_max = vec![0.0_f64; n_sys];
+        for _ in 0..passes {
+            col_max.fill(0.0);
+            let mut balanced = true;
+            for r in 0..n_real {
+                let mut row_max = 0.0_f64;
+                for p in uu_pat.indptr[r]..uu_pat.indptr[r + 1] {
+                    let a = self.uu_vals[p].abs();
+                    row_max = row_max.max(a);
+                    let cm = &mut col_max[uu_pat.indices[p]];
+                    *cm = cm.max(a);
+                }
+                for b in 0..2 {
+                    let a = self.c_cols[b][r].abs();
+                    row_max = row_max.max(a);
+                    let cm = &mut col_max[n_real + b];
+                    *cm = cm.max(a);
+                }
+                let rs = if row_max > 0.0 && row_max.is_finite() { pow2_nearest(1.0 / row_max.sqrt()) } else { 1.0 };
+                row_s[r] = rs;
+                balanced &= rs == 1.0;
+            }
+            for b in 0..2 {
+                let mut row_max = 0.0_f64;
+                for col in 0..n_real {
+                    let a = self.g_rows[b][col].abs();
+                    row_max = row_max.max(a);
+                    let cm = &mut col_max[col];
+                    *cm = cm.max(a);
+                }
+                for b2 in 0..2 {
+                    let a = self.d_2x2[b][b2].abs();
+                    row_max = row_max.max(a);
+                    let cm = &mut col_max[n_real + b2];
+                    *cm = cm.max(a);
+                }
+                let rs = if row_max > 0.0 && row_max.is_finite() { pow2_nearest(1.0 / row_max.sqrt()) } else { 1.0 };
+                row_s[n_real + b] = rs;
+                balanced &= rs == 1.0;
+            }
+            for cm in col_max.iter_mut() {
+                *cm = if *cm > 0.0 && cm.is_finite() { pow2_nearest(1.0 / cm.sqrt()) } else { 1.0 };
+                balanced &= *cm == 1.0;
+            }
+            if balanced {
+                break;
+            }
+            for r in 0..n_real {
+                let rs = row_s[r];
+                d_r[r] *= rs;
+                for p in uu_pat.indptr[r]..uu_pat.indptr[r + 1] {
+                    self.uu_vals[p] *= rs * col_max[uu_pat.indices[p]];
+                }
+                self.c_cols[0][r] *= rs * col_max[n_real];
+                self.c_cols[1][r] *= rs * col_max[n_real + 1];
+            }
+            for b in 0..2 {
+                let rs = row_s[n_real + b];
+                d_r[n_real + b] *= rs;
+                for col in 0..n_real {
+                    self.g_rows[b][col] *= rs * col_max[col];
+                }
+                for b2 in 0..2 {
+                    self.d_2x2[b][b2] *= rs * col_max[n_real + b2];
+                }
+            }
+            for (dc, &cs) in d_c.iter_mut().zip(&col_max) {
+                *dc *= cs;
+            }
+        }
+    }
+}
+
+/// Nearest power of two to a positive finite `s` (ties toward the larger exponent), computed exactly from the
+/// IEEE-754 bit pattern without `libm` so it is bit-reproducible everywhere; non-normal or non-finite inputs map to `1.0`.
+#[inline]
+fn pow2_nearest(s: f64) -> f64 {
+    if !(s.is_normal() && s > 0.0) {
+        return 1.0;
+    }
+    let bits = s.to_bits();
+    let mut e = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    let mant = f64::from_bits((bits & ((1_u64 << 52) - 1)) | (1023_u64 << 52)); // in [1, 2)
+    if mant >= std::f64::consts::SQRT_2 {
+        e += 1;
+    }
+    let e = e.clamp(-1000, 1000);
+    f64::from_bits(((e + 1023) as u64) << 52)
 }
 
 /// Linear LU preconditioner wrapping a `ShiftedFactorization<f64>` of the linear Jacobian $\mathbf{J}(\mathbf{0})$ for `snes::jfnk`.
@@ -2915,7 +3086,7 @@ struct ActiveCell2d {
 }
 
 /// Stage 1 of 2D `Study::NonlinearModes`: linear `ModeAssemblyC`, cell material tables, active Kerr/TPA cells,
-/// and static $(2 N_{\text{free}} + 2) \times (2 N_{\text{free}} + 2)$ bordered Jacobian sparsity pattern.
+/// and static $2 N_{\text{free}} \times 2 N_{\text{free}}$ sparse interior Jacobian sparsity pattern (`uu_pattern`).
 pub struct NonlinearModesAssembly {
     pub spec: NonlinearModesSpec,
     pub order: usize,
@@ -2925,8 +3096,12 @@ pub struct NonlinearModesAssembly {
     pub pml_cells: Vec<bool>,
     active_cells: Vec<ActiveCell2d>,
     chi3_domains: BTreeMap<i32, DomainChi3Data>,
-    pub bordered_pattern: StaticRealPattern,
+    pub uu_pattern: StaticRealPattern,
 }
+
+/// Upper bound on the two-sided Ruiz infinity-norm sweeps applied to each `nonlinear_modes` bordered Newton Jacobian
+/// (sweeps stop early, deterministically, once every power-of-two row/column factor is `1`).
+pub const NONLINEAR_MODES_RUIZ_PASSES: usize = 12;
 
 /// Converged nonlinear waveguide mode at one guided optical power $P$ (W).
 #[derive(Clone, Debug)]
@@ -3120,7 +3295,7 @@ pub fn assemble_nonlinear_modes(mesh: &Discretisation, problem: &Problem) -> Res
     c_pairs.dedup();
 
     let n_real = 2 * n_free;
-    let mut r_pairs = Vec::with_capacity(4 * c_pairs.len() + 8 * n_real + 8);
+    let mut r_pairs = Vec::with_capacity(4 * c_pairs.len());
     for &(r, s) in &c_pairs {
         for dr in 0..2 {
             for ds in 0..2 {
@@ -3128,18 +3303,7 @@ pub fn assemble_nonlinear_modes(mesh: &Discretisation, problem: &Problem) -> Res
             }
         }
     }
-    for i in 0..n_real {
-        for b in [n_real, n_real + 1] {
-            r_pairs.push((i, b));
-            r_pairs.push((b, i));
-        }
-    }
-    for b1 in [n_real, n_real + 1] {
-        for b2 in [n_real, n_real + 1] {
-            r_pairs.push((b1, b2));
-        }
-    }
-    let bordered_pattern = StaticRealPattern::from_pairs(n_real + 2, n_real + 2, r_pairs);
+    let uu_pattern = StaticRealPattern::from_pairs(n_real, n_real, r_pairs);
 
     Ok(NonlinearModesAssembly {
         spec: spec.clone(),
@@ -3150,7 +3314,7 @@ pub fn assemble_nonlinear_modes(mesh: &Discretisation, problem: &Problem) -> Res
         pml_cells,
         active_cells,
         chi3_domains,
-        bordered_pattern,
+        uu_pattern,
     })
 }
 
@@ -3267,7 +3431,7 @@ fn eval_2d_poynting_power_and_grad(
     (p_val, dp_du_real, dp_db_re, dp_db_im)
 }
 
-/// Evaluates the 2D nonlinear waveguide mode residual and bordered Jacobian on `(Re u, Im u, Re beta, Im beta)`!
+/// Evaluates the 2D nonlinear waveguide mode residual and bordered Jacobian on `(Re u, Im u, Re beta, Im beta)`.
 pub(crate) fn eval_nonlinear_mode_bordered(
     mesh: &Discretisation,
     asm: &NonlinearModesAssembly,
@@ -3276,8 +3440,9 @@ pub(crate) fn eval_nonlinear_mode_bordered(
     u_ref: &[C],
     p_target: f64,
     p_scale: f64,
+    gauge_scale: f64,
     res_out: &mut [f64],
-    mut jac_vals: Option<&mut [f64]>,
+    mut jac_out: Option<&mut BorderedModeJacobian>,
 ) {
     let ma = &asm.mode_asm;
     let n_free = ma.free.len();
@@ -3307,9 +3472,10 @@ pub(crate) fn eval_nonlinear_mode_bordered(
         dr_dbeta[r] = db;
     }
 
-    let pat = &asm.bordered_pattern;
-    if let Some(jv) = jac_vals.as_deref_mut() {
-        jv.fill(0.0);
+    let pat = &asm.uu_pattern;
+    if let Some(j) = jac_out.as_deref_mut() {
+        j.clear();
+        let jv = &mut j.uu_vals;
         for r in 0..n_free {
             for (&col, &v) in ma.a.row(r).0.iter().zip(ma.a.row(r).1) {
                 pat.add_wirtinger_2x2(jv, r, col as usize, v, c(0.0, 0.0));
@@ -3379,7 +3545,8 @@ pub(crate) fn eval_nonlinear_mode_bordered(
                 dr_dbeta[fs] += (dp_db[0] * wx + dp_db[2] * wz) * wk2;
                 dr_dbeta_conj[fs] += (dp_dbc[0] * wx + dp_dbc[2] * wz) * wk2;
 
-                if let Some(jv) = jac_vals.as_deref_mut() {
+                if let Some(j) = jac_out.as_deref_mut() {
+                    let jv = &mut j.uu_vals;
                     // Cols in transverse t:
                     for t in 0..nloc_e {
                         let ft = cell.free_e[t];
@@ -3422,7 +3589,8 @@ pub(crate) fn eval_nonlinear_mode_bordered(
                 dr_dbeta[fa] += c(0.0, k0 * wq * na) * p_nl[1] + ib_k0_wq * (dp_db[1] * na);
                 dr_dbeta_conj[fa] += ib_k0_wq * (dp_dbc[1] * na);
 
-                if let Some(jv) = jac_vals.as_deref_mut() {
+                if let Some(j) = jac_out.as_deref_mut() {
+                    let jv = &mut j.uu_vals;
                     let row_pref = ib_k0_wq * na;
                     for t in 0..nloc_e {
                         let ft = cell.free_e[t];
@@ -3451,39 +3619,41 @@ pub(crate) fn eval_nonlinear_mode_bordered(
     }
 
     // Add beta columns (n_real, n_real + 1) to Jacobian:
-    if let Some(jv) = jac_vals.as_deref_mut() {
+    if let Some(j) = jac_out.as_deref_mut() {
         for r in 0..n_free {
             let j1 = dr_dbeta[r];
             let j2 = dr_dbeta_conj[r];
             let rr = 2 * r;
-            pat.add_entry(jv, rr, n_real, (j1 + j2).re);
-            pat.add_entry(jv, rr, n_real + 1, -(j1 - j2).im);
-            pat.add_entry(jv, rr + 1, n_real, (j1 + j2).im);
-            pat.add_entry(jv, rr + 1, n_real + 1, (j1 - j2).re);
+            j.c_cols[0][rr] += (j1 + j2).re;
+            j.c_cols[1][rr] += -(j1 - j2).im;
+            j.c_cols[0][rr + 1] += (j1 + j2).im;
+            j.c_cols[1][rr + 1] += (j1 - j2).re;
         }
     }
 
     // 3. Constraint row n_real: Poynting power (P(u, beta) - p_target) * p_scale = 0
     let (p_cur, dp_du, dp_db_re, dp_db_im) = eval_2d_poynting_power_and_grad(mesh, asm, u_free, beta);
     res_out[n_real] = (p_cur - p_target) * p_scale;
-    if let Some(jv) = jac_vals.as_deref_mut() {
+    if let Some(j) = jac_out.as_deref_mut() {
         for col in 0..n_real {
-            pat.add_entry(jv, n_real, col, dp_du[col] * p_scale);
+            j.g_rows[0][col] += dp_du[col] * p_scale;
         }
-        pat.add_entry(jv, n_real, n_real, dp_db_re * p_scale);
-        pat.add_entry(jv, n_real, n_real + 1, dp_db_im * p_scale);
+        j.d_2x2[0][0] += dp_db_re * p_scale;
+        j.d_2x2[0][1] += dp_db_im * p_scale;
     }
 
-    // 4. Constraint row n_real + 1: Phase gauge Im(u_ref^H u_free) = sum_k (-Im(u_ref[k]) Re(u_k) + Re(u_ref[k]) Im(u_k)) = 0
+    // 4. Constraint row n_real + 1: Phase gauge Im(u_ref^H u_free) * gauge_scale = 0, where
+    //    Im(u_ref^H u_free) = sum_k (-Im(u_ref[k]) Re(u_k) + Re(u_ref[k]) Im(u_k)) and `gauge_scale` (= `au_scale`)
+    //    balances it against the operator rows and the power row like `p_scale` does.
     let mut gauge = 0.0_f64;
     for k in 0..n_free {
         gauge += -u_ref[k].im * u_free[k].re + u_ref[k].re * u_free[k].im;
     }
-    res_out[n_real + 1] = gauge;
-    if let Some(jv) = jac_vals {
+    res_out[n_real + 1] = gauge * gauge_scale;
+    if let Some(j) = jac_out {
         for k in 0..n_free {
-            pat.add_entry(jv, n_real + 1, 2 * k, -u_ref[k].im);
-            pat.add_entry(jv, n_real + 1, 2 * k + 1, u_ref[k].re);
+            j.g_rows[1][2 * k] += -u_ref[k].im * gauge_scale;
+            j.g_rows[1][2 * k + 1] += u_ref[k].re * gauge_scale;
         }
     }
 }
@@ -3584,8 +3754,275 @@ fn compute_waveguide_gamma_and_aeff(
     (p0_abs, gamma_re, gamma_tpa, a_eff)
 }
 
+/// Structural initial row / column scalings `(d_r, d_c)` of the real `(2 N_free + 2)` bordered `nonlinear_modes`
+/// Jacobian (N9): mirror `ModeComplexSession::new` (`u = D u_hat`, `D = diag(I_e, k0 I_phi)` on both rows and
+/// columns of the `(Re, Im)` split operator block) and solve for $\Delta n_{\text{eff}} = \Delta\beta / k_0$ in the
+/// two beta columns; the power and phase-gauge rows are already balanced by `au_scale`.
+pub(crate) fn nonlinear_modes_structural_scaling(asm: &NonlinearModesAssembly) -> (Vec<f64>, Vec<f64>) {
+    let ma = &asm.mode_asm;
+    let n_real = 2 * ma.free.len();
+    let k_scale = if ma.k0 > 0.0 && ma.k0.is_finite() { ma.k0 } else { 1.0 };
+    let mut d_r = vec![1.0_f64; n_real + 2];
+    for (fi, &gd) in ma.free.iter().enumerate() {
+        if gd >= ma.net {
+            d_r[2 * fi] = k_scale;
+            d_r[2 * fi + 1] = k_scale;
+        }
+    }
+    let mut d_c = d_r.clone();
+    d_c[n_real] = k_scale;
+    d_c[n_real + 1] = k_scale;
+    (d_r, d_c)
+}
+
+/// Pivoted $2\times 2$ dense linear solve `a * x = b`. Returns `None` if singular or non-finite.
+#[inline]
+fn solve_2x2(a: &[[f64; 2]; 2], b: [f64; 2]) -> Option<[f64; 2]> {
+    let mut m = *a;
+    let mut r = b;
+    if m[1][0].abs() > m[0][0].abs() {
+        m.swap(0, 1);
+        r.swap(0, 1);
+    }
+    let piv = m[0][0];
+    if piv == 0.0 || !piv.is_finite() {
+        return None;
+    }
+    let f = m[1][0] / piv;
+    let d1 = m[1][1] - f * m[0][1];
+    if d1 == 0.0 || !d1.is_finite() {
+        return None;
+    }
+    let x1 = (r[1] - f * r[0]) / d1;
+    let x0 = (r[0] - m[0][1] * x1) / piv;
+    (x0.is_finite() && x1.is_finite()).then_some([x0, x1])
+}
+
+/// Bordered 2x2 Schur-complement preconditioner wrapping a sparse `ShiftedFactorization<f64>` of
+/// $P_{uu} = J_{uu} + \delta I$ (or its transpose).
+struct BorderedSchurPc<'a> {
+    fac: &'a ShiftedFactorization<f64>,
+    n_real: usize,
+    transpose: bool,
+    v_rows: [&'a [f64]; 2],
+    z0: &'a [f64],
+    z1: &'a [f64],
+    s_inv_2x2: [[f64; 2]; 2],
+}
+
+impl Preconditioner<f64> for BorderedSchurPc<'_> {
+    fn apply(&self, x: &[f64], y: &mut [f64]) {
+        let n = self.n_real;
+        y[..n].copy_from_slice(&x[..n]);
+        let ok = if self.transpose {
+            self.fac.solve_transpose_block_in_place(&mut y[..n], 1)
+        } else {
+            self.fac.solve_block_in_place(&mut y[..n], 1)
+        };
+        if ok.is_err() {
+            y.fill(0.0);
+            return;
+        }
+        let rhs0 = x[n] - vecops::dotu(self.v_rows[0], &y[..n]);
+        let rhs1 = x[n + 1] - vecops::dotu(self.v_rows[1], &y[..n]);
+        let b0 = self.s_inv_2x2[0][0] * rhs0 + self.s_inv_2x2[0][1] * rhs1;
+        let b1 = self.s_inv_2x2[1][0] * rhs0 + self.s_inv_2x2[1][1] * rhs1;
+        for i in 0..n {
+            y[i] -= b0 * self.z0[i] + b1 * self.z1[i];
+        }
+        y[n] = b0;
+        y[n + 1] = b1;
+    }
+}
+
+/// Solves an equilibrated `(n_real + 2) x (n_real + 2)` bordered system `M * y = rhs_eq` (or `M^T * y = rhs_eq`
+/// when `transpose == true`) by factoring ONLY the sparse `n_real x n_real` interior block `J_uu` inside
+/// `ShiftedFactorization` (reusing symbolic LU via `fac_slot`) plus a `2x2` Schur complement and deterministic
+/// bordered iterative refinement / right-preconditioned GMRES.
+pub(crate) fn solve_bordered_mode_system(
+    uu_pat: &StaticRealPattern,
+    jac: &BorderedModeJacobian,
+    rhs_eq: &[f64],
+    transpose: bool,
+    fac_slot: &mut Option<ShiftedFactorization<f64>>,
+) -> Result<Vec<f64>, String> {
+    let n_real = uu_pat.nrows;
+    let n_sys = n_real + 2;
+    debug_assert_eq!(rhs_eq.len(), n_sys);
+    let b_norm = vecops::norm2(rhs_eq);
+    if b_norm == 0.0 {
+        return Ok(vec![0.0; n_sys]);
+    }
+    if !b_norm.is_finite() {
+        return Err("non-finite bordered right-hand side".into());
+    }
+
+    let j_uu_csr = uu_pat.into_csr(jac.uu_vals.clone());
+    let j_uu_t = transpose.then(|| j_uu_csr.transpose());
+    let op_csr = j_uu_t.as_ref().unwrap_or(&j_uu_csr);
+    let (u_cols, v_rows, w_2x2) = if transpose {
+        (
+            [jac.g_rows[0].as_slice(), jac.g_rows[1].as_slice()],
+            [jac.c_cols[0].as_slice(), jac.c_cols[1].as_slice()],
+            [[jac.d_2x2[0][0], jac.d_2x2[1][0]], [jac.d_2x2[0][1], jac.d_2x2[1][1]]],
+        )
+    } else {
+        (
+            [jac.c_cols[0].as_slice(), jac.c_cols[1].as_slice()],
+            [jac.g_rows[0].as_slice(), jac.g_rows[1].as_slice()],
+            jac.d_2x2,
+        )
+    };
+
+    let apply_m = |x: &[f64], y: &mut [f64]| {
+        op_csr.spmv(&x[..n_real], &mut y[..n_real]);
+        let x0 = x[n_real];
+        let x1 = x[n_real + 1];
+        for i in 0..n_real {
+            y[i] += x0 * u_cols[0][i] + x1 * u_cols[1][i];
+        }
+        for r in 0..2 {
+            y[n_real + r] = vecops::dotu(v_rows[r], &x[..n_real]) + w_2x2[r][0] * x0 + w_2x2[r][1] * x1;
+        }
+    };
+
+    let ff = match fac_slot.as_mut() {
+        Some(ff) => {
+            ff.replace_matrices(&j_uu_csr, None).map_err(|e| e.to_string())?;
+            ff
+        }
+        None => {
+            let mut f = ShiftedFactorization::new(&j_uu_csr, None, Definiteness::General).map_err(|e| e.to_string())?;
+            f.recovery = SingularRecovery::Disabled;
+            fac_slot.insert(f)
+        }
+    };
+
+    let mut best_y: Option<Vec<f64>> = None;
+    let mut best_rel = f64::INFINITY;
+    let mut last_err: Option<String> = None;
+
+    for &delta in &[0.0_f64, 1e-6, 1e-4, 1e-2] {
+        // `set_shift(sigma)` factors `J_uu - sigma * I`, so `sigma = -delta` gives `J_uu + delta * I`.
+        if let Err(e) = ff.set_shift(-delta) {
+            if std::env::var("N9TRACE").is_ok() {
+                eprintln!("N9TRACE set_shift(-{delta:e}) ERR: {e} diag={:?}", ff.diagnostics());
+            }
+            last_err = Some(e.to_string());
+            continue;
+        }
+
+        let mut z_blk = Vec::with_capacity(2 * n_real);
+        z_blk.extend_from_slice(u_cols[0]);
+        z_blk.extend_from_slice(u_cols[1]);
+        let solve_z = if transpose {
+            ff.solve_transpose_block_in_place(&mut z_blk, 2)
+        } else {
+            ff.solve_block_in_place(&mut z_blk, 2)
+        };
+        if let Err(e) = solve_z {
+            last_err = Some(e.to_string());
+            continue;
+        }
+        let (z0, z1) = z_blk.split_at(n_real);
+        let s_2x2 = [
+            [w_2x2[0][0] - vecops::dotu(v_rows[0], z0), w_2x2[0][1] - vecops::dotu(v_rows[0], z1)],
+            [w_2x2[1][0] - vecops::dotu(v_rows[1], z0), w_2x2[1][1] - vecops::dotu(v_rows[1], z1)],
+        ];
+        let (Some(c0), Some(c1)) = (solve_2x2(&s_2x2, [1.0, 0.0]), solve_2x2(&s_2x2, [0.0, 1.0])) else {
+            last_err = Some("2x2 bordered Schur complement is singular".into());
+            continue;
+        };
+        let s_inv_2x2 = [[c0[0], c1[0]], [c0[1], c1[1]]];
+        let pc = BorderedSchurPc { fac: ff, n_real, transpose, v_rows, z0, z1, s_inv_2x2 };
+
+        let mut y = vec![0.0_f64; n_sys];
+        pc.apply(rhs_eq, &mut y);
+        let mut my = vec![0.0_f64; n_sys];
+        let mut r = vec![0.0_f64; n_sys];
+        let residual_of = |cand: &[f64], my_buf: &mut [f64], r_buf: &mut [f64]| -> f64 {
+            apply_m(cand, my_buf);
+            for i in 0..n_sys {
+                r_buf[i] = rhs_eq[i] - my_buf[i];
+            }
+            vecops::norm2(r_buf) / b_norm
+        };
+
+        let mut rel = residual_of(&y, &mut my, &mut r);
+        if delta == 0.0 && rel.is_finite() && rel > 1e-12 {
+            let mut dy = vec![0.0_f64; n_sys];
+            let mut y_try = vec![0.0_f64; n_sys];
+            for _ in 0..3 {
+                pc.apply(&r, &mut dy);
+                for i in 0..n_sys {
+                    y_try[i] = y[i] + dy[i];
+                }
+                let rel_try = residual_of(&y_try, &mut my, &mut r);
+                if rel_try.is_finite() && rel_try < rel {
+                    y.copy_from_slice(&y_try);
+                    rel = rel_try;
+                    if rel <= 1e-12 {
+                        break;
+                    }
+                } else {
+                    rel = residual_of(&y, &mut my, &mut r);
+                    break;
+                }
+            }
+        }
+
+        if !rel.is_finite() || rel > 1e-10 {
+            let op = FnOperator::new(n_sys, |x: &[f64], out: &mut [f64]| apply_m(x, out));
+            let mut gmres = Gmres::new(GmresOptions {
+                tol: Tolerances { rtol: 1e-12, atol: 1e-30 * b_norm, dtol: 1e4, max_it: 20 },
+                restart: 20,
+                side: PcSide::Right,
+                ..GmresOptions::default()
+            });
+            let mut corr = vec![0.0_f64; n_sys];
+            let _info = if rel.is_finite() {
+                gmres.solve(&op, &pc, &r, &mut corr);
+                for i in 0..n_sys {
+                    corr[i] += y[i];
+                }
+                corr
+            } else {
+                gmres.solve(&op, &pc, rhs_eq, &mut corr);
+                corr
+            };
+            let mut r_g = vec![0.0_f64; n_sys];
+            let rel_g = residual_of(&_info, &mut my, &mut r_g);
+            if rel_g.is_finite() && (!rel.is_finite() || rel_g < rel) {
+                y = _info;
+                rel = rel_g;
+            }
+        }
+
+        if rel.is_finite() && y.iter().all(|v| v.is_finite()) && rel < best_rel {
+            best_rel = rel;
+            best_y = Some(y);
+            if best_rel <= 1e-10 {
+                break;
+            }
+        }
+    }
+
+    if let Some(y) = best_y {
+        if best_rel <= 1e-6 {
+            return Ok(y);
+        }
+        return Err(format!("bordered mode solve did not converge (rel_res = {best_rel:.3e})"));
+    }
+    Err(last_err.unwrap_or_else(|| "bordered mode solve failed for all preconditioner shifts".into()))
+}
+
 /// Stage 2 of `Study::NonlinearModes`: solves linear mode `mode_index`, evaluates exact vectorial $\gamma$ and $A_{\text{eff}}$,
 /// and tracks power-dependent $n_{\text{eff}}(P)$ by fixed-power bordered Newton continuation.
+///
+/// Every Newton Jacobian is equilibrated two-sidedly ($\mathbf{D}_r \mathbf{J} \mathbf{D}_c$, structural
+/// `diag(I_e, k0 I_phi)` / $\Delta\beta = k_0 \Delta n_{\text{eff}}$ scaling followed by at most
+/// [`NONLINEAR_MODES_RUIZ_PASSES`] serial Ruiz sweeps) and solved via the sparse `J_uu` factorization plus
+/// `2x2` Schur complement so refined order-2 meshes avoid dense-border COLAMD fill-in and false singularity (N9).
 pub fn solve_nonlinear_modes_continuation(
     mesh: &Discretisation,
     asm: &NonlinearModesAssembly,
@@ -3635,7 +4072,12 @@ pub fn solve_nonlinear_modes_continuation(
     let n_free = ma.free.len();
     let n_real = 2 * n_free;
     let n_sys = n_real + 2;
-    let pat = &asm.bordered_pattern;
+    let pat = &asm.uu_pattern;
+
+    let (d_r_struct, d_c_struct) = nonlinear_modes_structural_scaling(asm);
+    let mut d_r = vec![1.0_f64; n_sys];
+    let mut d_c = vec![1.0_f64; n_sys];
+    let mut jac = BorderedModeJacobian::zero(pat);
 
     let mut fac: Option<ShiftedFactorization<f64>> = None;
     let mut steps = Vec::with_capacity(powers.len());
@@ -3673,18 +4115,31 @@ pub fn solve_nonlinear_modes_continuation(
             (u0_free.iter().map(|&z| z * amp).collect::<Vec<C>>(), beta0 + c(gamma_re * pw, -gamma_tpa * pw))
         };
 
-        // Characteristic residual scale ||A u_cur||_2 for balanced constraint scaling:
+        // Characteristic scales ||A u_cur||_2, P, and ||u_cur||_2 so operator, power, and phase-gauge
+        // residuals all have unit sensitivity O(au_scale * ||du|| / ||u||):
         let au_scale = ma.a.matvec(&u_cur).iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1.0);
+        let u_scale = u_cur.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt().max(1.0);
         let p_scale = au_scale / pw.max(1e-30);
+        let gauge_scale = au_scale / u_scale;
 
         let mut res = vec![0.0; n_sys];
-        let mut jv = pat.zero_values();
         let mut converged = false;
         let mut it_used = 0usize;
         let mut rel_res = f64::INFINITY;
 
         for it in 0..spec.max_it {
-            eval_nonlinear_mode_bordered(mesh, asm, &u_cur, beta_cur, &u_ref, pw, p_scale, &mut res, Some(&mut jv));
+            eval_nonlinear_mode_bordered(
+                mesh,
+                asm,
+                &u_cur,
+                beta_cur,
+                &u_ref,
+                pw,
+                p_scale,
+                gauge_scale,
+                &mut res,
+                Some(&mut jac),
+            );
             let r_norm = res.iter().map(|v| v * v).sum::<f64>().sqrt();
             rel_res = r_norm / au_scale;
             if rel_res <= spec.rtol || r_norm <= 1e-13 * au_scale {
@@ -3693,19 +4148,17 @@ pub fn solve_nonlinear_modes_continuation(
                 break;
             }
 
-            let j_csr = pat.into_csr(jv.clone());
-            let ff = match fac.as_mut() {
-                Some(ff) => {
-                    ff.replace_matrices(&j_csr, None).map_err(|e| e.to_string())?;
-                    ff
-                }
-                None => fac
-                    .insert(ShiftedFactorization::new(&j_csr, None, Definiteness::General).map_err(|e| e.to_string())?),
-            };
-            ff.set_shift(0.0).map_err(|e| e.to_string())?;
+            // Equilibrate J -> D_r J D_c in place across (J_uu, C, G^T, D), solve via sparse J_uu + 2x2 Schur
+            // complement (reusing symbolic LU), and recover Delta = D_c y.
+            d_r.copy_from_slice(&d_r_struct);
+            d_c.copy_from_slice(&d_c_struct);
+            jac.equilibrate_two_sided(pat, &mut d_r, &mut d_c, NONLINEAR_MODES_RUIZ_PASSES);
 
-            let mut delta: Vec<f64> = res.iter().map(|&v| -v).collect();
-            ff.solve_block_in_place(&mut delta, 1).map_err(|e| e.to_string())?;
+            let rhs_eq: Vec<f64> = res.iter().zip(&d_r).map(|(&v, &dr)| -v * dr).collect();
+            let mut delta = solve_bordered_mode_system(pat, &jac, &rhs_eq, false, &mut fac)?;
+            for (dv, &dc) in delta.iter_mut().zip(&d_c) {
+                *dv *= dc;
+            }
             if delta.iter().any(|v| !v.is_finite()) {
                 return Err(format!("nonlinear_modes linear solve produced non-finite step at P = {pw:.4e} W"));
             }
@@ -3718,7 +4171,18 @@ pub fn solve_nonlinear_modes_continuation(
                 let u_try: Vec<C> =
                     (0..n_free).map(|k| u_cur[k] + c(alpha * delta[2 * k], alpha * delta[2 * k + 1])).collect();
                 let b_try = beta_cur + c(alpha * delta[n_real], alpha * delta[n_real + 1]);
-                eval_nonlinear_mode_bordered(mesh, asm, &u_try, b_try, &u_ref, pw, p_scale, &mut trial_res, None);
+                eval_nonlinear_mode_bordered(
+                    mesh,
+                    asm,
+                    &u_try,
+                    b_try,
+                    &u_ref,
+                    pw,
+                    p_scale,
+                    gauge_scale,
+                    &mut trial_res,
+                    None,
+                );
                 let t_norm = trial_res.iter().map(|v| v * v).sum::<f64>().sqrt();
                 if t_norm.is_finite() && t_norm <= (1.0 - 1e-4 * alpha) * r_norm {
                     u_cur = u_try;

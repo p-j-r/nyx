@@ -47,12 +47,47 @@ fn mesh_has_qp(mesh: &Mesh) -> bool {
     }
 }
 
+/// Enriches missing mechanical property errors (`"domain {d} has no value for 'E'/'nu'/'rho'"`)
+/// at the `nyx-sms` boundary with the human region name from `problem.domain_names` (when known)
+/// and actionable hints (`exclude_domains`, `inactive`, `u_domains`).
+fn enrich_missing_mech_material_err(problem: &Problem, text: String) -> String {
+    let Some(rest) = text.strip_prefix("domain ") else {
+        return text;
+    };
+    let Some((dom_str, tail)) = rest.split_once(" has no value for '") else {
+        return text;
+    };
+    let Some(prop) = tail.strip_suffix('\'') else {
+        return text;
+    };
+    if !matches!(prop, "E" | "nu" | "rho") {
+        return text;
+    }
+    let Ok(dom) = dom_str.parse::<i32>() else {
+        return text;
+    };
+    let label = match problem.domain_names.get(&dom) {
+        Some(name) if !name.is_empty() => format!("{name} (domain {dom})"),
+        _ => format!("domain {dom}"),
+    };
+    let hint = if problem.uses_piezoelectric() {
+        "assign elastic properties to this region, exclude it via `exclude_domains` / `inactive`, or restrict mechanical displacement to solid regions via `u_domains`"
+    } else {
+        "assign elastic properties to this region, or exclude non-solid regions (such as Air) via `exclude_domains` / `inactive` (or `u_domains` for coupled piezoelectric solves)"
+    };
+    format!("{label} has no value for '{prop}' ({hint})")
+}
+
 fn kernel_err(text: String) -> Error {
     if let Some(rest) = text.strip_prefix("unsupported: ") {
         Error::Unsupported(rest.to_owned())
     } else {
         Error::from_kernel(text)
     }
+}
+
+fn kernel_err_for_problem(problem: &Problem, text: String) -> Error {
+    kernel_err(enrich_missing_mech_material_err(problem, text))
 }
 
 pub struct Sms;
@@ -918,16 +953,17 @@ pub fn run_prepared(
         let mixed = prepared.check_and_mixed()?;
         problem.check_wafer(mixed.dim).map_err(Error::invalid)?;
         let use_mixed = !mixed.is_pure_simplex() || mixed.has_curved() || problem.has_infinite_elements();
+        let map_err = |text: String| kernel_err_for_problem(problem, text);
         let res = if matches!(problem.study, Study::AxisymmetricStatic) {
             if mixed.dim != 2 {
                 return Err(Error::invalid("the axisymmetric_static study needs a 2D mesh (the (r, z) half plane)"));
             }
             problem.check_axisymmetric()?;
             if use_mixed {
-                axisym::solve_axisymmetric_static_mixed(mesh, &mixed, problem).map_err(kernel_err)?
+                axisym::solve_axisymmetric_static_mixed(mesh, &mixed, problem).map_err(map_err)?
             } else {
                 let d = discretise(mesh)?;
-                axisym::solve_axisymmetric_static(&d, problem).map_err(kernel_err)?
+                axisym::solve_axisymmetric_static(&d, problem).map_err(map_err)?
             }
         } else if matches!(problem.study, Study::AxisymmetricEigenfrequency { .. }) {
             if mixed.dim != 2 {
@@ -935,10 +971,10 @@ pub fn run_prepared(
             }
             problem.check_axisymmetric()?;
             if use_mixed {
-                solve_axisymmetric_mixed(mesh, &mixed, problem).map_err(kernel_err)?
+                solve_axisymmetric_mixed(mesh, &mixed, problem).map_err(map_err)?
             } else {
                 let d = discretise(mesh)?;
-                solve_axisymmetric(&d, problem).map_err(kernel_err)?
+                solve_axisymmetric(&d, problem).map_err(map_err)?
             }
         } else if matches!(problem.study, Study::Modes { .. }) {
             if mixed.dim != 2 {
@@ -946,17 +982,17 @@ pub fn run_prepared(
             }
             problem.check_modes()?;
             if use_mixed {
-                solve_waveguide_modes_mixed(mesh, &mixed, problem).map_err(kernel_err)?
+                solve_waveguide_modes_mixed(mesh, &mixed, problem).map_err(map_err)?
             } else {
                 let d = discretise(mesh)?;
-                solve_waveguide_modes(&d, problem).map_err(kernel_err)?
+                solve_waveguide_modes(&d, problem).map_err(map_err)?
             }
         } else if matches!(problem.study, Study::Driven { .. }) {
             if use_mixed {
-                piezo_driven::solve_piezo_driven_mixed(mesh, &mixed, problem).map_err(kernel_err)?
+                piezo_driven::solve_piezo_driven_mixed(mesh, &mixed, problem).map_err(map_err)?
             } else {
                 let d = discretise(mesh)?;
-                piezo_driven::solve_piezo_driven(&d, problem).map_err(kernel_err)?
+                piezo_driven::solve_piezo_driven(&d, problem).map_err(map_err)?
             }
         } else if problem.plane == Plane::Generalized && matches!(problem.study, Study::Eigenfrequency { .. }) {
             if mixed.dim != 2 {
@@ -965,23 +1001,23 @@ pub fn run_prepared(
                 ));
             }
             if use_mixed {
-                cross_section::solve_generalized_eigen_mixed(mesh, &mixed, problem).map_err(kernel_err)?
+                cross_section::solve_generalized_eigen_mixed(mesh, &mixed, problem).map_err(map_err)?
             } else {
                 let d = discretise(mesh)?;
-                cross_section::solve_generalized_eigen(&d, problem).map_err(kernel_err)?
+                cross_section::solve_generalized_eigen(&d, problem).map_err(map_err)?
             }
         } else if problem.uses_piezoelectric() {
             if use_mixed {
-                piezo::solve_piezo_mixed(mesh, &mixed, problem).map_err(kernel_err)?
+                piezo::solve_piezo_mixed(mesh, &mixed, problem).map_err(map_err)?
             } else {
                 let d = discretise(mesh)?;
-                piezo::solve_piezo(&d, problem).map_err(kernel_err)?
+                piezo::solve_piezo(&d, problem).map_err(map_err)?
             }
         } else if use_mixed {
-            solve_solid_mixed(mesh, &mixed, problem).map_err(kernel_err)?
+            solve_solid_mixed(mesh, &mixed, problem).map_err(map_err)?
         } else {
             let d = discretise(mesh)?;
-            solve_solid(&d, problem).map_err(kernel_err)?
+            solve_solid(&d, problem).map_err(map_err)?
         };
         (mixed, res)
     };
