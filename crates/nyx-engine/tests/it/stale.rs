@@ -163,3 +163,29 @@ fn the_replies_of_the_result_commands_say_whether_the_result_is_stale() {
     assert_eq!(e.call("list_analyses", &json!({})).unwrap()[0]["stale"]["ems"], json!(true));
     assert_eq!(e.call("project_info", &json!({})).unwrap()["results"][0]["stale"], Value::Bool(true));
 }
+
+#[test]
+fn a_modal_sms_study_does_not_stale_the_optical_result_and_a_static_one_does() {
+    // N5: `ems` imports `strain` and `electric_field`, and a modal `sms` study exports the shape of a vibration mode under those roles, but the
+    // `ems` solve does not take it (only a static or driven strain or field changes the optical index), so adding or editing a modal `sms` leaves
+    // `ems` current.
+    let mut e = open("15_soi_wire");
+    e.call("solve_run", &json!({ "physics": ["ems"] })).unwrap();
+    assert!(!e.is_stale("ems"));
+    let keys = e.problem_keys();
+    e.call("add_physics", &json!({ "physics": "sms", "study": "modes", "order": 1 })).unwrap();
+    assert!(!e.is_stale("ems"), "adding a modal sms must not stale ems");
+    assert_eq!(keys["ems"], e.problem_keys()["ems"], "the ems key does not take a modal sms in");
+    for (kind, order) in [("modes", 2), ("eigenfrequency", 1), ("axisymmetric_eigenfrequency", 2), ("modes", 1)] {
+        e.call("set_study", &json!({ "physics": "sms", "kind": kind, "order": order, "params": { "n_modes": 4 } }))
+            .unwrap();
+        assert!(!e.is_stale("ems"), "sms {kind} (order {order}) must not stale ems");
+    }
+    // a static or driven strain is an input of the optical solve: editing it stales ems, putting the modal study back makes it current again
+    for kind in ["static", "axisymmetric_static", "driven"] {
+        e.call("set_study", &json!({ "physics": "sms", "kind": kind, "order": 1 })).unwrap();
+        assert!(e.is_stale("ems"), "sms {kind} feeds strain to ems: ems must be stale");
+        e.call("set_study", &json!({ "physics": "sms", "kind": "modes", "order": 1 })).unwrap();
+        assert!(!e.is_stale("ems"), "back to a modal sms after {kind}: ems is current again");
+    }
+}

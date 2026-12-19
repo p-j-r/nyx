@@ -1896,12 +1896,15 @@ pub(crate) fn assemble_waveguide_prestress_simplex(
     let static_spec = prestress_static_spec(spec, Study::Static);
     let mut st = setup_with_source::<2, UniformSource>(mesh, &static_spec, &UniformSource)?;
     let n1 = st.n1;
+    let inactive_untouched: BTreeSet<usize> =
+        untouched_dofs(mesh, order, 2, &static_spec.inactive).into_iter().collect();
     merge_zero_fixed_nodes(&mut st.fixed, &mut st.vals, pml_clamped, 2, n1);
+    let has_active_fixed = st.fixed.iter().any(|d| !inactive_untouched.contains(d));
     let thk = spec.thickness;
     let k_stat = assemble_solid(mesh, &st.c6, order, spec.plane, thk);
     let sigma_res: Vec<M3> = spec
         .materials
-        .cell_tensor_skipping(mesh, TensorKind::ResidualStress, Some(0.0), &spec.inactive)?
+        .cell_tensor_skipping(mesh, TensorKind::ResidualStress, Some(0.0), &static_spec.inactive)?
         .iter()
         .map(|s| femcore::section::plane_tensor(s, 2))
         .collect();
@@ -1909,7 +1912,7 @@ pub(crate) fn assemble_waveguide_prestress_simplex(
     let has_thermal = spec.thermal.is_some();
     let has_nonzero_dirichlet = st.vals.iter().any(|&v| v != 0.0);
     let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
-    let (u0, thermal0) = if has_load || has_thermal || has_nonzero_dirichlet || (has_res && !st.fixed.is_empty()) {
+    let (u0, thermal0) = if has_load || has_thermal || has_nonzero_dirichlet || (has_res && has_active_fixed) {
         let mut asm0 =
             assemble_static_with_source::<2, UniformSource>(mesh, &static_spec, &st, k_stat, &UniformSource)?;
         if has_res {
@@ -1986,10 +1989,16 @@ pub(crate) fn assemble_waveguide_prestress_mixed(
     let mut st =
         setup_mixed_with_source::<2, UniformSource>(mixed, dof_map, &static_spec, &ie_domains, &UniformSource)?;
     let n1 = st.n1;
+    let inactive_untouched: BTreeSet<usize> =
+        mixed_untouched_dofs(mixed, dof_map, 2, &static_spec.inactive).into_iter().collect();
     merge_zero_fixed_nodes(&mut st.fixed, &mut st.vals, pml_clamped, 2, n1);
+    let has_active_fixed = st.fixed.iter().any(|d| !inactive_untouched.contains(d));
     let thk = spec.thickness;
-    let k_stat = assemble_solid_mixed_with_ie(mixed, dof_map, &st.c6, spec.plane, thk, &ie_domains, &spec.inactive);
-    let sigma_res: Vec<M3> = mixed_cell_tensor(&spec.materials, mixed, TensorKind::ResidualStress, Some(0.0))?
+    let k_stat =
+        assemble_solid_mixed_with_ie(mixed, dof_map, &st.c6, spec.plane, thk, &ie_domains, &static_spec.inactive);
+    let sigma_res: Vec<M3> = spec
+        .materials
+        .cell_tensor_skipping_labels(&mixed.cell_labels, TensorKind::ResidualStress, Some(0.0), &static_spec.inactive)?
         .iter()
         .map(|s| femcore::section::plane_tensor(s, 2))
         .collect();
@@ -1997,7 +2006,7 @@ pub(crate) fn assemble_waveguide_prestress_mixed(
     let has_thermal = spec.thermal.is_some();
     let has_nonzero_dirichlet = st.vals.iter().any(|&v| v != 0.0);
     let has_res = sigma_res.iter().any(|m| m.iter().flatten().any(|&v| v != 0.0));
-    let (u0, thermal0) = if has_load || has_thermal || has_nonzero_dirichlet || (has_res && !st.fixed.is_empty()) {
+    let (u0, thermal0) = if has_load || has_thermal || has_nonzero_dirichlet || (has_res && has_active_fixed) {
         let _ = raw_mesh;
         let mut asm0 = assemble_static_mixed_with_source::<2, UniformSource>(
             mixed,
@@ -6093,7 +6102,7 @@ pub fn assemble_static_with_source<const D: usize, S: SourceField<D>>(
     if let Some(th) = &spec.thermal {
         let alpha: Vec<M3> = spec
             .materials
-            .cell_tensor(mesh, TensorKind::Expansion, Some(0.0))?
+            .cell_tensor_skipping(mesh, TensorKind::Expansion, Some(0.0), &spec.inactive)?
             .iter()
             .map(|a| femcore::section::plane_tensor(a, d))
             .collect();
@@ -6307,7 +6316,9 @@ fn assemble_static_mixed_with_source<const D: usize, S: SourceField<D>>(
     }
     let mut thermal: Option<Thermal> = None;
     if let Some(th) = &spec.thermal {
-        let alpha: Vec<M3> = mixed_cell_tensor(&spec.materials, mixed, TensorKind::Expansion, Some(0.0))?
+        let alpha: Vec<M3> = spec
+            .materials
+            .cell_tensor_skipping_labels(&mixed.cell_labels, TensorKind::Expansion, Some(0.0), &spec.inactive)?
             .iter()
             .map(|a| femcore::section::plane_tensor(a, d))
             .collect();

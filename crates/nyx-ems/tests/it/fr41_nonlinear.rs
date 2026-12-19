@@ -1151,3 +1151,147 @@ fn chi2_overlap_recipe_matches_analytical_shg_qpm_gvm_and_acceptance_bandwidth()
         rep_half.sinc2_acceptance
     );
 }
+
+// -----------------------------------------------------------------------------------------
+// N9 (v0.8.1): order-2 `Study::NonlinearModes` on refined meshes. The real bordered Newton
+// Jacobian mixes O(1) transverse edge rows, O(k0^2) longitudinal rows and the power / phase-gauge
+// constraint rows; without two-sided equilibration the COLAMD LU post-factor probe used to
+// report `matrix is singular at this shift` on the graded Si-in-air wire below.
+// -----------------------------------------------------------------------------------------
+
+/// The `n9_fine.nys` geometry: a 500 nm x 220 nm strip waveguide inside a 3.0 um x 2.4 um box.
+fn n9_strip_mesh(core_half: (f64, f64), plan: &MeshPlan) -> MeshedGeom {
+    let mut m = Model::new_2d();
+    let clad = m.rect("clad_r", (-1.5e-6, -1.2e-6), (1.5e-6, 1.2e-6));
+    let core = m.rect("core_r", (-core_half.0, -core_half.1), (core_half.0, core_half.1));
+    m.overlay(&[("clad", clad), ("core", core)]);
+    mesh_model(&m.list, plan).expect("mesh N9 strip waveguide")
+}
+
+fn n9_si_in_air_spec(order: u8, power_w: f64) -> ProblemSpec {
+    let mut s = ProblemSpec::new("ems", order, "nonlinear_modes");
+    s.study.params = json!({
+        "freq": C0 / 1.55e-6,
+        "n_target": 2.4,
+        "mode_index": 1,
+        "power_w": power_w,
+    });
+    s.materials.insert("core".into(), MaterialAssign::Named("silicon".into()));
+    s.materials.insert("clad".into(), MaterialAssign::Named("air".into()));
+    s
+}
+
+fn n9_solve(g: &MeshedGeom, spec: &ProblemSpec) -> Result<SolveResult, Error> {
+    let mesh = Mesh::from_solver_mesh(&g.mesh).unwrap();
+    let resolver = GeomResolver(g);
+    let mut ctx = Ctx::new(&resolver);
+    ctx.library = Some(load_library());
+    Ems.solve(&mesh, spec, &mut ctx)
+}
+
+#[test]
+fn n9_order2_graded_si_in_air_nonlinear_modes_converges_at_one_watt() {
+    // Exactly the graded `n9_fine.nys` case (h = 0.15 um, adapt_scale = 0.35, order 2, P = 1 W).
+    let g = n9_strip_mesh((0.25e-6, 0.11e-6), &MeshPlan::adaptive(0.15e-6, 0.35));
+    let t0 = std::time::Instant::now();
+    let r = n9_solve(&g, &n9_si_in_air_spec(2, 1.0)).expect("order-2 graded Si-in-air nonlinear_modes at P = 1 W");
+    let secs = t0.elapsed().as_secs_f64();
+
+    let neff0 = num_scalar(&r, "neff_linear_re");
+    let gamma = num_scalar(&r, "gamma (1/(W*m))");
+    let gamma_tpa = num_scalar(&r, "gamma_tpa (1/(W*m))");
+    let dbeta = num_scalar(&r, "delta_beta_re (1/m)");
+    let dneff_im = num_scalar(&r, "delta_neff_im");
+    let iters = num_scalar(&r, "newton_iterations");
+    eprintln!(
+        "N9 graded Si/air order 2: cells = {}, neff0 = {neff0:.8}, gamma = {gamma:.4}, gamma_tpa = {gamma_tpa:.4}, \
+         dbeta/P = {dbeta:.4}, dneff_im = {dneff_im:.3e}, newton = {iters}, {secs:.2} s",
+        g.mesh.n_cells()
+    );
+    assert!((2.30..2.40).contains(&neff0), "unexpected linear TE0 neff = {neff0}");
+    assert!((150.0..400.0).contains(&gamma), "unexpected Si wire gamma = {gamma}");
+    assert!(gamma_tpa > 1.0 && dneff_im < 0.0, "expected TPA loss: gamma_tpa = {gamma_tpa}, dneff_im = {dneff_im:e}");
+    // Shipped `silicon` includes steady-state free-carrier dispersion (`k_FCD < 0`), which at 1 W gives a
+    // strong negative plasma blue-shift (`delta_beta_re < 0`) overpowering the positive Kerr `gamma * P`.
+    assert!(dbeta < -1000.0, "expected FCD-dominated negative delta_beta_re at 1 W in Si, got {dbeta}");
+    assert!(iters <= 8.0, "bordered Newton needed {iters} iterations (expected quadratic convergence)");
+}
+
+#[test]
+fn n9_order2_refined_si3n4_in_silica_nonlinear_modes_matches_gamma() {
+    let g = n9_strip_mesh((0.45e-6, 0.22e-6), &MeshPlan::adaptive(0.15e-6, 0.35));
+    let p_wg = 500.0_f64;
+    let mut s = ProblemSpec::new("ems", 2, "nonlinear_modes");
+    s.study.params = json!({
+        "freq": C0 / 1.55e-6,
+        "n_target": 1.95,
+        "mode_index": 1,
+        "powers_w": [p_wg, 2.0 * p_wg],
+        "rtol": 1e-11
+    });
+    s.materials.insert("clad".into(), MaterialAssign::Props([("eps_r".into(), 1.444_f64.powi(2))].into()));
+    s.materials.insert("core".into(), MaterialAssign::Named("silicon_nitride".into()));
+    let r = n9_solve(&g, &s).expect("order-2 refined Si3N4-in-silica nonlinear_modes");
+
+    let gamma = num_scalar(&r, "gamma (1/(W*m))");
+    let g1 = num_scalar(&r, "delta_beta_re 1 (1/m)") / p_wg;
+    let g2 = num_scalar(&r, "delta_beta_re 2 (1/m)") / (2.0 * p_wg);
+    let iters = num_scalar(&r, "newton_iterations");
+    eprintln!(
+        "N9 refined Si3N4/SiO2 order 2: cells = {}, gamma = {gamma:.6}, dbeta/P = ({g1:.6}, {g2:.6}), newton = {iters}",
+        g.mesh.n_cells()
+    );
+    assert!(gamma > 0.5 && gamma < 5.0, "unexpected Si3N4 gamma = {gamma}");
+    for gp in [g1, g2] {
+        let err = (gp - gamma).abs() / gamma;
+        assert!(err < 5e-3, "delta_beta/P = {gp:.6} vs gamma = {gamma:.6} (rel_err = {:.3}%)", err * 100.0);
+    }
+    assert!(iters <= 12.0, "bordered Newton needed {iters} iterations over two power steps");
+}
+
+fn run_n9_determinism_payload() -> String {
+    let g = n9_strip_mesh((0.25e-6, 0.11e-6), &MeshPlan::adaptive(0.15e-6, 0.35));
+    let r = n9_solve(&g, &n9_si_in_air_spec(2, 1.0)).expect("N9 determinism payload solve");
+    let mut bits = Vec::new();
+    for (_, sc) in &r.scalars {
+        if let Scalar::Num(v) = sc {
+            bits.push(format!("{:016x}", v.to_bits()));
+        }
+    }
+    for f in &r.solutions[0].fields {
+        for &v in f.values.iter().take(32) {
+            bits.push(format!("{:016x}", v.to_bits()));
+        }
+    }
+    bits.join(",")
+}
+
+#[test]
+fn n9_order2_nonlinear_modes_thread_count_determinism_nyx_threads_1_vs_8() {
+    if let Ok(tag) = std::env::var("NYX_N9_DET_WORKER") {
+        println!("NYX_N9_BITS[{tag}]={}", run_n9_determinism_payload());
+        return;
+    }
+    let exe = std::env::current_exe().expect("test binary path");
+    let run_sub = |threads: usize| -> String {
+        let out = Command::new(&exe)
+            .arg("--exact")
+            .arg("fr41_nonlinear::n9_order2_nonlinear_modes_thread_count_determinism_nyx_threads_1_vs_8")
+            .arg("--nocapture")
+            .env("NYX_THREADS", threads.to_string())
+            .env("NYX_N9_DET_WORKER", threads.to_string())
+            .output()
+            .expect("spawn N9 determinism subprocess");
+        assert!(
+            out.status.success(),
+            "subprocess NYX_THREADS={threads} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let prefix = format!("NYX_N9_BITS[{threads}]=");
+        stdout.lines().find_map(|l| l.strip_prefix(&prefix)).expect("N9 determinism payload line").to_string()
+    };
+    let b1 = run_sub(1);
+    let b8 = run_sub(8);
+    assert_eq!(b1, b8, "order-2 nonlinear_modes outputs must be bit-identical between NYX_THREADS=1 and 8");
+}
