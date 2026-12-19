@@ -24,6 +24,6 @@ namespace NyxBinary
 set_option maxRecDepth 2000000 in
 /-- The bytes of the stock-linked ELF `../../Elf/nyx_fv_mixed_cli.elf`. -/
 noncomputable def nyxFvMixedElfBytes : List (BitVec 8) :=
-  file_bytes% "../../Elf/nyx_fv_mixed_cli.elf" sha256 "98859f1389859884faff6afdd56e40bbe74dd39374121d16c8f6686c8f2ea8a5"
+  file_bytes% "../../Elf/nyx_fv_mixed_cli.elf" sha256 "c09ff8467c34d649c4c10b7d5dd5540e459407e5754b493675827fb9ddae16de"
 
 end NyxBinary

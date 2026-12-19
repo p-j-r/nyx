@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "femcore"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "faer",
  "flate2",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "geom"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
 ]

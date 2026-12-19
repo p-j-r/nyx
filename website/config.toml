@@ -20,7 +20,7 @@ include_description = true
 include_content = true
 
 [extra]
-version = "v0.8.0"
+version = "v0.8.1"
 repo_url = "https://github.com/p-j-r/nyx"
 licence = "AGPL-3.0-only OR LicenseRef-nyx-Commercial"
 catalog_hash = "b3:d9a31ae1e3c00747e3d38c06e2ec351d"

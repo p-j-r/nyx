@@ -280,6 +280,73 @@ fn pinched_polyhedral_overlay_stays_closed_and_balanced() {
     }
 }
 
+#[test]
+fn near_coplanar_cut_polyhedral_overlay_stays_closed_or_refuses() {
+    let boxes = [
+        (0.0, 1e-9, 0.0, 0.5, 0.5, 0.5, 0.0, 0u8),
+        (0.0, 0.0, 0.0, 1.22364265870813, 0.5, 0.5, 87.28929453177629, 1u8),
+    ];
+    let mut m = Model::new_3d();
+    let ids: Vec<FeatureId> = boxes
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y, z, a, b, c, deg, ax))| {
+            let bx = m.box_(&format!("b{i}"), (x, y, z), (x + a, y + b, z + c));
+            let axis = [Axis::X, Axis::Y, Axis::Z][ax as usize];
+            m.transform(
+                &format!("t{i}"),
+                bx,
+                vec![TStep::Rotate { axis, deg: deg.into(), about: [x.into(), y.into(), z.into()] }],
+            )
+        })
+        .collect();
+    let mut regs: Vec<(String, FeatureId)> = ids.iter().enumerate().map(|(i, &id)| (format!("R{i}"), id)).collect();
+    let u = m.union("u", &ids[..2]);
+    regs.push(("X".into(), u));
+    let regs: Vec<(&str, FeatureId)> = regs.iter().map(|(n, i)| (n.as_str(), *i)).collect();
+    m.overlay(&regs);
+    m.cut("sym", (0.0, 1.0, -1.0), 1.2047326152874764, Keep::Below);
+    if let Some(ev) = ok_or_refusal(m.eval(Tier::Complex)) {
+        ev.complex().check().unwrap();
+        for r in ev.regions() {
+            assert!(r.measure >= 0.0);
+        }
+    }
+}
+
+#[test]
+fn disjoint_near_coplanar_cut_polyhedral_overlay_succeeds() {
+    let boxes = [
+        (10.0, 1e-9, 0.0, 0.5, 0.5, 0.5, 0.0, 0u8),
+        (0.0, 0.0, 0.0, 1.22364265870813, 0.5, 0.5, 87.28929453177629, 1u8),
+    ];
+    let mut m = Model::new_3d();
+    let ids: Vec<FeatureId> = boxes
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y, z, a, b, c, deg, ax))| {
+            let bx = m.box_(&format!("b{i}"), (x, y, z), (x + a, y + b, z + c));
+            let axis = [Axis::X, Axis::Y, Axis::Z][ax as usize];
+            m.transform(
+                &format!("t{i}"),
+                bx,
+                vec![TStep::Rotate { axis, deg: deg.into(), about: [x.into(), y.into(), z.into()] }],
+            )
+        })
+        .collect();
+    let mut regs: Vec<(String, FeatureId)> = ids.iter().enumerate().map(|(i, &id)| (format!("R{i}"), id)).collect();
+    let u = m.union("u", &ids[..2]);
+    regs.push(("X".into(), u));
+    let regs: Vec<(&str, FeatureId)> = regs.iter().map(|(n, i)| (n.as_str(), *i)).collect();
+    m.overlay(&regs);
+    m.cut("sym", (0.0, 1.0, -1.0), 1.2047326152874764, Keep::Below);
+    let ev = m.eval(Tier::Complex).unwrap();
+    ev.complex().check().unwrap();
+    for r in ev.regions() {
+        assert!(r.measure >= 0.0);
+    }
+}
+
 mod vvuq_expansion {
     use geom::error::GeomError;
     use geom::eval::Tier;

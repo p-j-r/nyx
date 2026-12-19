@@ -26,7 +26,7 @@ import threading
 import time
 from typing import Any, Iterator
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 PROTOCOL_VERSION = 1
 
 _STDERR_MAX_BYTES = 64 * 1024
