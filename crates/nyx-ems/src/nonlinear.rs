@@ -46,7 +46,7 @@ use femcore::edge::{cell_data, edge_basis, tri_g};
 use femcore::fem::{geometry, quad_rule, shape, CurvedTet};
 use femcore::fem_mixed::{lagrange_nloc, lagrange_shape_into, quad_rule_mixed, IsoparametricCell, LagrangeSpace};
 use femcore::fields::{local_bary, node_average, CellFields};
-use femcore::linalg::csr::{c, RCsr, C};
+use femcore::linalg::csr::{c, CCsr, RCsr, C};
 use femcore::linalg::direct::{Definiteness, ShiftedFactorization, ShiftedSolver, SingularRecovery};
 use femcore::linalg::ksp::{Gmres, GmresOptions, PcSide, Tolerances};
 use femcore::linalg::linop::{FnOperator, Preconditioner};
@@ -611,6 +611,67 @@ impl Preconditioner<f64> for FactoredRealPc {
 fn join_real_to_complex(r: &[f64]) -> Vec<C> {
     let n = r.len() / 2;
     (0..n).map(|i| c(r[2 * i], r[2 * i + 1])).collect()
+}
+
+/// Error-free product `a * b = p + e` using exact FMA (`f64::mul_add`).
+#[inline]
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    let e = a.mul_add(b, -p);
+    (p, e)
+}
+
+/// Error-free sum `a + b = s + e` (Knuth 2Sum).
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    let e = (a - (s - v)) + (b - v);
+    (s, e)
+}
+
+/// Deterministic compensated linear residual `(A y - rhs)` written as interleaved `[re, im]`
+/// pairs into `out_re_im` using 106-bit double-double accumulation in serial CSR index order
+/// (`ADR 11`). Eliminates `f64` cancellation noise on high-contrast Ruiz + waveport DtN blocks
+/// where `||A|| * ||y|| >> ||rhs||`.
+fn eval_linear_residual_compensated(a_lin: &CCsr, y: &[C], rhs: &[C], out_re_im: &mut [f64]) {
+    let n = a_lin.nrows();
+    debug_assert_eq!(rhs.len(), n);
+    debug_assert_eq!(out_re_im.len(), 2 * n);
+    for r in 0..n {
+        let mut re_hi = -rhs[r].re;
+        let mut re_lo = 0.0_f64;
+        let mut im_hi = -rhs[r].im;
+        let mut im_lo = 0.0_f64;
+        let (cols, vals) = a_lin.row(r);
+        for (&col, &val) in cols.iter().zip(vals) {
+            let yc = y[col as usize];
+            let (vr, vi) = (val.re, val.im);
+            let (yr, yi) = (yc.re, yc.im);
+
+            let (p, pe) = two_prod(vr, yr);
+            let (s, se) = two_sum(re_hi, p);
+            re_hi = s;
+            re_lo += se + pe;
+
+            let (p, pe) = two_prod(-vi, yi);
+            let (s, se) = two_sum(re_hi, p);
+            re_hi = s;
+            re_lo += se + pe;
+
+            let (p, pe) = two_prod(vr, yi);
+            let (s, se) = two_sum(im_hi, p);
+            im_hi = s;
+            im_lo += se + pe;
+
+            let (p, pe) = two_prod(vi, yr);
+            let (s, se) = two_sum(im_hi, p);
+            im_hi = s;
+            im_lo += se + pe;
+        }
+        out_re_im[2 * r] = re_hi + re_lo;
+        out_re_im[2 * r + 1] = im_hi + im_lo;
+    }
 }
 
 fn clone_problem_at_freq(problem: &Problem, freq_hz: f64) -> Result<Problem, String> {
@@ -1260,12 +1321,7 @@ pub fn eval_chi3_residual_and_jacobian(
 
     let y_c = join_real_to_complex(y_real);
     let a_lin = h0.assemble_matrix_at(omega);
-    let ay = a_lin.matvec(&y_c);
-    for r in 0..nsys {
-        let diff = ay[r] - rhs_hat[r];
-        res_out[2 * r] = diff.re;
-        res_out[2 * r + 1] = diff.im;
-    }
+    eval_linear_residual_compensated(&a_lin, &y_c, rhs_hat, &mut res_out[..2 * nsys]);
 
     let pat = asm.single_pattern.as_ref();
     if let (Some(jv), Some(p)) = (jac_vals.as_deref_mut(), pat) {
@@ -2026,14 +2082,9 @@ pub fn eval_chi2_residual_and_jacobian(
     for m in 0..m_cnt {
         let h = &asm.harmonics[m];
         let a_lin = h.assemble_matrix_at(omegas[m]);
-        let ay = a_lin.matvec(&y_c[m]);
         let base_r = offsets[m];
         let base_c = c_offsets[m];
-        for r in 0..h.n_sys() {
-            let diff = ay[r] - rhs_hats[m][r];
-            res_out[base_r + 2 * r] = diff.re;
-            res_out[base_r + 2 * r + 1] = diff.im;
-        }
+        eval_linear_residual_compensated(&a_lin, &y_c[m], &rhs_hats[m], &mut res_out[base_r..base_r + 2 * h.n_sys()]);
         if let (Some(jv), Some(p)) = (jac_vals.as_deref_mut(), pat) {
             for r in 0..h.n_sys() {
                 let (cols, vals) = a_lin.row(r);
@@ -2669,9 +2720,11 @@ fn solve_multi_harmonic_coupled(
             continue;
         }
 
-        // Fast undepleted seed on step 0 (solves undepleted sequential linear/coupled step in 1-2 iterations as warm start!):
+        // For JFNK, seed step 0 with one exact linear solve; for Newton, start directly from
+        // `y_prev = 0` so iteration 1 computes the identical linear step while reusing symbolic LU
+        // and preserving the true uncollapsed initial residual norm `f0 = ||rhs||`.
         let mut y_init = y_prev.clone();
-        if step_idx == 0 {
+        if step_idx == 0 && spec.nl_solver == NonlinearSolverKind::Jfnk {
             let mut seed_res = vec![0.0; n_tot_real];
             let mut j0_vals = pat.zero_values();
             eval_chi2_residual_and_jacobian(asm, &y_init, &rhs_hats, false, &mut seed_res, Some(&mut j0_vals));
@@ -5324,4 +5377,49 @@ pub fn compute_eo_vpi(
         confinement_eo_domains,
         eo_gap_overlap_gamma,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compensated_linear_residual_beats_naive_matvec_on_high_contrast_csr() {
+        // Row 0 checks error-free product accumulation across terms whose exact products exceed
+        // 53 bits: (2^27 + 1)*(2^27 + 3) - (2^27 + 2)*(2^27 + 2) = -1, while naive f64 rounds
+        // both products to 2^54 + 4*2^27 + 4 and cancels to 0.
+        // Row 1 checks order-independent absorption on a high-contrast row (1e7 * 2^27 ~ 1.34e15
+        // with ulp = 0.25) where naive f64 loses an O(1e-2) interior term entirely.
+        let k = 134_217_728.0_f64;
+        let triplets = vec![
+            (0, 0, c(k + 1.0, 0.0)),
+            (0, 1, c(-(k + 2.0), 0.0)),
+            (0, 2, c(0.0, 3.0)),
+            (1, 2, c(1.0e7, -1.0e7)),
+            (1, 3, c(0.04, -0.05)),
+            (1, 4, c(1.0e7, -1.0e7)),
+        ];
+        let a_lin = CCsr::from_triplets(2, 5, &triplets).unwrap();
+        let y = vec![c(k + 3.0, k + 1.0), c(k + 2.0, k + 3.0), c(k, 0.0), c(1.0, 0.0), c(-k, 0.0)];
+        let rhs = vec![c(-1.0, -5.0), c(0.03, -0.07)];
+        let exact_res = [c(0.0, 0.0), c(0.01, 0.02)];
+
+        let mut res_comp = vec![0.0; 4];
+        eval_linear_residual_compensated(&a_lin, &y, &rhs, &mut res_comp);
+
+        let ay_naive = a_lin.matvec(&y);
+        let err_comp =
+            (0..2).map(|r| (c(res_comp[2 * r], res_comp[2 * r + 1]) - exact_res[r]).norm_sqr()).sum::<f64>().sqrt();
+        let err_naive = (0..2).map(|r| ((ay_naive[r] - rhs[r]) - exact_res[r]).norm_sqr()).sum::<f64>().sqrt();
+        let rhs_norm = rhs.iter().map(|z| z.norm_sqr()).sum::<f64>().sqrt();
+
+        assert!(
+            err_comp < 1e-13 * rhs_norm,
+            "compensated residual error {err_comp:e} exceeded tolerance for rhs_norm {rhs_norm:e}"
+        );
+        assert!(
+            err_comp * 1e12 < err_naive,
+            "expected compensated residual ({err_comp:e}) to dramatically beat naive matvec ({err_naive:e})"
+        );
+    }
 }
