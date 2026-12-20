@@ -386,7 +386,7 @@ jobs:
           cargo build --release -p nyx-connect --example fake_mcp
 
       - name: Run ignored deep verification suite
-        run: cargo test --release --workspace -- --ignored
+        run: cargo test --release --workspace -- --ignored --test-threads=1
 
       - name: Cross-OS NYX_THREADS={1,4} & NYX_FACTOR_THREADS={1,4} determinism matrix
         shell: bash

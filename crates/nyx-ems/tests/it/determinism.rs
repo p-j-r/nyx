@@ -465,10 +465,10 @@ fn tier_b_over_60k_ems_cavity_and_driven_match_residual_and_qoi_across_factor_th
 /// rejected as singular by the post-factor probe although `LBL^T` solves it to `3.5e-14`. It must now solve accurately and agree
 /// with `LBL^T` on `|S21|`.
 #[test]
-#[ignore = "Tier B (>100k DOFs) general-LU false-singularity regression (~3.3 GB peak); run in Tier 3 with -- --ignored"]
+#[ignore = "Tier B (>100k DOFs) general-LU false-singularity regression (~3.1 GiB peak); run in Tier 3 with -- --ignored"]
 fn tier_b_driven_general_lu_has_no_false_singularity_and_matches_lblt() {
-    let (a, l, b): (f64, f64, f64) = (0.04, 0.03, 0.02);
-    let mesh = common::block(a, l, b, 15, 11, 9);
+    let (a, l, b): (f64, f64, f64) = (0.04, 0.63, 0.02);
+    let mesh = common::block(a, l, b, 6, 95, 3);
     let driven = |solver: &str| {
         let mut p = Problem::new(
             Study::Driven {
