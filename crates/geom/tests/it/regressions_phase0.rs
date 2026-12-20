@@ -376,15 +376,25 @@ fn extra_3d_coverage_cone_sheet_pml_periodic_non_z_and_check_topo_fast() {
     let diff_pc = phc.difference("pc", slab, &[grid]);
     phc.overlay(&[("slab", diff_pc)]);
     let ev_phc = Evaluator::new().eval(&phc.list, Tier::Complex).unwrap();
-    let t_eval = std::time::Instant::now();
-    for _ in 0..5 {
-        std::hint::black_box(Evaluator::new().eval(&phc.list, Tier::Complex).unwrap());
-    }
-    let eval_ns = t_eval.elapsed().as_nanos() as f64 / 5.0;
-    let t_topo = std::time::Instant::now();
-    for _ in 0..50 {
-        std::hint::black_box(ev_phc.complex().check_topo()).unwrap();
-    }
-    let topo_ns = t_topo.elapsed().as_nanos() as f64 / 50.0;
+    // Warm up check_topo(), then take minimum-of-batches timings so OS scheduler
+    // preemptions on contended CI runners cannot spuriously inflate the wall-clock
+    // ratio while still strictly enforcing the < 2% CPU-work budget.
+    std::hint::black_box(ev_phc.complex().check_topo()).unwrap();
+    let eval_ns = (0..5)
+        .map(|_| {
+            let t = std::time::Instant::now();
+            std::hint::black_box(Evaluator::new().eval(&phc.list, Tier::Complex).unwrap());
+            t.elapsed().as_nanos() as f64
+        })
+        .fold(f64::INFINITY, f64::min);
+    let topo_ns = (0..9)
+        .map(|_| {
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                std::hint::black_box(ev_phc.complex().check_topo()).unwrap();
+            }
+            t.elapsed().as_nanos() as f64 / 20.0
+        })
+        .fold(f64::INFINITY, f64::min);
     assert!(topo_ns < 0.02 * eval_ns, "check_topo overhead too high: {topo_ns:.0} ns vs eval {eval_ns:.0} ns");
 }
