@@ -964,3 +964,179 @@ pub(crate) fn assemble_waveguide_piezo_mixed(
     }
     Ok((kc.to_csr(), mc.to_csr(), cc.map(|x| x.to_csr())))
 }
+
+#[inline]
+fn accumulate_waveguide_piezo_energy_qp(
+    nloc: usize,
+    mat: &PiezoCellMat,
+    beta: C,
+    w_da: f64,
+    vals: &[f64],
+    gx_gz: &[(f64, f64)],
+    u_cell: &[C],
+    p_cell: &[C],
+) -> (f64, f64) {
+    let mut ue = 0.0;
+    let mut ud = 0.0;
+    if mat.mech_active {
+        // Voigt order: 0 xx, 1 zz, 2 yy, 3 xz, 4 zy, 5 xy ; comp 0 u_x, 1 u_z, 2 u_y
+        let mut s = [c(0.0, 0.0); 6];
+        for a in 0..nloc {
+            let (gx, gz) = gx_gz[a];
+            let nv = vals[a];
+            let ux = u_cell[a];
+            let uz = u_cell[nloc + a];
+            let uy = u_cell[2 * nloc + a];
+            s[0] += ux * gx;
+            s[1] += uz * gz;
+            s[2] += uy * (beta * nv);
+            s[3] += ux * gz + uz * gx;
+            s[4] += uy * gz + uz * (beta * nv);
+            s[5] += uy * gx + ux * (beta * nv);
+        }
+        for i in 0..6 {
+            let mut cs = c(0.0, 0.0);
+            for j in 0..6 {
+                cs += s[j] * mat.c6[i][j];
+            }
+            ue += 0.5 * (s[i].conj() * cs).re;
+        }
+    }
+    if mat.elec_active {
+        let mut gp = [c(0.0, 0.0); 3];
+        for a in 0..nloc {
+            let (gx, gz) = gx_gz[a];
+            let pa = p_cell[a];
+            gp[0] += pa * gx;
+            gp[1] += pa * gz;
+            gp[2] += pa * (beta * vals[a]);
+        }
+        for i in 0..3 {
+            let mut ep = c(0.0, 0.0);
+            for j in 0..3 {
+                ep += gp[j] * mat.eps_re[i][j];
+            }
+            ud += 0.5 * (gp[i].conj() * ep).re;
+        }
+    }
+    (w_da * ue, w_da * ud)
+}
+
+/// Computes per-mode `(U_e, U_d)` elastic and dielectric energies over non-PML cells for
+/// 4-block `(u_x, u_z, u_y, phi)` waveguide / generalized plane-strain piezoelectric modes.
+pub(crate) fn piezo_mode_energies_simplex(
+    mesh: &Discretisation,
+    mats: &[PiezoCellMat],
+    pml_cells: &[bool],
+    order: usize,
+    q: f64,
+    vectors: &[Vec<C>],
+) -> Vec<(f64, f64)> {
+    let n1 = mesh.n_dofs(order);
+    let re = RefElement::new(2, order, if order > 1 { 2 * (order - 1) } else { 1 });
+    let geo = geometry(mesh);
+    let nloc = re.nloc;
+    let beta = c(0.0, -q);
+    let mut grad = vec![0.0; nloc * 2];
+    let mut gx_gz = vec![(0.0, 0.0); nloc];
+    let mut dofs = Vec::new();
+    let mut u_cell = vec![c(0.0, 0.0); 3 * nloc];
+    let mut p_cell = vec![c(0.0, 0.0); nloc];
+    let mut out = vec![(0.0, 0.0); vectors.len()];
+
+    for ci in 0..mesh.n_cells() {
+        if pml_cells.get(ci).copied().unwrap_or(false) {
+            continue;
+        }
+        let mat = &mats[ci];
+        if !mat.mech_active && !mat.elec_active {
+            continue;
+        }
+        mesh.cell_dofs(ci, order, &mut dofs);
+        let vol = geo.vol[ci];
+        for qp in 0..re.w.len() {
+            shape_gradients(&re, &geo, ci, qp, &mut grad);
+            for a in 0..nloc {
+                gx_gz[a] = (grad[a * 2], grad[a * 2 + 1]);
+            }
+            let w_da = re.w[qp] * vol;
+            for (m, vec_m) in vectors.iter().enumerate() {
+                for a in 0..nloc {
+                    let gd = dofs[a];
+                    u_cell[a] = vec_m[gd];
+                    u_cell[nloc + a] = vec_m[n1 + gd];
+                    u_cell[2 * nloc + a] = vec_m[2 * n1 + gd];
+                    p_cell[a] = vec_m[3 * n1 + gd];
+                }
+                let (de, dd) =
+                    accumulate_waveguide_piezo_energy_qp(nloc, mat, beta, w_da, &re.n[qp], &gx_gz, &u_cell, &p_cell);
+                out[m].0 += de;
+                out[m].1 += dd;
+            }
+        }
+    }
+    out
+}
+
+/// Native mixed-cell version of [`piezo_mode_energies_simplex`].
+pub(crate) fn piezo_mode_energies_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    mats: &[PiezoCellMat],
+    pml_cells: &[bool],
+    q: f64,
+    vectors: &[Vec<C>],
+) -> Vec<(f64, f64)> {
+    let space = dof_map.space;
+    let order = space.order();
+    let n1 = dof_map.n_dofs;
+    let beta = c(0.0, -q);
+    let (mut vals, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut gx_gz = Vec::new();
+    let mut u_cell = Vec::new();
+    let mut p_cell = Vec::new();
+    let mut out = vec![(0.0, 0.0); vectors.len()];
+
+    for ci in 0..mixed.n_cells() {
+        if pml_cells.get(ci).copied().unwrap_or(false) {
+            continue;
+        }
+        let mat = &mats[ci];
+        if !mat.mech_active && !mat.elec_active {
+            continue;
+        }
+        let ct = mixed.cell_type(ci);
+        let iso = IsoparametricCell::from_mesh(mixed, ci);
+        let deg = if iso.curved { 2 * order + 2 } else { 2 * order };
+        let rule = quad_rule_mixed(ct, deg);
+        let cdofs = dof_map.cell_dofs(ci);
+        let nloc = cdofs.len();
+        gx_gz.resize(nloc, (0.0, 0.0));
+        u_cell.resize(3 * nloc, c(0.0, 0.0));
+        p_cell.resize(nloc, c(0.0, 0.0));
+
+        for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+            let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+            lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+            for a in 0..nloc {
+                let gp = jg.map_grad(dxi[a]);
+                gx_gz[a] = (gp[0], gp[1]);
+            }
+            let w_da = wq * jg.det.abs();
+            for (m, vec_m) in vectors.iter().enumerate() {
+                for a in 0..nloc {
+                    let gd = cdofs[a];
+                    u_cell[a] = vec_m[gd];
+                    u_cell[nloc + a] = vec_m[n1 + gd];
+                    u_cell[2 * nloc + a] = vec_m[2 * n1 + gd];
+                    p_cell[a] = vec_m[3 * n1 + gd];
+                }
+                let (de, dd) =
+                    accumulate_waveguide_piezo_energy_qp(nloc, mat, beta, w_da, &vals, &gx_gz, &u_cell, &p_cell);
+                out[m].0 += de;
+                out[m].1 += dd;
+            }
+        }
+    }
+    out
+}

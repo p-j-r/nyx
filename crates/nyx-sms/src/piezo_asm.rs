@@ -64,6 +64,8 @@ pub struct PiezoTerminal {
 #[derive(Clone, Debug)]
 pub struct PiezoConstraints {
     pub d: usize,
+    /// Number of mechanical displacement components per node (`3` for 2D `plane = "generalized"`, else `d`).
+    pub n_mech_comp: usize,
     pub n1: usize,
     /// Number of scalar Lagrange nodes carrying mechanical displacement DOFs `u` (`n_u_nodes <= n1`).
     /// Equal to `n1` on all-solid models; strictly smaller when non-solid dielectric/vacuum domains exist.
@@ -96,13 +98,13 @@ impl PiezoConstraints {
         self.n_u_nodes < self.n1
     }
 
-    /// Expands a mechanical vector of length `d * n_u_nodes` (`n_mech`) to full-mesh nodal layout `d * n1`.
+    /// Expands a mechanical vector of length `n_mech_comp * n_u_nodes` (`n_mech`) to full-mesh nodal layout `n_mech_comp * n1`.
     pub fn expand_u_full_nodes<T: Copy>(&self, u_sub: &[T], zero: T) -> Vec<T> {
         if self.n_u_nodes == self.n1 {
             return u_sub[..self.n_mech].to_vec();
         }
-        let mut out = vec![zero; self.d * self.n1];
-        for comp in 0..self.d {
+        let mut out = vec![zero; self.n_mech_comp * self.n1];
+        for comp in 0..self.n_mech_comp {
             let src_base = comp * self.n_u_nodes;
             let dst_base = comp * self.n1;
             for (u_idx, &gd) in self.u_nodes.iter().enumerate() {
@@ -112,21 +114,21 @@ impl PiezoConstraints {
         out
     }
 
-    /// Restricts a full-mesh vector of length `d * n1` (or `(d + 1) * n1`) to the active `u` submesh (`n_mech` or `n_tot`).
+    /// Restricts a full-mesh vector of length `n_mech_comp * n1` (or `(n_mech_comp + 1) * n1`) to the active `u` submesh (`n_mech` or `n_tot`).
     pub fn restrict_full_vec(&self, v_full: &[f64]) -> Vec<f64> {
         if self.n_u_nodes == self.n1 {
             return v_full.to_vec();
         }
-        let has_phi = v_full.len() == (self.d + 1) * self.n1;
+        let has_phi = v_full.len() == (self.n_mech_comp + 1) * self.n1;
         let mut out = Vec::with_capacity(if has_phi { self.n_tot } else { self.n_mech });
-        for comp in 0..self.d {
+        for comp in 0..self.n_mech_comp {
             let base = comp * self.n1;
             for &gd in &self.u_nodes {
                 out.push(v_full[base + gd]);
             }
         }
         if has_phi {
-            out.extend_from_slice(&v_full[self.d * self.n1..(self.d + 1) * self.n1]);
+            out.extend_from_slice(&v_full[self.n_mech_comp * self.n1..(self.n_mech_comp + 1) * self.n1]);
         }
         out
     }
@@ -157,7 +159,7 @@ impl PiezoConstraints {
         femcore::linalg::csr::Csr::from_raw(self.n_u_nodes, self.n_u_nodes, indptr, indices, values)
     }
 
-    /// Restricts a full-mesh `d * n1` mechanical CSR matrix to the `n_mech x n_mech` solid `u` submesh.
+    /// Restricts a full-mesh `n_mech_comp * n1` mechanical CSR matrix to the `n_mech x n_mech` solid `u` submesh.
     pub fn restrict_mech_csr<T: femcore::linalg::scalar::Scalar>(
         &self,
         a: &femcore::linalg::csr::Csr<T>,
@@ -169,7 +171,7 @@ impl PiezoConstraints {
         indptr.push(0);
         let mut indices = Vec::new();
         let mut values = Vec::new();
-        for comp_r in 0..self.d {
+        for comp_r in 0..self.n_mech_comp {
             let r_base = comp_r * self.n1;
             for &gd_r in &self.u_nodes {
                 let r_full = r_base + gd_r;
@@ -188,6 +190,64 @@ impl PiezoConstraints {
             }
         }
         femcore::linalg::csr::Csr::from_raw(self.n_mech, self.n_mech, indptr, indices, values)
+    }
+
+    /// Restricts a full-mesh `(n_mech_comp + 1) * n1` coupled piezo CSR matrix (`[u; phi]`)
+    /// to `(n_mech + n1) x (n_mech + n1)` by keeping only active `u_nodes` in the mechanical block.
+    pub fn restrict_coupled_csr<T: femcore::linalg::scalar::Scalar>(
+        &self,
+        a: &femcore::linalg::csr::Csr<T>,
+    ) -> femcore::linalg::csr::Csr<T> {
+        if self.n_u_nodes == self.n1 {
+            return a.clone();
+        }
+        let full_mech = self.n_mech_comp * self.n1;
+        let map_col = |c_full: usize| -> Option<usize> {
+            if c_full < full_mech {
+                let comp_c = c_full / self.n1;
+                let uc = self.node_to_u[c_full % self.n1];
+                (uc != usize::MAX).then_some(comp_c * self.n_u_nodes + uc)
+            } else {
+                Some(self.n_mech + (c_full - full_mech))
+            }
+        };
+        let mut indptr = Vec::with_capacity(self.n_tot + 1);
+        indptr.push(0);
+        let mut indices = Vec::new();
+        let mut values = Vec::new();
+        for comp_r in 0..self.n_mech_comp {
+            let r_base = comp_r * self.n1;
+            for &gd_r in &self.u_nodes {
+                let (cols, vals) = a.row(r_base + gd_r);
+                for (&col_u32, &val) in cols.iter().zip(vals) {
+                    if let Some(mc) = map_col(col_u32 as usize) {
+                        indices.push(mc);
+                        values.push(val);
+                    }
+                }
+                indptr.push(indices.len());
+            }
+        }
+        for node_r in 0..self.n1 {
+            let (cols, vals) = a.row(full_mech + node_r);
+            for (&col_u32, &val) in cols.iter().zip(vals) {
+                if let Some(mc) = map_col(col_u32 as usize) {
+                    indices.push(mc);
+                    values.push(val);
+                }
+            }
+            indptr.push(indices.len());
+        }
+        femcore::linalg::csr::Csr::from_raw(self.n_tot, self.n_tot, indptr, indices, values)
+    }
+}
+
+#[inline]
+fn mech_axes(dim: usize, n_mech_comp: usize) -> &'static [usize] {
+    if dim == 2 && n_mech_comp == 3 {
+        &[0, 2, 1]
+    } else {
+        wafer_axes(dim)
     }
 }
 
@@ -359,8 +419,13 @@ fn build_piezo_constraints(
     ie_robin_nodes: Vec<usize>,
     periodic_rels: Vec<(usize, usize, C)>,
 ) -> Result<PiezoConstraints, String> {
+    let n_mech_comp = if dim == 2 && spec.plane == Plane::Generalized && matches!(spec.study, Study::Driven { .. }) {
+        3
+    } else {
+        dim
+    };
     let (n_u_nodes, u_nodes, node_to_u) = build_u_submesh_ref(n1, cell_labels, mats, get_cell_dofs);
-    let n_mech = dim * n_u_nodes;
+    let n_mech = n_mech_comp * n_u_nodes;
     let n_tot = n_mech + n1;
     let conductor_domains = spec.conductor_domains();
 
@@ -372,7 +437,7 @@ fn build_piezo_constraints(
     for &node in &outer_clamped_nodes {
         let u_idx = node_to_u[node];
         if u_idx != usize::MAX {
-            for comp in 0..dim {
+            for comp in 0..n_mech_comp {
                 let gd = comp * n_u_nodes + u_idx;
                 fixed_vals.push((gd, c(0.0, 0.0)));
                 mech_fixed.push((gd, c(0.0, 0.0)));
@@ -381,7 +446,7 @@ fn build_piezo_constraints(
         fixed_vals.push((n_mech + node, c(0.0, 0.0)));
     }
 
-    let axes = wafer_axes(dim);
+    let axes = mech_axes(dim, n_mech_comp);
     for bc in &spec.bcs {
         if let BcKind::Fixed { fixed, values } = &bc.kind {
             let bd = get_boundary_dofs(&bc.labels);
@@ -401,12 +466,12 @@ fn build_piezo_constraints(
         }
     }
 
-    // Separate Floquet periodic relations between mechanical (`0..dim` on `u_nodes`) and electrical (`dim` on `0..n1`) blocks
+    // Separate Floquet periodic relations between mechanical (`0..n_mech_comp` on `u_nodes`) and electrical (`n_mech_comp` on `0..n1`) blocks
     for &(dest_raw, src_raw, fac) in &periodic_rels {
         let comp = dest_raw / n1;
         let dest_node = dest_raw % n1;
         let src_node = src_raw % n1;
-        if comp < dim {
+        if comp < n_mech_comp {
             let ud = node_to_u[dest_node];
             let us = node_to_u[src_node];
             if ud != usize::MAX && us != usize::MAX {
@@ -796,6 +861,7 @@ fn build_piezo_constraints(
 
     Ok(PiezoConstraints {
         d: dim,
+        n_mech_comp,
         n1,
         n_u_nodes,
         u_nodes,
@@ -2659,7 +2725,14 @@ fn assemble_damping_mech_simplex_ref(
                 &rho_owned
             }
         };
-        let cl = constraints.restrict_mech_csr(&damping_matrix(mesh, &c6_arr, rho_arr, lrb_labels, spec.order, d));
+        let cl = constraints.restrict_mech_csr(&damping_matrix(
+            mesh,
+            &c6_arr,
+            rho_arr,
+            lrb_labels,
+            spec.order,
+            constraints.n_mech_comp,
+        ));
         let cl_sc = if d == 2 { thk } else { 1.0 };
         c_uu_c = CCsr::axpby(c(1.0, 0.0), &c_uu_c, c(cl_sc, 0.0), &cl.to_complex());
     }
@@ -2722,8 +2795,15 @@ fn assemble_damping_mech_mixed_ref(
                 &rho_owned
             }
         };
-        let cl =
-            constraints.restrict_mech_csr(&damping_matrix_mixed(mixed, dof_map, &c6_arr, rho_arr, lrb_labels, d, thk));
+        let cl = constraints.restrict_mech_csr(&damping_matrix_mixed(
+            mixed,
+            dof_map,
+            &c6_arr,
+            rho_arr,
+            lrb_labels,
+            constraints.n_mech_comp,
+            thk,
+        ));
         c_uu_c = CCsr::axpby(c(1.0, 0.0), &c_uu_c, c(1.0, 0.0), &cl.to_complex());
     }
     c_uu_c
@@ -3264,6 +3344,11 @@ pub(crate) fn assemble_piezo_driven_simplex(mesh: &SimplexMesh, spec: &Problem) 
     let spec = crate::solid::maybe_resolve_symmetry_simplex(mesh, spec, &mut spec_owned)?;
 
     let d = mesh.dim;
+    if spec.plane == Plane::Generalized && d != 2 {
+        return Err("plane = 'generalized' driven study requires a 2D mesh".into());
+    }
+    let is_gen_2d = d == 2 && spec.plane == Plane::Generalized;
+    let n_mech_comp = if is_gen_2d { 3 } else { d };
     let order = spec.order;
     let n1 = mesh.n_dofs(order);
     let thk = if d == 2 { spec.thickness } else { 1.0 };
@@ -3291,7 +3376,7 @@ pub(crate) fn assemble_piezo_driven_simplex(mesh: &SimplexMesh, spec: &Problem) 
     let mut periodic_rels = Vec::new();
     for p in &spec.periodic {
         let mt = match_vertices(mesh, p)?;
-        periodic_rels.extend(nodal_relations(mesh, order, d + 1, &mt, p.phase)?);
+        periodic_rels.extend(nodal_relations(mesh, order, n_mech_comp + 1, &mt, p.phase)?);
     }
 
     let get_cell = |ci: usize, out: &mut Vec<usize>| {
@@ -3317,49 +3402,80 @@ pub(crate) fn assemble_piezo_driven_simplex(mesh: &SimplexMesh, spec: &Problem) 
         return Err("driven study has no free degrees of freedom after constraints".into());
     }
 
-    let k_full = if any_pml || has_dielectric_loss {
-        assemble_piezo_complex_simplex_ref(
-            mesh,
-            CellRef::Domain(&mat_tbl),
-            order,
-            spec.plane,
-            spec.thickness,
-            &resolved_pml,
-        )
-    } else {
-        assemble_piezo_real_simplex_ref(mesh, CellRef::Domain(&mat_tbl), order, spec.plane, spec.thickness).to_complex()
-    };
-
     let nc = mesh.n_cells();
-    let m_uu_full = if any_pml {
-        constraints.restrict_mech_csr(&assemble_pml_mass_simplex_ref(
+    let (k_full, m_uu_full, c_uu_full) = if is_gen_2d {
+        let cell_mats: Vec<PiezoCellMat> = (0..nc).map(|ci| *mat_tbl.get_cell(&mesh.cell_labels, ci)).collect();
+        let (k_raw, m_raw, c_eta_raw) = crate::waveguide::assemble_waveguide_piezo_simplex(
             mesh,
-            CellRef::Domain(&rho_tbl),
+            &cell_mats,
             order,
-            spec.thickness,
-            &resolved_pml,
-        ))
+            0.0,
+            any_pml.then_some(&resolved_pml),
+        )?;
+        let k_s = k_raw.scaled(c(thk, 0.0));
+        let m_s = m_raw.scaled(c(thk, 0.0));
+        let k_full = constraints.restrict_coupled_csr(&k_s);
+        let m_uu_full = constraints.restrict_mech_csr(&m_s);
+        let mut c_uu_opt = c_eta_raw.map(|ce| constraints.restrict_mech_csr(&ce.scaled(c(thk, 0.0))));
+        if !lrb_labels.is_empty() {
+            let c6_arr: Vec<M6> = cell_mats.iter().map(|m| m.c6).collect();
+            let rho_arr: Vec<f64> = cell_mats.iter().map(|m| m.rho).collect();
+            let cl = constraints
+                .restrict_mech_csr(&damping_matrix(mesh, &c6_arr, &rho_arr, &lrb_labels, order, 3))
+                .to_complex();
+            let cl_s = cl.scaled(c(thk, 0.0));
+            c_uu_opt = Some(match c_uu_opt {
+                Some(ce) => CCsr::axpby(c(1.0, 0.0), &ce, c(1.0, 0.0), &cl_s),
+                None => cl_s,
+            });
+        }
+        (k_full, m_uu_full, c_uu_opt)
     } else {
-        let rho_t: Vec<f64> = (0..nc).map(|ci| *rho_tbl.get_cell(&mesh.cell_labels, ci) * thk).collect();
-        let m1 = constraints.restrict_scalar_csr(&assemble_mass(mesh, order, &rho_t));
-        let blocks: Vec<&RCsr> = (0..d).map(|_| &m1).collect();
-        RCsr::block_diag(&blocks).to_complex()
-    };
+        let k_full = if any_pml || has_dielectric_loss {
+            assemble_piezo_complex_simplex_ref(
+                mesh,
+                CellRef::Domain(&mat_tbl),
+                order,
+                spec.plane,
+                spec.thickness,
+                &resolved_pml,
+            )
+        } else {
+            assemble_piezo_real_simplex_ref(mesh, CellRef::Domain(&mat_tbl), order, spec.plane, spec.thickness)
+                .to_complex()
+        };
 
-    let c_uu_full = if has_damping {
-        Some(assemble_damping_mech_simplex_ref(
-            mesh,
-            spec,
-            &constraints,
-            CellRef::Domain(&mat_tbl),
-            CellRef::Domain(&rho_tbl),
-            &lrb_labels,
-            has_visc,
-            any_pml,
-            &resolved_pml,
-        ))
-    } else {
-        None
+        let m_uu_full = if any_pml {
+            constraints.restrict_mech_csr(&assemble_pml_mass_simplex_ref(
+                mesh,
+                CellRef::Domain(&rho_tbl),
+                order,
+                spec.thickness,
+                &resolved_pml,
+            ))
+        } else {
+            let rho_t: Vec<f64> = (0..nc).map(|ci| *rho_tbl.get_cell(&mesh.cell_labels, ci) * thk).collect();
+            let m1 = constraints.restrict_scalar_csr(&assemble_mass(mesh, order, &rho_t));
+            let blocks: Vec<&RCsr> = (0..d).map(|_| &m1).collect();
+            RCsr::block_diag(&blocks).to_complex()
+        };
+
+        let c_uu_full = if has_damping {
+            Some(assemble_damping_mech_simplex_ref(
+                mesh,
+                spec,
+                &constraints,
+                CellRef::Domain(&mat_tbl),
+                CellRef::Domain(&rho_tbl),
+                &lrb_labels,
+                has_visc,
+                any_pml,
+                &resolved_pml,
+            ))
+        } else {
+            None
+        };
+        (k_full, m_uu_full, c_uu_full)
     };
 
     let has_interior = (0..nc)
@@ -3402,6 +3518,11 @@ pub(crate) fn assemble_piezo_driven_mixed(
     let spec = crate::solid::maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;
 
     let d = mixed.dim;
+    if spec.plane == Plane::Generalized && d != 2 {
+        return Err("plane = 'generalized' driven study requires a 2D mesh".into());
+    }
+    let is_gen_2d = d == 2 && spec.plane == Plane::Generalized;
+    let n_mech_comp = if is_gen_2d { 3 } else { d };
     let n1 = dof_map.n_dofs;
     let thk = if d == 2 { spec.thickness } else { 1.0 };
 
@@ -3427,7 +3548,7 @@ pub(crate) fn assemble_piezo_driven_mixed(
 
     let mut periodic_rels = Vec::new();
     for p in &spec.periodic {
-        periodic_rels.extend(mixed_nodal_relations(mixed, dof_map, d + 1, p)?);
+        periodic_rels.extend(mixed_nodal_relations(mixed, dof_map, n_mech_comp + 1, p)?);
     }
 
     let get_cell = |ci: usize, out: &mut Vec<usize>| {
@@ -3454,61 +3575,90 @@ pub(crate) fn assemble_piezo_driven_mixed(
         return Err("driven study has no free degrees of freedom after constraints".into());
     }
 
-    let inactive_mech: Vec<i32> = by_dom.iter().filter(|(_, m)| !m.mech_active).map(|(&dom, _)| dom).collect();
-    let k_full = if any_pml || has_dielectric_loss {
-        assemble_piezo_complex_mixed_ref(
-            mixed,
-            dof_map,
-            CellRef::Domain(&mat_tbl),
-            spec.plane,
-            spec.thickness,
-            &resolved_pml,
-        )
-    } else {
-        assemble_piezo_real_mixed_ref(
-            mixed,
-            dof_map,
-            CellRef::Domain(&mat_tbl),
-            spec.plane,
-            spec.thickness,
-            &ResolvedIeDomains::default(),
-            &inactive_mech,
-            &constraints.conductor_domains,
-        )
-        .to_complex()
-    };
-
     let nc = mixed.n_cells();
-    let m_uu_full = if any_pml {
-        constraints.restrict_mech_csr(&assemble_pml_mass_mixed_ref(
+    let (k_full, m_uu_full, c_uu_full) = if is_gen_2d {
+        let cell_mats: Vec<PiezoCellMat> = (0..nc).map(|ci| *mat_tbl.get_cell(&mixed.cell_labels, ci)).collect();
+        let (k_raw, m_raw, c_eta_raw) = crate::waveguide::assemble_waveguide_piezo_mixed(
             mixed,
             dof_map,
-            CellRef::Domain(&rho_tbl),
-            spec.thickness,
-            &resolved_pml,
-        ))
+            &cell_mats,
+            0.0,
+            any_pml.then_some(&resolved_pml),
+        )?;
+        let k_s = k_raw.scaled(c(thk, 0.0));
+        let m_s = m_raw.scaled(c(thk, 0.0));
+        let k_full = constraints.restrict_coupled_csr(&k_s);
+        let m_uu_full = constraints.restrict_mech_csr(&m_s);
+        let mut c_uu_opt = c_eta_raw.map(|ce| constraints.restrict_mech_csr(&ce.scaled(c(thk, 0.0))));
+        if !lrb_labels.is_empty() {
+            let c6_arr: Vec<M6> = cell_mats.iter().map(|m| m.c6).collect();
+            let rho_arr: Vec<f64> = cell_mats.iter().map(|m| m.rho).collect();
+            let cl = constraints
+                .restrict_mech_csr(&damping_matrix_mixed(mixed, dof_map, &c6_arr, &rho_arr, &lrb_labels, 3, thk))
+                .to_complex();
+            c_uu_opt = Some(match c_uu_opt {
+                Some(ce) => CCsr::axpby(c(1.0, 0.0), &ce, c(1.0, 0.0), &cl),
+                None => cl,
+            });
+        }
+        (k_full, m_uu_full, c_uu_opt)
     } else {
-        let rho_t: Vec<f64> = (0..nc).map(|ci| *rho_tbl.get_cell(&mixed.cell_labels, ci) * thk).collect();
-        let m1 = constraints.restrict_scalar_csr(&assemble_mass_mixed(mixed, dof_map, &rho_t));
-        let blocks: Vec<&RCsr> = (0..d).map(|_| &m1).collect();
-        RCsr::block_diag(&blocks).to_complex()
-    };
+        let inactive_mech: Vec<i32> = by_dom.iter().filter(|(_, m)| !m.mech_active).map(|(&dom, _)| dom).collect();
+        let k_full = if any_pml || has_dielectric_loss {
+            assemble_piezo_complex_mixed_ref(
+                mixed,
+                dof_map,
+                CellRef::Domain(&mat_tbl),
+                spec.plane,
+                spec.thickness,
+                &resolved_pml,
+            )
+        } else {
+            assemble_piezo_real_mixed_ref(
+                mixed,
+                dof_map,
+                CellRef::Domain(&mat_tbl),
+                spec.plane,
+                spec.thickness,
+                &ResolvedIeDomains::default(),
+                &inactive_mech,
+                &constraints.conductor_domains,
+            )
+            .to_complex()
+        };
 
-    let c_uu_full = if has_damping {
-        Some(assemble_damping_mech_mixed_ref(
-            mixed,
-            dof_map,
-            spec,
-            &constraints,
-            CellRef::Domain(&mat_tbl),
-            CellRef::Domain(&rho_tbl),
-            &lrb_labels,
-            has_visc,
-            any_pml,
-            &resolved_pml,
-        ))
-    } else {
-        None
+        let m_uu_full = if any_pml {
+            constraints.restrict_mech_csr(&assemble_pml_mass_mixed_ref(
+                mixed,
+                dof_map,
+                CellRef::Domain(&rho_tbl),
+                spec.thickness,
+                &resolved_pml,
+            ))
+        } else {
+            let rho_t: Vec<f64> = (0..nc).map(|ci| *rho_tbl.get_cell(&mixed.cell_labels, ci) * thk).collect();
+            let m1 = constraints.restrict_scalar_csr(&assemble_mass_mixed(mixed, dof_map, &rho_t));
+            let blocks: Vec<&RCsr> = (0..d).map(|_| &m1).collect();
+            RCsr::block_diag(&blocks).to_complex()
+        };
+
+        let c_uu_full = if has_damping {
+            Some(assemble_damping_mech_mixed_ref(
+                mixed,
+                dof_map,
+                spec,
+                &constraints,
+                CellRef::Domain(&mat_tbl),
+                CellRef::Domain(&rho_tbl),
+                &lrb_labels,
+                has_visc,
+                any_pml,
+                &resolved_pml,
+            ))
+        } else {
+            None
+        };
+        (k_full, m_uu_full, c_uu_full)
     };
 
     let has_interior = (0..nc)
