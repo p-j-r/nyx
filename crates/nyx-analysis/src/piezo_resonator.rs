@@ -456,8 +456,8 @@ fn fit_mbvd_gamma_lm(
         if step_norm < 1e-11 {
             break;
         }
-    let r_sqrt_max = r_max.sqrt();
-    let p_try: Vec<f64> = p
+        let r_sqrt_max = r_max.sqrt();
+        let p_try: Vec<f64> = p
             .iter()
             .zip(&dp)
             .enumerate()

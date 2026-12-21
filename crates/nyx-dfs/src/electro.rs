@@ -46,12 +46,7 @@ fn maybe_warn_uncertified_spatial_discretization(spec: &Problem, dim: usize, has
     }
 }
 
-fn maybe_warn_quarter_point_order_1(
-    spec: &Problem,
-    mesh_has_qp: bool,
-    diag: &mut DfsDiag,
-    log: &mut Vec<String>,
-) {
+fn maybe_warn_quarter_point_order_1(spec: &Problem, mesh_has_qp: bool, diag: &mut DfsDiag, log: &mut Vec<String>) {
     if spec.order < 2 && (spec.singular_edges == "quarter_point" || mesh_has_qp) {
         let msg = "singular_edges='quarter_point' has no effect at order=1 (Barsoum quarter-point enrichment requires P2 mid-edge nodes); set order=2 to enable quarter-point enrichment";
         diag.push_warning("quarter_point_requires_order_2", DiagnosticSeverity::Warning, msg);
@@ -2005,8 +2000,8 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
 
     let t0 = Instant::now();
     let order = spec.order;
-    let mesh_has_qp_raw = matches!(mesh, Mesh::D2(m) if !m.qp_edges.is_empty())
-        || matches!(mesh, Mesh::D3(m) if !m.qp_edges.is_empty());
+    let mesh_has_qp_raw =
+        matches!(mesh, Mesh::D2(m) if !m.qp_edges.is_empty()) || matches!(mesh, Mesh::D3(m) if !m.qp_edges.is_empty());
     let (mixed, qp_info, already_qp) = if mesh.is_pure_simplex()
         && (spec.singular_edges == "quarter_point"
             || matches!(mesh, Mesh::D2(m) if !m.qp_edges.is_empty())

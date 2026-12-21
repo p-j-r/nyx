@@ -1377,7 +1377,8 @@ pub(crate) fn mesh_chains_with_seeds(
     }
     // boundary facets (edges used by 1 kept cell), interior material-interface facets (2 cells with
     // distinct domain labels, ADR 40), and explicit same-domain interior sheet facets.
-    let mut edge_owners: HashMap<(u32, u32), Vec<(i32, u32, u32)>> = HashMap::new();
+    type EdgeOwners = HashMap<(u32, u32), Vec<(i32, u32, u32)>>;
+    let mut edge_owners: EdgeOwners = HashMap::new();
     for (ci, t) in cells.chunks(3).enumerate() {
         let dom = cell_labels[ci];
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {

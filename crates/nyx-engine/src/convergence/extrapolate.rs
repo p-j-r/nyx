@@ -307,16 +307,12 @@ pub(super) fn check_capacitance_extrapolation_bounds(
     for i in 0..n {
         let cf = fine.maxwell_matrix_f[i][i];
         let ce = extrap.maxwell_matrix_f[i][i];
-        if ce > cf * (1.0 + UPPER_BOUND_BLOCK_TOL) + 1.0e-30
-            || (trace_exceeds && ce > cf * (1.0 + REL_TOL) + 1.0e-30)
-        {
+        if ce > cf * (1.0 + UPPER_BOUND_BLOCK_TOL) + 1.0e-30 || (trace_exceeds && ce > cf * (1.0 + REL_TOL) + 1.0e-30) {
             extrap_exceeds_fine_diag_terminals.push(i);
         }
     }
-    let (loewner_min_eig_coarse_minus_fine, scale_cf) =
-        sym_min_eig(&coarse.maxwell_matrix_f, &fine.maxwell_matrix_f);
-    let (loewner_min_eig_fine_minus_extrap, scale_fe) =
-        sym_min_eig(&fine.maxwell_matrix_f, &extrap.maxwell_matrix_f);
+    let (loewner_min_eig_coarse_minus_fine, scale_cf) = sym_min_eig(&coarse.maxwell_matrix_f, &fine.maxwell_matrix_f);
+    let (loewner_min_eig_fine_minus_extrap, scale_fe) = sym_min_eig(&fine.maxwell_matrix_f, &extrap.maxwell_matrix_f);
     let monotone_diagonal = diag_increased_terminals.is_empty();
     let monotone_loewner = loewner_min_eig_coarse_minus_fine >= -REL_TOL * scale_cf.max(1.0e-30);
     let extrap_loewner_up = loewner_min_eig_fine_minus_extrap < -UPPER_BOUND_BLOCK_TOL * scale_fe.max(1.0e-30);

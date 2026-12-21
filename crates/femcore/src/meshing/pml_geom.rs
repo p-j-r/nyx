@@ -1278,12 +1278,16 @@ fn append_interior_2d_facets(
             emitted.insert(sorted_pair(fv[0], fv[1]));
         }
     }
-    let mut edge_cells: BTreeMap<(u32, u32), Vec<(usize, u32, u32)>> = BTreeMap::new();
+    type EdgeCells = BTreeMap<(u32, u32), Vec<(usize, u32, u32)>>;
+    let mut edge_cells: EdgeCells = BTreeMap::new();
     for ci in 0..cm.n_cells() {
         let vs = cm.cell(ci);
         for k in 0..vs.len() {
             let (a, b) = (vs[k], vs[(k + 1) % vs.len()]);
-            edge_cells.entry(sorted_pair(a, b)).or_default().push((ci, a, b));
+            edge_cells
+                .entry(sorted_pair(a, b))
+                .or_default()
+                .push((ci, a, b));
         }
     }
     for (&(a, b), &lab) in facet_label {

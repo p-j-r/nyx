@@ -1054,7 +1054,11 @@ fn push_generalized_2d_fields_mixed(
         ));
         fields.push(nyx_physics::Field::scalar("phi", "a.u.", p_r.clone()));
         for (k, name) in names.iter().enumerate() {
-            cells.push_real(*name, "a.u.", crate::solid::cell_values_mixed(dof_map, stride, &u_r[k * n1..(k + 1) * n1]));
+            cells.push_real(
+                *name,
+                "a.u.",
+                crate::solid::cell_values_mixed(dof_map, stride, &u_r[k * n1..(k + 1) * n1]),
+            );
         }
         cells.push_real("phi", "a.u.", crate::solid::cell_values_mixed(dof_map, stride, &p_r));
     } else {
@@ -1103,7 +1107,15 @@ pub fn solve_piezo_driven_mixed(
     let (u_norm, p_norm, complex_mode) = normalize_and_split_mode(&x_full, &asm.constraints);
     let u_full_unscaled = asm.constraints.expand_u_full_nodes(&x_full[..asm.constraints.n_mech], c(0.0, 0.0));
     let (fields, cell_fields) = if asm.constraints.d == 2 && asm.constraints.n_mech_comp == 3 {
-        push_generalized_2d_fields_mixed(mixed, &dof_map, spec.order, asm.constraints.n1, &u_norm, &p_norm, complex_mode)
+        push_generalized_2d_fields_mixed(
+            mixed,
+            &dof_map,
+            spec.order,
+            asm.constraints.n1,
+            &u_norm,
+            &p_norm,
+            complex_mode,
+        )
     } else {
         push_eigen_mode_fields_mixed(
             mixed,

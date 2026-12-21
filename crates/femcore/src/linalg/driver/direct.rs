@@ -138,8 +138,15 @@ impl<T: LowPrecision> MixedBackendOps<T> for MixedPrecisionLu<T> {
     fn replace_a(&mut self, a: &Csr<T>) -> Result<(), String> {
         self.replace_matrices(a, None)
             .map_err(|e| format!("mixed matrix update failed: {e}"))?;
-        crate::par::on_factor_pool(|| self.set_shift(T::ZERO))
-            .map_err(|e| crate::linalg::direct::format_factor_error("mixed factorisation failed", e, a.nrows(), a.nnz(), None))?;
+        crate::par::on_factor_pool(|| self.set_shift(T::ZERO)).map_err(|e| {
+            crate::linalg::direct::format_factor_error(
+                "mixed factorisation failed",
+                e,
+                a.nrows(),
+                a.nnz(),
+                None,
+            )
+        })?;
         Ok(())
     }
 
@@ -186,7 +193,15 @@ impl<T: FaerScalar> DirectSolver<T> {
                 Definiteness::General
             },
         )
-        .map_err(|e| crate::linalg::direct::format_factor_error("sparse factorisation failed", e, n, a.nnz(), None))?;
+        .map_err(|e| {
+            crate::linalg::direct::format_factor_error(
+                "sparse factorisation failed",
+                e,
+                n,
+                a.nnz(),
+                None,
+            )
+        })?;
         fac.ordering = fill_ordering(n);
         let shift_res = crate::par::on_factor_pool(|| fac.set_shift(T::ZERO));
         if let Err(e) = shift_res {
@@ -217,8 +232,15 @@ impl<T: FaerScalar> DirectSolver<T> {
             "factorising a sparse {kind}non-symmetric matrix ({n} unknowns, {} non-zeros) with general LU; this cannot be interrupted",
             a.nnz()
         ));
-        let mut fac = ShiftedFactorization::new(a, None, Definiteness::General)
-            .map_err(|e| crate::linalg::direct::format_factor_error("sparse factorisation failed", e, n, a.nnz(), None))?;
+        let mut fac = ShiftedFactorization::new(a, None, Definiteness::General).map_err(|e| {
+            crate::linalg::direct::format_factor_error(
+                "sparse factorisation failed",
+                e,
+                n,
+                a.nnz(),
+                None,
+            )
+        })?;
         fac.ordering = fill_ordering(n);
         fac.force_general_lu = true;
         if let Err(e) = crate::par::on_factor_pool(|| fac.set_shift(T::ZERO)) {
@@ -252,10 +274,24 @@ impl<T: FaerScalar> DirectSolver<T> {
             "factorising a sparse {kind}matrix ({n} unknowns, {} non-zeros) with mixed-precision LU + GMRES-IR; this cannot be interrupted",
             a.nnz()
         ));
-        let mut fac = MixedPrecisionLu::new(a, None)
-            .map_err(|e| crate::linalg::direct::format_factor_error("mixed-precision sparse factorisation failed", e, n, a.nnz(), None))?;
-        crate::par::on_factor_pool(|| fac.set_shift(T::ZERO))
-            .map_err(|e| crate::linalg::direct::format_factor_error("mixed-precision factorisation failed", e, n, a.nnz(), None))?;
+        let mut fac = MixedPrecisionLu::new(a, None).map_err(|e| {
+            crate::linalg::direct::format_factor_error(
+                "mixed-precision sparse factorisation failed",
+                e,
+                n,
+                a.nnz(),
+                None,
+            )
+        })?;
+        crate::par::on_factor_pool(|| fac.set_shift(T::ZERO)).map_err(|e| {
+            crate::linalg::direct::format_factor_error(
+                "mixed-precision factorisation failed",
+                e,
+                n,
+                a.nnz(),
+                None,
+            )
+        })?;
         Ok(DirectSolver {
             backend: DirectBackend::Mixed {
                 solver: Box::new(fac),

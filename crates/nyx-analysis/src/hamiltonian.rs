@@ -82,11 +82,8 @@ fn normal_fock_truncation_warning(
     ) {
         reasons.push(occ_msg);
     }
-    let all_ports_positive_cos = active_ejs
-        .iter()
-        .zip(phi_exts)
-        .filter(|&(&ej, _)| ej > 0.0)
-        .all(|(_, &phi)| phi.cos() > 1.0e-6);
+    let all_ports_positive_cos =
+        active_ejs.iter().zip(phi_exts).filter(|&(&ej, _)| ej > 0.0).all(|(_, &phi)| phi.cos() > 1.0e-6);
     let has_tilted_shunted_port = active_ejs.iter().enumerate().any(|(j, &ej)| {
         let phi = phi_exts.get(j).copied().unwrap_or(0.0);
         let p = &nl_ports[j];
@@ -1546,10 +1543,7 @@ fn subset_epr_modes(epr: &crate::epr::EprReport, keep: &[usize]) -> crate::epr::
     sub.phi_zpf_matrix = keep.iter().map(|&m| epr.phi_zpf_matrix[m].clone()).collect();
     sub.alpha_hz = keep.iter().map(|&m| epr.alpha_hz[m]).collect();
     sub.f_dressed_pert_hz = keep.iter().map(|&m| epr.f_dressed_pert_hz[m]).collect();
-    sub.chi_matrix_hz = keep
-        .iter()
-        .map(|&a| keep.iter().map(|&b| epr.chi_matrix_hz[a][b]).collect())
-        .collect();
+    sub.chi_matrix_hz = keep.iter().map(|&a| keep.iter().map(|&b| epr.chi_matrix_hz[a][b]).collect()).collect();
     sub.q_factors = keep.iter().map(|&m| epr.q_factors.get(m).copied().flatten()).collect();
     sub
 }
@@ -1708,9 +1702,8 @@ fn run_normal_fock(result: &SolveResult, params: &Value) -> Result<HamiltonianRe
 
     // Decouple ultra-weak spectator modes (p_tot < 1e-5) from the dense nonlinear Fock tensor product
     // to prevent spurious level collisions with unconverged upper qubit Fock states (N20).
-    let active_modes: Vec<usize> = (0..n_modes)
-        .filter(|&m| epr_rep.p_matrix[m].iter().sum::<f64>() >= 1.0e-5)
-        .collect();
+    let active_modes: Vec<usize> =
+        (0..n_modes).filter(|&m| epr_rep.p_matrix[m].iter().sum::<f64>() >= 1.0e-5).collect();
     let use_decoupled = !active_modes.is_empty() && active_modes.len() < n_modes;
     let fock_modes: Vec<usize> = if use_decoupled { active_modes } else { (0..n_modes).collect() };
     let fock_dims: Vec<usize> = fock_modes.iter().map(|&m| dims[m]).collect();
@@ -1720,11 +1713,7 @@ fn run_normal_fock(result: &SolveResult, params: &Value) -> Result<HamiltonianRe
             "normal_fock Hilbert space dimension {d_tot} exceeds 4096; reduce fock_trunc"
         )));
     }
-    let epr_fock = if use_decoupled {
-        subset_epr_modes(&epr_rep, &fock_modes)
-    } else {
-        epr_rep.clone()
-    };
+    let epr_fock = if use_decoupled { subset_epr_modes(&epr_rep, &fock_modes) } else { epr_rep.clone() };
 
     let prep_base = PreparedNormalFock::from_epr(&epr_fock, &fock_dims, &strides, d_tot);
     let base_phi_exts: Vec<f64> = nl_ports

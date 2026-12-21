@@ -478,7 +478,12 @@ fn append_circuit_rom_branches(
                 .sum();
             let f_hz = w2.max(0.0).sqrt() / (2.0 * PI);
             let decoupled_offband = !opts.foster.f_max_explicit && f_hz > 20.0e9 && coup_ratio < 1.0e-7;
-            if !decoupled_offband && w2 > w2_dc && w2 >= w2_min && w2 <= w2_max && keep_modes.len() < opts.foster.max_modes {
+            if !decoupled_offband
+                && w2 > w2_dc
+                && w2 >= w2_min
+                && w2 <= w2_max
+                && keep_modes.len() < opts.foster.max_modes
+            {
                 keep_modes.push((w2.sqrt(), tc));
             } else {
                 drop_modes.push((w2.max(0.0).sqrt(), tc));

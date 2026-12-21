@@ -2481,8 +2481,16 @@ mod tests {
         let mut ds = Section::new("quartz_alpha", "piezoelectric", &dtbl);
         let d_pz = Piezoelectric::read(&mut ds, Some(PointGroup::D3)).unwrap();
         let e = d_pz.stress_charge(Some(&ce)).unwrap();
-        assert!((e[0][0] - 0.1712).abs() < 5e-4, "quartz_alpha e11 = {}", e[0][0]);
-        assert!((e[0][3] - (-0.0406)).abs() < 5e-4, "quartz_alpha e14 = {}", e[0][3]);
+        assert!(
+            (e[0][0] - 0.1712).abs() < 5e-4,
+            "quartz_alpha e11 = {}",
+            e[0][0]
+        );
+        assert!(
+            (e[0][3] - (-0.0406)).abs() < 5e-4,
+            "quartz_alpha e14 = {}",
+            e[0][3]
+        );
         assert!((e[0][1] + e[0][0]).abs() < 1e-12, "e12 = -e11 for class 32");
         assert!((e[1][5] + e[0][0]).abs() < 1e-12, "e26 = -e11 for class 32");
         assert!((e[1][4] + e[0][3]).abs() < 1e-12, "e25 = -e14 for class 32");

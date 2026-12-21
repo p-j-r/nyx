@@ -340,8 +340,7 @@ pub(crate) fn solve_dfs_with_amr_opts(
         }
         if converged_streak >= amr.min_converged_passes || pass_idx == amr.passes {
             if amr.passes > 1 && converged_streak < amr.min_converged_passes {
-                let delta_msg = max_rel_delta
-                    .map_or_else(|| "n/a".to_string(), |d| format!("{d:.3e}"));
+                let delta_msg = max_rel_delta.map_or_else(|| "n/a".to_string(), |d| format!("{d:.3e}"));
                 let hint = if resolved_mode == ResolvedAmrMode::Sheet2dZ {
                     " (on 3D sheet stacks, fixed dz_min / max_z_slabs limits vertical refinement; try smaller dz_min <= gap/4, order=2 + singular_edges='quarter_point', or formulation='planar_bem' with richardson=True)"
                 } else {
@@ -413,8 +412,7 @@ pub(crate) fn solve_dfs_with_amr_opts(
                         }
                     }
                 }
-                let next_model =
-                    MeshedModel::new(g_next.mesh, g_next.eval, g_next.labels, false)?.with_amr_adapted();
+                let next_model = MeshedModel::new(g_next.mesh, g_next.eval, g_next.labels, false)?.with_amr_adapted();
                 current_model = Arc::new(next_model);
             }
             ResolvedAmrMode::Full3d => {

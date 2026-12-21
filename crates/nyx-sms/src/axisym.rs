@@ -2762,9 +2762,8 @@ pub(crate) fn piezo_mode_energies_mixed(
                     u_cell[2 * nloc + a] = vec_m[2 * n1 + gd];
                     p_cell[a] = vec_m[3 * n1 + gd];
                 }
-                let (de, dd) = accumulate_axisym_piezo_energy_qp(
-                    nloc, mat, beta, inv_r, w_rda, &vals, &gr_gz, &u_cell, &p_cell,
-                );
+                let (de, dd) =
+                    accumulate_axisym_piezo_energy_qp(nloc, mat, beta, inv_r, w_rda, &vals, &gr_gz, &u_cell, &p_cell);
                 out[mi].0 += de;
                 out[mi].1 += dd;
             }

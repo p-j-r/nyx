@@ -2723,7 +2723,8 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
     fn check_factor_budget(&self, est_bytes: usize) -> Result<(), SolverError> {
         let bud = self.effective_factor_budget_bytes();
         if est_bytes > bud {
-            self.last_oom_nnz.store(self.stats.factor_nnz, Ordering::Relaxed);
+            self.last_oom_nnz
+                .store(self.stats.factor_nnz, Ordering::Relaxed);
             self.last_oom_req.store(est_bytes, Ordering::Relaxed);
             self.last_oom_bud.store(bud, Ordering::Relaxed);
             Err(SolverError::OutOfMemory)
@@ -6498,7 +6499,10 @@ mod tests {
             );
             assert!(msg.contains("out of memory"), "unexpected message: {msg}");
             assert!(msg.contains("3 unknowns"), "missing unknown count: {msg}");
-            assert!(!msg.to_lowercase().contains("singular"), "OOM must not mention singular: {msg}");
+            assert!(
+                !msg.to_lowercase().contains("singular"),
+                "OOM must not mention singular: {msg}"
+            );
         }
     }
 }

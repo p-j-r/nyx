@@ -4215,14 +4215,8 @@ fn solve_axisymmetric_piezo(mesh: &Discretisation, spec: &Problem, m: f64) -> Re
         get_cell_dofs: &get_cell_dofs,
         get_bd: &get_bd,
     })?;
-    solved.piezo_energies = Some(crate::axisym::piezo_mode_energies_simplex(
-        mesh,
-        &mats,
-        &asm.pml_cells,
-        order,
-        m,
-        &solved.modes.vectors,
-    ));
+    solved.piezo_energies =
+        Some(crate::axisym::piezo_mode_energies_simplex(mesh, &mats, &asm.pml_cells, order, m, &solved.modes.vectors));
     let mut result = cross_section_fields(mesh, &asm, &solved)?;
     result.seconds = t0.elapsed().as_secs_f64();
     Ok(result)
