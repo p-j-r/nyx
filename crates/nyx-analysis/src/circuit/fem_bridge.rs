@@ -466,7 +466,19 @@ fn append_circuit_rom_branches(
                     *x = -*x;
                 }
             }
-            if w2 > w2_dc && w2 >= w2_min && w2 <= w2_max && keep_modes.len() < opts.foster.max_modes {
+            let c_mm = dot_vec(&tc, &c_tc).max(1.0e-30);
+            let coup_ratio: f64 = t_p
+                .iter()
+                .map(|tp| {
+                    let c_tp: Vec<f64> = (0..r).map(|i| dot_vec(&c_tot_r[i], tp)).collect();
+                    let c_pp = dot_vec(tp, &c_tp).max(1.0e-30);
+                    let c_pm = dot_vec(tp, &c_tc);
+                    (c_pm * c_pm) / (c_pp * c_mm)
+                })
+                .sum();
+            let f_hz = w2.max(0.0).sqrt() / (2.0 * PI);
+            let decoupled_offband = !opts.foster.f_max_explicit && f_hz > 20.0e9 && coup_ratio < 1.0e-7;
+            if !decoupled_offband && w2 > w2_dc && w2 >= w2_min && w2 <= w2_max && keep_modes.len() < opts.foster.max_modes {
                 keep_modes.push((w2.sqrt(), tc));
             } else {
                 drop_modes.push((w2.max(0.0).sqrt(), tc));
@@ -893,7 +905,7 @@ pub fn circuit_spec_from_rom(rom: &CircuitRom, params: &Value) -> Result<RomBrid
     }
     let mut foster = FosterOptions::default();
     if let Some(mm) = params.get("max_modes").and_then(Value::as_u64) {
-        foster.max_modes = mm.max(1) as usize;
+        foster.max_modes = mm as usize;
     } else if let Some(arr) = params.get("fock_trunc").and_then(Value::as_array) {
         if !arr.is_empty() {
             foster.max_modes = arr.len();
@@ -904,6 +916,7 @@ pub fn circuit_spec_from_rom(rom: &CircuitRom, params: &Value) -> Result<RomBrid
     }
     if let Some(fmax) = params.get("f_max_ghz").and_then(Value::as_f64) {
         foster.f_max_hz = fmax.max(0.1) * 1e9;
+        foster.f_max_explicit = true;
     }
     let opts = FemBridgeOptions {
         name: Some("circuit_hd_rom".into()),
