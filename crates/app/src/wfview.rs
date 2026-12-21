@@ -4628,7 +4628,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 if !fr.femcore.is_empty() {
-                    ui.label(kit::mono(format!("femcore {}", fr.femcore)).size(12.0));
+                    ui.label(kit::mono(format!("solver {}", fr.femcore)).size(12.0));
                 }
                 if !fr.spec.is_empty() {
                     let short_spec: String = fr.spec.chars().take(16).collect();

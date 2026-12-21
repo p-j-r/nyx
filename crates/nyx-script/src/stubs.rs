@@ -2,7 +2,7 @@
 // Copyright (C) 2026 p-j-r
 //! The type stub of the `nyx` module (S4): `Engine::catalog()` written as Python declarations. Monty type-checks a script against it before the
 //! script runs, so a misspelled command, a misspelled or missing argument fails in milliseconds with the line named, and an editor that reads the
-//! same text (`nyx script stubs` writes it as `nyx.pyi`) offers the commands and their documentation while the script is written.
+//! same text (`nyx api stubs` writes it as `nyx.pyi`) offers the commands and their documentation while the script is written.
 //!
 //! Only names and required-ness are checked, not value types: the catalog's schemas say `number` for a field that also takes an expression
 //! text (`"w/2"`), and a static check that refused a script the engine accepts would be worse than none. Values are `Any`; the engine checks them.
@@ -256,7 +256,7 @@ pub fn nyx_client_pyi(engine: &Engine) -> String {
         "from __future__ import annotations\n\n",
         "import contextlib\n",
         "import os\n",
-        "from collections.abc import Iterator, Sequence\n",
+        "from collections.abc import Iterator, Mapping, Sequence\n",
         "from dataclasses import dataclass\n",
         "from pathlib import Path\n",
         "from typing import Any\n\n",
@@ -286,7 +286,7 @@ pub fn nyx_client_pyi(engine: &Engine) -> String {
         "    u: list[float]\n",
         "    v: list[float]\n",
         "    complex: bool\n",
-        "    shape: tuple[int, int]\n",
+        "    shape: tuple[int, ...]\n",
         "    inside_count: int\n",
         "    total_points: int\n",
         "    stale: bool\n",
@@ -301,24 +301,31 @@ pub fn nyx_client_pyi(engine: &Engine) -> String {
         "    executable: Path\n",
         "    def __init__(\n",
         "        self,\n",
-        "        *,\n",
         "        executable: str | os.PathLike[str] | None = ...,\n",
+        "        *,\n",
         "        workspace: str | os.PathLike[str] | None = ...,\n",
+        "        workflow: str | None = ...,\n",
         "        store: bool = ...,\n",
         "        sandbox: str | os.PathLike[str] | None = ...,\n",
         "        isolate: bool = ...,\n",
         "        owner: str = ...,\n",
         "        ephemeral: bool = ...,\n",
+        "        timeout: float | None = ...,\n",
+        "        cancel_timeout: float = ...,\n",
         "    ) -> None: ...\n",
+        "    @property\n",
+        "    def stderr_tail(self) -> str: ...\n",
         "    def __enter__(self) -> Session: ...\n",
         "    def __exit__(self, *exc: Any) -> None: ...\n",
         "    def close(self) -> None: ...\n",
+        "    def shutdown(self) -> Any: ...\n",
         "    def ping(self) -> dict[str, Any]: ...\n",
         "    def commands(self) -> list[dict[str, Any]]: ...\n",
-        "    def call(self, name: str, args: dict[str, Any] | None = ..., /, **kwargs: Any) -> Any:\n",
+        "    def catalog(self) -> list[dict[str, Any]]: ...\n",
+        "    def call(self, cmd: str, args: Mapping[str, Any] | None = ..., /, **kwargs: Any) -> Any:\n",
         "        \"\"\"Invoke any nyx engine command by name.\"\"\"\n",
         "        ...\n",
-        "    def batch(self, calls: Sequence[tuple[str, dict[str, Any]]]) -> list[Any]: ...\n",
+        "    def batch(self, calls: Sequence[tuple[str, Mapping[str, Any] | None]]) -> list[Any]: ...\n",
         "    def slice_grid_array(\n",
         "        self,\n",
         "        expr: Any,\n",
@@ -345,13 +352,36 @@ pub fn nyx_client_pyi(engine: &Engine) -> String {
         "    ) -> tuple[Any, dict[str, Any]]: ...\n",
         "    def mesh_points(self, *, physics: str | None = ...) -> tuple[Any, dict[str, Any]]: ...\n",
         "    @contextlib.contextmanager\n",
-        "    def ephemeral_loop(self) -> Iterator[None]: ...\n",
+        "    def ephemeral_loop(self) -> Iterator[Session]: ...\n",
+        "    @contextlib.contextmanager\n",
+        "    def store_fields_policy(self, policy: str | None) -> Iterator[Session]: ...\n",
+        "    def open_or_create_workflow(\n",
+        "        self,\n",
+        "        title: str,\n",
+        "        *,\n",
+        "        workspace: str | os.PathLike[str] | None = ...,\n",
+        "    ) -> Any: ...\n",
         "    def export_nys(self, path: str | os.PathLike[str] | None = ...) -> str: ...\n",
         "    def open_h5(self, path: str | os.PathLike[str]) -> Any: ...\n",
     ));
     for c in engine.catalog() {
         s.push_str(&method(&c));
     }
+    s.push_str(concat!(
+        "\ndef connect(\n",
+        "    executable: str | os.PathLike[str] | None = ...,\n",
+        "    *,\n",
+        "    workspace: str | os.PathLike[str] | None = ...,\n",
+        "    workflow: str | None = ...,\n",
+        "    store: bool = ...,\n",
+        "    sandbox: str | os.PathLike[str] | None = ...,\n",
+        "    isolate: bool = ...,\n",
+        "    owner: str = ...,\n",
+        "    ephemeral: bool = ...,\n",
+        "    timeout: float | None = ...,\n",
+        "    cancel_timeout: float = ...,\n",
+        ") -> Session: ...\n",
+    ));
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())

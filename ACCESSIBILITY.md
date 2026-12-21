@@ -25,7 +25,7 @@ This statement is strictly factual: **we list only the measures currently implem
 
 ### Headless CLI, Scripts & MCP Server (`nyx`, `nyx-script`, `nyx-mcp`)
 
-- **Non-visual parity:** Every modelling, meshing, solve, convergence, validation, and analysis action maps onto the same **118 JSON-Schema commands** (`nyx api list`, `nyx api show <cmd> --json`). Users can drive simulations via `nyx --batch`, `nyx check --json`, `nyx run`, `nyx-setup status --json`, `nyx queue`, and `nyx-mcp` stdio tools with plain-text logs, JSON reports, and HDF5 outputs — without needing the GUI window.
+- **Non-visual parity:** Every modelling, meshing, solve, convergence, validation, and analysis action maps onto the same **155 JSON-Schema commands** (`nyx api list`, `nyx api show <cmd> --json`). Users can drive simulations via `nyx --batch`, `nyx check --json`, `nyx run`, `nyx-setup status --json`, `nyx queue`, and `nyx-mcp` stdio tools with plain-text logs, JSON reports, and HDF5 outputs — without needing the GUI window.
 
 ### Project Website (`https://nyxart.org/`, `website/`)
 

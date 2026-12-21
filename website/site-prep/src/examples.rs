@@ -1,4 +1,4 @@
-use crate::sanitize::{contains_denied, is_excluded_example_file};
+use crate::sanitize::contains_local_path_leak;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -39,7 +39,7 @@ pub fn generate_examples_json(repo: &Path, out_site: &Path) -> Result<usize, Str
             p.is_file()
                 && p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".nyx.json") && !is_excluded_example_file(n))
+                    .is_some_and(|n| n.ends_with(".nyx.json"))
         })
         .collect();
     files.sort();
@@ -156,8 +156,8 @@ pub fn generate_examples_json(repo: &Path, out_site: &Path) -> Result<usize, Str
         };
         let serialized = serde_json::to_string(&entry)
             .map_err(|e| format!("failed to serialize example '{id}': {e}"))?;
-        if let Some(pat) = contains_denied(&serialized) {
-            return Err(format!("example '{id}' contains denied term '{pat}'"));
+        if let Some(pat) = contains_local_path_leak(&serialized) {
+            return Err(format!("example '{id}' contains local path leak '{pat}'"));
         }
         examples.push(entry);
     }

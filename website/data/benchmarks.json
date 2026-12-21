@@ -1,6 +1,6 @@
 {
   "suite_count": 7,
-  "target_count": 29,
+  "target_count": 34,
   "suites": [
     {
       "id": "circuit_chitta2022",
@@ -236,10 +236,10 @@
       "id": "cqed_park2026",
       "version": "1.0.0",
       "citations": [
-        "S. Park et al., \"Experimental and electromagnetic modeling of kinetic-inductance disordered Nb superconducting resonators\", npj Quantum Information (2026) — Fig. 1d-e (100 nm Nb CPW on 500 um Si)"
+        "S. Park et al., \"Experimental and electromagnetic modeling of kinetic-inductance disordered Nb superconducting resonators and transmon qubits on sapphire\", npj Quantum Information (2026) — Fig. 1d-e (100 nm Nb CPW on 500 um Si) and Table 1 (35 nm disordered Nb Q1+R1 transmon-resonator on sapphire)"
       ],
       "methodology": "ASME V&V 20 explicit AND rule: |E| <= tol_rel*|D| + tol_abs AND |E| <= 2*u_val where u_val = sqrt(u_num^2 + u_input^2 + u_D^2).",
-      "target_count": 3,
+      "target_count": 7,
       "cases": {
         "cpw_100nm_nb": {
           "bcs_material": {
@@ -308,6 +308,107 @@
               "unit": "Hz"
             }
           ]
+        },
+        "q1_r1_35nm_disordered_nb": {
+          "bcs_material": {
+            "f_ref_hz": 5500000000.0,
+            "film_model": "kerr",
+            "gap_0_j": 2.1148731568800002e-22,
+            "lambda_l_m": 4.7e-8,
+            "mean_free_path_m": 2e-9,
+            "name": "nb_disordered_park2026",
+            "sigma_n_s_per_m": 7500000.0,
+            "tc_k": 8.4,
+            "xi_0_m": 3.8e-8
+          },
+          "geometry": {
+            "c_j_f": 8.4e-15,
+            "e_j_hz": 10600000000.0,
+            "eps_r_sapphire": 10.2,
+            "film_thickness_m": 3.5e-8,
+            "fock_trunc": [
+              7,
+              5
+            ],
+            "h_air_m": 0.00045,
+            "h_sub_m": 0.00033,
+            "jj_box_m": [
+              -0.000025,
+              -0.00396,
+              0.000025,
+              -0.00388
+            ],
+            "l_box_m": 0.0114,
+            "pad_1_box_m": [
+              -0.0001365,
+              -0.00423,
+              0.0001365,
+              -0.00396
+            ],
+            "pad_2_box_m": [
+              -0.0001365,
+              -0.00388,
+              0.0001365,
+              -0.003626
+            ],
+            "res_1_box_m": [
+              -0.0001,
+              -0.003578,
+              0.0001,
+              0.00529
+            ],
+            "w_box_m": 0.0016
+          },
+          "targets": [
+            {
+              "coverage_k": 2.0,
+              "description": "Disordered 35 nm Nb Q1 transmon dressed transition frequency (Table 1)",
+              "id": "park2026_q1_f01",
+              "quantity": "f_Q1",
+              "reference_value": 4759500000.0,
+              "tol_abs": 0.0,
+              "tol_rel": 0.015,
+              "u_d": 2000000.0,
+              "u_input": 35000000.0,
+              "unit": "Hz"
+            },
+            {
+              "coverage_k": 2.0,
+              "description": "Disordered 35 nm Nb Q1 transmon anharmonicity (Table 1)",
+              "id": "park2026_q1_alpha",
+              "quantity": "alpha_1",
+              "reference_value": -342300000.0,
+              "tol_abs": 0.0,
+              "tol_rel": 0.045,
+              "u_d": 500000.0,
+              "u_input": 7500000.0,
+              "unit": "Hz"
+            },
+            {
+              "coverage_k": 2.0,
+              "description": "Disordered 35 nm Nb R1 readout resonator dressed frequency (Table 1)",
+              "id": "park2026_r1_freq",
+              "quantity": "f_R1",
+              "reference_value": 6657100000.0,
+              "tol_abs": 0.0,
+              "tol_rel": 0.015,
+              "u_d": 2000000.0,
+              "u_input": 45000000.0,
+              "unit": "Hz"
+            },
+            {
+              "coverage_k": 2.0,
+              "description": "Disordered 35 nm Nb Q1-R1 state-dependent dispersive shift (Table 1)",
+              "id": "park2026_chi_q1r1",
+              "quantity": "chi_Q1R1",
+              "reference_value": -3600000.0,
+              "tol_abs": 0.0,
+              "tol_rel": 0.1,
+              "u_d": 100000.0,
+              "u_input": 250000.0,
+              "unit": "Hz"
+            }
+          ]
         }
       }
     },
@@ -322,6 +423,30 @@
       "methodology": "Frozen high-cutoff scqubits reference spectra compared against nyx-analysis Craig-Bampton 3D Fluxonium+resonator and Cooper-pair-box solvers; 3D matched-asymptotic TLS interface participation validated against resolved 2 nm oxide 2D reference and substrate trench monotonicity.",
       "target_count": 8,
       "cases": {
+        "cryogenic_q_tls_cpw": {
+          "geometry": {
+            "d_film_m": 1e-7,
+            "edge_cutoff_m": 1.5e-6,
+            "eps_ox": 10.0,
+            "eps_sapphire_place": 10.2,
+            "eps_si": 11.45,
+            "g_gap_m": 6e-6,
+            "t_ox_m": 2e-9,
+            "tan_delta": 0.001,
+            "w_trace_m": 0.00001
+          },
+          "tolerances": {
+            "interface_rel": 0.03,
+            "ma_interface_rel": 0.1,
+            "trench_depths_m": [
+              0.0,
+              1e-7,
+              5e-7
+            ],
+            "u_d_rel": 0.01,
+            "u_input_rel": 0.015
+          }
+        },
         "frozen_scqubits_fluxonium": {
           "ec_hz": 1000000000.0,
           "ej_hz": 4000000000.0,
@@ -458,7 +583,7 @@
         "L. Chrostowski and M. Hochberg, Silicon Photonics Design: From Devices to Systems (Cambridge Univ. Press, 2015)"
       ],
       "methodology": "Cross-code validation of 2D/3D photonic eigenmodes, group index n_g, Floquet-Bloch Bragg band edges, 3D SWG dispersion, and radiative leaky grating decay alpha against archived MPB/Lumerical/analytical targets under ASME V&V 20.",
-      "target_count": 4,
+      "target_count": 5,
       "cases": {
         "bragg_and_swg_bloch": {
           "bragg_edge_tol_rel": 0.005,
@@ -478,6 +603,25 @@
             "pitch_subwavelength_m": 2.4e-7,
             "wavelength_m": 1.55e-6
           }
+        },
+        "si_on_sapphire_450x230": {
+          "h_si_m": 2.3e-7,
+          "n_sapphire": 1.746,
+          "n_si": 3.45,
+          "target": {
+            "coverage_k": 2.0,
+            "description": "450x230 nm Si-on-sapphire TE0 effective index at 1550 nm (converged MODE/MPB reference)",
+            "id": "sos_450x230_te0_neff",
+            "quantity": "n_eff_TE0",
+            "reference_value": 2.3175,
+            "tol_abs": 0.0,
+            "tol_rel": 0.001,
+            "u_d": 0.0005,
+            "u_input": 0.0008,
+            "unit": "1"
+          },
+          "w_si_m": 4.5e-7,
+          "wavelength_m": 1.55e-6
         },
         "soi_wires_1550nm": {
           "n_si": 3.4757,
@@ -910,6 +1054,62 @@
       "coverage_k": 2.0
     },
     {
+      "suite": "cqed_park2026",
+      "case_group": "q1_r1_35nm_disordered_nb",
+      "id": "park2026_q1_f01",
+      "description": "Disordered 35 nm Nb Q1 transmon dressed transition frequency (Table 1)",
+      "quantity": "f_Q1",
+      "unit": "Hz",
+      "reference_value": 4759500000.0,
+      "u_input": 35000000.0,
+      "u_d": 2000000.0,
+      "tol_rel": 0.015,
+      "tol_abs": 0.0,
+      "coverage_k": 2.0
+    },
+    {
+      "suite": "cqed_park2026",
+      "case_group": "q1_r1_35nm_disordered_nb",
+      "id": "park2026_q1_alpha",
+      "description": "Disordered 35 nm Nb Q1 transmon anharmonicity (Table 1)",
+      "quantity": "alpha_1",
+      "unit": "Hz",
+      "reference_value": -342300000.0,
+      "u_input": 7500000.0,
+      "u_d": 500000.0,
+      "tol_rel": 0.045,
+      "tol_abs": 0.0,
+      "coverage_k": 2.0
+    },
+    {
+      "suite": "cqed_park2026",
+      "case_group": "q1_r1_35nm_disordered_nb",
+      "id": "park2026_r1_freq",
+      "description": "Disordered 35 nm Nb R1 readout resonator dressed frequency (Table 1)",
+      "quantity": "f_R1",
+      "unit": "Hz",
+      "reference_value": 6657100000.0,
+      "u_input": 45000000.0,
+      "u_d": 2000000.0,
+      "tol_rel": 0.015,
+      "tol_abs": 0.0,
+      "coverage_k": 2.0
+    },
+    {
+      "suite": "cqed_park2026",
+      "case_group": "q1_r1_35nm_disordered_nb",
+      "id": "park2026_chi_q1r1",
+      "description": "Disordered 35 nm Nb Q1-R1 state-dependent dispersive shift (Table 1)",
+      "quantity": "chi_Q1R1",
+      "unit": "Hz",
+      "reference_value": -3600000.0,
+      "u_input": 250000.0,
+      "u_d": 100000.0,
+      "tol_rel": 0.1,
+      "tol_abs": 0.0,
+      "coverage_k": 2.0
+    },
+    {
       "suite": "cqed_scqubits_tls",
       "case_group": "frozen_scqubits_fluxonium.flux_points[0]",
       "id": "scq_flux0_f01",
@@ -1018,6 +1218,20 @@
       "u_input": 100000.0,
       "u_d": 50000.0,
       "tol_rel": 0.0005,
+      "tol_abs": 0.0,
+      "coverage_k": 2.0
+    },
+    {
+      "suite": "photonics_benchmarks",
+      "case_group": "si_on_sapphire_450x230",
+      "id": "sos_450x230_te0_neff",
+      "description": "450x230 nm Si-on-sapphire TE0 effective index at 1550 nm (converged MODE/MPB reference)",
+      "quantity": "n_eff_TE0",
+      "unit": "1",
+      "reference_value": 2.3175,
+      "u_input": 0.0008,
+      "u_d": 0.0005,
+      "tol_rel": 0.001,
       "tol_abs": 0.0,
       "coverage_k": 2.0
     },
@@ -1321,7 +1535,7 @@
     "smoke_completion": "32/32 (100.0%)",
     "solver_ok_pct": 98.1,
     "solver_ok_runs": 410,
-    "source_report": "docs/SQUADDS_BENCHMARK_REPORT.md",
+    "source_report": "docs/history/SQUADDS_BENCHMARK_REPORT.md",
     "total_runs": 418
   }
 }

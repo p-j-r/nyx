@@ -2192,7 +2192,7 @@ impl App {
                 ui.label(
                     "Pick boundaries on the mesh: Physics tab > a condition > 'Pick on mesh'.",
                 );
-                ui.label("The numerics are Rust (femcore); no Python is needed.");
+                ui.label("The solvers are pure Rust; no Python runtime is required.");
                 ui.separator();
                 if ui.button("Send feedback...").clicked() {
                     ui.close();

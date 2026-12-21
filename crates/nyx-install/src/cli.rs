@@ -5,9 +5,7 @@
 use crate::bundle::PayloadSource;
 use crate::connect_hook::ConnectPolicy;
 use crate::manifest::InstallScope;
-#[cfg(feature = "gui")]
-use crate::platform::windows::is_inside_dir;
-use crate::platform::windows::{evacuate_to_temp_and_relaunch, run_reap_final};
+use crate::platform::windows::{evacuate_to_temp_and_relaunch, is_inside_dir, run_reap_final};
 use crate::platform::{native_backend, HostPaths};
 use crate::process::OsProcessInspector;
 use crate::report::InstallReport;
@@ -684,6 +682,60 @@ pub fn entry() -> i32 {
                         Ok(verified) => {
                             if !parsed.quiet && !parsed.json {
                                 println!("Verified SHA-256: {}", verified.sha256);
+                            }
+                            if cfg!(windows)
+                                && locate_manifest(
+                                    parsed.tx.prefix.as_deref(),
+                                    Some(&current_exe),
+                                    backend.as_ref(),
+                                    parsed.tx.effective_scope(),
+                                    &paths,
+                                )
+                                .is_some_and(|(_, m)| {
+                                    is_inside_dir(&current_exe, Path::new(&m.install_root))
+                                })
+                            {
+                                // Evacuate to %TEMP% and re-exec with `--bundle <verified.zip>` so
+                                // Windows doesn't hold the running nyx-setup/nyx-uninstall locked
+                                // while upgrading binaries in place.
+                                let zip_keep = std::env::temp_dir().join(format!(
+                                    "nyx-update-{}-{}.zip",
+                                    info.latest,
+                                    std::process::id()
+                                ));
+                                let _ = std::fs::copy(verified.path(), &zip_keep);
+                                let mut relaunch_args = vec![
+                                    "upgrade".to_string(),
+                                    "--bundle".to_string(),
+                                    zip_keep.display().to_string(),
+                                    "--yes".to_string(),
+                                ];
+                                if let Some(ref p) = parsed.tx.prefix {
+                                    relaunch_args.push("--prefix".to_string());
+                                    relaunch_args.push(p.display().to_string());
+                                }
+                                if parsed.tx.scope == InstallScope::System {
+                                    relaunch_args.push("--system".to_string());
+                                }
+                                if parsed.quiet {
+                                    relaunch_args.push("--quiet".to_string());
+                                }
+                                if parsed.json {
+                                    relaunch_args.push("--json".to_string());
+                                }
+                                match evacuate_to_temp_and_relaunch(&current_exe, &relaunch_args) {
+                                    Ok(true) => return 0,
+                                    Ok(false) => {
+                                        let _ = std::fs::remove_file(&zip_keep);
+                                    }
+                                    Err(e) => {
+                                        let _ = std::fs::remove_file(&zip_keep);
+                                        return {
+                                            eprintln!("{prog_name}: failed to evacuate updater to TEMP: {e}");
+                                            1
+                                        };
+                                    }
+                                }
                             }
                             let zip_source = PayloadSource::Zip {
                                 path: verified.path().to_path_buf(),

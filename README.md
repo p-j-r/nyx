@@ -5,10 +5,7 @@
 nyx is a desktop and headless simulation workbench for photonics, phononics, MEMS and superconducting quantum circuits, written in Rust. Optical,
 elastic, piezoelectric, electrostatic, thermal and microwave physics share one geometry, one mesh pipeline and one results format, in the frequency domain
 and the time domain, so a coupled problem (an optomechanical resonator, a piezoelectric transducer, a qubit chip) is one project and not three tools joined by
-scripts. The numerics are pure Rust (`femcore`, three physics crates on top of it); no Python is needed to build or run anything (tests and CI use Python 3.12
-with `h5py` and `numpy` to check the results files against a second HDF5 reader). There are three ways to drive one engine: the **window**, **scripts**
-(`*.nys`, Python syntax) and an **MCP server** for AI hosts. Every action is an engine command with a JSON Schema (one page each in [`docs/api`](docs/api)),
-so the three front-ends do the same things.
+scripts. The numerics are pure Rust (no Python is needed to build or run anything; optional tests and CI use Python 3.12 with `h5py` and `numpy` as a second HDF5 reader). There are five ways to drive one engine: the **window**, **scripts** (`*.nys`, Python syntax), the **zero-dependency Python RPC client** (`nyx-photonics` → `import nyx`), the **CLI** (`nyx --batch`, `nyx run`, `nyx queue`), and an **MCP server** for AI hosts. Every action is an engine command with a JSON Schema (one page each in [`docs/api`](docs/api)), so all front-ends do the same things.
 
 ## Why nyx
 
@@ -25,7 +22,7 @@ so the three front-ends do the same things.
   jobs run in cancellable worker processes, and recorded runs keep their log and results file.
 * **Self-contained and open.** One pure-Rust build with no C libraries, licence server or external HDF5; dual licensed (AGPL-3.0 or commercial).
 
-**When nyx is not the right tool.** nyx is research software at version 0.8, before 1.0: project files carry a `format` number and a file of another format is
+**When nyx is not the right tool.** nyx is research software at version 0.8.1, before 1.0: project files carry a `format` number and a file of another format is
 refused, not converted. Solid mechanics is linear (no contact or nonlinear solids). Geometry comes from nyx's own parametric kernel, GDS (`import_gds`) and PLC
 files; STEP is export only (`export_step`). The `results.xdmf` index is for nyx and its tools, not for ParaView or VisIt. See [Limits](#limits).
 
@@ -41,6 +38,7 @@ crates/nyx-ems        EM waves: waveguide modes, axisymmetric modes, cavity eige
 crates/nyx-analysis   analyses of a result: polarization (Stokes, Poincare sphere), figures of modes (SVG, PNG), cQED analyses and circuit quantisation
 crates/nyx-store      workspaces, workflows, experiments and run records (JSON)
 crates/nyx-storage    the pure-Rust HDF5 results file engine (read and write, packed layout)
+crates/nyx-materials  embedded 47-material library synced with materials/*.toml
 crates/nyx-engine     the Engine: project, commands, jobs and queue, sweeps, results files (HDF5), guide cards
 crates/nyx-script     scripts (`*.nys`) run by Monty in a worker process
 crates/nyx-mcp        the MCP server (four script tools) ; crates/nyx-connect connects it to AI apps
@@ -83,12 +81,12 @@ bash tools/package_dist.sh                          # release programs in dist/<
 
 * Rust 1.99.1 (pinned in `rust-toolchain.toml`). Always build with `--release`: the solvers are unusably slow otherwise. The first build takes several
   minutes (egui, wgpu, faer).
-* Results files (`results.h5`, cargo feature `hdf5`, on by default) use 100% pure-Rust `hdf5-pure` + `zlib-rs` (ADR 107): **no external `HDF5_DIR`,
+* Results files (`results.h5`, cargo feature `hdf5`, on by default) use 100% pure-Rust `hdf5-pure` + `zlib-rs`: **no external `HDF5_DIR`,
   C library, or `hdf5.dll` is required** to build or run. 
-* A nyx install is `nyx`, `nyx-worker` (solves in a child process, built by `cargo build --release -p nyx-engine`) and `nyx-script-worker` (runs scripts, built by `-p nyx-script`) side by side, plus `nyx-mcp`, `nyx-connect` (AI hosts), and `nyx-uninstall`. For full headless CLI + worker + script builds run `cargo build --release -p nyx -p nyx-script -p nyx-engine` (and `-p nyx-mcp -p nyx-connect` if needed; build `-p nyx-script` before `cargo test -p nyx-mcp`).
+* A nyx install bundles `nyx`, `nyx-script-worker` (runs scripts, built by `-p nyx-script`), `nyx-mcp`, `nyx-connect` (AI hosts), `nyx-setup` (updater/doctor), and `nyx-uninstall` side by side (plus `nyx.com` on Windows). For full source CLI + worker + script builds run `cargo build --release -p nyx -p nyx-script -p nyx-engine -p nyx-mcp -p nyx-connect` (build `-p nyx-script` before `cargo test -p nyx-mcp`).
 * Cross-OS release bundles (`.zip`, self-extracting `nyx-setup`, `.nyxpack`, and macOS `.dmg`) are built by `nyx-pack` locally or via
   [`.github/workflows/release.yml`](.github/workflows/release.yml) on Windows, Linux, and macOS (`arm64` + `x86_64`).
-* Several checkouts or workspaces on one machine can share a build directory by setting `CARGO_TARGET_DIR`; `CLAUDE.md` has the conventions and the checks.
+* Several checkouts or workspaces on one machine can share a build directory by setting `CARGO_TARGET_DIR`; [`CONTRIBUTING.md`](CONTRIBUTING.md) has the contributor workflow and checks.
 
 [`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) explains in plain language what the program does from mesh to picture and what every line of the solver log
 means; every source file of `femcore` starts with a short description of what it does.
@@ -120,8 +118,8 @@ Claude Desktop, Cursor, VS Code, Windsurf and Antigravity. What costs time with 
 **Jobs, sweeps and the queue.** Meshing and solving run as jobs in worker processes (cancellable, with a memory estimate); `sweep_run` records one run per
 point of a parameter sweep, and a warm start can carry the modes of one point to the next; the queue holds work for several programs on one machine.
 
-**Examples** (`examples/`, `01_capacitor` to `20_cavity_3d_spherical_pml`): one or more per physics, among them a WR-90 waveguide, a PML slab, a box cavity,
-a silicon-on-insulator wire (`15_soi_wire`) and its hybrid version, silicon on sapphire, anchor loss of a disk, and PML examples in cylindrical, axisymmetric and 3D spherical form (`18` to `20`). They are found next to the program or in a
+**Examples** (`examples/`, `01_capacitor` to `21_soi_fdtd_pulse`): one or more per physics, among them a WR-90 waveguide, a PML slab, a box cavity,
+a silicon-on-insulator wire (`15_soi_wire`) and its hybrid version, silicon on sapphire, anchor loss of a disk, PML examples in cylindrical, axisymmetric and 3D spherical form (`18` to `20`), and a 3D FDTD pulse waveguide (`21_soi_fdtd_pulse`). They are found next to the program or in a
 parent folder.
 
 ## What is solved
@@ -152,14 +150,14 @@ participation, network analysis with Touchstone files, piezo resonators, `uq_cqe
 
 **Analyses.** Every optical mode study returns the Stokes parameters and the Poincare-sphere point of each mode, computed from the complex field the solver
 found (degree of polarization, ellipticity and orientation, TE and longitudinal shares, a class, and the resolved pair for degenerate modes): the `analyse`
-command and the Analysis tab (`nyx-analysis`, ADR 56). The older write-up of the 300 nm SOI use cases is kept in [`docs/history/`](docs/history/README.md); its code references predate the restructure.
+command and the Analysis tab (`nyx-analysis`). The older write-up of the 300 nm SOI use cases is kept in [`docs/history/`](docs/history/README.md); its code references predate the restructure.
 
-**Figures of modes.** The `figure` command writes a gallery or a components figure of the modes of a result as SVG or PNG (ADR 99): each mode is put in a
+**Figures of modes.** The `figure` command writes a gallery or a components figure of the modes of a result as SVG or PNG: each mode is put in a
 fixed phase (the in-plane motion largest in Re, sign fixed, peak scaled to 1; the reply reports how far the propagation component is in quadrature), drawn on the
 cross-section (the first y-plane of a 3D result) with the outline of the regions and arrows of the in-plane motion; a displacement deforms the section, other
 fields do not. The window, scripts and the MCP server share it. An example is [`docs/figures/example_modes_gallery.png`](docs/figures/example_modes_gallery.png).
 
-**Also in the engine** (each has a page in [`docs/api`](docs/api)): a `magnetostatic` study and infinite elements in `dfs`; `driven` studies and piezoelectric coupling (ADR 129) in `sms`; Bloch and `driven` studies, lumped ports, wave ports, surface impedance and lumped Josephson junctions in `ems`; cQED analyses in `nyx-analysis` (capacitance matrix, EPR, Hamiltonian, TLS participation, network, piezo resonator, `uq_cqed`); `convergence_check` (grid-convergence index) and `vvuq_export` for verification and validation (ADR 131 to 133, `benchmarks/validation`, `bash tools/vvuq_ci.sh --tier N`); `import_gds` for GDS layouts; `fetch_material` for remote materials. The installer and packager (`nyx-setup`, `nyx-uninstall`, `nyx-pack`) are described under Build and run.
+**Also in the engine** (each has a page in [`docs/api`](docs/api)): a `magnetostatic` study and infinite elements in `dfs`; `driven` studies and piezoelectric coupling in `sms`; Bloch and `driven` studies, lumped ports, wave ports, surface impedance and lumped Josephson junctions in `ems`; cQED analyses in `nyx-analysis` (capacitance matrix, EPR, Hamiltonian, TLS participation, network, piezo resonator, `uq_cqed`); `convergence_check` (grid-convergence index) and `vvuq_export` for verification and validation (`benchmarks/validation`, `bash tools/vvuq_ci.sh --tier N`); `import_gds` for GDS layouts; `fetch_material` for remote materials. The installer and packager (`nyx-setup`, `nyx-uninstall`, `nyx-pack`) are described under Build and run.
 
 ## Axes: the wafer frame
 
@@ -228,4 +226,4 @@ shapes; several solutions become a temporal collection. A test resolves every re
 
 ## Where to read next
 
-[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) (what the program does), [`docs/ux/selectors.md`](docs/ux/selectors.md) (selector grammar), [`docs/MATERIALS.md`](docs/MATERIALS.md) (material TOML schema, anisotropy & coupled tensors), [`docs/knowledge/index.md`](docs/knowledge/index.md) (crate DAG, decisions, feature cards), [`docs/architecture/contracts/README.md`](docs/architecture/contracts/README.md) (interface contracts), [`docs/api`](docs/api) (every command), [`ACCESSIBILITY.md`](ACCESSIBILITY.md) (accessibility provisions, known limits, and barrier reporting), and [`CLAUDE.md`](CLAUDE.md) (layout, build, conventions and the version-control rules for work in this repository).
+[`docs/HOW_IT_WORKS.md`](docs/HOW_IT_WORKS.md) (what the program does), [`docs/ux/selectors.md`](docs/ux/selectors.md) (selector grammar), [`docs/MATERIALS.md`](docs/MATERIALS.md) (material TOML schema, anisotropy & coupled tensors), [`docs/knowledge/index.md`](docs/knowledge/index.md) (crate DAG, decisions, feature cards), [`docs/architecture/contracts/README.md`](docs/architecture/contracts/README.md) (interface contracts), [`docs/api`](docs/api) (every command), [`ACCESSIBILITY.md`](ACCESSIBILITY.md) (accessibility provisions, known limits, and barrier reporting), and [`CONTRIBUTING.md`](CONTRIBUTING.md) (contributor workflow, build checks, and pull request guidelines).

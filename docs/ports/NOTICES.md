@@ -5,8 +5,8 @@ Summary for the whole repository. Details live next to the code; this file only 
 ## Licence
 
 * `solvers/` is released under **BSD-2-Clause** (`solvers/LICENSE`).
-* `meshers/` (`femmesh`) is released under **BSD-2-Clause** (`meshers/femmesh/LICENSE`) with its own statements in
-  [`meshers/PROVENANCE.md`](meshers/PROVENANCE.md) and [`meshers/femmesh/THIRD_PARTY_NOTICES.md`](meshers/femmesh/THIRD_PARTY_NOTICES.md).
+* `meshers/` (`femmesh`) is released under **BSD-2-Clause** (`meshers/LICENSE`) with its own statements in
+  [`meshers/PROVENANCE.md`](meshers/PROVENANCE.md) and [`meshers/THIRD_PARTY_NOTICES.md`](meshers/THIRD_PARTY_NOTICES.md).
   It was written by a different session; this file summarises only what `solvers/` contains. The meshing session reports no
   code taken from other projects and no dependencies.
 

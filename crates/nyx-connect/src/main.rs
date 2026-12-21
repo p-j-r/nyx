@@ -145,23 +145,42 @@ fn main() {
                 i32::from(results.iter().any(|(_, r)| r.is_err()))
             }
         },
-        Some("disconnect") => match args.get(1) {
+        Some("disconnect") => match args.get(1).map(String::as_str) {
             None => {
-                eprintln!("disconnect which app?");
+                eprintln!("disconnect which app? (see 'nyx-connect list', or 'all')");
                 2
             }
-            Some(id) => {
-                let r = disconnect(&env, id);
-                if json {
-                    print_json(&change_report("disconnect", vec![change_row(id, &r)]));
+            Some(which) => {
+                let ids: Vec<&str> = if which == "all" {
+                    let l = list(&env, &exe);
+                    l.iter()
+                        .filter(|h| matches!(h.status, Status::Connected))
+                        .map(|h| h.id)
+                        .collect()
                 } else {
-                    match &r {
-                        Ok(d) if d.changed => println!("{id}: removed ({})", d.config.display()),
-                        Ok(_) => println!("{id}: nyx was not connected"),
-                        Err(e) => eprintln!("{id}: {e}"),
+                    vec![which]
+                };
+                let results: Vec<_> = ids.iter().map(|id| (*id, disconnect(&env, id))).collect();
+                if json {
+                    print_json(&change_report(
+                        "disconnect",
+                        results.iter().map(|(id, r)| change_row(id, r)).collect(),
+                    ));
+                } else {
+                    for (id, r) in &results {
+                        match r {
+                            Ok(d) if d.changed => {
+                                println!("{id}: removed ({})", d.config.display())
+                            }
+                            Ok(_) => println!("{id}: nyx was not connected"),
+                            Err(e) => eprintln!("{id}: {e}"),
+                        }
+                    }
+                    if ids.is_empty() {
+                        println!("no connected app found");
                     }
                 }
-                i32::from(r.is_err())
+                i32::from(results.iter().any(|(_, r)| r.is_err()))
             }
         },
         Some("test") => {
@@ -197,6 +216,10 @@ fn main() {
         }
         None => {
             no_command(&env, &exe);
+            0
+        }
+        Some("--version") | Some("-V") => {
+            println!("nyx-connect {}", env!("CARGO_PKG_VERSION"));
             0
         }
         Some("--help") | Some("-h") => {

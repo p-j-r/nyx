@@ -1,0 +1,19 @@
+{
+  "contract": "rpc_protocol",
+  "version": 1,
+  "protocol_version": 1,
+  "transport": "stdio",
+  "entrypoints": ["nyx-mcp --rpc", "nyx rpc"],
+  "message_framing": "jsonrpc-2.0-ndjson",
+  "array_framing": {
+    "name": "length_prefixed_le_v1",
+    "header_length_prefix": "u32 little-endian byte length followed by UTF-8 JSON header and raw little-endian payload bytes",
+    "supported_methods": ["slice_grid", "field", "mesh_points"],
+    "dtypes": ["<f8", "<c16"]
+  },
+  "methods": ["initialize", "ping", "commands", "catalog", "call", "cancel", "shutdown"],
+  "implementations": {
+    "server": "crates/nyx-engine/src/rpc.rs",
+    "client": "python/src/nyx/_client.py"
+  }
+}

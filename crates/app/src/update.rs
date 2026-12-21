@@ -19,6 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const RELEASES_API_URL: &str = "https://api.github.com/repos/p-j-r/nyx/releases/latest";
 /// Fallback browser URL for release notes when `html_url` is absent or unexpected.
 pub const RELEASES_HTML_URL: &str = "https://github.com/p-j-r/nyx/releases/latest";
+/// Download / install guide page opened when in-app self-update cannot find a sibling installer.
+pub const INSTALL_HTML_URL: &str = "https://nyxart.org/install/";
 /// Minimum interval between automatic background update checks (24 hours).
 pub const CHECK_INTERVAL_SECS: u64 = 86_400;
 
@@ -426,23 +428,27 @@ pub fn evaluate_release_json(body: &str, current_version: &str) -> UpdateStatus 
 
 fn sibling_setup_path(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
-    let name = if cfg!(windows) {
-        "nyx-setup.exe"
+    let candidates: &[&str] = if cfg!(windows) {
+        &["nyx-setup.exe", "nyx-uninstall.exe"]
     } else {
-        "nyx-setup"
+        &["nyx-setup", "nyx-uninstall"]
     };
-    let cand = dir.join(name);
-    cand.is_file().then_some(cand)
+    candidates
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|cand| cand.is_file())
 }
 
-/// Locates sibling `nyx-setup` / `nyx-setup.exe` next to `current_exe()` and spawns `nyx-setup update --yes` detached.
+/// Locates sibling `nyx-setup` (falling back to `nyx-uninstall` on existing installs) next to
+/// `current_exe()` and spawns `<stub> update --yes` detached.
 ///
-/// Returns `Err` if `nyx-setup` is missing or cannot be spawned so the UI can fall back to opening the release URL.
+/// Returns `Err` if neither binary is present or can be spawned so the UI can fall back to the
+/// download/install page.
 pub fn launch_self_update() -> Result<(), String> {
     let exe =
         std::env::current_exe().map_err(|e| format!("Could not locate current executable: {e}"))?;
     let setup = sibling_setup_path(&exe).ok_or_else(|| {
-        "nyx-setup was not found next to nyx; opening the release page instead.".to_string()
+        "nyx-setup was not found next to nyx; opening the download page instead.".to_string()
     })?;
     let mut cmd = Command::new(&setup);
     cmd.args(["update", "--yes"])

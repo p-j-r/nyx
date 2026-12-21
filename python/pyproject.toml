@@ -2,7 +2,7 @@
 # Copyright (C) 2026 p-j-r
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -11,7 +11,8 @@ version = "0.8.1"
 description = "Pure-Python client for nyx finite-element photonics, phononics, and electromagnetics over stdio JSON-RPC"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "AGPL-3.0-only OR LicenseRef-nyx-Commercial" }
+license = "AGPL-3.0-only OR LicenseRef-nyx-Commercial"
+license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "p-j-r" }]
 dependencies = []
 classifiers = [

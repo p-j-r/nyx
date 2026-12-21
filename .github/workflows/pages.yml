@@ -75,7 +75,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/zola" --version
 
-      - name: Generate site data and run confidentiality gate
+      - name: Generate site data and run hygiene checks
         run: cargo run --manifest-path website/site-prep/Cargo.toml -- --repo . --out website --check
 
       - name: Check Zola site links and templates

@@ -5061,7 +5061,7 @@ impl App {
         f.region = f.region.min(regions.len());
         let mut action: Option<&'static str> = None;
         egui::CollapsingHeader::new("Reduce: integral, extremes, fraction").default_open(false).show(ui, |ui| {
-            ui.weak("Computed by the engine on the cells the result was solved on, with the rule in ADR 90: the same numbers a script or the MCP server gets.");
+            ui.weak("Computed by the engine on the cells the result was solved on: the same numbers a script, Python client, or MCP server gets.");
             ui.horizontal(|ui| {
                 ui.label("Field");
                 egui::ComboBox::from_id_salt("reduce_field").selected_text(names[f.field].clone()).show_ui(ui, |ui| {

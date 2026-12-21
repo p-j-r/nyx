@@ -31,6 +31,7 @@ fn is_cli_mode(args: &[String]) -> bool {
             | "-VV"
             | "--help"
             | "-h"
+            | "--job"
     ) || first.starts_with("--worker")
     {
         return true;

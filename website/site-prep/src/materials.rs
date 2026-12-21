@@ -1,4 +1,4 @@
-use crate::sanitize::{contains_denied, is_excluded_material_file, sanitize_material_text};
+use crate::sanitize::contains_local_path_leak;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -66,7 +66,7 @@ pub fn generate_materials_json(repo: &Path, out_site: &Path) -> Result<usize, St
         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !fname.ends_with(".toml") || is_excluded_material_file(fname) {
+        if !fname.ends_with(".toml") {
             continue;
         }
         let stem = fname.trim_end_matches(".toml").to_string();
@@ -112,11 +112,11 @@ pub fn generate_materials_json(repo: &Path, out_site: &Path) -> Result<usize, St
             .and_then(Value::as_str)
             .map(str::to_string);
 
-        let raw_desc = resolved
+        let description = resolved
             .get("description")
             .and_then(Value::as_str)
-            .unwrap_or("");
-        let description = sanitize_material_text(raw_desc);
+            .unwrap_or("")
+            .to_string();
 
         let mut capabilities = Vec::new();
         for &cap in CAPABILITY_KEYS {
@@ -127,7 +127,6 @@ pub fn generate_materials_json(repo: &Path, out_site: &Path) -> Result<usize, St
 
         let sources = collect_sources(&resolved);
 
-        // Fail closed if any denied term survived into the material entry
         let entry = MaterialEntry {
             id: id.clone(),
             name,
@@ -141,9 +140,9 @@ pub fn generate_materials_json(repo: &Path, out_site: &Path) -> Result<usize, St
         };
         let check_json = serde_json::to_string(&entry)
             .map_err(|e| format!("failed to serialize material '{id}': {e}"))?;
-        if let Some(pat) = contains_denied(&check_json) {
+        if let Some(pat) = contains_local_path_leak(&check_json) {
             return Err(format!(
-                "material '{id}' retained denied term '{pat}' after sanitisation"
+                "material '{id}' contains local path leak '{pat}'"
             ));
         }
         materials.push(entry);
@@ -228,7 +227,7 @@ fn collect_sources(table: &toml::map::Map<String, Value>) -> Vec<MaterialSource>
 fn push_source_value(val: &Value, out: &mut Vec<MaterialSource>, seen: &mut BTreeSet<String>) {
     match val {
         Value::String(s) => {
-            let cite = sanitize_material_text(s);
+            let cite = s.clone();
             if !cite.is_empty() && seen.insert(cite.clone()) {
                 out.push(MaterialSource {
                     cite,
@@ -240,7 +239,7 @@ fn push_source_value(val: &Value, out: &mut Vec<MaterialSource>, seen: &mut BTre
         }
         Value::Table(t) => {
             if let Some(raw_cite) = t.get("cite").and_then(Value::as_str) {
-                let cite = sanitize_material_text(raw_cite);
+                let cite = raw_cite.to_string();
                 if !cite.is_empty() && seen.insert(cite.clone()) {
                     out.push(MaterialSource {
                         cite,

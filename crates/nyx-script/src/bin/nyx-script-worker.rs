@@ -5,7 +5,7 @@
 //! it as a pause of the script, and that process answers with `Engine::call`. A script that allocates without bound or overflows the stack
 //! ends this process, not the engine's.
 //!
-//! This is `monty-runtime`'s own worker mode (`subprocess.rs`, version 1.6.0, MIT, Copyright Pydantic Services Inc.) kept as a program of this
+//! This is `monty-runtime`'s own worker mode (`subprocess.rs`, version 1.7.0, MIT, Copyright Pydantic Services Inc.) kept as a program of this
 //! workspace so that building nyx builds its worker and nothing has to be installed beside it. It must be updated with the `monty-*` crates,
 //! which are pinned to one version in `Cargo.toml`. The only change: the program has no command line besides the word `subprocess`.
 

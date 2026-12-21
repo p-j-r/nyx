@@ -637,12 +637,11 @@
     if (assetLinks.length === 0) return;
 
     try {
-      const resp = await fetch("https://api.github.com/repos/p-j-r/nyx/releases?per_page=1", {
+      const resp = await fetch("https://api.github.com/repos/p-j-r/nyx/releases/latest", {
         headers: { Accept: "application/vnd.github+json" },
       });
       if (!resp.ok) return;
-      const releases = await resp.json();
-      const rel = Array.isArray(releases) ? releases[0] : null;
+      const rel = await resp.json();
       if (!rel || !Array.isArray(rel.assets)) return;
 
       if (rel.tag_name) {
@@ -670,7 +669,7 @@
         }
       });
     } catch (_) {
-      // Static v0.3.0 download URLs stay active if offline or rate-limited
+      // Static v0.8.1 download URLs stay active if offline or rate-limited
     }
   }
 

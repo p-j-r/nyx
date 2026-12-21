@@ -131,11 +131,70 @@ pub fn collect_third_party_licenses(
     let v: Value = serde_json::from_slice(&out.stdout).context("parsing cargo metadata JSON")?;
     let pkgs = v["packages"].as_array().context("missing packages array")?;
 
+    // Prefer walking only normal runtime dependency edges from workspace members so
+    // dev-dependencies (e.g. proptest, bolero) and build-only deps are omitted from
+    // shipped THIRD_PARTY_NOTICES.txt.
+    let runtime_ids: Option<std::collections::BTreeSet<String>> = (|| {
+        let nodes = v.get("resolve")?.get("nodes")?.as_array()?;
+        let ws_members: std::collections::BTreeSet<&str> = v
+            .get("workspace_members")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        if ws_members.is_empty() {
+            return None;
+        }
+        let mut by_id: BTreeMap<&str, &Value> = BTreeMap::new();
+        for n in nodes {
+            if let Some(id) = n.get("id").and_then(Value::as_str) {
+                by_id.insert(id, n);
+            }
+        }
+        let mut visited: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut stack: Vec<&str> = ws_members.into_iter().collect();
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id.to_string()) {
+                continue;
+            }
+            let Some(node) = by_id.get(id) else {
+                continue;
+            };
+            let Some(deps) = node.get("deps").and_then(Value::as_array) else {
+                continue;
+            };
+            for dep in deps {
+                let is_normal =
+                    dep.get("dep_kinds")
+                        .and_then(Value::as_array)
+                        .is_some_and(|kinds| {
+                            kinds
+                                .iter()
+                                .any(|k| k.get("kind").is_none_or(Value::is_null))
+                        });
+                if is_normal {
+                    if let Some(pkg_id) = dep.get("pkg").and_then(Value::as_str) {
+                        if !visited.contains(pkg_id) {
+                            stack.push(pkg_id);
+                        }
+                    }
+                }
+            }
+        }
+        Some(visited)
+    })();
+
     let mut unique: BTreeMap<(String, String), CrateLicense> = BTreeMap::new();
     for p in pkgs {
         // Workspace crates have `source: null`.
         if p.get("source").is_none_or(Value::is_null) {
             continue;
+        }
+        if let Some(ref keep) = runtime_ids {
+            let pid = p.get("id").and_then(Value::as_str).unwrap_or_default();
+            if !keep.contains(pid) {
+                continue;
+            }
         }
         let name = p["name"].as_str().unwrap_or_default().to_string();
         let version = p["version"].as_str().unwrap_or_default().to_string();

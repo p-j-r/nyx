@@ -7,10 +7,10 @@ owned_files:
   - crates/nyx-engine/tests/layering.rs
   - docs/knowledge/index.md
 ---
-# 0026: Single 15-Crate Workspace DAG & Pure-Rust OKF Gate
+# 0026: Single 16-Crate Workspace DAG & Pure-Rust OKF Gate
 
 ## Decision
-All 15 production crates share one root `Cargo.toml` workspace (excluding standalone verification harnesses in `formal/harnesses/*`) governed by an acyclic dependency DAG in `crates/nyx-engine/tests/layering.rs`.
+All 16 production crates (including `nyx-materials`) share one root `Cargo.toml` workspace (excluding standalone verification harnesses in `formal/harnesses/*`) governed by an acyclic dependency DAG in `crates/nyx-engine/tests/layering.rs`.
 
 ## Constraints & Rules
 - `nyx-store`, `nyx-storage`, `nyx-connect`, and `geom` remain workspace leaf crates (`&[]` normal workspace deps).

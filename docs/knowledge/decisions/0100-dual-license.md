@@ -13,7 +13,7 @@ owned_files:
 # 0100: Dual Licensing (`AGPL-3.0-only` or Commercial) & BSD-2-Clause Ports
 
 ## Decision
-All 15 workspace crates — **including `crates/geom` (`license.workspace = true` since PR `#32` / v0.5.0)** — are dual-licensed under `AGPL-3.0-only OR LicenseRef-nyx-Commercial` (`Cargo.toml`, `LICENSE`, `NOTICE`). The sole upstream permissive carve-out inside workspace code is the ported solver and mesher code in `crates/femcore` listed under `docs/ports/*/PROVENANCE.md` (`BSD-2-Clause`, giving `femcore` `(AGPL-3.0-only OR LicenseRef-nyx-Commercial) AND BSD-2-Clause`).
+All 16 workspace crates (including `nyx-materials` and `crates/geom` since PR `#32` / v0.5.0) — are dual-licensed under `AGPL-3.0-only OR LicenseRef-nyx-Commercial` (`Cargo.toml`, `LICENSE`, `NOTICE`). The sole upstream permissive carve-out inside workspace code is the ported solver and mesher code in `crates/femcore` listed under `docs/ports/*/PROVENANCE.md` (`BSD-2-Clause`, giving `femcore` `(AGPL-3.0-only OR LicenseRef-nyx-Commercial) AND BSD-2-Clause`).
 
 ## Constraints & Rules
 - Preserve `BSD-2-Clause` copyright and PETSc/SLEPc attribution notices in `docs/ports/*/THIRD_PARTY_NOTICES.md` and `NOTICE`.

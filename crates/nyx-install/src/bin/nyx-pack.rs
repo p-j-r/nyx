@@ -23,7 +23,8 @@ const USAGE_TEXT: &str = "usage: nyx-pack --target-dir DIR --repo-root DIR [OPTI
        --dmg-staging DIR      Stage dual-path macOS .dmg root (Nyx.app + Set Up CLI & AI Hosts.app + Applications)\n\
        --notices PATH         Use pre-generated THIRD_PARTY_NOTICES.txt\n\
        --target TRIPLE        Cargo target triple override\n\
-       --version VER          nyx version override\n\
+       --version VER          nyx version override (when passed with a value)\n\
+       --set-version VER      nyx version override (unambiguous alias for --version VER)\n\
        --omit-worker          Omit standalone nyx-worker from packed binaries (default)\n\
        --include-worker       Include standalone nyx-worker in packed binaries\n\
        -V, --version          Print version and exit\n\
@@ -38,16 +39,25 @@ fn usage(exit_code: i32) -> ! {
     std::process::exit(exit_code);
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+fn copy_filtered_assets(src: &Path, dst: &Path, ext_filter: &str) -> Result<()> {
     std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let sp = entry.path();
-        let dp = dst.join(entry.file_name());
-        if sp.is_dir() {
-            copy_dir_recursive(&sp, &dp)?;
-        } else {
-            std::fs::copy(&sp, &dp)?;
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(src)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .filter(|p| match ext_filter {
+            "toml" => p.extension().and_then(|e| e.to_str()) == Some("toml"),
+            "nyx.json" => p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".nyx.json")),
+            _ => false,
+        })
+        .collect();
+    entries.sort();
+    for sp in entries {
+        if let Some(name) = sp.file_name() {
+            std::fs::copy(&sp, dst.join(name))?;
         }
     }
     Ok(())
@@ -93,12 +103,42 @@ fn stage_macos_dmg_root(
         }
     }
     std::fs::copy(stub, macos_dir.join("nyx-uninstall"))?;
+    let setup_dst = macos_dir.join("nyx-setup");
+    std::fs::copy(stub, &setup_dst)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&setup_dst, std::fs::Permissions::from_mode(0o755));
+    }
 
-    copy_dir_recursive(&repo_root.join("materials"), &res_dir.join("materials"))?;
-    copy_dir_recursive(&repo_root.join("examples"), &res_dir.join("examples"))?;
+    copy_filtered_assets(
+        &repo_root.join("materials"),
+        &res_dir.join("materials"),
+        "toml",
+    )?;
+    copy_filtered_assets(
+        &repo_root.join("examples"),
+        &res_dir.join("examples"),
+        "nyx.json",
+    )?;
     std::fs::copy(repo_root.join("LICENSE"), res_dir.join("LICENSE"))?;
     std::fs::copy(repo_root.join("NOTICE"), res_dir.join("NOTICE"))?;
     std::fs::write(res_dir.join("THIRD_PARTY_NOTICES.txt"), notices_txt)?;
+    for rel in [
+        "docs/ports/solvers/LICENSE",
+        "docs/ports/meshers/LICENSE",
+        "docs/ports/NOTICES.md",
+        "docs/ports/meshers/THIRD_PARTY_NOTICES.md",
+    ] {
+        let src = repo_root.join(rel);
+        if src.is_file() {
+            let dst = res_dir.join(rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&src, &dst)?;
+        }
+    }
     let icns = build_icns(&std::fs::read(repo_root.join("docs/brand/nyx-mark.png"))?)?;
     std::fs::write(res_dir.join("Nyx.icns"), &icns)?;
     std::fs::write(
@@ -178,7 +218,7 @@ fn run() -> Result<()> {
             "--dmg-staging" => dmg_staging = Some(PathBuf::from(next(&mut i, "--dmg-staging")?)),
             "--notices" => notices_path = Some(PathBuf::from(next(&mut i, "--notices")?)),
             "--target" => target_triple = next(&mut i, "--target")?,
-            "--version" => version = next(&mut i, "--version")?,
+            "--version" | "--set-version" => version = next(&mut i, "--version")?,
             "--omit-worker" => include_worker = false,
             "--include-worker" => include_worker = true,
             other => bail!("unknown argument '{other}'"),
