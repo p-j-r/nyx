@@ -2,7 +2,10 @@
 // Copyright (C) 2026 p-j-r
 //! Lazy multi-grid convergence runner and Roache GCI report aggregator.
 
-use super::extrapolate::{default_extrapolate_order, extrapolate_capacitance};
+use super::extrapolate::{
+    check_capacitance_extrapolation_bounds, default_extrapolate_order, extrapolate_capacitance,
+    is_conforming_volumetric_fem_cap,
+};
 use super::matching::{
     is_noise, is_unit_fraction_name, noise_modes, numbers_of, pair_modes, quantity_matches, skip_scalar_reason,
     Matching,
@@ -358,6 +361,11 @@ pub(super) fn check(
     let mut worst_gci_report: Option<RoacheGciReport> = None;
     let mut any_non_convergent = false;
     let mut any_oscillatory = false;
+    let sum_abs_q: f64 = active_quad
+        .iter()
+        .filter(|q| q.name.starts_with("scalar Q ") && q.name.ends_with(" (C)") && q.name != "scalar Q total (C)")
+        .map(|q| q.medium.unwrap_or(q.coarse).abs().max(q.refined.abs()))
+        .sum();
 
     for q in &active_quad {
         let x_prev = q.medium.unwrap_or(q.coarse);
@@ -383,7 +391,15 @@ pub(super) fn check(
             rows.push(row);
             continue;
         }
-        if let Some(why) = skip_scalar_reason(&q.name) {
+        let auto_skip = if this.limits.quantities.is_none() {
+            skip_scalar_reason(&q.name).or_else(|| {
+                (q.name == "scalar Q total (C)" && sum_abs_q > 0.0 && scale <= 1.0e-8 * sum_abs_q)
+                    .then_some("net charge at round-off level relative to terminal charges: not counted")
+            })
+        } else {
+            None
+        };
+        if let Some(why) = auto_skip {
             let mut row = json!({
                 "quantity": q.name, "coarse": q.coarse, "refined": y,
                 "difference": y - x_prev, "relative": rel, "converged": tolerance.map(|_| true), "noise": true,
@@ -616,12 +632,61 @@ pub(super) fn check(
         let w1 = rp / (rp - 1.0);
         let w0 = w1 - 1.0;
 
+        let is_conforming_fem = is_conforming_volumetric_fem_cap(fine_r);
+        let mut apply_extrap_ok = this.limits.apply_extrapolated;
+        let mut extrap_bounds_json = Value::Null;
         let (cap_json, per_entry_rel, max_entry_rel) = match (
             CapacitanceMatrixData::of(coarse_r),
             CapacitanceMatrixData::of(fine_r),
         ) {
             (Some(cc), Some(cf)) => {
                 let (cap_r, per_rel, max_rel) = extrapolate_capacitance(&cc, &cf, method, r, order)?;
+                let bounds = check_capacitance_extrapolation_bounds(&cc, &cf, &cap_r, is_conforming_fem);
+                let reliable = !is_conforming_fem || (bounds.monotone_diagonal && !bounds.upper_bound_violated);
+                if is_conforming_fem && !bounds.monotone_diagonal {
+                    let terms: Vec<String> = bounds
+                        .diag_increased_terminals
+                        .iter()
+                        .map(|&i| cf.terminals.get(i).cloned().unwrap_or_else(|| i.to_string()))
+                        .collect();
+                    warnings.push(DiagnosticWarning {
+                        code: "non_monotonic_capacitance_refinement".into(),
+                        severity: DiagnosticSeverity::Warning,
+                        message: format!(
+                            "conforming volumetric FEM capacitance diagonal increased on refinement for terminal(s) {:?} (non-nested mesh or unresolved singularity; min Loewner eig(C_coarse - C_fine) = {:.3e} F)",
+                            terms, bounds.loewner_min_eig_coarse_minus_fine
+                        ),
+                    });
+                }
+                if bounds.upper_bound_violated {
+                    let terms: Vec<String> = bounds
+                        .extrap_exceeds_fine_diag_terminals
+                        .iter()
+                        .map(|&i| cf.terminals.get(i).cloned().unwrap_or_else(|| i.to_string()))
+                        .collect();
+                    warnings.push(DiagnosticWarning {
+                        code: "extrapolation_violates_fem_upper_bound".into(),
+                        severity: DiagnosticSeverity::Warning,
+                        message: format!(
+                            "Richardson extrapolation moved above the conforming volumetric FEM upper bound (diagonal terminal(s) {:?}, min Loewner eig(C_fine - C_extrap) = {:.3e} F); refusing to promote extrapolated matrix or mark converged",
+                            terms, bounds.loewner_min_eig_fine_minus_extrap
+                        ),
+                    });
+                    apply_extrap_ok = false;
+                }
+                if is_conforming_fem && !reliable {
+                    out["converged"] = json!(false);
+                }
+                out["warnings"] = json!(warnings);
+                extrap_bounds_json = json!({
+                    "monotone_diagonal": bounds.monotone_diagonal,
+                    "monotone_loewner": bounds.monotone_loewner,
+                    "upper_bound_violated": bounds.upper_bound_violated,
+                    "extrapolation_reliable": reliable,
+                    "diag_increased_terminals": bounds.diag_increased_terminals,
+                    "loewner_min_eig_coarse_minus_fine": bounds.loewner_min_eig_coarse_minus_fine,
+                    "loewner_min_eig_fine_minus_extrap": bounds.loewner_min_eig_fine_minus_extrap,
+                });
                 (serde_json::to_value(&cap_r).unwrap_or(Value::Null), json!(per_rel), json!(max_rel))
             }
             _ if method == "richardson_log_spd" => {
@@ -649,17 +714,23 @@ pub(super) fn check(
             }
         }
 
-        out["extrapolated"] = json!({
+        let mut ext_obj = json!({
             "method": method,
             "order": order,
             "r": r,
             "weight_fine": w1,
-            "apply_extrapolated": this.limits.apply_extrapolated,
+            "apply_extrapolated": apply_extrap_ok,
             "capacitance_matrix": cap_json,
             "per_entry_rel_error": per_entry_rel,
             "max_entry_rel_error": max_entry_rel,
             "scalars": ext_scalars,
         });
+        if let Some(b_map) = extrap_bounds_json.as_object() {
+            for (k, v) in b_map {
+                ext_obj[k] = v.clone();
+            }
+        }
+        out["extrapolated"] = ext_obj;
     }
     Ok(out)
 }

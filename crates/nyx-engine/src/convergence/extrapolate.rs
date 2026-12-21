@@ -234,6 +234,93 @@ pub fn spatial_error_estimate(answer: &Value) -> Option<SpatialErrorEstimate> {
     serde_json::from_value(v.clone()).ok()
 }
 
+pub(super) fn is_conforming_volumetric_fem_cap(fine_result: &SolveResult) -> bool {
+    if fine_result.physics != "dfs"
+        || !matches!(fine_result.study.as_str(), "electrostatic" | "axisymmetric_electrostatic")
+    {
+        return false;
+    }
+    if fine_result.log.iter().any(|l| l.contains("planar_bem")) {
+        return false;
+    }
+    fine_result.scalars.iter().any(|(k, _)| k == "maxwell_raw_asymmetry_rel" || k == "V min (V)")
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CapExtrapolationBounds {
+    pub monotone_diagonal: bool,
+    pub monotone_loewner: bool,
+    pub upper_bound_violated: bool,
+    pub diag_increased_terminals: Vec<usize>,
+    pub extrap_exceeds_fine_diag_terminals: Vec<usize>,
+    pub loewner_min_eig_coarse_minus_fine: f64,
+    pub loewner_min_eig_fine_minus_extrap: f64,
+}
+
+fn sym_min_eig(a: &[Vec<f64>], b: &[Vec<f64>]) -> (f64, f64) {
+    let n = a.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let mut d = femcore::linalg::dense::Dense::<f64>::zeros(n, n);
+    let mut fa = femcore::linalg::dense::Dense::<f64>::zeros(n, n);
+    for i in 0..n {
+        for j in 0..n {
+            let aij = 0.5 * (a[i][j] + a[j][i]);
+            let bij = 0.5 * (b[i][j] + b[j][i]);
+            d[(i, j)] = aij - bij;
+            fa[(i, j)] = aij;
+        }
+    }
+    let min_d = femcore::linalg::dense::hermitian_eig(&d).ok().and_then(|(w, _)| w.first().copied()).unwrap_or(0.0);
+    let max_a = femcore::linalg::dense::hermitian_eig(&fa)
+        .ok()
+        .and_then(|(w, _)| w.iter().copied().fold(None::<f64>, |m, v| Some(m.map_or(v.abs(), |p| p.max(v.abs())))))
+        .unwrap_or(0.0);
+    (min_d, max_a)
+}
+
+pub(super) fn check_capacitance_extrapolation_bounds(
+    coarse: &CapacitanceMatrixData,
+    fine: &CapacitanceMatrixData,
+    extrap: &CapacitanceMatrixData,
+    is_conforming_fem: bool,
+) -> CapExtrapolationBounds {
+    const REL_TOL: f64 = 1.0e-9;
+    let n = fine.maxwell_matrix_f.len();
+    let mut diag_increased_terminals = Vec::new();
+    let mut extrap_exceeds_fine_diag_terminals = Vec::new();
+    for i in 0..n {
+        let cc = coarse.maxwell_matrix_f[i][i];
+        let cf = fine.maxwell_matrix_f[i][i];
+        let ce = extrap.maxwell_matrix_f[i][i];
+        if cf > cc * (1.0 + REL_TOL) + 1.0e-30 {
+            diag_increased_terminals.push(i);
+        }
+        if ce > cf * (1.0 + REL_TOL) + 1.0e-30 {
+            extrap_exceeds_fine_diag_terminals.push(i);
+        }
+    }
+    let (loewner_min_eig_coarse_minus_fine, scale_cf) =
+        sym_min_eig(&coarse.maxwell_matrix_f, &fine.maxwell_matrix_f);
+    let (loewner_min_eig_fine_minus_extrap, scale_fe) =
+        sym_min_eig(&fine.maxwell_matrix_f, &extrap.maxwell_matrix_f);
+    let monotone_diagonal = diag_increased_terminals.is_empty();
+    let monotone_loewner = loewner_min_eig_coarse_minus_fine >= -REL_TOL * scale_cf.max(1.0e-30);
+    let extrap_loewner_up = loewner_min_eig_fine_minus_extrap < -REL_TOL * scale_fe.max(1.0e-30);
+    let upper_bound_violated =
+        is_conforming_fem && (!extrap_exceeds_fine_diag_terminals.is_empty() || extrap_loewner_up);
+    CapExtrapolationBounds {
+        monotone_diagonal,
+        monotone_loewner,
+        upper_bound_violated,
+        diag_increased_terminals,
+        extrap_exceeds_fine_diag_terminals,
+        loewner_min_eig_coarse_minus_fine,
+        loewner_min_eig_fine_minus_extrap,
+    }
+}
+
 pub(super) fn default_extrapolate_order(fine_model: &MeshedModel, fine_result: &SolveResult) -> f64 {
     let has_cap = CapacitanceMatrixData::of(fine_result).is_some();
     let has_sheets = nyx_physics::TlsMeta::of(fine_result).is_some_and(|t| !t.sheet_labels.is_empty())

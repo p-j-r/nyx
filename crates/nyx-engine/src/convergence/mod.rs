@@ -977,10 +977,22 @@ mod tests {
             "scalar maxwell_raw_asymmetry_rel",
             "scalar max |E| (V/m)",
             "scalar max |B| (T)",
+            "scalar max |J| (A/m^2)",
+            "scalar V min (V)",
+            "scalar V max (V)",
+            "scalar min phi (V)",
+            "scalar max phi (V)",
+            "scalar equipartition_error",
+            "scalar QNM residual 1",
+            "scalar manley_rowe_rel_err",
         ] {
             assert!(skip_scalar_reason(name).is_some(), "expected {name} to be skipped");
         }
         assert!(skip_scalar_reason("scalar S21 (dB)").is_none());
+        assert!(skip_scalar_reason("scalar max |u| (m)").is_none());
+        assert!(skip_scalar_reason("scalar max von Mises (Pa)").is_none());
+        assert!(skip_scalar_reason("scalar T min (K)").is_none());
+        assert!(skip_scalar_reason("scalar C_strip_strip (F)").is_none());
         assert!(skip_scalar_reason("eigenvalue[0].re").is_none());
     }
 
