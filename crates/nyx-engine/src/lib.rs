@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
 // Copyright (C) 2026 p-j-r
-//! nyx-engine: the one place that knows how a nyx session works. The window (`app`) and the MCP server (`nyx-mcp`) are thin front-ends
-//! over it: every action of either is a command of the engine (restructure phase 7, ADR 23 and 25).
+//! nyx-engine: the one place that knows how a nyx session works. The window (`app`), the CLI, the Python RPC client, and the MCP server (`nyx-mcp`)
+//! are thin front-ends over it: every action goes through the engine's versioned command catalog.
 //!
 //! * `project`: `Project` (feature list, mesh settings, one problem per physics), saved as JSON
 //! * `geometry`: editing a feature list; the operations come from `geomdesc`
-//! * `meshing`: `MeshedModel` (mesh and names, the label resolver) and the `Mesher` seam that restructure phase 2 rewrites
+//! * `meshing`: `MeshedModel` (mesh and names, the label resolver) and the `Mesher` seam
 //! * `jobs`: the job runner (progress, cancel); `solve`: the coupled chain of physics; `store_link`: persistence through `nyx-store`
 //! * `engine`: `Engine`, the state around one project; `commands`: every action by name, JSON in and out, with schemas (`catalog`)
 //!
-//! Built before phase 4 (the kernels): `solve` goes through `Physics::solve`, which answers `NotYetMoved` for the skeleton physics until
-//! phase 4 fills them, and meshing goes through one seam. The rule it enforces: **nothing outside the physics crates names a physics**;
+//! `solve` dispatches through `Physics::solve`. The rule it enforces: **nothing outside the physics crates names a physics**;
 //! code that needs one asks `registry().get(id)`.
 
-/// The analyses of results (restructure phase 5); the window draws the polarization from here until it calls engine commands.
+/// Post-solve analyses and figure rendering for engine results.
 pub use nyx_analysis as analysis;
 pub mod amr;
 pub mod analyse;

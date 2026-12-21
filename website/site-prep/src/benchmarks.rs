@@ -1,4 +1,4 @@
-use crate::sanitize::contains_denied;
+use crate::sanitize::contains_local_path_leak;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::fs;
@@ -61,11 +61,10 @@ pub fn generate_benchmarks_json(repo: &Path, out_site: &Path) -> Result<(usize, 
             .unwrap_or_default();
         let raw = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let mut doc: Value = serde_json::from_str(&raw)
+        let doc: Value = serde_json::from_str(&raw)
             .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
 
-        filter_and_sanitize_suite(fname, &mut doc)?;
-
+        let _ = fname;
         let suite_id = doc
             .get("benchmark_suite")
             .and_then(Value::as_str)
@@ -93,10 +92,11 @@ pub fn generate_benchmarks_json(repo: &Path, out_site: &Path) -> Result<(usize, 
                 ) {
                     continue;
                 }
-                // Defensive confidentiality guard on every top-level case group
                 let v_str = serde_json::to_string(v).unwrap_or_default();
-                if contains_denied(k).is_some() || contains_denied(&v_str).is_some() {
-                    continue;
+                if let Some(pat) = contains_local_path_leak(&v_str) {
+                    return Err(format!(
+                        "{fname}: case '{k}' contains local path leak '{pat}'"
+                    ));
                 }
                 cases.insert(k.clone(), v.clone());
             }
@@ -129,9 +129,9 @@ pub fn generate_benchmarks_json(repo: &Path, out_site: &Path) -> Result<(usize, 
 
     let json = serde_json::to_string_pretty(&report)
         .map_err(|e| format!("failed to serialize benchmarks.json: {e}"))?;
-    if let Some(pat) = contains_denied(&json) {
+    if let Some(pat) = contains_local_path_leak(&json) {
         return Err(format!(
-            "benchmarks.json retained denied term '{pat}' after filtering"
+            "benchmarks.json contains local path leak '{pat}'"
         ));
     }
 
@@ -143,54 +143,6 @@ pub fn generate_benchmarks_json(repo: &Path, out_site: &Path) -> Result<(usize, 
         .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
 
     Ok((report.suite_count, report.target_count))
-}
-
-fn filter_and_sanitize_suite(fname: &str, doc: &mut Value) -> Result<(), String> {
-    let Some(obj) = doc.as_object_mut() else {
-        return Ok(());
-    };
-    match fname {
-        "photonics_benchmarks.json" => {
-            let excluded_key = concat!("si_on_", "sap", "phire_450x230");
-            obj.remove(excluded_key);
-        }
-        "cqed_park2026.json" => {
-            obj.remove("q1_r1_35nm_disordered_nb");
-            if let Some(cit) = obj.get_mut("citation").and_then(Value::as_object_mut) {
-                cit.insert(
-                    "title".to_string(),
-                    json!("Experimental and electromagnetic modeling of kinetic-inductance disordered Nb superconducting resonators"),
-                );
-                cit.insert(
-                    "notes".to_string(),
-                    json!("Fig. 1d-e (100 nm Nb CPW on 500 um Si)"),
-                );
-            }
-        }
-        "cqed_scqubits_tls.json" => {
-            obj.remove("cryogenic_q_tls_cpw");
-        }
-        _ => {}
-    }
-
-    // Generic defensive scrub: drop any top-level case containing denied terms
-    let keys: Vec<String> = obj.keys().cloned().collect();
-    for k in keys {
-        if matches!(
-            k.as_str(),
-            "benchmark_suite" | "version" | "citations" | "citation" | "methodology"
-        ) {
-            continue;
-        }
-        let serialized = obj
-            .get(&k)
-            .and_then(|v| serde_json::to_string(v).ok())
-            .unwrap_or_default();
-        if contains_denied(&k).is_some() || contains_denied(&serialized).is_some() {
-            obj.remove(&k);
-        }
-    }
-    Ok(())
 }
 
 fn extract_citations(doc: &Value) -> Vec<String> {
@@ -289,11 +241,11 @@ fn parse_target(suite_id: &str, case_group: &str, val: &Value) -> Option<Validat
 }
 
 fn build_squadds_summary(repo: &Path) -> Result<Value, String> {
-    let report_path = repo.join("docs/SQUADDS_BENCHMARK_REPORT.md");
+    let report_path = repo.join("docs/history/SQUADDS_BENCHMARK_REPORT.md");
     let report_text = fs::read_to_string(&report_path)
         .map_err(|e| format!("failed to read {}: {e}", report_path.display()))?;
 
-    // Verify key headline metrics are present in docs/SQUADDS_BENCHMARK_REPORT.md
+    // Verify key headline metrics are present in docs/history/SQUADDS_BENCHMARK_REPORT.md
     for expected in [
         "1.11%",
         "68/69",
@@ -305,13 +257,13 @@ fn build_squadds_summary(repo: &Path) -> Result<Value, String> {
     ] {
         if !report_text.contains(expected) {
             return Err(format!(
-                "docs/SQUADDS_BENCHMARK_REPORT.md missing expected verified token '{expected}'"
+                "docs/history/SQUADDS_BENCHMARK_REPORT.md missing expected verified token '{expected}'"
             ));
         }
     }
 
     Ok(json!({
-        "source_report": "docs/SQUADDS_BENCHMARK_REPORT.md",
+        "source_report": "docs/history/SQUADDS_BENCHMARK_REPORT.md",
         "evaluated_commit": "9480093a",
         "total_runs": 418,
         "solver_ok_runs": 410,

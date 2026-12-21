@@ -29,7 +29,7 @@ To stay strictly accurate, this page lists **only what is built and tested in th
 
 ### Headless CLI, Scripts & MCP Server (`nyx`, `nyx-script`, `nyx-mcp`)
 
-- Every action maps onto the same **118 JSON-Schema commands** (`nyx api list`), so full simulation workflows run non-visually via `nyx --batch`, `nyx check --json`, `nyx run`, `nyx-setup status --json`, `nyx queue`, and `nyx-mcp` stdio tools with plain-text logs, JSON, and HDF5 outputs.
+- Every action maps onto the same **155 JSON-Schema commands** (`nyx api list`), so full simulation workflows run non-visually via `nyx --batch`, `nyx check --json`, `nyx run`, `nyx-setup status --json`, `nyx queue`, and `nyx-mcp` stdio tools with plain-text logs, JSON, and HDF5 outputs.
 
 ### Project Website (`https://nyxart.org/`)
 

@@ -11,9 +11,11 @@ commands = "add_physics · set_mesh · add_condition · set_coupled_loop · anal
 math = true
 +++
 
-Tutorials 01 through 06 showed you how to draw a device, build a mesh, run a solve, and inspect fields. When you start a **new** simulation in `nyx 0.3.1`, however, the first design choice is rarely about clicking a button—it is picking the right `physics`, `study`, element order, mesh profile, boundary conditions (`bc_kinds`), and post-solve `analyse(...)` pipeline.
+Tutorials 01 through 06 showed you how to draw a device, build a mesh, run a solve, and inspect fields. When you start a **new** simulation in `nyx`, however, the first design choice is rarely about clicking a button—it is picking the right `physics`, `study`, element order, mesh profile, boundary conditions (`bc_kinds`), and post-solve `analyse(...)` pipeline.
 
-This guide gives you a clear, human-readable map across all **20 compiled-in studies**, **12 post-solve analyses**, and flagship multiphysics and adjoint workflows in `nyx 0.3.1`. Every worked script and result plate below comes directly from live `nyx 0.3.1` solves, and every guardrail mirrors the machine-readable catalog used by `nyx` AI agents.
+> **Version note (`v0.8.1`):** The worked plates below were captured on `nyx 0.3.1`; `v0.8.1` expands the catalog to **28 post-solve analyses** (`docs/api/analyse.md`) and adds `magnetodynamic`, `heat_harmonic`, and `planar_ie` studies (`nyx api list`).
+
+This guide gives you a clear, human-readable map across all **20 core studies**, **12 core post-solve analyses** (expanded to 28 in `v0.8.1`), and flagship multiphysics and adjoint workflows in `nyx`. Every worked script and result plate below comes directly from live `nyx 0.3.1` solves, and every guardrail mirrors the machine-readable catalog used by `nyx` AI agents.
 
 ---
 

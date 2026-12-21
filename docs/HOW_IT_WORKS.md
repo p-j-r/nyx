@@ -40,7 +40,7 @@ waves); the element order (1 = values at the corners, 2 = also at edge middles,
 more accurate); the **materials** per domain (numbers such as Young's modulus E, or full 6×6 stiffness
 tables of a crystal with its orientation angles); the **boundary conditions** (which boundary is fixed,
 loaded, held at a potential, ...); and the **study** (static solve, eigenfrequencies, waveguide modes, a
-transient run over time). A project file (`.nyx.xml`) is exactly this plus the geometry.
+transient run over time). A project file (`.nyx.json`, `format = 1`) is exactly this plus the geometry.
 
 There is one public coordinate convention, the *wafer frame*: a waveguide cross-section is the x-z plane, y is the
 direction the light travels, z is the surface normal. The 2D solver kernels read the problem in these axes and name their
@@ -58,7 +58,7 @@ condition applies (for a rectangle 1 = left, 2 = bottom, 3 = top,
 Meshes come from four places: generated rectangles and blocks (`mesh/mod.rs`); 2D shapes (rectangles, circles,
 polygons, with holes and per-shape element size) triangulated with refinement by `meshing/mesher.rs`, optionally
 extruded into 3D layers; 3D solids (boxes, spheres, cylinders, extrusions) filled with well-shaped tetrahedra by
-`tests/common/solid3d` (isosurface stuffing, with local refinement; a test fixture since phase 2, not part of the library). Meshes given as mixed cells (`mesh/cells.rs`) are accepted too: cells that are not
+`femcore::meshing::mesher3d` (isosurface stuffing, with local refinement and curved quadratic faces). Meshes given as mixed cells (`mesh/cells.rs`) are accepted too: cells that are not
 simplices (quadrilaterals, hexahedra, prisms) are cut into triangles/tetrahedra without adding points.
 
 **Unknown numbering.** For P1 the unknowns are the mesh points. For P2 they are the points followed by one
@@ -235,11 +235,10 @@ or "LOBPCG stalled" mean a fallback to the direct method happened.
 
 * In the window: the field selector, the colour map, deformation, the slider over modes/time steps, the summary
   table and the log. Hover shows the value under the cursor.
-* **Autosave** (Study tab, on by default): every Compute writes, into the runs folder
-  (`Documents\nyx_runs`), `temp_untitled_YYYYMMDD_HHMMSS.nyx.xml` (the project), `.log.txt` (the log) and, in builds
-  with HDF5, `.hdf5` + `.xdmf` (all fields; open the `.xdmf` in ParaView). A results file can also be named in the Study tab or
-  with `--output serial FILE.h5`.
-* **Headless** (`nyx --batch project.nyx.xml`): solves without a window, prints the scalars and the log.
+* **Autosave** (Study tab, on by default): every Compute writes, into the workspace folder
+  (`Documents\nyx`), `experiment.nyx.json` (the project), `log.txt` (the log) and, in builds
+  with HDF5, `results.h5` + `results.xdmf` (all fields; note that `results.xdmf` is for `nyx` and its tools only, **not** for ParaView or VisIt because quadratic node order differs). A results file can also be exported anywhere via `export_results`.
+* **Headless** (`nyx --batch project.nyx.json`): solves without a window, prints the scalars and the log.
 * Export: *File > Export* writes every unknown with all fields as CSV; *Python (optional)* runs a script of your own
   with the project JSON and the CSV as arguments (no `.py` file ships with the program).
 
@@ -248,9 +247,7 @@ or "LOBPCG stalled" mean a fallback to the direct method happened.
 * Parallel loops all run on **one shared thread pool** (`par.rs`; rayon). Its size is the number of logical processors
   (at most 32); set `NYX_THREADS=4` to leave cores to other programs or `NYX_THREADS=1` for a serial run.
   Sparse factorisations use their own, smaller pool of 8 (`NYX_FACTOR_THREADS`) because they get slower beyond that.
-* Results are reproducible: the work is cut into pieces that depend only on the thread count and the pieces are added
-  in a fixed order, so the same run gives the same numbers every time (different thread counts can differ in the last
-  digits).
+* Results are deterministic across thread counts: the work is partitioned and reduced in a canonical order so the same input produces identical numbers for any `NYX_THREADS` value.
 * **Every long operation is a job** (`nyx-engine` jobs): a mesh build, a solve, a mesh convergence check (its two solves are two stages), opening
   a results file (reading, meshing again, comparing) and writing one. The window starts them and polls; it never waits for the engine. Each job
   can be cancelled and reports its stage, the seconds in it and whether a cancel was requested; the mesher checks the flag between its passes

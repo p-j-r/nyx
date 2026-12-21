@@ -22,6 +22,7 @@ and enforce the **explicit `AND` rule** with strict epistemic/aleatoric separati
 | File | Domain | Primary Citations |
 |---|---|---|
 | `cqed_park2026.json` | cQED Experimental | Park et al., *npj Quantum Inf.* (2026) 100 nm Nb CPW & 35 nm disordered Nb `Q1+R1` |
+| `circuit_chitta2022.json` | cQED Circuit | Chitta et al. (2022) coupled superconducting circuit benchmark |
 | `cqed_palace_q3d_squadds.json` | cQED Cross-Code | AWS Palace (`spheres`/`cylinder`), Ansys Q3D / SQuADDS planar transmon & resonator circuits |
 | `cqed_scqubits_tls.json` | cQED Spectra & TLS | Frozen Python/spectral `scqubits` Fluxonium+resonator & Transmon spectra; Calusine (2018) / Woods (2019) / Place (2021) cryogenic $Q_{\text{TLS}}$ |
 | `photonics_benchmarks.json` | Photonics & Bloch | 450×230 nm Si-on-sapphire, Chrostowski (2015) / Lumerical/MPB SOI wires, Bragg stack, 3D SWG Bloch & leaky grating |

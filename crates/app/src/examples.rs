@@ -202,7 +202,7 @@ pub fn blank_with(physics: &str, study: &str, dim: BlankDim) -> Value {
     serde_json::to_value(e.project()).unwrap_or(Value::Null)
 }
 
-/// Starts a blank simulation in `engine`: a unit plate (one region `plate`, x-z) or, in 3D, the unit cube made by sweeping it along y,
+/// Starts a blank simulation in `engine` using the starter critter geometry (`tamagotchi::build_blank_critter`),
 /// with the physics `physics`, its first study and typical materials, and no conditions.
 pub fn blank(engine: &mut Engine, physics: &str, three_d: bool) -> Result<(), String> {
     let dim = if three_d {

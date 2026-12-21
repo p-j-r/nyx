@@ -7,10 +7,20 @@ Zero-dependency (stdlib-only) Python 3.10+ client driving the `nyx` finite-eleme
 
 ## Installation
 
-From a local checkout (or wheel):
+The Python package distribution is **`nyx-photonics`**, and the import name is **`nyx`**. It requires a `nyx` or `nyx-mcp` executable (from a [GitHub Release](https://github.com/p-j-r/nyx/releases/latest) or local build) on `PATH` or configured via `NYX_BIN` / `NYX_MCP`.
+
+From PyPI or a release wheel (`nyx_photonics-*.whl`):
 
 ```bash
-pip install ./python                  # stdlib only (returns nested Python lists for arrays)
+pip install nyx-photonics             # stdlib only (returns nested Python lists for arrays)
+pip install "nyx-photonics[numpy]"    # zero-copy NumPy arrays
+pip install "nyx-photonics[all]"      # NumPy + h5py for open_h5()
+```
+
+Or from a local checkout:
+
+```bash
+pip install ./python                  # stdlib only
 pip install "./python[numpy]"         # zero-copy NumPy arrays
 pip install "./python[all]"           # NumPy + h5py for open_h5()
 ```

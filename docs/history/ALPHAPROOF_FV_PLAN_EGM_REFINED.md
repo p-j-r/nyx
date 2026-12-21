@@ -1,7 +1,7 @@
 # `nyx` AlphaProof Code Formal Verification Plan (v2 — EGM Refined)
 
-> **Supersedes:** [ALPHAPROOF_NYX_PLAN_V1.md](file:///C:/Users/robin-adm/.gemini/antigravity/brain/845c76e5-22bc-4cd6-b3a1-081c06a673bf/ALPHAPROOF_NYX_PLAN_V1.md)  
-> **Companion Reference:** [ALPHAPROOF_CODE_REFERENCE.md](file:///C:/Users/robin-adm/.gemini/antigravity/brain/845c76e5-22bc-4cd6-b3a1-081c06a673bf/ALPHAPROOF_CODE_REFERENCE.md)  
+> **Supersedes:** `ALPHAPROOF_NYX_PLAN_V1.md` (earlier local draft, not checked into the repo)  
+> **Companion Reference:** `ALPHAPROOF_CODE_REFERENCE.md` (earlier local draft, not checked into the repo)  
 > **Verified Repository Baseline (`nyx` v0.3.1):** `15` workspace crates (`Cargo.toml:3-19`), Rust `1.99.1` (`rust-toolchain.toml:2`), `134` ADRs indexed through `0148` (`docs/architecture/ADR_INDEX.md:140`; next free = **`0149`**), `378` rows in `docs/architecture/CODE_TO_ADR.md`, existing CI formal gates (`10` Kani proofs `K1–K3`, 3-mode nightly Miri, `11` Bolero LibFuzzer targets, Proptest, ASME 6-pillar VVUQ).  
 > **Document Structure:** **Part I** records the 8-persona Expert Group Meeting (EGM) audit of Plan v1, deduplicated findings, binding decisions (zero open forks), TRIZ contradiction resolutions, and live codebase corrections. **Part II** is the standalone, self-contained v2 engineering specification.
 

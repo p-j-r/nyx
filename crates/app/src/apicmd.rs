@@ -21,6 +21,12 @@ fn usage(what: &str) -> Exit {
 }
 
 pub fn run(args: &[String]) -> Result<(), Exit> {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        crate::outln!(
+            "usage: nyx api list [--json]\n       nyx api show COMMAND [--json]\n       nyx api stubs [--client]\n       nyx api python"
+        );
+        return Ok(());
+    }
     let json = args.iter().any(|a| a == "--json");
     let client = args.iter().any(|a| a == "--client");
     let rest: Vec<&String> = args

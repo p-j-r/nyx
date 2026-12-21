@@ -27,5 +27,5 @@ decisions:
 - Semantic tokens satisfy automated Light/Dark WCAG contrast & Machado CVD (`Delta E >= 9`) tests; `"pml"`/`"infinite_element"` share the neutral hatched `"PML"` role; `Help > About` fulfills AGPL §5(d) notices.
 - Windows `windows_subsystem = "windows"` joins parent console cleanly on CLI flags (`--batch`, `--job`, `--worker`, `--script`), exits 0 cleanly on stdout `BrokenPipe`, and streams `nyx run` output with `--param`/`--params`.
 
-## Known Limits
-- Phases 1 & 3 fix 60–144 Hz `open-request.json` focus-inverted polling, gate WSLg repaint bursts to `is_wslg`, cache per-generation CSG eval & undo hashes, make `ResultView::flat_fields` lazy, read native mixed `CellMesh` viewports, and pair HDF5 `ResultsPreview` / 2D `SweepPreviewCache` click-to-preview with collapsible `wf_picker` & blank-canvas `tamagotchi` critters.
+## Architecture Notes
+- Uses focus-aware `open-request.json` polling, WSLg repaint gating, per-generation CSG eval & undo caching, lazy `ResultView::flat_fields`, native mixed `CellMesh` viewports, and HDF5 `ResultsPreview` / 2D `SweepPreviewCache` click-to-preview with collapsible `wf_picker` and starter `tamagotchi` geometry.

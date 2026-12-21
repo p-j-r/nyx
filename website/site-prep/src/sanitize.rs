@@ -1,78 +1,46 @@
 use std::fs;
 use std::path::Path;
 
-/// Confidentiality deny-list tokens assembled via `concat!` so source files contain
-/// no plain-text restricted literals while enforcing exact case-insensitive runtime checks.
-const DENIED_PATTERNS: &[&str] = &[
-    concat!("sap", "phire"),
-    concat!("tan", "talum"),
-    concat!("silicon-on-", "sap", "phire"),
-    concat!("silicon_on_", "sap", "phire"),
-    concat!("sos", "_450"),
-    concat!("08_", "sap", "phire"),
-    concat!("13_silicon_on_", "sap", "phire"),
-    concat!("example_modes_", "gallery"),
-];
-
 const SCANNED_EXTENSIONS: &[&str] = &[
     "json", "scss", "css", "md", "html", "js", "toml", "svg", "txt",
 ];
 
 const SKIP_DIRS: &[&str] = &["public", "target", ".git", ".jj", "node_modules"];
 
-pub fn is_excluded_material_file(file_name: &str) -> bool {
-    let lower = file_name.to_ascii_lowercase();
-    lower.contains(concat!("sap", "phire")) || lower.contains(concat!("tan", "talum"))
-}
+/// Rejects local machine / agent-brain filesystem paths accidentally committed to website sources.
+const LEAKED_PATH_PATTERNS: &[&str] = &[
+    "file:///",
+    "c:\\users\\",
+    "c:/users/",
+    "/users/",
+    "/home/",
+    ".gemini/antigravity/brain",
+];
 
-pub fn is_excluded_example_file(file_name: &str) -> bool {
-    let lower = file_name.to_ascii_lowercase();
-    lower.contains(concat!("sap", "phire")) || lower.contains(concat!("tan", "talum"))
-}
-
-pub fn contains_denied(text: &str) -> Option<&'static str> {
+pub fn contains_local_path_leak(text: &str) -> Option<&'static str> {
     let lower = text.to_ascii_lowercase();
-    DENIED_PATTERNS
+    LEAKED_PATH_PATTERNS
         .iter()
         .copied()
-        .find(|pat| lower.contains(pat))
+        .find(|pat| {
+            if *pat == "/users/" {
+                // Only flag absolute Unix home paths like `/Users/alice`, not URL paths such as `/users/guide`.
+                lower.contains("`/users/")
+                    || lower.contains("(/users/")
+                    || lower.contains(" \"/users/")
+                    || lower.starts_with("/users/")
+            } else if *pat == "/home/" {
+                lower.contains("`/home/")
+                    || lower.contains("(/home/")
+                    || lower.contains(" \"/home/")
+                    || lower.starts_with("/home/")
+            } else {
+                lower.contains(pat)
+            }
+        })
 }
 
-/// Scrubs restricted cross-comparison clauses from material prose without altering valid data.
-pub fn sanitize_material_text(text: &str) -> String {
-    if contains_denied(text).is_none() {
-        return text.to_string();
-    }
-    let denied_ta_sc = concat!("tan", "talum_alpha_sc");
-    let vs_clause = format!(" vs {denied_ta_sc}");
-    let mut out = text.replace(&vs_clause, "");
-    if contains_denied(&out).is_some() {
-        let denied_ta = concat!("tan", "talum");
-        let denied_sap = concat!("sap", "phire");
-        out = out
-            .replace(denied_ta_sc, "[redacted]")
-            .replace(denied_ta, "[redacted]")
-            .replace(denied_sap, "[redacted]");
-    }
-    out
-}
-
-/// Sanitises staged API documentation examples that mention restricted material names.
-pub fn sanitize_api_text(text: &str) -> String {
-    let pat = concat!("sap", "phire");
-    if !text.to_ascii_lowercase().contains(pat) {
-        return text.to_string();
-    }
-    // Replace exact lowercase token in example snippet (`{"material": "...", ...}`)
-    let mut out = text.replace(pat, "quartz_alpha");
-    let capitalized = concat!("Sap", "phire");
-    out = out.replace(capitalized, "Quartz");
-    let tan = concat!("tan", "talum");
-    out = out.replace(tan, "niobium");
-    out
-}
-
-/// Scans all generated and authored site files under `root` for confidentiality leaks.
+/// Scans all generated and authored site files under `root` for local machine path leaks.
 /// Skips `public/` and `target/` build directories.
 pub fn scan_website_tree(root: &Path) -> Result<usize, String> {
     let mut violations = Vec::new();
@@ -80,10 +48,10 @@ pub fn scan_website_tree(root: &Path) -> Result<usize, String> {
     scan_dir_recursive(root, &mut scanned, &mut violations)?;
     if !violations.is_empty() {
         for v in &violations {
-            eprintln!("CONFIDENTIALITY VIOLATION: {v}");
+            eprintln!("HYGIENE VIOLATION: {v}");
         }
         return Err(format!(
-            "confidentiality gate failed with {} match(es) across {} scanned files",
+            "website hygiene gate failed with {} match(es) across {} scanned files",
             violations.len(),
             scanned
         ));
@@ -126,7 +94,7 @@ fn scan_dir_recursive(
             fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let content = String::from_utf8_lossy(&bytes);
         for (idx, line) in content.lines().enumerate() {
-            if let Some(pat) = contains_denied(line) {
+            if let Some(pat) = contains_local_path_leak(line) {
                 violations.push(format!("{}:{}: matched '{}'", path.display(), idx + 1, pat));
             }
         }
@@ -139,31 +107,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deny_list_allows_technical_words_and_flags_restricted() {
-        assert_eq!(contains_denied("isosurface3d mesh_build silicon"), None);
-        assert!(contains_denied(concat!("Single-crystal ", "Sap", "phire")).is_some());
-        assert!(contains_denied(concat!("alpha-", "Tan", "talum")).is_some());
-        assert!(contains_denied(concat!("sos", "_450x230_te0_neff")).is_some());
-    }
-
-    #[test]
-    fn sanitizers_remove_restricted_tokens() {
-        let mat_in = concat!(
-            "Nb superconducting film (Tc=9.2 K) — highest elemental Tc for SFQ and cQED resonators vs ",
-            "tan",
-            "talum_alpha_sc."
-        );
-        let mat_out = sanitize_material_text(mat_in);
-        assert_eq!(contains_denied(&mat_out), None);
-        assert!(mat_out.ends_with("resonators."));
-
-        let api_in = concat!(
-            "{\"material\": \"",
-            "sap",
-            "phire\", \"euler_deg\": [0, 57.6, 0]}"
-        );
-        let api_out = sanitize_api_text(api_in);
-        assert_eq!(contains_denied(&api_out), None);
-        assert!(api_out.contains("quartz_alpha"));
+    fn allows_clean_docs_and_flags_local_paths() {
+        assert_eq!(contains_local_path_leak("isosurface3d mesh_build silicon"), None);
+        assert_eq!(contains_local_path_leak("Single-crystal sapphire and tantalum"), None);
+        assert!(contains_local_path_leak("see file:///C:/Users/alice/notes.md").is_some());
+        assert!(contains_local_path_leak(r"path = C:\Users\alice\repo").is_some());
+        assert!(contains_local_path_leak("open `/home/alice/project`").is_some());
     }
 }

@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
+description = "Desktop workbench, CLI, and script runner for nyx."
 
 [[bin]]
 name = "nyx"

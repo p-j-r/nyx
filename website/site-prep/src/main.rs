@@ -68,6 +68,7 @@ fn run() -> Result<(), String> {
     // Always scan generated output files; when --check is passed, also scan all authored
     // site files under `out_site` (excluding `public` and `target`).
     let scanned = if args.check {
+        validate_website_config(&args.repo, &out_site, mat_count, cmd_count, &catalog_hash)?;
         sanitize::scan_website_tree(&out_site)?
     } else {
         let mut total = sanitize::scan_website_tree(&out_site.join("data"))?;
@@ -78,8 +79,82 @@ fn run() -> Result<(), String> {
     println!(
         "site-prep: ok | roles={role_count}, materials={mat_count}, examples={ex_count}, \
          benchmark_suites={suite_count} (targets={target_count}), commands={cmd_count} \
-         ({catalog_hash}), scanned_files={scanned}, confidentiality_hits=0"
+         ({catalog_hash}), scanned_files={scanned}, path_leaks=0"
     );
+    Ok(())
+}
+
+fn validate_website_config(
+    repo: &std::path::Path,
+    out_site: &std::path::Path,
+    mat_count: usize,
+    cmd_count: usize,
+    catalog_hash: &str,
+) -> Result<(), String> {
+    let cargo_raw = std::fs::read_to_string(repo.join("Cargo.toml"))
+        .map_err(|e| format!("failed to read Cargo.toml: {e}"))?;
+    let cargo_toml: toml::Value = cargo_raw
+        .parse()
+        .map_err(|e| format!("failed to parse Cargo.toml: {e}"))?;
+    let ws_version = cargo_toml
+        .get("workspace")
+        .and_then(|w| w.get("package"))
+        .and_then(|p| p.get("version"))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| "missing [workspace.package].version in Cargo.toml".to_string())?;
+    let crate_count = cargo_toml
+        .get("workspace")
+        .and_then(|w| w.get("members"))
+        .and_then(toml::Value::as_array)
+        .map(Vec::len)
+        .ok_or_else(|| "missing [workspace].members in Cargo.toml".to_string())?;
+
+    let cfg_path = out_site.join("config.toml");
+    let cfg_raw = std::fs::read_to_string(&cfg_path)
+        .map_err(|e| format!("failed to read {}: {e}", cfg_path.display()))?;
+    let cfg: toml::Value = cfg_raw
+        .parse()
+        .map_err(|e| format!("failed to parse {}: {e}", cfg_path.display()))?;
+    let extra = cfg
+        .get("extra")
+        .ok_or_else(|| format!("missing [extra] in {}", cfg_path.display()))?;
+
+    let expected_ver = format!("v{ws_version}");
+    if let Some(got) = extra.get("version").and_then(toml::Value::as_str) {
+        if got != expected_ver {
+            return Err(format!(
+                "website/config.toml extra.version is '{got}', expected '{expected_ver}'"
+            ));
+        }
+    }
+    if let Some(got) = extra.get("command_count").and_then(toml::Value::as_integer) {
+        if got != cmd_count as i64 {
+            return Err(format!(
+                "website/config.toml extra.command_count is {got}, expected {cmd_count}"
+            ));
+        }
+    }
+    if let Some(got) = extra.get("catalog_hash").and_then(toml::Value::as_str) {
+        if got != catalog_hash {
+            return Err(format!(
+                "website/config.toml extra.catalog_hash is '{got}', expected '{catalog_hash}'"
+            ));
+        }
+    }
+    if let Some(got) = extra.get("material_count").and_then(toml::Value::as_integer) {
+        if got != mat_count as i64 {
+            return Err(format!(
+                "website/config.toml extra.material_count is {got}, expected {mat_count}"
+            ));
+        }
+    }
+    if let Some(got) = extra.get("crate_count").and_then(toml::Value::as_integer) {
+        if got != crate_count as i64 {
+            return Err(format!(
+                "website/config.toml extra.crate_count is {got}, expected {crate_count}"
+            ));
+        }
+    }
     Ok(())
 }
 

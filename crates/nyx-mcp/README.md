@@ -1,7 +1,6 @@
 # nyx-mcp, nyx-connect: the MCP server for nyx
 
-`nyx-mcp` is a stdio MCP server (JSON-RPC 2.0, no async runtime, no SDK) over one `nyx_engine::Engine`. Since S7 of the productivity plan (ADR 94) it has **four tools**,
-not one per engine command: the agent writes a short Python script that calls the engine commands, and only what the script prints or returns comes back.
+`nyx-mcp` is a stdio MCP server (JSON-RPC 2.0, no async runtime, no SDK) over one `nyx_engine::Engine`. It exposes **four tools** so an agent writes a short Python script that calls the engine commands, and only what the script prints or returns comes back.
 `nyx-connect` connects the server to the AI apps installed on this computer (Claude Code, Claude Desktop, Cursor, VS Code, Windsurf, Antigravity).
 
 | tool | what |
@@ -45,12 +44,12 @@ nyx run docs/scripting-samples/w1_soi_width.nys --workspace .
 
 `nyx-connect list`, then `nyx-connect connect claude-code` (or `all`). It keeps a `.nyx-backup-*` copy of any file it changes and refuses files with comments. `nyx-connect test` starts the server and does a real handshake.
 
-Claude Code: `claude mcp add nyx -- C:\path\to\nyx2\target\release\nyx-mcp.exe`
+Claude Code: `claude mcp add nyx -- /path/to/nyx-mcp`
 
 Other hosts (JSON config):
 
 ```json
-{ "mcpServers": { "nyx": { "command": "C:\path\to\nyx2\target\release\nyx-mcp.exe", "args": [] } } }
+{ "mcpServers": { "nyx": { "command": "C:\\path\\to\\nyx\\target\\release\\nyx-mcp.exe", "args": [] } } }
 ```
 
 ## Files it writes

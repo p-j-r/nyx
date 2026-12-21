@@ -2,7 +2,7 @@
 
 **Configure two-way Anderson coupled loop** · access `edit`: changes the project
 
-Configures or disables an explicit opt-in two-way Anderson-accelerated self-consistent coupled loop (`femcore::linalg::snes::anderson`, default history depth `m = 5`) for photothermal (`ems` <-> `dfs` `heat_stationary`), electrothermal (`dfs` `conduction` `auxiliary` <-> `dfs` `heat_stationary`), or Brillouin-thermal (`ems` + `sms` <-> `dfs` `heat_stationary`) convergence (`||T^{k+1} - T^k||_inf / max(1, ||T^k||_inf) <= rtol`). Pass `enabled: false` to clear.
+Configures or disables an explicit opt-in two-way Anderson-accelerated self-consistent coupled loop (default history depth `m = 5`) for photothermal (`ems` <-> `dfs` `heat_stationary`), electrothermal (`dfs` `conduction` `auxiliary` <-> `dfs` `heat_stationary`), or Brillouin-thermal (`ems` + `sms` <-> `dfs` `heat_stationary`) convergence (`||T^{k+1} - T^k||_inf / max(1, ||T^k||_inf) <= rtol`). Pass `enabled: false` to clear.
 
 ## Arguments
 

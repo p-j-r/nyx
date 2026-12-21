@@ -1,6 +1,6 @@
 +++
 title = "Open Materials & Constitutive Library"
-description = "Fetch material models from refractiveindex.info, AFLOW, Materials Project, and NumBAT into unit-checked TOML, or extend 42 bundled baseline materials."
+description = "Fetch material models from refractiveindex.info, AFLOW, Materials Project, and NumBAT into unit-checked TOML, or extend 47 bundled baseline materials."
 template = "materials.html"
 +++
 

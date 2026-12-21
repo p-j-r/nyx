@@ -223,9 +223,9 @@ fn main() -> eframe::Result {
     }
     if args.first().map(|a| a.as_str()) == Some("--batch") {
         let _ = nyx_engine::init_thread_pool();
-        if let Err(e) = batch::run(&args[1..]) {
+        if let Err((code, e)) = batch::run(&args[1..]) {
             errln!("nyx: {e}");
-            exit_with(1);
+            exit_with(code);
         }
         console::flush_std_files();
         return Ok(());
@@ -323,6 +323,13 @@ fn main() -> eframe::Result {
             }
         }
         arg_i += 1;
+    }
+    if let Some(bad) = args
+        .iter()
+        .find(|a| a.starts_with('-') && a.as_str() != "-")
+    {
+        errln!("nyx: unknown option '{bad}' (try 'nyx --help')");
+        exit_with(2);
     }
     let arg = args.first().cloned();
     let workspace_root = workspace_override

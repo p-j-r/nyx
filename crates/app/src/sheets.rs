@@ -2222,10 +2222,7 @@ impl App {
             self.check_for_updates_now();
         }
         if do_install {
-            let fallback_url = match &self.updater.status {
-                crate::update::UpdateStatus::Available(rel) => rel.html_url.clone(),
-                _ => crate::update::RELEASES_HTML_URL.to_string(),
-            };
+            let fallback_url = crate::update::INSTALL_HTML_URL.to_string();
             match crate::update::launch_self_update() {
                 Ok(()) => {
                     self.updater.install_note =
@@ -2842,10 +2839,7 @@ impl App {
             self.check_for_updates_now();
         }
         if do_install_update {
-            let fallback_url = match &self.updater.status {
-                crate::update::UpdateStatus::Available(rel) => rel.html_url.clone(),
-                _ => crate::update::RELEASES_HTML_URL.to_string(),
-            };
+            let fallback_url = crate::update::INSTALL_HTML_URL.to_string();
             match crate::update::launch_self_update() {
                 Ok(()) => {
                     self.updater.install_note =

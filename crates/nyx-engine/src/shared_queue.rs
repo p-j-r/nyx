@@ -2303,6 +2303,10 @@ pub fn cli(args: &[String]) -> i32 {
        nyx queue cancel|hold|release WORKSPACE ID
        nyx queue priority WORKSPACE ID 1|2|3
        nyx queue pause|resume|clear WORKSPACE";
+    if args.first().is_some_and(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!("{usage}");
+        return 0;
+    }
     let [cmd, workspace, rest @ ..] = args else {
         eprintln!("{usage}");
         return 2;

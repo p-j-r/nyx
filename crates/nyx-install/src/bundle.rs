@@ -314,6 +314,17 @@ pub fn collect_pack_spec(opts: &PackCollectOpts<'_>) -> Result<(PackSpec, Option
         role: FileRole::Uninstaller,
         mode: 0o755,
     });
+    // Also ship the stub under `nyx-setup[.exe]` as a normal Binary so documented
+    // post-install commands (`nyx-setup doctor|status|update`) and GUI in-app
+    // self-update work directly, while `nyx-uninstall[.exe]` keeps the deferred
+    // `FileRole::Uninstaller` slot during uninstall.
+    items.push(StagedItem {
+        source_path: opts.uninstaller_stub.to_path_buf(),
+        rel_path: exe_filename("nyx-setup", opts.os),
+        base: FileBase::Bin,
+        role: FileRole::Binary,
+        mode: 0o755,
+    });
 
     for (folder, prefix, ext_filter) in [
         (opts.repo_root.join("materials"), "materials", Some("toml")),
@@ -370,6 +381,25 @@ pub fn collect_pack_spec(opts: &PackCollectOpts<'_>) -> Result<(PackSpec, Option
             role: FileRole::License,
             mode: 0o644,
         });
+    }
+
+    // Include BSD-2-Clause license texts and notices referenced by NOTICE for ported code.
+    for rel in [
+        "docs/ports/solvers/LICENSE",
+        "docs/ports/meshers/LICENSE",
+        "docs/ports/NOTICES.md",
+        "docs/ports/meshers/THIRD_PARTY_NOTICES.md",
+    ] {
+        let src = opts.repo_root.join(rel);
+        if src.is_file() {
+            items.push(StagedItem {
+                source_path: src,
+                rel_path: rel.to_string(),
+                base: FileBase::Resource,
+                role: FileRole::License,
+                mode: 0o644,
+            });
+        }
     }
 
     let generated_text = match opts.notices_text {
@@ -599,6 +629,7 @@ pub fn write_zip_bundle(spec: &PackSpec, out_zip: &Path) -> Result<()> {
         };
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(zip::DateTime::default())
             .unix_permissions(item.mode);
         zw.start_file(archive_path, opts)?;
         let mut src = BufReader::new(File::open(&item.source_path)?);
@@ -925,6 +956,8 @@ fn classify_zip_or_dir_rel(rel: &str, os: TargetOs) -> Result<(FileBase, String,
             | "nyx-script-worker.exe"
             | "nyx-connect"
             | "nyx-connect.exe"
+            | "nyx-setup"
+            | "nyx-setup.exe"
             | "nyx-uninstall"
             | "nyx-uninstall.exe"
     ) {
@@ -937,7 +970,13 @@ fn classify_zip_or_dir_rel(rel: &str, os: TargetOs) -> Result<(FileBase, String,
     }
     let role = if matches!(
         clean.as_str(),
-        "LICENSE" | "NOTICE" | "THIRD_PARTY_NOTICES.txt"
+        "LICENSE"
+            | "NOTICE"
+            | "THIRD_PARTY_NOTICES.txt"
+            | "docs/ports/solvers/LICENSE"
+            | "docs/ports/meshers/LICENSE"
+            | "docs/ports/NOTICES.md"
+            | "docs/ports/meshers/THIRD_PARTY_NOTICES.md"
     ) {
         FileRole::License
     } else {
@@ -1268,7 +1307,16 @@ fn classify_mac_contents_rel(rel: &str) -> Result<(FileBase, String, FileRole, u
         return Ok((FileBase::Bin, rest.to_string(), role, 0o755));
     }
     if let Some(rest) = rel.strip_prefix("Resources/") {
-        let role = if matches!(rest, "LICENSE" | "NOTICE" | "THIRD_PARTY_NOTICES.txt") {
+        let role = if matches!(
+            rest,
+            "LICENSE"
+                | "NOTICE"
+                | "THIRD_PARTY_NOTICES.txt"
+                | "docs/ports/solvers/LICENSE"
+                | "docs/ports/meshers/LICENSE"
+                | "docs/ports/NOTICES.md"
+                | "docs/ports/meshers/THIRD_PARTY_NOTICES.md"
+        ) {
             FileRole::License
         } else {
             FileRole::Asset

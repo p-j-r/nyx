@@ -1,11 +1,11 @@
-use crate::sanitize::{contains_denied, sanitize_api_text};
+use crate::sanitize::contains_local_path_leak;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 const EXPECTED_COMMAND_COUNT: usize = 155;
-const EXPECTED_CATALOG_HASH: &str = "b3:bbe47511ec4d7832bb23b7be70b8d6ec";
+const EXPECTED_CATALOG_HASH: &str = "b3:66dd86030675af120866bb6a55960548";
 
 #[derive(Debug, Serialize)]
 pub struct ApiArgument {
@@ -95,9 +95,9 @@ pub fn generate_api_json(repo: &Path, out_site: &Path) -> Result<(usize, String)
 
     let json = serde_json::to_string_pretty(&catalog)
         .map_err(|e| format!("failed to serialize api.json: {e}"))?;
-    if let Some(pat) = contains_denied(&json) {
+    if let Some(pat) = contains_local_path_leak(&json) {
         return Err(format!(
-            "api.json retained denied term '{pat}' after sanitisation"
+            "api.json contains local path leak '{pat}'"
         ));
     }
 
@@ -139,7 +139,7 @@ fn parse_command_page(fname: &str, raw: &str) -> Result<ApiCommand, String> {
     let (title_part, access_part) = access_line
         .split_once(" · access `")
         .ok_or_else(|| format!("{fname}: malformed access line"))?;
-    let summary = sanitize_api_text(title_part.trim_matches('*').trim());
+    let summary = title_part.trim_matches('*').trim().to_string();
     let access = access_part.split('`').next().unwrap_or("read").to_string();
 
     let args_idx = lines
@@ -150,7 +150,7 @@ fn parse_command_page(fname: &str, raw: &str) -> Result<ApiCommand, String> {
 
     let desc_lines: Vec<String> = lines[access_idx + 1..args_idx]
         .iter()
-        .map(|l| sanitize_api_text(l.trim()))
+        .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty())
         .collect();
     let description = desc_lines.join(" ");
@@ -178,9 +178,9 @@ fn parse_command_page(fname: &str, raw: &str) -> Result<ApiCommand, String> {
         let default = if raw_default.is_empty() {
             None
         } else {
-            Some(sanitize_api_text(raw_default))
+            Some(raw_default.to_string())
         };
-        let doc = sanitize_api_text(cols[5].trim());
+        let doc = cols[5].trim().to_string();
         arguments.push(ApiArgument {
             name: arg_name,
             arg_type,
@@ -205,7 +205,7 @@ fn parse_command_page(fname: &str, raw: &str) -> Result<ApiCommand, String> {
                 break;
             }
             if !trimmed.is_empty() {
-                example = Some(sanitize_api_text(trimmed));
+                example = Some(trimmed.to_string());
             }
         }
     }

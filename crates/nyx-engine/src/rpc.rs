@@ -589,8 +589,15 @@ pub fn serve<R: BufRead + Send + 'static, W: Write>(engine: &mut Engine, reader:
     Ok(())
 }
 
-fn rpc_usage() -> &'static str {
-    "usage: nyx rpc [--workspace DIR] [--workflow NAME] [--no-store] [--sandbox DIR] [--isolate] [--owner NAME] [--ephemeral] [--help]"
+fn rpc_usage() -> String {
+    let prog = std::env::args()
+        .next()
+        .and_then(|p| std::path::Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "nyx".to_string());
+    let prefix = if prog.starts_with("nyx-mcp") { format!("{prog} --rpc") } else { "nyx rpc".to_string() };
+    format!(
+        "usage: {prefix} [--workspace DIR] [--workflow NAME] [--no-store] [--sandbox DIR] [--isolate] [--owner NAME] [--ephemeral] [--help]"
+    )
 }
 
 /// CLI entrypoint shared by `nyx-mcp --rpc` and `nyx rpc`.
@@ -607,7 +614,7 @@ pub fn cli(args: &[String]) -> i32 {
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
-                eprintln!("{}", rpc_usage());
+                println!("{}", rpc_usage());
                 return 0;
             }
             "--no-store" => no_store = true,

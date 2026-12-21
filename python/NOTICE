@@ -1,0 +1,54 @@
+nyx
+Copyright (C) 2026 p-j-r
+
+SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+
+nyx is dual licensed. You may use, modify and distribute it under EITHER of
+these licences, whichever you choose:
+
+  1. the GNU Affero General Public License, version 3 only (the file LICENSE
+     in this folder; https://www.gnu.org/licenses/agpl-3.0.html); or
+  2. a commercial licence, available from the copyright holder, for use that
+     the AGPL does not fit.
+
+nyx is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
+A PARTICULAR PURPOSE. See sections 15 and 16 of the AGPL.
+
+Parts that carry their own licence
+----------------------------------
+
+These parts keep the licence they came with. The choice above does not change
+them, and the AGPL and the commercial licence do not apply to them.
+
+  * the ported solver and mesher        BSD-2-Clause (docs/ports/solvers/LICENSE,
+    modules of crates/femcore:             docs/ports/meshers/LICENSE). Which
+    linalg, and mesh, meshing, adapt       modules come from the ports is in
+    as far as docs/ports lists them        docs/ports/*/PROVENANCE.md, with the
+                                           third-party notices
+  * fonts that egui carries              Ubuntu-Light, Hack, NotoEmoji and
+                                           emoji-icon-font keep their own
+                                           licences (see the egui project);
+                                           nyx-analysis draws text into PNG
+                                           figures with Ubuntu-Light from
+                                           epaint_default_fonts
+  * third-party crates                   each under its own licence, as
+                                           declared by the crate; the list is
+                                           Cargo.lock (run `cargo metadata`
+                                           for the licence of each)
+
+  * formal/ (optional Lean 4 oracle)   Adapted interface & TrustedClosure patterns
+                                         from google-deepmind/code-verification
+                                         (commit 8c8d371f1962ac73435c8eb148678991f5c3470d),
+                                         Apache-2.0 License; vendored at runtime into
+                                         gitignored formal/.vendor/code-verification/
+
+Source files
+------------
+
+Every Rust file of nyx's own code (including crates/geom, since v0.5.0) starts
+with the SPDX line of the choice above and the copyright line. Files of
+crates/geom without a header and files of the BSD-2-Clause ports in
+crates/femcore (linalg, adapt, meshing, mesh) are covered by this file and by
+the licence texts named above (`LICENSE` for nyx's dual-licensed crates,
+`docs/ports/*/LICENSE` for the BSD-2-Clause port modules in `femcore`).

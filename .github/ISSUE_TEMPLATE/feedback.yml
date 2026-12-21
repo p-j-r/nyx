@@ -62,6 +62,6 @@ body:
       description: Non-confidential session context (nyx version, OS/arch, active tab, solver/mesh summary) — auto-populated when opened from the desktop app via Help → Send Feedback.
       render: text
       placeholder: |
-        nyx v0.3.0 · OS / arch · active tab / physics · script lines
+        nyx v0.8.1 · OS / arch · active tab / physics · script lines
     validations:
       required: false

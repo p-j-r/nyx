@@ -148,7 +148,7 @@ B = [0.6961663, 0.4079426, 0.8974794]
 lambda0 = [0.0684043, 0.1162414, 9.896161]
 ```
 
-## `[dielectric]`, `[interfaces]` and `[superconducting]`: microwave & cQAD models
+## `[dielectric]`, `[interfaces]` and `[superconducting]`: microwave & cQED models
 
 `[dielectric]` separates microwave/RF permittivity and dielectric loss tangent from `[electrical]` DC conductivity: `permittivity` (scalar or tensor), `loss_tangent` (scalar or tensor $\tan\delta \ge 0$), optional temperature curve `loss_tangent_T`, and optional two-level-system (TLS) saturation parameters (`tls_tan_delta_0`, `tls_E_c`, `tls_T_0`, `tls_beta`), yielding $\tilde{\varepsilon}_r(T) = \varepsilon_r (1 - i\tan\delta(T))$ in `ems` microwave studies. `[interfaces.{ma,ms,sa}]` records thin-interface thickness `t` (or `thickness`), `eps_r`, and `tan_delta_tls_0` / `loss_tangent` for metal–air, metal–substrate, and substrate–air participation analyses, which `analyse("tls_participation", ...)` auto-loads directly from attached format-2 materials. Notice also that `ems` `surface_impedance` evaluates classical normal-metal skin-depth losses from `sigma` and `mu_r` when `[superconducting]` parameters are omitted.
 
@@ -191,7 +191,7 @@ e_crit = "12.0 V/m"
 
 ## The library
 
-`materials/*.toml` is loaded at run time with `Library::load_dir`; a material is found by its file name, ignoring case. Shipped: 45 `format = 2` materials across five domains (`materials/examples/silicon_measured.toml` remains at `format = 1` as the legacy compatibility fixture). Every table of every file names its source; values that could not be checked against a primary publication carry `"APPROXIMATE"` or `"UNVERIFIED"` in that source (the library test enforces this for the shipped files).
+`materials/*.toml` is loaded at run time with `Library::load_dir`; a material is found by its file name, ignoring case. Shipped: 47 `format = 2` materials across five domains (`materials/examples/silicon_measured.toml` remains at `format = 1` as the legacy compatibility fixture). Every table of every file names its source; values that could not be checked against a primary publication carry `"APPROXIMATE"` or `"UNVERIFIED"` in that source (the library test enforces this for the shipped files).
 
 ## Provenance: where a number comes from
 
@@ -224,7 +224,7 @@ let aniso = sapphire.anisotropy([0.0, 90.0, 0.0]);                 // for the ex
 let eps = sapphire.optical_permittivity(1.55e-6, Some(300.0), [0.0, 90.0, 0.0])?;   // 3x3 complex, wafer frame
 ```
 
-## Bundled multi-source library (40 materials)
+## Bundled multi-source library (47 materials)
 
 Because optical, mechanical, thermal, coupled-field and superconducting thin-film parameters depend strongly on author dataset, deposition process and temperature, conflicting sources are shipped as separate named TOML files rather than overwritten silently. Every shipped material carries a one-line `description` stating what distinguishes it from sibling variants.
 

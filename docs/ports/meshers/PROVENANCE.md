@@ -8,7 +8,7 @@ Plain statement first, details below.
   session and the licence rules would have required a LICENSE check and a provenance row first.
 * Everything is original Rust written from (a) published mathematical formulas and algorithms, recalled from memory and
   **not re-read** during the work, and (b) first-principles derivations noted in the module docs. Where a citation is "recalled" it is
-  marked so in [`femmesh/docs/REFERENCES.md`](femmesh/docs/REFERENCES.md); treat recalled citations as unconfirmed until someone has the paper.
+  marked so in [`REFERENCES.md`](REFERENCES.md); treat recalled citations as unconfirmed until someone has the paper.
 * `femmesh` has **no dependencies** (`[dependencies]` is empty). Nothing is linked, called or shelled out to.
 * Licence of this folder: **BSD-2-Clause** (`femmesh/LICENSE`). The licence text was copied from this repository's solver port
   (branch `claude/stoic-curie-u5aij3`, `LICENSE`, same copyright holder line) so that both ports carry the same terms. That is the only file copied from elsewhere in this repository.
@@ -49,4 +49,4 @@ overall design follows a known system, taken from general public knowledge of ho
    (file, derived from, upstream file, licence), reproduce the upstream notice in `femmesh/THIRD_PARTY_NOTICES.md` and put an SPDX header on the derived files.
 2. Never read Mmg, ParMmg, TetGen, Gmsh, CGAL, libMesh, Netgen or rapidmesh. Omega_h, PRAgMaTIc, refine, deal.II, MFEM and PETSc only after the licence check.
 3. When code moves into nyx `femcore`, carry this file's table (or a pointer to it) with it.
-4. The original brief is in [`docs/nyx_meshing_adaptivity_handoff.md`](docs/nyx_meshing_adaptivity_handoff.md); section 2 there is the authoritative rule set.
+4. The original brief is archived at [`../../history/nyx_meshing_adaptivity_handoff.md`](../../history/nyx_meshing_adaptivity_handoff.md); section 2 there is the authoritative rule set.

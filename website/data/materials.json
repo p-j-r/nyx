@@ -1,5 +1,5 @@
 {
-  "count": 43,
+  "count": 47,
   "kinds": [
     "amorphous",
     "crystalline",
@@ -1027,7 +1027,7 @@
       "point_group": "m-3m",
       "reference_temperature": "4.2 K",
       "density": "8570 kg/m^3",
-      "description": "Nb superconducting film/crystal at 4.2 K (Carroll 1965 BCC c11=252.7 GPa + Golovashkin 1969 4.2 K n,k 0.4-9.2 um; Tc=9.2 K, lambda_L=90 nm, Lk=0.09 pH/sq) — highest elemental Tc for SFQ and cQED resonators.",
+      "description": "Nb superconducting film/crystal at 4.2 K (Carroll 1965 BCC c11=252.7 GPa + Golovashkin 1969 4.2 K n,k 0.4-9.2 um; Tc=9.2 K, lambda_L=90 nm, Lk=0.09 pH/sq) — highest elemental Tc for SFQ and cQED resonators vs tantalum_alpha_sc.",
       "capabilities": [
         "elastic",
         "thermal",
@@ -1185,6 +1185,107 @@
         },
         {
           "cite": "APPROXIMATE crystalline alpha-quartz thermal properties near 300 K (anisotropic thermal conductivity 6.2 perp / 10.7 par W/(m*K) from handbook compilations)"
+        }
+      ]
+    },
+    {
+      "id": "sapphire",
+      "name": "sapphire",
+      "kind": "crystalline",
+      "point_group": "-3m",
+      "reference_temperature": "293.15 K",
+      "density": "3980 kg/m^3",
+      "description": "Single-crystal alpha-Al2O3 at 293 K (Wachtman 1960 trigonal c11=496.8 GPa + Malitson/Dodge uniaxial 0.2-5 um) — room-temperature cQAD/SOS substrate vs cryogenic sapphire_4k.",
+      "capabilities": [
+        "elastic",
+        "thermal",
+        "dielectric",
+        "optical",
+        "photoelastic",
+        "viscoelastic"
+      ],
+      "sources": [
+        {
+          "cite": "Compiled from the per-table sources below. Density 3980 kg/m^3 (3.98 g/cm^3): Valley Design sapphire properties page, checked 2026-11-04",
+          "verified": "2026-11-04"
+        },
+        {
+          "cite": "APPROXIMATE low-frequency relative permittivity, 9.4 perpendicular and 11.5 parallel to c (Valley Design sapphire properties; supplier tables quote 11.5 to 11.6)",
+          "url": "https://valleydesign.com/sappprop/",
+          "verified": "2026-11-04"
+        },
+        {
+          "cite": "APPROXIMATE room-temperature single-crystal sapphire microwave loss tangent (~1e-5 at 10 GHz)"
+        },
+        {
+          "cite": "J. B. Wachtman Jr., W. E. Tefft, D. G. Lam Jr., Elastic constants of synthetic single crystal corundum at room temperature, J. Res. Natl. Bur. Stand. 64A, 213-228 (1960): c11 4.968, c33 4.981, c44 1.474, c12 1.636, c13 1.109, c14 -0.235 (x1e12 dyn/cm^2 = 100 GPa)",
+          "url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC5287147/",
+          "verified": "2026-11-04"
+        },
+        {
+          "cite": "I. H. Malitson and M. J. Dodge, Refractive index and birefringence of synthetic sapphire, J. Opt. Soc. Am. 62, 1405 (1972) (talk abstract); formula from M. J. Dodge, Handbook of Laser Science and Technology IV (CRC, 1986), 20 degC, 0.20 to 5.0 um, as in the refractiveindex.info database (Al2O3, Malitson-o and Malitson-e, CC0)",
+          "url": "https://refractiveindex.info/?shelf=main&book=Al2O3&page=Malitson-o",
+          "verified": "2026-11-04"
+        },
+        {
+          "cite": "APPROXIMATE alpha-Al2O3 trigonal photoelastic constants at 633 nm (Dixon 1967, J. Appl. Phys. 38)"
+        },
+        {
+          "cite": "APPROXIMATE supplier data at about 20 to 25 degC: conductivity 23.0 (perpendicular to c) and 25.8 (parallel) W/(m K), specific heat 756 J/(kg K) at 18 degC, expansion about 5.0e-6 and 5.6e-6 1/K (Valley Design sapphire properties). Suppliers disagree (for example CrysTec gives 4.5e-6 and 5.3e-6 1/K for expansion), and conductivity falls steeply with temperature",
+          "url": "https://valleydesign.com/sappprop/",
+          "verified": "2026-11-04"
+        },
+        {
+          "cite": "APPROXIMATE room-temperature sapphire Akhiezer acoustic viscosity tensor (de Klerk / Lamb & Richter 1966)"
+        }
+      ]
+    },
+    {
+      "id": "sapphire_4k",
+      "name": "sapphire_4k",
+      "kind": "crystalline",
+      "point_group": "-3m",
+      "reference_temperature": "4.0 K",
+      "density": "3980 kg/m^3",
+      "description": "Cryogenic c-cut sapphire Al2O3 at 4 K (Tefft 1966 4 K stiffened trigonal c11=502 GPa + Krupka 1999 cryo eps=[9.27 perp, 11.34 par]) — ultra-low microwave loss-tangent quantum substrate vs 293 K sapphire.",
+      "capabilities": [
+        "elastic",
+        "thermal",
+        "dielectric",
+        "optical",
+        "photoelastic",
+        "viscoelastic"
+      ],
+      "sources": [
+        {
+          "cite": "APPROXIMATE 4 K extrapolated sapphire mechanical/thermal properties + Krupka 1999 cryogenic permittivity + inherited Malitson/Dodge [optical]",
+          "doi": "10.1088/0957-0233/10/5/308"
+        },
+        {
+          "cite": "J. Krupka, K. Derzakowski, M. Tobar, J. Hartnett, R. G. Geyer, Complex permittivity of some ultralow loss dielectric crystals at cryogenic temperatures, Meas. Sci. Technol. 10, 387-392 (1999): 4-10 K sapphire",
+          "doi": "10.1088/0957-0233/10/5/308",
+          "verified": "2026-11-21"
+        },
+        {
+          "cite": "APPROXIMATE HEMEX-grade cryogenic sapphire microwave loss tangent and TLS saturation floor"
+        },
+        {
+          "cite": "APPROXIMATE 4.2 K cryogenic stiffening (~+1.0 to +1.9% over 293 K Wachtman 1960) consistent with W. E. Tefft, J. Res. Natl. Bur. Stand. 70A, 277-280 (1966)",
+          "doi": "10.6028/jres.070A.024"
+        },
+        {
+          "cite": "I. H. Malitson and M. J. Dodge, Refractive index and birefringence of synthetic sapphire, J. Opt. Soc. Am. 62, 1405 (1972) (talk abstract); formula from M. J. Dodge, Handbook of Laser Science and Technology IV (CRC, 1986), 20 degC, 0.20 to 5.0 um, as in the refractiveindex.info database (Al2O3, Malitson-o and Malitson-e, CC0)",
+          "url": "https://refractiveindex.info/?shelf=main&book=Al2O3&page=Malitson-o",
+          "verified": "2026-11-04"
+        },
+        {
+          "cite": "APPROXIMATE alpha-Al2O3 trigonal photoelastic constants at 633 nm (Dixon 1967, J. Appl. Phys. 38)"
+        },
+        {
+          "cite": "APPROXIMATE 4 K crystalline sapphire boundary-scattering thermal conductivity (100-1000 W/(m*K) depending on crystal size/purity) and Debye T^3 specific heat (Theta_D ~ 1035 K)"
+        },
+        {
+          "cite": "APPROXIMATE room-temperature sapphire Akhiezer acoustic viscosity tensor (de Klerk / Lamb & Richter 1966)"
         }
       ]
     },
@@ -1946,6 +2047,64 @@
         },
         {
           "cite": "APPROXIMATE standard bulk silver thermophysical handbook values at 300 K"
+        }
+      ]
+    },
+    {
+      "id": "tantalum",
+      "name": "tantalum",
+      "kind": "superconductor",
+      "point_group": null,
+      "reference_temperature": null,
+      "density": "16650 kg/m^3",
+      "description": "Alpha-phase tantalum (alpha-Ta) superconducting film (Place 2021: Tc=4.38 K, Delta_0=0.70 meV, lambda_L=35 nm, xi_0=92 nm, sigma_n=2.5e7 S/m) — compact BCS alias of tantalum_alpha_sc.",
+      "capabilities": [
+        "superconducting"
+      ],
+      "sources": [
+        {
+          "cite": "Compiled from the per-table sources below. Density 16650 kg/m^3: C. Kittel, Introduction to Solid State Physics, 8th ed. (Wiley, 2005)",
+          "verified": "2026-11-21"
+        },
+        {
+          "cite": "A. P. M. Place et al., New material platform for superconducting transmon qubits with coherence times exceeding 0.3 milliseconds, Nat. Commun. 12, 1779 (2021) and C. Kittel, Introduction to Solid State Physics, 8th ed. (Wiley, 2005): alpha-Ta film T_c = 4.38 K, Delta(0) = 0.70 meV, lambda_L(0) = 35 nm, xi_0 = 92 nm; APPROXIMATE cryogenic film normal conductivity sigma_n = 2.5e7 S/m",
+          "doi": "10.1038/s41467-021-22030-5",
+          "verified": "2026-11-21"
+        }
+      ]
+    },
+    {
+      "id": "tantalum_alpha_sc",
+      "name": "tantalum_alpha_sc",
+      "kind": "superconductor",
+      "point_group": "isotropic",
+      "reference_temperature": "4.0 K",
+      "density": "16690 kg/m^3",
+      "description": "BCC alpha-Ta superconducting thin film at <4 K (Place 2021 / Crowley 2023 / standard_die.materials.TA_ALPHA: Tc=4.35 K, Lk=0.15 pH/sq, E=191 GPa) — ultra-low-TLS native Ta2O5 wiring vs aluminium_sc_emft and niobium_sc.",
+      "capabilities": [
+        "elastic",
+        "thermal",
+        "superconducting",
+        "interfaces"
+      ],
+      "sources": [
+        {
+          "cite": "APPROXIMATE alpha-Ta cryogenic compilation from A. P. M. Place et al., Nat. Commun. 12, 1779 (2021) & K. D. Crowley et al., Phys. Rev. X 13, 041005 (2023) + Featherston & Neighbours 1963",
+          "doi": "10.1038/s41467-021-22030-5"
+        },
+        {
+          "cite": "F. H. Featherston and J. R. Neighbours, Elastic constants of tantalum, tungsten, and molybdenum, Phys. Rev. 130, 1324-1333 (1963), 4.2 K BCC polycrystalline VRH average (APPROXIMATE — sputtered texture shifts film modulus)",
+          "doi": "10.1103/PhysRev.130.1324"
+        },
+        {
+          "cite": "APPROXIMATE thin self-limiting native Ta2O5 surface oxide layer yielding reduced TLS participation compared with thick Nb2O5"
+        },
+        {
+          "cite": "APPROXIMATE alpha-Ta superconducting thin film parameters from A. P. M. Place et al., Nat. Commun. 12, 1779 (2021) & K. D. Crowley et al., Phys. Rev. X 13, 041005 (2023)",
+          "doi": "10.1038/s41467-021-22030-5"
+        },
+        {
+          "cite": "APPROXIMATE normal-state 4 K alpha-Ta thin-film thermal properties (electronic conductivity vanishes exponentially below Tc = 4.35 K)"
         }
       ]
     },

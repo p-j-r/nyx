@@ -32,7 +32,7 @@
     </div>
 
     <p style="color: var(--color-muted); max-width: 74ch;">
-      Pick your platform below to download the installer GUI (<code>nyx-setup</code> / <code>.dmg</code>) or portable <code>.zip</code> archive directly. Every bundle includes all six side-by-side executables (<code>nyx</code>, <code>nyx-worker</code>, <code>nyx-script-worker</code>, <code>nyx-mcp</code>, <code>nyx-connect</code>, and <code>nyx-uninstall</code>) with built-in pure-Rust <code>wgpu</code>/WGSL GPU compute acceleration (Vulkan / DirectX 12 / Metal) with automatic CPU fallback and self-contained HDF5 storage — <strong>no external CUDA, C HDF5 library, solver runtime, or Python installation required</strong>.
+      Pick your platform below to download the installer GUI (<code>nyx-setup</code> / <code>.dmg</code>) or portable <code>.zip</code> archive directly. Every bundle includes all side-by-side executables (<code>nyx</code>, <code>nyx-script-worker</code>, <code>nyx-mcp</code>, <code>nyx-connect</code>, <code>nyx-setup</code>, and <code>nyx-uninstall</code>; plus <code>nyx.com</code> on Windows) with built-in pure-Rust <code>wgpu</code>/WGSL GPU compute acceleration (Vulkan / DirectX 12 / Metal) with automatic CPU fallback and self-contained HDF5 storage — <strong>no external CUDA, C HDF5 library, solver runtime, or Python installation required</strong>.
     </p>
 
     <aside class="callout callout--limit" aria-labelledby="signing-notice-heading" style="margin: 1rem 0 1.25rem;">
@@ -137,7 +137,7 @@ nyx --batch examples/15_soi_wire.nyx.json</code></pre>
         <p><strong>GUI install &amp; what to do when macOS Gatekeeper blocks launch:</strong></p>
         <ol style="margin-top: 0.25rem; margin-bottom: 0.9rem; padding-left: 1.35rem;">
           <li>Open the <code>.dmg</code> and drag <code>Nyx.app</code> into <strong>Applications</strong>, then open <code>Set Up CLI &amp; AI Hosts.app</code> if you want the CLI tools on <code>PATH</code> and AI host registration.</li>
-          <li>Because the bundles are ad-hoc signed rather than Apple-notarised, macOS Gatekeeper may block first launch (<em>"Apple could not verify Nyx"</em>). Open <strong>System Settings → Privacy &amp; Security</strong>, scroll down to <strong>Security</strong>, click <strong>Open Anyway</strong> next to <code>Nyx.app</code>, and confirm — or remove the quarantine attribute via <code>xattr -dr com.apple.quarantine /Applications/Nyx.app</code>.</li>
+          <li>Because the bundles are ad-hoc signed rather than Apple-notarised, macOS Gatekeeper may block first launch (<em>"Apple could not verify Nyx"</em>). Open <strong>System Settings → Privacy &amp; Security</strong>, scroll down to <strong>Security</strong>, click <strong>Open Anyway</strong> next to <code>Nyx.app</code>, and confirm — or remove the quarantine attribute via <code>xattr -dr com.apple.quarantine /Applications/Nyx.app</code> (and for <code>Set Up CLI &amp; AI Hosts.app</code> or extracted portable <code>.zip</code> binaries, run <code>xattr -dr com.apple.quarantine</code> on that app/folder too).</li>
           <li><em>(Optional)</em> Verify GitHub build provenance first: <code>gh attestation verify nyx-{{ ver_num }}-aarch64-apple-darwin.dmg --repo p-j-r/nyx</code>.</li>
         </ol>
         <div class="solver-log">
@@ -163,7 +163,7 @@ nyx-setup doctor</code></pre>
       </div>
       <div class="callout-body">
         <p style="margin-bottom: 0.5rem;">
-          Once <code>nyx-setup</code> ({{ config.extra.version | default(value="v0.3.0") }} or newer) is installed, you can check for newer GitHub Releases and perform SHA-256 verified in-place upgrades directly from the terminal without re-downloading the installer manually — or share feedback any time via <a href="{{ get_url(path='/feedback/') }}">Product Feedback</a>:
+          Once <code>nyx-setup</code> ({{ config.extra.version | default(value="v0.8.1") }} or newer) is installed, you can check for newer GitHub Releases and perform SHA-256 verified in-place upgrades directly from the terminal without re-downloading the installer manually — or share feedback any time via <a href="{{ get_url(path='/feedback/') }}">Product Feedback</a>:
         </p>
         <div class="solver-log" style="margin: 0.5rem 0 0;">
           <div class="solver-log-head">
@@ -191,11 +191,11 @@ nyx-setup update --yes          # download, verify SHA256SUMS.txt, and upgrade i
 
     <div class="solver-log">
       <div class="solver-log-head">
-        <span class="solver-log-title">CARGO WORKSPACE · 15 CRATES</span>
-        <button type="button" class="btn-copy" data-copy-btn data-copy-text="cargo build --release -p nyx -p nyx-script -p nyx-mcp -p nyx-connect">Copy</button>
+        <span class="solver-log-title">CARGO WORKSPACE · {{ config.extra.crate_count | default(value=16) }} CRATES</span>
+        <button type="button" class="btn-copy" data-copy-btn data-copy-text="cargo build --release -p nyx -p nyx-engine -p nyx-script -p nyx-mcp -p nyx-connect">Copy</button>
       </div>
       <pre class="solver-log-pre"><code>git clone https://github.com/p-j-r/nyx.git && cd nyx
-cargo build --release -p nyx -p nyx-script -p nyx-mcp -p nyx-connect
+cargo build --release -p nyx -p nyx-engine -p nyx-script -p nyx-mcp -p nyx-connect
 cargo run --release -p nyx
 
 # Optional: enable opt-in wgpu/WGSL GPU compute shaders
@@ -229,6 +229,34 @@ nyx-connect connect &lt;app|all&gt;
 nyx-connect test
 nyx-connect snippet
 nyx-connect disconnect &lt;app|all&gt;</code></pre>
+    </div>
+  </section>
+
+  <section class="section-band" aria-labelledby="python-client-heading">
+    <div class="section-head">
+      <div>
+        <div class="kicker"><span class="kicker-rule" aria-hidden="true"></span><span>04 · PYTHON CLIENT (nyx-photonics)</span></div>
+        <h2 id="python-client-heading">Pure-Python RPC Client (<code>import nyx</code>)</h2>
+      </div>
+    </div>
+
+    <p style="max-width: 72ch;">
+      The <code>nyx-photonics</code> package (imported as <code>import nyx</code>) is a zero-dependency Python 3.10+ client speaking JSON-RPC 2.0 + length-prefixed binary arrays to an installed <code>nyx</code> or <code>nyx-mcp</code> executable. Optional extras add zero-copy NumPy arrays and HDF5 inspection:
+    </p>
+
+    <div class="solver-log">
+      <div class="solver-log-head">
+        <span class="solver-log-title">PYTHON · WHEEL INSTALL OR OFFLINE BOOTSTRAP</span>
+        <button type="button" class="btn-copy" data-copy-btn data-copy-text="pip install nyx-photonics">Copy</button>
+      </div>
+      <pre class="solver-log-pre"><code># Install from PyPI or a release wheel (nyx_photonics-{{ ver_num }}-py3-none-any.whl)
+pip install nyx-photonics            # stdlib only
+pip install "nyx-photonics[numpy]"   # zero-copy NumPy arrays
+pip install "nyx-photonics[all]"     # NumPy + h5py
+
+# Or emit a single-file client + typed stub offline from any nyx install:
+nyx api python &gt; nyx.py
+nyx api stubs --client &gt; nyx.pyi</code></pre>
     </div>
   </section>
 

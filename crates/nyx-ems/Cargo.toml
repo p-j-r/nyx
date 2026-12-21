@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "The ems physics of nyx: descriptors now, kernels moved in from femcore in restructure phase 4"
+description = "Electromagnetic wave physics (modes, cavities, driven sweeps, FDTD/DGTD, nonlinear optics) for nyx."
 
 [dependencies]
 nyx-physics = { path = "../nyx-physics" }

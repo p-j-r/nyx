@@ -1,5 +1,5 @@
 {
-  "count": 19,
+  "count": 21,
   "categories": [
     "Diffusion & Thermal",
     "Electromagnetics",
@@ -114,6 +114,21 @@
       "plate": null
     },
     {
+      "id": "08_sapphire_cantilever",
+      "slug": "08-sapphire-cantilever",
+      "title": "Sapphire cantilever, anisotropic crystal (solid mechanics, 3D eigenfrequencies)",
+      "category": "Solid Mechanics",
+      "physics": "sms",
+      "study": "eigenfrequency",
+      "description": "2D sms `eigenfrequency` study, P2 elements across regions [plate] with 1 boundary condition.",
+      "file": "examples/08_sapphire_cantilever.nyx.json",
+      "command": "nyx --batch examples/08_sapphire_cantilever.nyx.json",
+      "domains": [
+        "plate"
+      ],
+      "plate": null
+    },
+    {
       "id": "09_pml_slab",
       "slug": "09-pml-slab",
       "title": "Dielectric slab guide with PML ends (EM waves, complex modes)",
@@ -172,6 +187,25 @@
       "command": "nyx --batch examples/12_drilled_plate.nyx.json",
       "domains": [
         "plate"
+      ],
+      "plate": null
+    },
+    {
+      "id": "13_silicon_on_sapphire",
+      "slug": "13-silicon-on-sapphire",
+      "title": "Silicon strip on sapphire at 1550 nm: optical modes (EM waves) and acoustic modes in plane strain (solid mechanics)",
+      "category": "Electromagnetics",
+      "physics": "ems",
+      "study": "modes",
+      "description": "2D ems `modes` study (coupled: ems + sms), P2 elements across regions [air*, air_near*, sapphire*, sapphire_near*, silicon] with 10 boundary conditions.",
+      "file": "examples/13_silicon_on_sapphire.nyx.json",
+      "command": "nyx --batch examples/13_silicon_on_sapphire.nyx.json",
+      "domains": [
+        "air*",
+        "air_near*",
+        "sapphire*",
+        "sapphire_near*",
+        "silicon"
       ],
       "plate": null
     },
