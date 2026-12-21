@@ -2553,38 +2553,6 @@ pub(crate) fn assemble_axisym_prestress_mixed(
 #[allow(dead_code)]
 fn _uses_lagrange_space(_: LagrangeSpace) {}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use femcore::material::piezo_e_global;
-    use femcore::section::{plane_piezo_e, plane_piezo_e_textbook};
-
-    #[test]
-    fn axisym_rotational_invariance_checks_6mm_vs_3m() {
-        // Wurtzite 6mm AlN (c-axis along z): plane_piezo_e_textbook matches plane_piezo_e
-        let e_aln_tb =
-            [[0.0, 0.0, 0.0, 0.0, -0.48, 0.0], [0.0, 0.0, 0.0, -0.48, 0.0, 0.0], [-0.58, -0.58, 1.55, 0.0, 0.0, 0.0]];
-        let e_aln_plane = plane_piezo_e_textbook(&e_aln_tb);
-        assert_eq!(e_aln_plane, plane_piezo_e(&piezo_e_global(&e_aln_tb, [0.0; 3]), 2));
-
-        let e_aln_avg = average_piezo_about_axis(&e_aln_plane, 1, 16);
-        let flat = |m: &[[f64; 6]; 3]| -> Vec<f64> { m.iter().flat_map(|r| r.iter().copied()).collect() };
-        assert!(rel_frob_diff(&flat(&e_aln_plane), &flat(&e_aln_avg)) < 1e-13);
-
-        // Tilted AlN by 30 deg breaks axial symmetry (> 5%)
-        let e_tilted = plane_piezo_e(&piezo_e_global(&e_aln_tb, [0.0, 30.0, 0.0]), 2);
-        let e_tilted_avg = average_piezo_about_axis(&e_tilted, 1, 16);
-        assert!(rel_frob_diff(&flat(&e_tilted), &flat(&e_tilted_avg)) > 0.05);
-
-        // Trigonal 3m LiNbO3 has e22 != 0 (3-fold term vanishes under azimuthal averaging -> > 5%)
-        let e_ln_tb =
-            [[0.0, 0.0, 0.0, 0.0, 3.69, -2.42], [-2.42, 2.42, 0.0, 3.69, 0.0, 0.0], [0.23, 0.23, 1.33, 0.0, 0.0, 0.0]];
-        let e_ln_plane = plane_piezo_e_textbook(&e_ln_tb);
-        let e_ln_avg = average_piezo_about_axis(&e_ln_plane, 1, 16);
-        assert!(rel_frob_diff(&flat(&e_ln_plane), &flat(&e_ln_avg)) > 0.05);
-    }
-}
-
 #[inline]
 fn accumulate_axisym_piezo_energy_qp(
     nloc: usize,
@@ -2770,4 +2738,36 @@ pub(crate) fn piezo_mode_energies_mixed(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use femcore::material::piezo_e_global;
+    use femcore::section::{plane_piezo_e, plane_piezo_e_textbook};
+
+    #[test]
+    fn axisym_rotational_invariance_checks_6mm_vs_3m() {
+        // Wurtzite 6mm AlN (c-axis along z): plane_piezo_e_textbook matches plane_piezo_e
+        let e_aln_tb =
+            [[0.0, 0.0, 0.0, 0.0, -0.48, 0.0], [0.0, 0.0, 0.0, -0.48, 0.0, 0.0], [-0.58, -0.58, 1.55, 0.0, 0.0, 0.0]];
+        let e_aln_plane = plane_piezo_e_textbook(&e_aln_tb);
+        assert_eq!(e_aln_plane, plane_piezo_e(&piezo_e_global(&e_aln_tb, [0.0; 3]), 2));
+
+        let e_aln_avg = average_piezo_about_axis(&e_aln_plane, 1, 16);
+        let flat = |m: &[[f64; 6]; 3]| -> Vec<f64> { m.iter().flat_map(|r| r.iter().copied()).collect() };
+        assert!(rel_frob_diff(&flat(&e_aln_plane), &flat(&e_aln_avg)) < 1e-13);
+
+        // Tilted AlN by 30 deg breaks axial symmetry (> 5%)
+        let e_tilted = plane_piezo_e(&piezo_e_global(&e_aln_tb, [0.0, 30.0, 0.0]), 2);
+        let e_tilted_avg = average_piezo_about_axis(&e_tilted, 1, 16);
+        assert!(rel_frob_diff(&flat(&e_tilted), &flat(&e_tilted_avg)) > 0.05);
+
+        // Trigonal 3m LiNbO3 has e22 != 0 (3-fold term vanishes under azimuthal averaging -> > 5%)
+        let e_ln_tb =
+            [[0.0, 0.0, 0.0, 0.0, 3.69, -2.42], [-2.42, 2.42, 0.0, 3.69, 0.0, 0.0], [0.23, 0.23, 1.33, 0.0, 0.0, 0.0]];
+        let e_ln_plane = plane_piezo_e_textbook(&e_ln_tb);
+        let e_ln_avg = average_piezo_about_axis(&e_ln_plane, 1, 16);
+        assert!(rel_frob_diff(&flat(&e_ln_plane), &flat(&e_ln_avg)) > 0.05);
+    }
 }
