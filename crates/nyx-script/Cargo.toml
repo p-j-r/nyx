@@ -17,7 +17,7 @@ serde_json.workspace = true
 monty-types = "=1.7.0"
 # the parser Monty uses, pinned the same: the static guard of trace.rs reads a script without running it
 ruff_python_ast = "=0.0.21"
-ruff_python_parser = "=0.0.21"
+ruff_python_parser = "=0.0.25"
 ruff_text_size = "=0.0.21"
 # the worker program only
 monty-alloc = { version = "=1.7.0", features = ["exit-code"] }
