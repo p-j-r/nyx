@@ -11,10 +11,19 @@ updates:
       - dependency-name: "ruff_python_ast"
       - dependency-name: "ruff_python_parser"
       - dependency-name: "ruff_text_size"
+      # Keep wgpu major version aligned with eframe/egui-wgpu (currently wgpu 30) so --features gpu
+      # shares a single wgpu/naga graph and doesn't break release builds on upstream API changes.
+      - dependency-name: "wgpu"
+        update-types: ["version-update:semver-major"]
     groups:
       monty:
         patterns:
           - "monty*"
+      egui:
+        patterns:
+          - "eframe"
+          - "egui*"
+          - "epaint*"
 
   - package-ecosystem: "github-actions"
     directory: "/"
