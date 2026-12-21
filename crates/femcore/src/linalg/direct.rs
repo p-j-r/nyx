@@ -484,6 +484,38 @@ pub struct FactorStats {
     pub solve_secs_total: f64,
 }
 
+/// Formats a sparse direct factorisation failure without mislabelling out-of-memory as a singular matrix.
+pub fn format_factor_error(
+    ctx: &str,
+    err: SolverError,
+    n: usize,
+    nnz: usize,
+    oom: Option<(usize, usize, usize)>,
+) -> String {
+    match err {
+        SolverError::Cancelled => crate::progress::CANCELLED.to_string(),
+        SolverError::OutOfMemory => {
+            let detail = match oom {
+                Some((fnnz, req, bud)) if req > 0 && bud > 0 => {
+                    let req_gb = req as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let bud_gb = bud as f64 / (1024.0 * 1024.0 * 1024.0);
+                    if fnnz > 0 {
+                        format!(", {fnnz} factor non-zeros, ~{req_gb:.2} GiB needed, budget {bud_gb:.2} GiB")
+                    } else {
+                        format!(", ~{req_gb:.2} GiB needed, budget {bud_gb:.2} GiB")
+                    }
+                }
+                _ => String::new(),
+            };
+            format!(
+                "out of memory in the sparse factorisation ({n} unknowns, {nnz} matrix non-zeros{detail}); reduce mesh density (e.g. gap_cells), increase dz_min, use an iterative solver, or use planar_bem for planar sheets"
+            )
+        }
+        SolverError::Singular => format!("{ctx} (singular matrix): {err}"),
+        other => format!("{ctx}: {other}"),
+    }
+}
+
 /// "Factorise at a shift, then solve": the interface the eigensolvers use. A backend other than
 /// `faer` (MKL PARDISO, a threaded MUMPS, a GPU solver) implements this trait.
 pub trait ShiftedSolver<T: Scalar> {
@@ -493,6 +525,10 @@ pub trait ShiftedSolver<T: Scalar> {
     /// Solves `(A − σB) X = RHS` in place for `nrhs` columns of length `dim()`.
     fn solve_block_in_place(&self, rhs: &mut [T], nrhs: usize) -> Result<(), SolverError>;
     fn stats(&self) -> FactorStats;
+    /// Returns `(factor_nnz, required_bytes, budget_bytes)` from the most recent OOM, if available.
+    fn last_oom_detail(&self) -> Option<(usize, usize, usize)> {
+        None
+    }
 }
 
 /// Union pattern (CSC) of `A`, `B` (or the identity), optionally restricted to the lower
@@ -2587,6 +2623,9 @@ pub struct ShiftedFactorization<T: FaerScalar> {
     /// Optional memory budget override for sparse direct factor storage (bytes).
     /// Defaults to [`factor_memory_budget_bytes`] (`NYX_MAX_FACTOR_BYTES` or `0.75 * total RAM`).
     pub max_factor_bytes: Option<usize>,
+    last_oom_nnz: AtomicUsize,
+    last_oom_req: AtomicUsize,
+    last_oom_bud: AtomicUsize,
     #[cfg(test)]
     force_direct_oom: bool,
 }
@@ -2668,6 +2707,9 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             krylov_its: AtomicUsize::new(0),
             skip_rcond: b.is_some(),
             max_factor_bytes: None,
+            last_oom_nnz: AtomicUsize::new(0),
+            last_oom_req: AtomicUsize::new(0),
+            last_oom_bud: AtomicUsize::new(0),
             #[cfg(test)]
             force_direct_oom: false,
         })
@@ -2679,11 +2721,22 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
     }
 
     fn check_factor_budget(&self, est_bytes: usize) -> Result<(), SolverError> {
-        if est_bytes > self.effective_factor_budget_bytes() {
+        let bud = self.effective_factor_budget_bytes();
+        if est_bytes > bud {
+            self.last_oom_nnz.store(self.stats.factor_nnz, Ordering::Relaxed);
+            self.last_oom_req.store(est_bytes, Ordering::Relaxed);
+            self.last_oom_bud.store(bud, Ordering::Relaxed);
             Err(SolverError::OutOfMemory)
         } else {
             Ok(())
         }
+    }
+
+    /// Returns `(factor_nnz, required_bytes, budget_bytes)` captured on the most recent budget-exceeding OOM.
+    pub fn last_oom_detail(&self) -> Option<(usize, usize, usize)> {
+        let req = self.last_oom_req.load(Ordering::Relaxed);
+        let bud = self.last_oom_bud.load(Ordering::Relaxed);
+        (req > 0 && bud > 0).then(|| (self.last_oom_nnz.load(Ordering::Relaxed), req, bud))
     }
 
     /// Marks whether this factorization is for a shift-and-invert spectral pencil `(A - sigma B)`,
@@ -4659,6 +4712,10 @@ impl<T: FaerScalar> ShiftedSolver<T> for ShiftedFactorization<T> {
             ..self.stats
         }
     }
+
+    fn last_oom_detail(&self) -> Option<(usize, usize, usize)> {
+        ShiftedFactorization::last_oom_detail(self)
+    }
 }
 
 impl<T: FaerScalar> ShiftedFactorization<T> {
@@ -6432,6 +6489,16 @@ mod tests {
                 Err(SolverError::OutOfMemory),
                 "recovery {rec:?} masked OutOfMemory"
             );
+            let msg = format_factor_error(
+                "sparse factorisation failed",
+                SolverError::OutOfMemory,
+                singular.nrows(),
+                singular.nnz(),
+                fac.last_oom_detail(),
+            );
+            assert!(msg.contains("out of memory"), "unexpected message: {msg}");
+            assert!(msg.contains("3 unknowns"), "missing unknown count: {msg}");
+            assert!(!msg.to_lowercase().contains("singular"), "OOM must not mention singular: {msg}");
         }
     }
 }
