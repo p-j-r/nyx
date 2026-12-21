@@ -227,6 +227,7 @@ impl EprReport {
             "phi_zpf_matrix": self.phi_zpf_matrix,
             "alpha_Hz": self.alpha_hz,
             "chi_matrix_Hz": self.chi_matrix_hz,
+            "chi_convention": "full_shift_2chi",
             "f_dressed_pert_Hz": self.f_dressed_pert_hz,
             "kinetic_inductance_fraction": self.kinetic_inductance_fraction,
             "equipartition_error": self.equipartition_error,

@@ -2553,6 +2553,193 @@ pub(crate) fn assemble_axisym_prestress_mixed(
 #[allow(dead_code)]
 fn _uses_lagrange_space(_: LagrangeSpace) {}
 
+#[inline]
+fn accumulate_axisym_piezo_energy_qp(
+    nloc: usize,
+    mat: &PiezoCellMat,
+    beta: C,
+    inv_r: f64,
+    w_rda: f64,
+    vals: &[f64],
+    gr_gz: &[(f64, f64)],
+    u_cell: &[C],
+    p_cell: &[C],
+) -> (f64, f64) {
+    let mut ue = 0.0;
+    let mut ud = 0.0;
+    if mat.mech_active {
+        // rows: 0 rr, 1 zz, 2 tt, 3 rz, 4 zt, 5 rt ; comp 0 u_r, 1 u_z, 2 u_t
+        let mut s = [c(0.0, 0.0); 6];
+        for a in 0..nloc {
+            let (gr, gz) = gr_gz[a];
+            let nv = vals[a];
+            let ur = u_cell[a];
+            let uz = u_cell[nloc + a];
+            let ut = u_cell[2 * nloc + a];
+            s[0] += ur * gr;
+            s[1] += uz * gz;
+            s[2] += ur * (inv_r * nv) + ut * (beta * nv);
+            s[3] += ur * gz + uz * gr;
+            s[4] += ut * gz + uz * (beta * nv);
+            s[5] += ut * (gr - inv_r * nv) + ur * (beta * nv);
+        }
+        for i in 0..6 {
+            let mut cs = c(0.0, 0.0);
+            for j in 0..6 {
+                cs += s[j] * mat.c6[i][j];
+            }
+            ue += 0.5 * (s[i].conj() * cs).re;
+        }
+    }
+    if mat.elec_active {
+        let mut gp = [c(0.0, 0.0); 3];
+        for a in 0..nloc {
+            let (gr, gz) = gr_gz[a];
+            let pa = p_cell[a];
+            gp[0] += pa * gr;
+            gp[1] += pa * gz;
+            gp[2] += pa * (beta * vals[a]);
+        }
+        for i in 0..3 {
+            let mut ep = c(0.0, 0.0);
+            for j in 0..3 {
+                ep += gp[j] * mat.eps_re[i][j];
+            }
+            ud += 0.5 * (gp[i].conj() * ep).re;
+        }
+    }
+    (w_rda * ue, w_rda * ud)
+}
+
+/// Computes per-mode `(U_e, U_d)` elastic and dielectric energies over non-PML cells for
+/// 4-block `(u_r, u_z, u_theta, phi)` axisymmetric piezoelectric modes.
+pub(crate) fn piezo_mode_energies_simplex(
+    mesh: &Discretisation,
+    mats: &[PiezoCellMat],
+    pml_cells: &[bool],
+    order: usize,
+    m: f64,
+    vectors: &[Vec<C>],
+) -> Vec<(f64, f64)> {
+    let n1 = mesh.n_dofs(order);
+    let re = RefElement::new(2, order, if order > 1 { 2 * order } else { 2 });
+    let geo = geometry(mesh);
+    let nloc = re.nloc;
+    let beta = c(0.0, m);
+    let mut grad = vec![0.0; nloc * 2];
+    let mut gr_gz = vec![(0.0, 0.0); nloc];
+    let mut dofs = Vec::new();
+    let mut u_cell = vec![c(0.0, 0.0); 3 * nloc];
+    let mut p_cell = vec![c(0.0, 0.0); nloc];
+    let mut out = vec![(0.0, 0.0); vectors.len()];
+
+    for ci in 0..mesh.n_cells() {
+        if pml_cells.get(ci).copied().unwrap_or(false) {
+            continue;
+        }
+        let mat = &mats[ci];
+        if !mat.mech_active && !mat.elec_active {
+            continue;
+        }
+        mesh.cell_dofs(ci, order, &mut dofs);
+        let v = mesh.cell(ci);
+        let r0 = mesh.point(v[0] as usize)[0];
+        let r1 = mesh.point(v[1] as usize)[0];
+        let r2 = mesh.point(v[2] as usize)[0];
+        let vol = geo.vol[ci];
+        for qp in 0..re.w.len() {
+            shape_gradients(&re, &geo, ci, qp, &mut grad);
+            let lam = barycentric(&re, qp, order);
+            let rq = (lam[0] * r0 + lam[1] * r1 + lam[2] * r2).max(1e-30);
+            let inv_r = if rq > 1e-18 { 1.0 / rq } else { 0.0 };
+            for a in 0..nloc {
+                gr_gz[a] = (grad[a * 2], grad[a * 2 + 1]);
+            }
+            let w_rda = re.w[qp] * vol * rq;
+            for (mi, vec_m) in vectors.iter().enumerate() {
+                for a in 0..nloc {
+                    let gd = dofs[a];
+                    u_cell[a] = vec_m[gd];
+                    u_cell[nloc + a] = vec_m[n1 + gd];
+                    u_cell[2 * nloc + a] = vec_m[2 * n1 + gd];
+                    p_cell[a] = vec_m[3 * n1 + gd];
+                }
+                let (de, dd) = accumulate_axisym_piezo_energy_qp(
+                    nloc, mat, beta, inv_r, w_rda, &re.n[qp], &gr_gz, &u_cell, &p_cell,
+                );
+                out[mi].0 += de;
+                out[mi].1 += dd;
+            }
+        }
+    }
+    out
+}
+
+/// Native mixed-cell version of [`piezo_mode_energies_simplex`].
+pub(crate) fn piezo_mode_energies_mixed(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    mats: &[PiezoCellMat],
+    pml_cells: &[bool],
+    m: f64,
+    vectors: &[Vec<C>],
+) -> Vec<(f64, f64)> {
+    let space = dof_map.space;
+    let order = space.order();
+    let n1 = dof_map.n_dofs;
+    let beta = c(0.0, m);
+    let (mut vals, mut dxi, mut sn, mut sdn) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut gr_gz = Vec::new();
+    let mut u_cell = Vec::new();
+    let mut p_cell = Vec::new();
+    let mut out = vec![(0.0, 0.0); vectors.len()];
+
+    for ci in 0..mixed.n_cells() {
+        if pml_cells.get(ci).copied().unwrap_or(false) {
+            continue;
+        }
+        let mat = &mats[ci];
+        if !mat.mech_active && !mat.elec_active {
+            continue;
+        }
+        let ct = mixed.cell_type(ci);
+        let iso = IsoparametricCell::from_mesh(mixed, ci);
+        let deg = if iso.curved { 2 * order + 2 } else { 2 * order + 1 };
+        let rule = quad_rule_mixed(ct, deg);
+        let cdofs = dof_map.cell_dofs(ci);
+        let nloc = cdofs.len();
+        gr_gz.resize(nloc, (0.0, 0.0));
+        u_cell.resize(3 * nloc, c(0.0, 0.0));
+        p_cell.resize(nloc, c(0.0, 0.0));
+
+        for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+            let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+            lagrange_shape_into(ct, space, xi, &mut vals, &mut dxi);
+            let rq = jg.x[0].max(1e-30);
+            let inv_r = if rq > 1e-18 { 1.0 / rq } else { 0.0 };
+            for a in 0..nloc {
+                let gp = jg.map_grad(dxi[a]);
+                gr_gz[a] = (gp[0], gp[1]);
+            }
+            let w_rda = wq * jg.det.abs() * rq;
+            for (mi, vec_m) in vectors.iter().enumerate() {
+                for a in 0..nloc {
+                    let gd = cdofs[a];
+                    u_cell[a] = vec_m[gd];
+                    u_cell[nloc + a] = vec_m[n1 + gd];
+                    u_cell[2 * nloc + a] = vec_m[2 * n1 + gd];
+                    p_cell[a] = vec_m[3 * n1 + gd];
+                }
+                let (de, dd) =
+                    accumulate_axisym_piezo_energy_qp(nloc, mat, beta, inv_r, w_rda, &vals, &gr_gz, &u_cell, &p_cell);
+                out[mi].0 += de;
+                out[mi].1 += dd;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

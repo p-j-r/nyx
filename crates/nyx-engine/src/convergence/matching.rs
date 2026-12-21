@@ -570,16 +570,47 @@ pub(super) fn pair_modes(
 }
 
 pub(super) fn skip_scalar_reason(name: &str) -> Option<&'static str> {
+    if name.starts_with("scalar QNM residual ") || name.starts_with("scalar manley_rowe_") {
+        return Some("residual diagnostic scalar (target 0), not a physical observable: not counted");
+    }
     match name {
-        "scalar max |E| (V/m)" | "scalar max |B| (T)" => {
+        "scalar max |E| (V/m)" | "scalar max |B| (T)" | "scalar max |J| (A/m^2)" => {
             Some("pointwise field peak at conductor edges/corners is singular under refinement: not counted")
+        }
+        "scalar V min (V)" | "scalar V max (V)" | "scalar min phi (V)" | "scalar max phi (V)" => {
+            Some("potential extremum reflects discrete undershoot/round-off rather than a bulk observable: not counted")
         }
         "scalar hdm_solves"
         | "scalar symbolic_count"
         | "scalar rom_dim"
         | "scalar max_prom_residual"
         | "scalar rom_sweep_seconds"
-        | "scalar maxwell_raw_asymmetry_rel" => Some("solver telemetry scalar, not a physical observable: not counted"),
+        | "scalar maxwell_raw_asymmetry_rel"
+        | "scalar equipartition_error"
+        | "scalar static_dc_modes"
+        | "scalar converged_modes"
+        | "scalar nullspace_filtered"
+        | "scalar toar_degree"
+        | "scalar toar_basis_rank"
+        | "scalar n_rwg_dofs"
+        | "scalar n_charge_dofs"
+        | "scalar n_pole_dofs"
+        | "scalar n_steps"
+        | "scalar newton_iterations"
+        | "scalar factorizations"
+        | "scalar symbolic_analyses"
+        | "scalar dt_min (s)"
+        | "scalar dt_max (s)"
+        | "scalar lts_tiers"
+        | "scalar lts_work_speedup"
+        | "scalar fdtd_steps"
+        | "scalar dt (s)"
+        | "scalar unstable_modes"
+        | "scalar buckled_modes"
+        | "scalar window_mode_count"
+        | "scalar physical_reference_window_count"
+        | "scalar physical_reference_padded_window_count"
+        | "scalar window_mode_count_est" => Some("solver telemetry scalar, not a physical observable: not counted"),
         _ => None,
     }
 }

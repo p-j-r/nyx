@@ -142,12 +142,18 @@ impl UqCqedReport {
         for q in &self.quantities {
             q_map.insert(q.name.clone(), q.to_json());
         }
+        let chi_conv = if self.domains_evaluated.iter().any(|d| d == "capacitance_matrix") {
+            "half_shift_chi"
+        } else {
+            "full_shift_2chi"
+        };
         json!({
             "asme_vv20_separated": self.epistemic_aleatoric_separated,
             "zero_fem_solves": self.zero_fem_solves,
             "seed": self.seed,
             "n_samples": self.n_samples,
             "domains_evaluated": self.domains_evaluated,
+            "chi_convention": chi_conv,
             "uncertain_parameters": self.uncertain_parameters.iter().map(UqParameterSpec::to_json).collect::<Vec<_>>(),
             "quantities": Value::Object(q_map),
             "diagnostics": self.diagnostics,
