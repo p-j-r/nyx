@@ -1061,4 +1061,32 @@ mod tests {
         assert!(rows.iter().any(|(k, _)| k == "scalar Q1"), "{rows:?}");
         assert!(rows.iter().all(|(k, _)| !k.contains("global_tag")));
     }
+
+    #[test]
+    fn n18_capacitance_extrapolation_bounds_flag_non_monotonic_blowup_and_pass_monotonic() {
+        let cap = |m: Vec<Vec<f64>>| nyx_physics::CapacitanceMatrixData {
+            terminals: vec!["pad1".into(), "pad2".into()],
+            maxwell_matrix_f: m.clone(),
+            mutual_matrix_f: m.clone(),
+            ec_matrix_hz: m,
+            ..Default::default()
+        };
+        // Non-monotonic blowup like N18 (132.30 fF -> 135.37 fF -> extrapolated 142.5 fF)
+        let c_bad = cap(vec![vec![130.0e-15, -30.0e-15], vec![-30.0e-15, 132.30e-15]]);
+        let f_bad = cap(vec![vec![129.0e-15, -30.0e-15], vec![-30.0e-15, 135.37e-15]]);
+        let e_bad = cap(vec![vec![126.7e-15, -30.0e-15], vec![-30.0e-15, 142.50e-15]]);
+        let b_bad = extrapolate::check_capacitance_extrapolation_bounds(&c_bad, &f_bad, &e_bad, true);
+        assert!(!b_bad.monotone_diagonal);
+        assert!(b_bad.upper_bound_violated);
+        assert_eq!(b_bad.diag_increased_terminals, vec![1]);
+        assert!(b_bad.extrap_exceeds_fine_diag_terminals.contains(&1));
+
+        // Monotonic conforming-FEM convergence from above
+        let c_ok = cap(vec![vec![135.0e-15, -30.0e-15], vec![-30.0e-15, 140.0e-15]]);
+        let f_ok = cap(vec![vec![132.0e-15, -30.0e-15], vec![-30.0e-15, 136.0e-15]]);
+        let e_ok = cap(vec![vec![129.0e-15, -30.0e-15], vec![-30.0e-15, 132.0e-15]]);
+        let b_ok = extrapolate::check_capacitance_extrapolation_bounds(&c_ok, &f_ok, &e_ok, true);
+        assert!(b_ok.monotone_diagonal);
+        assert!(!b_ok.upper_bound_violated);
+    }
 }

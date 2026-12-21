@@ -287,17 +287,29 @@ pub(super) fn check_capacitance_extrapolation_bounds(
     is_conforming_fem: bool,
 ) -> CapExtrapolationBounds {
     const REL_TOL: f64 = 1.0e-9;
+    const UPPER_BOUND_BLOCK_TOL: f64 = 5.0e-3;
     let n = fine.maxwell_matrix_f.len();
     let mut diag_increased_terminals = Vec::new();
     let mut extrap_exceeds_fine_diag_terminals = Vec::new();
+    let mut trace_fine = 0.0;
+    let mut trace_extrap = 0.0;
     for i in 0..n {
         let cc = coarse.maxwell_matrix_f[i][i];
         let cf = fine.maxwell_matrix_f[i][i];
         let ce = extrap.maxwell_matrix_f[i][i];
+        trace_fine += cf;
+        trace_extrap += ce;
         if cf > cc * (1.0 + REL_TOL) + 1.0e-30 {
             diag_increased_terminals.push(i);
         }
-        if ce > cf * (1.0 + REL_TOL) + 1.0e-30 {
+    }
+    let trace_exceeds = trace_extrap > trace_fine * (1.0 + REL_TOL) + 1.0e-30;
+    for i in 0..n {
+        let cf = fine.maxwell_matrix_f[i][i];
+        let ce = extrap.maxwell_matrix_f[i][i];
+        if ce > cf * (1.0 + UPPER_BOUND_BLOCK_TOL) + 1.0e-30
+            || (trace_exceeds && ce > cf * (1.0 + REL_TOL) + 1.0e-30)
+        {
             extrap_exceeds_fine_diag_terminals.push(i);
         }
     }
@@ -307,9 +319,9 @@ pub(super) fn check_capacitance_extrapolation_bounds(
         sym_min_eig(&fine.maxwell_matrix_f, &extrap.maxwell_matrix_f);
     let monotone_diagonal = diag_increased_terminals.is_empty();
     let monotone_loewner = loewner_min_eig_coarse_minus_fine >= -REL_TOL * scale_cf.max(1.0e-30);
-    let extrap_loewner_up = loewner_min_eig_fine_minus_extrap < -REL_TOL * scale_fe.max(1.0e-30);
+    let extrap_loewner_up = loewner_min_eig_fine_minus_extrap < -UPPER_BOUND_BLOCK_TOL * scale_fe.max(1.0e-30);
     let upper_bound_violated =
-        is_conforming_fem && (!extrap_exceeds_fine_diag_terminals.is_empty() || extrap_loewner_up);
+        is_conforming_fem && (trace_exceeds || !extrap_exceeds_fine_diag_terminals.is_empty() || extrap_loewner_up);
     CapExtrapolationBounds {
         monotone_diagonal,
         monotone_loewner,

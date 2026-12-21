@@ -362,7 +362,7 @@ fn fit_mbvd_gamma_lm(
     if !k2_eff.is_finite() {
         k2_eff = 0.05;
     }
-    let cm0 = (c0_init * k2_eff).max(1e-18);
+    let cm0 = (c0_init * k2_eff).max(1e-24);
     let lm0 = 1.0 / ((2.0 * PI * f_s0).powi(2) * cm0);
     let z_min_re = y_data.iter().map(|y| (C64::ONE / *y).re.max(0.0)).fold(f64::INFINITY, f64::min);
     let rs0 = fix_r_s.unwrap_or_else(|| if z_min_re.is_finite() { z_min_re.max(0.0) } else { 0.0 });
@@ -386,22 +386,23 @@ fn fit_mbvd_gamma_lm(
     if fix_r_s.is_none() {
         p.push(rs0.sqrt());
     }
-    let unpack = |u: &[f64]| -> (f64, f64, f64, f64, f64, f64) {
-        let c0 = u[0].exp().clamp(1e-22, 1e-3);
-        let cm = u[1].exp().clamp(1e-24, 1e-3);
-        let lm = u[2].exp().clamp(1e-16, 1e2);
-        let rm = (u[3] * u[3]).min(1e7);
-        let r0 = (u[4] * u[4]).min(1e7);
-        let rs = fix_r_s.unwrap_or_else(|| (u[5] * u[5]).min(1e7));
-        (c0, r0, rs, cm, lm, rm)
-    };
-
-    let n_pts = freqs.len();
     let z_fit = if c0_init.is_finite() && c0_init > 0.0 && f_s0.is_finite() && f_s0 > 0.0 {
         (1.0 / (2.0 * PI * f_s0 * c0_init)).clamp(1.0, 1.0e12)
     } else {
         z_ref
     };
+    let r_max = (1.0e6 * z_fit).max(1.0e12);
+    let unpack = |u: &[f64]| -> (f64, f64, f64, f64, f64, f64) {
+        let c0 = u[0].exp().clamp(1e-22, 1e-3);
+        let cm = u[1].exp().clamp(1e-24, 1e-3);
+        let lm = u[2].exp().clamp(1e-16, 1e2);
+        let rm = (u[3] * u[3]).min(r_max);
+        let r0 = (u[4] * u[4]).min(r_max);
+        let rs = fix_r_s.unwrap_or_else(|| (u[5] * u[5]).min(r_max));
+        (c0, r0, rs, cm, lm, rm)
+    };
+
+    let n_pts = freqs.len();
     let gamma_target: Vec<C64> = y_data.iter().map(|&y| gamma_of(y, z_fit)).collect();
     let residuals = |u: &[f64]| -> Vec<f64> {
         let (c0, r0, rs, cm, lm, rm) = unpack(u);
@@ -455,7 +456,8 @@ fn fit_mbvd_gamma_lm(
         if step_norm < 1e-11 {
             break;
         }
-        let p_try: Vec<f64> = p
+    let r_sqrt_max = r_max.sqrt();
+    let p_try: Vec<f64> = p
             .iter()
             .zip(&dp)
             .enumerate()
@@ -464,7 +466,7 @@ fn fit_mbvd_gamma_lm(
                 if j < 3 {
                     nv.clamp(-55.0, 5.0)
                 } else {
-                    nv.clamp(-1e4, 1e4)
+                    nv.clamp(-r_sqrt_max, r_sqrt_max)
                 }
             })
             .collect();

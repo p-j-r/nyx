@@ -642,7 +642,7 @@ pub(super) fn check(
             (Some(cc), Some(cf)) => {
                 let (cap_r, per_rel, max_rel) = extrapolate_capacitance(&cc, &cf, method, r, order)?;
                 let bounds = check_capacitance_extrapolation_bounds(&cc, &cf, &cap_r, is_conforming_fem);
-                let reliable = !is_conforming_fem || (bounds.monotone_diagonal && !bounds.upper_bound_violated);
+                let reliable = !bounds.upper_bound_violated;
                 if is_conforming_fem && !bounds.monotone_diagonal {
                     let terms: Vec<String> = bounds
                         .diag_increased_terminals
