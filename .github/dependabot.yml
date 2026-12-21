@@ -5,6 +5,16 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # Pinned in lockstep to the exact parser version used by monty (see crates/nyx-script/Cargo.toml).
+      # Bump these manually only when monty itself moves to a newer ruff_* version.
+      - dependency-name: "ruff_python_ast"
+      - dependency-name: "ruff_python_parser"
+      - dependency-name: "ruff_text_size"
+    groups:
+      monty:
+        patterns:
+          - "monty*"
 
   - package-ecosystem: "github-actions"
     directory: "/"
