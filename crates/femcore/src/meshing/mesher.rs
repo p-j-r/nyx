@@ -1375,20 +1375,19 @@ pub(crate) fn mesh_chains_with_seeds(
         }
         *v = used[*v as usize];
     }
-    // boundary facets: edges used by exactly one kept cell
-    let mut edge_count: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut edge_owner: HashMap<(u32, u32), i32> = HashMap::new();
+    // boundary facets (edges used by 1 kept cell), interior material-interface facets (2 cells with
+    // distinct domain labels, ADR 40), and explicit same-domain interior sheet facets.
+    let mut edge_owners: HashMap<(u32, u32), Vec<(i32, u32, u32)>> = HashMap::new();
     for (ci, t) in cells.chunks(3).enumerate() {
         let dom = cell_labels[ci];
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             let k = (a.min(b), a.max(b));
-            *edge_count.entry(k).or_insert(0) += 1;
-            edge_owner.insert(k, dom);
+            edge_owners.entry(k).or_default().push((dom, a, b));
         }
     }
-    let mut boundary: Vec<(u32, u32)> = edge_count
+    let mut boundary: Vec<(u32, u32)> = edge_owners
         .iter()
-        .filter(|(_, &n)| n == 1)
+        .filter(|(_, owners)| owners.len() == 1)
         .map(|(e, _)| *e)
         .collect();
     boundary.sort_unstable();
@@ -1413,9 +1412,10 @@ pub(crate) fn mesh_chains_with_seeds(
             }
         }
         let lab = best.map(|b| b.2).ok_or_else(|| {
-            let dom_str = edge_owner
+            let dom_str = edge_owners
                 .get(&(a.min(b), a.max(b)))
-                .map_or_else(|| "?".to_string(), |d| d.to_string());
+                .and_then(|o| o.first())
+                .map_or_else(|| "?".to_string(), |(d, _, _)| d.to_string());
             let mut near: Option<(f64, i32)> = None;
             for s in &seg_bvh.segs {
                 let d = dist_point_segment(mid, s.a, s.b);
@@ -1435,38 +1435,49 @@ pub(crate) fn mesh_chains_with_seeds(
         facets.extend_from_slice(&[a, b]);
         facet_labels.push(lab);
     }
-    if !mp.sheet_labels.is_empty() {
-        let mut interior_edges: Vec<(u32, u32)> = edge_count
-            .iter()
-            .filter(|(_, &n)| n == 2)
-            .map(|(e, _)| *e)
-            .collect();
-        interior_edges.sort_unstable();
-        for (a, b) in interior_edges {
-            let pa = [points[2 * a as usize], points[2 * a as usize + 1]];
-            let pb = [points[2 * b as usize], points[2 * b as usize + 1]];
-            let mid = [(pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0];
-            seg_bvh.candidates_within(mid, search_r, &mut cand_idxs);
-            let mut best: Option<(f64, usize, i32)> = None;
-            for &si in &cand_idxs {
-                let s = &seg_bvh.segs[si];
-                if !mp.sheet_labels.contains(&s.label) {
-                    continue;
-                }
-                let d = dist_point_segment(mid, s.a, s.b);
-                if d < search_r
-                    && dist_point_segment(pa, s.a, s.b) < search_r
-                    && dist_point_segment(pb, s.a, s.b) < search_r
-                    && best
-                        .is_none_or(|(bd, bp, _)| d < bd - tol || (d <= bd + tol && s.part >= bp))
-                {
-                    best = Some((d, s.part, s.label));
-                }
+    let mut interior_edges: Vec<(u32, u32)> = edge_owners
+        .iter()
+        .filter(|(_, owners)| {
+            owners.len() == 2 && (owners[0].0 != owners[1].0 || !mp.sheet_labels.is_empty())
+        })
+        .map(|(e, _)| *e)
+        .collect();
+    interior_edges.sort_unstable();
+    for (a, b) in interior_edges {
+        let owners = &edge_owners[&(a, b)];
+        let is_iface = owners[0].0 != owners[1].0;
+        let pa = [points[2 * a as usize], points[2 * a as usize + 1]];
+        let pb = [points[2 * b as usize], points[2 * b as usize + 1]];
+        let mid = [(pa[0] + pb[0]) / 2.0, (pa[1] + pb[1]) / 2.0];
+        seg_bvh.candidates_within(mid, search_r, &mut cand_idxs);
+        let mut best: Option<(f64, usize, i32)> = None;
+        for &si in &cand_idxs {
+            let s = &seg_bvh.segs[si];
+            if !is_iface && !mp.sheet_labels.contains(&s.label) {
+                continue;
             }
-            if let Some((_, _, lab)) = best {
+            let d = dist_point_segment(mid, s.a, s.b);
+            if d < search_r
+                && dist_point_segment(pa, s.a, s.b) < search_r
+                && dist_point_segment(pb, s.a, s.b) < search_r
+                && best.is_none_or(|(bd, bp, _)| d < bd - tol || (d <= bd + tol && s.part >= bp))
+            {
+                best = Some((d, s.part, s.label));
+            }
+        }
+        if let Some((_, _, lab)) = best {
+            if is_iface {
+                // Orient deterministically outward from min(dom0, dom1) toward max(dom0, dom1).
+                let (_, oa, ob) = if owners[0].0 <= owners[1].0 {
+                    owners[0]
+                } else {
+                    owners[1]
+                };
+                facets.extend_from_slice(&[oa, ob]);
+            } else {
                 facets.extend_from_slice(&[a, b]);
-                facet_labels.push(lab);
             }
+            facet_labels.push(lab);
         }
     }
     let nc = cell_labels.len();
