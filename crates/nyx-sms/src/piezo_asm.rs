@@ -514,9 +514,9 @@ fn build_piezo_constraints(
         elec_anchored[node] = true;
     }
     for &(dest_raw, src_raw, fac) in &periodic_rels {
-        if dest_raw >= dim * n1 && src_raw >= dim * n1 {
-            let ud = dest_raw - dim * n1;
-            let us = src_raw - dim * n1;
+        if dest_raw >= n_mech && src_raw >= n_mech {
+            let ud = dest_raw - n_mech;
+            let us = src_raw - n_mech;
             adj[ud].push(us);
             adj[us].push(ud);
             if (fac - c(1.0, 0.0)).norm() > 1e-9 {
