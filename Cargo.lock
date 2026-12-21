@@ -1306,7 +1306,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "pollster 1.0.1",
+ "pollster 1.0.3",
  "profiling",
  "raw-window-handle",
  "send_wrapper",
@@ -1722,7 +1722,7 @@ dependencies = [
  "flate2",
  "geom",
  "num-complex",
- "pollster 1.0.1",
+ "pollster 1.0.3",
  "proptest",
  "rayon",
  "serde",
@@ -3468,7 +3468,7 @@ dependencies = [
  "geom",
  "nyx-analysis",
  "nyx-physics",
- "pollster 1.0.1",
+ "pollster 1.0.3",
  "rayon",
  "serde",
  "serde_json",
@@ -4332,9 +4332,9 @@ checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
 name = "pollster"
-version = "1.0.1"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc6355899e1c9462875b6757c79f3caa011a1fdae12bbb1a2e72dd1f234f8336"
+checksum = "7e9b9cf600136f5b976fbc5727d58c26e1ecab8ee23088d44ef1c7af793550ab"
 
 [[package]]
 name = "polycool"
