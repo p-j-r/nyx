@@ -605,8 +605,12 @@ impl SparseDrivenSolver {
                         };
                         self.update_matrix(a_mat)
                     }
-                    Err(e) => Err(format!(
-                        "sparse factorisation failed (singular matrix?): {e}"
+                    Err(e) => Err(crate::linalg::direct::format_factor_error(
+                        "sparse factorisation failed",
+                        e,
+                        a_mat.nrows(),
+                        a_mat.nnz(),
+                        None,
                     )),
                 }
             }

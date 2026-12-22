@@ -1012,6 +1012,7 @@ pub struct CrossSolve {
     pub residuals: Vec<f64>,
     pub restarts: usize,
     pub window_count: Option<CrossWindowCount>,
+    pub piezo_energies: Option<Vec<(f64, f64)>>,
 }
 
 fn compute_sturm_count_hermitian(
@@ -1602,6 +1603,7 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
         residuals: out_residuals,
         restarts,
         window_count,
+        piezo_energies: None,
     })
 }
 
@@ -2799,6 +2801,30 @@ pub fn cross_section_fields(
                 Scalar::Num(share(e[0] + e[1] + e[2])),
             );
         }
+        if let Some(ref pe) = solved.piezo_energies {
+            let (ue, ud) = pe[j];
+            let etot = ue + ud;
+            if etot > 0.0 {
+                nyx_physics::push_mode_scalar(
+                    &mut scalars,
+                    &mut mode_scalars,
+                    j,
+                    "mechanical energy share",
+                    "",
+                    format!("mechanical energy share {}", j + 1),
+                    Scalar::Num(ue / etot),
+                );
+                nyx_physics::push_mode_scalar(
+                    &mut scalars,
+                    &mut mode_scalars,
+                    j,
+                    "electrical energy share",
+                    "",
+                    format!("electrical energy share {}", j + 1),
+                    Scalar::Num(ud / etot),
+                );
+            }
+        }
         if let Some(ref wm) = wg_metrics {
             push_waveguide_var_and_parity(
                 &mut scalars,
@@ -3153,6 +3179,30 @@ fn cross_section_fields_mixed(
                 format!("share in domain {label} {}", j + 1),
                 Scalar::Num(share(e[0] + e[1] + e[2])),
             );
+        }
+        if let Some(ref pe) = solved.piezo_energies {
+            let (ue, ud) = pe[j];
+            let etot = ue + ud;
+            if etot > 0.0 {
+                nyx_physics::push_mode_scalar(
+                    &mut scalars,
+                    &mut mode_scalars,
+                    j,
+                    "mechanical energy share",
+                    "",
+                    format!("mechanical energy share {}", j + 1),
+                    Scalar::Num(ue / etot),
+                );
+                nyx_physics::push_mode_scalar(
+                    &mut scalars,
+                    &mut mode_scalars,
+                    j,
+                    "electrical energy share",
+                    "",
+                    format!("electrical energy share {}", j + 1),
+                    Scalar::Num(ud / etot),
+                );
+            }
         }
         if let Some(ref wm) = wg_metrics {
             push_waveguide_var_and_parity(
@@ -3738,6 +3788,7 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
         residuals: solved.residuals,
         restarts: solved.restarts,
         window_count: None,
+        piezo_energies: None,
     };
     Ok((asm, csolve))
 }
@@ -3855,7 +3906,7 @@ fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Resul
 
     let get_cell_dofs = |ci: usize, out: &mut Vec<usize>| mesh.cell_dofs(ci, order, out);
     let get_bd = |labels: &[i32]| boundary_dofs(mesh, labels, order);
-    let (asm, solved) = solve_cross_section_piezo_common(CrossPiezoSolveInput {
+    let (asm, mut solved) = solve_cross_section_piezo_common(CrossPiezoSolveInput {
         kind: CrossSection::Waveguide(q),
         spec,
         n1,
@@ -3886,6 +3937,14 @@ fn solve_waveguide_piezo(mesh: &Discretisation, spec: &Problem, q: f64) -> Resul
         get_cell_dofs: &get_cell_dofs,
         get_bd: &get_bd,
     })?;
+    solved.piezo_energies = Some(crate::waveguide::piezo_mode_energies_simplex(
+        mesh,
+        &mats,
+        &asm.pml_cells,
+        order,
+        q,
+        &solved.modes.vectors,
+    ));
     let mut result = cross_section_fields(mesh, &asm, &solved)?;
     result.seconds = t0.elapsed().as_secs_f64();
     Ok(result)
@@ -4002,7 +4061,7 @@ fn solve_waveguide_piezo_mixed(
         out.extend_from_slice(dof_map.cell_dofs(ci));
     };
     let get_bd = |labels: &[i32]| dof_map.boundary_dofs(mixed, labels);
-    let (asm, solved) = solve_cross_section_piezo_common(CrossPiezoSolveInput {
+    let (asm, mut solved) = solve_cross_section_piezo_common(CrossPiezoSolveInput {
         kind: CrossSection::Waveguide(q),
         spec,
         n1,
@@ -4033,6 +4092,14 @@ fn solve_waveguide_piezo_mixed(
         get_cell_dofs: &get_cell_dofs,
         get_bd: &get_bd,
     })?;
+    solved.piezo_energies = Some(crate::waveguide::piezo_mode_energies_mixed(
+        mixed,
+        &dof_map,
+        &mats,
+        &asm.pml_cells,
+        q,
+        &solved.modes.vectors,
+    ));
     let mut result = cross_section_fields_mixed(mixed, &dof_map, &asm, &solved)?;
     result.seconds = t0.elapsed().as_secs_f64();
     Ok(result)
@@ -4117,7 +4184,7 @@ fn solve_axisymmetric_piezo(mesh: &Discretisation, spec: &Problem, m: f64) -> Re
 
     let get_cell_dofs = |ci: usize, out: &mut Vec<usize>| mesh.cell_dofs(ci, order, out);
     let get_bd = |labels: &[i32]| boundary_dofs(mesh, labels, order);
-    let (asm, solved) = solve_cross_section_piezo_common(CrossPiezoSolveInput {
+    let (asm, mut solved) = solve_cross_section_piezo_common(CrossPiezoSolveInput {
         kind: CrossSection::Axisymmetric(m),
         spec,
         n1,
@@ -4148,6 +4215,8 @@ fn solve_axisymmetric_piezo(mesh: &Discretisation, spec: &Problem, m: f64) -> Re
         get_cell_dofs: &get_cell_dofs,
         get_bd: &get_bd,
     })?;
+    solved.piezo_energies =
+        Some(crate::axisym::piezo_mode_energies_simplex(mesh, &mats, &asm.pml_cells, order, m, &solved.modes.vectors));
     let mut result = cross_section_fields(mesh, &asm, &solved)?;
     result.seconds = t0.elapsed().as_secs_f64();
     Ok(result)
@@ -4253,7 +4322,7 @@ fn solve_axisymmetric_piezo_mixed(
         out.extend_from_slice(dof_map.cell_dofs(ci));
     };
     let get_bd = |labels: &[i32]| dof_map.boundary_dofs(mixed, labels);
-    let (asm, solved) = solve_cross_section_piezo_common(CrossPiezoSolveInput {
+    let (asm, mut solved) = solve_cross_section_piezo_common(CrossPiezoSolveInput {
         kind: CrossSection::Axisymmetric(m),
         spec,
         n1,
@@ -4284,6 +4353,14 @@ fn solve_axisymmetric_piezo_mixed(
         get_cell_dofs: &get_cell_dofs,
         get_bd: &get_bd,
     })?;
+    solved.piezo_energies = Some(crate::axisym::piezo_mode_energies_mixed(
+        mixed,
+        &dof_map,
+        &mats,
+        &asm.pml_cells,
+        m,
+        &solved.modes.vectors,
+    ));
     let mut result = cross_section_fields_mixed(mixed, &dof_map, &asm, &solved)?;
     result.seconds = t0.elapsed().as_secs_f64();
     Ok(result)

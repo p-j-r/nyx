@@ -660,8 +660,12 @@ fn eigs_near_capped<T: FaerScalar>(
         Err(SolverError::Cancelled) => return Err(progress::CANCELLED.into()),
         Err(SolverError::Singular) if can_detune => None,
         Err(e) => {
-            return Err(format!(
-                "sparse factorisation failed (singular matrix at the search shift?): {e}"
+            return Err(crate::linalg::direct::format_factor_error(
+                "sparse factorisation failed at the search shift",
+                e,
+                a.nrows(),
+                a.nnz(),
+                fac.last_oom_detail(),
             ))
         }
     };
@@ -749,6 +753,15 @@ fn detune_and_merge_eigs<T: FaerScalar, S: ShiftedSolver<T> + Send + Sync>(
                 effective_sigma_of(fac, s_try)
             }
             Err(SolverError::Cancelled) => return Err(progress::CANCELLED.into()),
+            Err(SolverError::OutOfMemory) => {
+                return Err(crate::linalg::direct::format_factor_error(
+                    "sparse factorisation failed at the search shift",
+                    SolverError::OutOfMemory,
+                    a.nrows(),
+                    a.nnz(),
+                    fac.last_oom_detail(),
+                ));
+            }
             Err(_) => continue,
         };
         progress::check()?;
@@ -766,7 +779,13 @@ fn detune_and_merge_eigs<T: FaerScalar, S: ShiftedSolver<T> + Send + Sync>(
     }
 
     if !any_factor_ok && pool.is_empty() {
-        return Err("sparse factorisation failed (singular matrix at the search shift?)".into());
+        return Err(crate::linalg::direct::format_factor_error(
+            "sparse factorisation failed at the search shift",
+            SolverError::Singular,
+            a.nrows(),
+            a.nnz(),
+            fac.last_oom_detail(),
+        ));
     }
 
     let orig_c = orig_sigma.to_c64();
@@ -1738,8 +1757,12 @@ impl ComplexEigsSession {
             Err(SolverError::Cancelled) => return Err(progress::CANCELLED.into()),
             Err(SolverError::Singular) if can_detune => None,
             Err(e) => {
-                return Err(format!(
-                    "sparse factorisation failed (singular matrix at the search shift?): {e}"
+                return Err(crate::linalg::direct::format_factor_error(
+                    "sparse factorisation failed at the search shift",
+                    e,
+                    self.a.nrows(),
+                    self.a.nnz(),
+                    fac.last_oom_detail(),
                 ))
             }
         };

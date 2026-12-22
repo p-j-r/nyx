@@ -2851,7 +2851,7 @@ impl PreparedTls3d {
         if edge_singularity_underresolved {
             let field_desc = if self.is_p1_field { "P1" } else { "Un-enriched P2" };
             conv["warning"] = json!(format!(
-                "{field_desc} electric field on coarse sheet perimeter (h_edge_mean = {:.3e} m > 5 * d_film = {:.3e} m) under-resolves the r^(-1/2) edge singularity; use P2 quarter_point (AF-2) or tls_participation_quasi_electrostatic for calibrated absolute Q_TLS / T1_TLS",
+                "{field_desc} electric field on coarse sheet perimeter (h_edge_mean = {:.3e} m > 5 * d_film = {:.3e} m) under-resolves the r^(-1/2) edge singularity; use order=2 with singular_edges='quarter_point' on dfs electrostatic, or call analyse('tls_participation', ...) with 'electrostatic_physics' or 'modal_voltages' for calibrated absolute Q_TLS / T1_TLS",
                 self.h_edge_mean_m,
                 5.0 * d_film
             ));
@@ -3718,7 +3718,7 @@ fn prepare_quasi_electrostatic_tls_inner(
             }
             d => {
                 return Err(Error::invalid(format!(
-                    "tls_participation_quasi_electrostatic supports 2D and 3D meshes, not {d}D"
+                    "quasi-electrostatic tls_participation supports 2D and 3D meshes, not {d}D"
                 )))
             }
         };
