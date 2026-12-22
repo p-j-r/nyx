@@ -490,6 +490,10 @@ fn mesh_warning_code(msg: &str) -> &'static str {
         "mesh_missing_boundary"
     } else if msg.contains("narrow coplanar sheet gap") {
         "mesh_sheet_gap_underresolved"
+    } else if msg.contains("near-sheet z-slab thickness") {
+        "mesh_sheet_z_underresolved"
+    } else if msg.contains("singular_edges='quarter_point' skipped") {
+        "quarter_point_requires_order_2"
     } else if msg.starts_with("size rule ") {
         "mesh_size_rule_ignored"
     } else if msg.starts_with("absorbing layer uses ") {

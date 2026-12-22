@@ -230,7 +230,10 @@ impl<const D: usize> SimplexMesh<D> {
             let lab = self.facet_label[f];
             match fc.get(&key) {
                 Some(cs) if cs.len() == 1 => {}
-                Some(cs) if cs.len() == 2 && interior_sheet_labels.contains(&lab) => {}
+                Some(cs)
+                    if cs.len() == 2
+                        && (self.cell_label[cs[0] as usize] != self.cell_label[cs[1] as usize]
+                            || interior_sheet_labels.contains(&lab)) => {}
                 Some(_) => return Err(format!("labelled facet {f} is interior")),
                 None => return Err(format!("labelled facet {f} not in any cell")),
             }

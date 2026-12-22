@@ -1051,10 +1051,10 @@ impl Problem {
                         ));
                     }
                 }
-                Study::Eigenfrequency { .. } => {}
+                Study::Eigenfrequency { .. } | Study::Driven { .. } => {}
                 _ => {
                     return Err(Error::invalid(
-                        "plane = 'generalized' is only supported on the 2D 'static' and 'eigenfrequency' studies",
+                        "plane = 'generalized' is only supported on the 2D 'static', 'eigenfrequency', and 'driven' studies",
                     ));
                 }
             }
@@ -1546,6 +1546,9 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                         fixed[k] = true;
                         values[k] = p.number(name)?;
                     }
+                }
+                if !fixed.iter().any(|&f| f) {
+                    fixed = [true; 3];
                 }
                 bcs.push(Bc { labels: r.labels, kind: BcKind::Fixed { fixed, values } });
             }

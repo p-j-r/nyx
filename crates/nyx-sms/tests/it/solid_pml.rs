@@ -137,11 +137,21 @@ fn beam_on_a_pml_substrate_loses_energy_but_keeps_its_frequency() {
         rect(0.49, 0.5, 0.51, 0.8, 1),
     ];
     let mesh = common::parts_mesh(&parts, 0.03);
-    // fix every boundary facet below the substrate surface (the outer edge of the layers)
+    // fix every exterior boundary facet below the substrate surface (the outer edge of the layers)
+    let mut edge_uses: std::collections::HashMap<(u32, u32), usize> = std::collections::HashMap::new();
+    for c in 0..mesh.n_cells() {
+        let vs = mesh.cell(c);
+        for k in 0..vs.len() {
+            let (a, b) = (vs[k], vs[(k + 1) % vs.len()]);
+            *edge_uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+        }
+    }
     let mut outer: Vec<i32> = (0..mesh.n_facets())
         .filter(|&f| {
-            let (p, q) = (mesh.point(mesh.facet(f)[0] as usize), mesh.point(mesh.facet(f)[1] as usize));
-            (p[1] + q[1]) / 2.0 < 0.5 - 1e-9
+            let fv = mesh.facet(f);
+            let key = (fv[0].min(fv[1]), fv[0].max(fv[1]));
+            let (p, q) = (mesh.point(fv[0] as usize), mesh.point(fv[1] as usize));
+            edge_uses.get(&key) == Some(&1) && (p[1] + q[1]) / 2.0 < 0.5 - 1e-9
         })
         .map(|f| mesh.facet_labels[f])
         .collect();

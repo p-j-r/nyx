@@ -39,6 +39,7 @@ pub(super) struct Sheet3dSizing {
     pub(super) gap_zones: Vec<GapZone>,
     pub(super) gap_seeds: Vec<(V2, f64)>,
     pub(super) sheet_local_gap_by_z: Vec<(f64, f64)>,
+    pub(super) min_coplanar_gap: Option<f64>,
     pub(super) sharp_corners_by_z: Vec<(f64, Vec<crate::meshing::singularity::SheetCorner>)>,
     pub(super) all_sharp_corners: Vec<crate::meshing::singularity::SheetCorner>,
     pub(super) sizing_warnings: Vec<String>,
@@ -325,6 +326,7 @@ pub(super) fn compute_sheet3d_sizing(
     let mut gap_zones: Vec<GapZone> = Vec::new();
     let mut gap_seeds: Vec<(V2, f64)> = Vec::new();
     let mut sheet_local_gap_by_z: Vec<(f64, f64)> = Vec::new();
+    let mut min_coplanar_gap: Option<f64> = None;
     let mut sizing_warnings: Vec<String> = period_warnings;
 
     if !sheet_zs.is_empty() {
@@ -517,13 +519,20 @@ pub(super) fn compute_sheet3d_sizing(
                                 }
                             }
                         }
-                    } else if warn_ungraded_gaps && d < 0.5 * h_global * (1.0 - 1e-9) {
-                        let pm_best = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
-                        if ov
-                            .locate(pm_best)
-                            .is_some_and(|c| cell_sheet[c as usize].is_none())
-                        {
-                            min_ungraded_gap = Some(min_ungraded_gap.map_or(d, |prev| prev.min(d)));
+                    } else {
+                        if d < 0.5 * h_global * (1.0 - 1e-9) {
+                            let pm_best = [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])];
+                            if ov
+                                .locate(pm_best)
+                                .is_some_and(|c| cell_sheet[c as usize].is_none())
+                            {
+                                min_coplanar_gap =
+                                    Some(min_coplanar_gap.map_or(d, |prev| prev.min(d)));
+                                if warn_ungraded_gaps {
+                                    min_ungraded_gap =
+                                        Some(min_ungraded_gap.map_or(d, |prev| prev.min(d)));
+                                }
+                            }
                         }
                     }
                     if d >= search_r {
@@ -763,6 +772,7 @@ pub(super) fn compute_sheet3d_sizing(
         gap_zones,
         gap_seeds,
         sheet_local_gap_by_z,
+        min_coplanar_gap,
         sharp_corners_by_z,
         all_sharp_corners,
         sizing_warnings,
