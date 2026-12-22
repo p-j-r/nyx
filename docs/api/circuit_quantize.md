@@ -2,7 +2,7 @@
 
 **Quantize a superconducting circuit** · access `expensive`: starts a mesh build or a solve, or writes files
 
-Quantizes a lumped-element or 3D-FEM-bridged (`from_fem`) superconducting circuit via 3-stage unimodular LLL-reduced transform, Harmonic/SincDvr/PO-DVR/Charge spectral bases, Dense / matrix-free LOBPCG or Jacobi-Davidson, or Hierarchical Diagonalization, returning transition frequencies, anharmonicities, cross-Kerr chi, Unitary Lowdin effective Hamiltonian h_eff, and a session handle.
+Quantizes a lumped-element or 3D-FEM-bridged (`from_fem`) superconducting circuit via 3-stage unimodular LLL-reduced transform, Harmonic/SincDvr/PO-DVR/Charge spectral bases, Dense / matrix-free LOBPCG or Jacobi-Davidson, or Hierarchical Diagonalization, returning transition frequencies, anharmonicities, full-shift cross-Kerr `chi_matrix_hz` (`chi_convention: "full_shift_2chi"`), Unitary Lowdin effective Hamiltonian `h_eff`, and a session handle. Unlabeled modes whose excitations are absent from the computed `n_evals` eigenstates return `null` with warnings.
 
 ## Arguments
 

@@ -440,7 +440,7 @@ impl Physics for Sms {
             BcDesc {
                 kind: "fixed".into(),
                 name: "Fixed constraint".into(),
-                doc: "Constrains the listed displacement components (wafer axes) to given values.".into(),
+                doc: "Constrains the listed displacement components (wafer axes) to given values; if none are listed (empty params), clamps all active displacement components to 0.".into(),
                 applies: Applies::Boundary,
                 params: vec![comp("ux"), comp("uy"), comp("uz")],
             },
@@ -613,7 +613,7 @@ impl Physics for Sms {
                 "Plane assumption (2D)",
                 &["strain", "stress", "generalized"],
                 "strain",
-                "wafer (x, z) cross-section with out-of-plane axis y -- strain: plane strain (eps_yy = 0); stress: plane stress (sigma_yy = 0); generalized: uniform out-of-plane eps_yy (static) or 3-displacement (ux, uz, uy) with d/dy = 0 (eigenfrequency)",
+                "wafer (x, z) cross-section with out-of-plane axis y -- strain: plane strain (eps_yy = 0); stress: plane stress (sigma_yy = 0); generalized: uniform out-of-plane eps_yy (static) or 3-displacement (ux, uz, uy) with d/dy = 0 (eigenfrequency, driven)",
             ),
             ParamDesc::number("thickness", "Thickness (2D plane stress)", "m", 1.0, "")
                 .range(Some(f64::MIN_POSITIVE), None),

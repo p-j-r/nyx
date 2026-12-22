@@ -89,7 +89,7 @@
       "point_group": "isotropic",
       "reference_temperature": "0.01 K",
       "density": "2700 kg/m^3",
-      "description": "Evaporated 150 nm Al superconducting film on FZ-Si at <1 K (standard_die.materials.AL: Tc=1.20 K, lambda_L=70 nm, Lk=0.20 pH/sq, E=77.5 GPa) — Josephson junction and mK CPW film vs 293 K aluminium.",
+      "description": "Evaporated 150 nm Al superconducting film on FZ-Si at <1 K (Tc=1.20 K, clean bulk lambda_L=16 nm, l=15 nm, sigma_n=2.0e7 S/m, E=77.5 GPa; bcs_surface_impedance at 7 GHz, 10 mK gives lambda_eff~218 nm, Lk~0.458 pH/sq) — Josephson junction and mK CPW film vs 293 K aluminium.",
       "capabilities": [
         "elastic",
         "thermal",
@@ -1180,8 +1180,9 @@
           "cite": "APPROXIMATE single-crystal alpha-quartz Pockels photoelastic constants (Narasimhamurty / Pockels 1889 / Dixon 1967 compilation)"
         },
         {
-          "cite": "APPROXIMATE Bechmann 1958 right-handed alpha-quartz piezoelectric constants (d11 = 2.31, d14 = -0.727 pC/N)",
-          "doi": "10.1103/PhysRev.110.1060"
+          "cite": "R. Bechmann, Elastic and piezoelectric constants of alpha-quartz, Phys. Rev. 110, 1060-1061 (1958): right-handed class 32 IEEE-1987 convention consistent with c14 = -17.91 GPa (d11 = 2.31, d14 = +0.727 pC/N -> e11 = +0.1712, e14 = -0.0406 C/m^2)",
+          "doi": "10.1103/PhysRev.110.1060",
+          "verified": "2026-12-21"
         },
         {
           "cite": "APPROXIMATE crystalline alpha-quartz thermal properties near 300 K (anisotropic thermal conductivity 6.2 perp / 10.7 par W/(m*K) from handbook compilations)"

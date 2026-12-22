@@ -206,7 +206,9 @@ fn extrude_overlay_2d_inner(
         if infer_dz_from_m2 && has_sheet {
             let mut min_m2_edge = default_h;
             for (ti, &ov_c) in tri_ov_cell.iter().enumerate() {
-                if ov_c < sheet_cells.len() && sheet_cells[ov_c] {
+                let in_sheet = ov_c < sheet_cells.len() && sheet_cells[ov_c];
+                let in_gap = sz.dielectric_gap_cells.contains(&(ov_c as i32));
+                if in_sheet || in_gap {
                     let v = m2.cell(ti);
                     for (a, b) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
                         min_m2_edge = min_m2_edge.min(dist2(pt2(a), pt2(b)));
@@ -531,6 +533,40 @@ fn extrude_overlay_2d_inner(
     let nz = z_planes.len();
     let nslab = nz - 1;
     let n_active_slabs = slab_layer.iter().filter(|x| x.is_some()).count();
+    if let Some(d_gap) = sz.min_coplanar_gap {
+        let mut sheet_zs_all: Vec<f64> = Vec::new();
+        for f in &cx.faces {
+            if f.is_sheet() {
+                if let FaceGeom::Cap { z, .. } = f.geom {
+                    if !sheet_zs_all.iter().any(|&zs| (zs - z).abs() <= tol) {
+                        sheet_zs_all.push(z);
+                    }
+                }
+            }
+        }
+        let mut min_adj_dz: Option<f64> = None;
+        for s in 0..nslab {
+            if slab_layer[s].is_none() {
+                continue;
+            }
+            let (za, zb) = (z_planes[s], z_planes[s + 1]);
+            if sheet_zs_all
+                .iter()
+                .any(|&zs| (za - zs).abs() <= tol || (zb - zs).abs() <= tol)
+            {
+                let step = (zb - za).abs();
+                min_adj_dz = Some(min_adj_dz.map_or(step, |prev| prev.min(step)));
+            }
+        }
+        if let Some(dz_actual) = min_adj_dz {
+            if dz_actual > 0.5 * d_gap * (1.0 + 1e-6) {
+                warnings.push(format!(
+                    "near-sheet z-slab thickness ({dz_actual:.3e} m) exceeds 0.5 * minimum coplanar sheet gap ({d_gap:.3e} m); narrow-gap volumetric capacitance may be overestimated — reduce dz_min (<= {:.3e} m) with max_z_slabs >= 24 and order=2 + singular_edges='quarter_point', or use study_params={{'formulation': 'planar_bem', 'richardson': True}}",
+                    0.25 * d_gap
+                ));
+            }
+        }
+    }
     let n2 = m2.n_points();
 
     // Build lookup tables for horizontal cap faces (including 2D sheets) and vertical lateral faces
@@ -1654,7 +1690,7 @@ pub fn extrude_overlay_2d_with_plan(
         waves,
         sheet_dz_override,
         true,
-        Vec::new(),
+        sz.sizing_warnings.clone(),
     )?;
     if plan.pml.is_structured(!g.eval.pml_regions().is_empty()) {
         g = crate::meshing::pml_geom3::structured_pml_3d_with_curved(g, plan.opts.curved)?.0;
