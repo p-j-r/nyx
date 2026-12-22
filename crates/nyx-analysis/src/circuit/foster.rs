@@ -33,6 +33,9 @@ pub struct FosterOptions {
     pub f_min_hz: f64,
     /// Maximum dynamic mode frequency retained as an explicit LC pole (Hz).
     pub f_max_hz: f64,
+    /// True when `f_max_hz` was explicitly provided by the caller (disables automatic decoupled off-band filtering).
+    #[serde(default)]
+    pub f_max_explicit: bool,
     /// Maximum number of explicit dynamic Foster poles retained (sorted nearest passband / lowest frequency).
     pub max_modes: usize,
     /// Modes below this frequency (Hz) are treated as quasi-static capacitive poles `1 / (i omega C_dc)`.
@@ -41,7 +44,7 @@ pub struct FosterOptions {
 
 impl Default for FosterOptions {
     fn default() -> Self {
-        Self { f_min_hz: 0.0, f_max_hz: 50.0e9, max_modes: 16, f_dc_cutoff_hz: 1.0e6 }
+        Self { f_min_hz: 0.0, f_max_hz: 50.0e9, f_max_explicit: false, max_modes: 16, f_dc_cutoff_hz: 1.0e6 }
     }
 }
 
@@ -1688,7 +1691,13 @@ mod tests {
 
         let ref_foster = synthesize_foster_network(
             &rom,
-            &FosterOptions { f_min_hz: 1.0e9, f_max_hz: 15.0e9, max_modes: 16, f_dc_cutoff_hz: 1.0e6 },
+            &FosterOptions {
+                f_min_hz: 1.0e9,
+                f_max_hz: 15.0e9,
+                f_max_explicit: true,
+                max_modes: 16,
+                f_dc_cutoff_hz: 1.0e6,
+            },
         )
         .unwrap();
 

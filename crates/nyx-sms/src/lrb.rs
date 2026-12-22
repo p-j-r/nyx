@@ -253,7 +253,7 @@ pub(crate) fn damping_matrix_mixed_weighted(
         dof_map.facet_dofs(mixed, f, &mut dofs);
         let nloc = dofs.len();
         let rule = facet_rule_mixed(ft, deg);
-        let thk = if d == 2 && ncomp == 2 { thickness_2d } else { 1.0 };
+        let thk = if d == 2 && (ncomp == 2 || ncomp == 3) { thickness_2d } else { 1.0 };
 
         let mut blocks = vec![vec![0.0; nloc * nloc]; ncomp * ncomp];
         for (xi, &wq) in rule.pts.iter().zip(&rule.w) {

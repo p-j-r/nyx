@@ -82,16 +82,40 @@ fn normal_fock_truncation_warning(
     ) {
         reasons.push(occ_msg);
     }
+    let all_ports_positive_cos =
+        active_ejs.iter().zip(phi_exts).filter(|&(&ej, _)| ej > 0.0).all(|(_, &phi)| phi.cos() > 1.0e-6);
+    let has_tilted_shunted_port = active_ejs.iter().enumerate().any(|(j, &ej)| {
+        let phi = phi_exts.get(j).copied().unwrap_or(0.0);
+        let p = &nl_ports[j];
+        let shunted = p.dc_shunted == Some(true)
+            || p.e_l_hz.unwrap_or(0.0) > 1.0e3
+            || cb_has_passive_shunt.get(j).copied().unwrap_or(false);
+        ej > 0.0 && shunted && phi.sin().abs() > 1.0e-3
+    });
+    if !has_tilted_shunted_port && sp.min_overlap.is_finite() && sp.min_overlap < 0.70 {
+        reasons.push(format!(
+            "low bare-to-dressed state labeling overlap min_overlap={:.3} < 0.70 (level collision or unconverged high-n state intrusion); adjust fock_trunc or use basis='craig_bampton'",
+            sp.min_overlap
+        ));
+    }
     let n_nl = nl_ports.len();
     for (m, &dim) in dims.iter().enumerate() {
         let Some(row) = p_matrix.get(m) else { continue };
         let p_tot: f64 = row.iter().sum();
         let has_active_nl = row.iter().zip(active_ejs).any(|(&pmj, &ej)| pmj >= 0.05 && ej > 0.0);
         let is_nonlinear = p_tot >= 0.1 && has_active_nl;
+        let name = subsystems.get(m).map_or("subsystem", String::as_str);
+        if all_ports_positive_cos && dim >= 3 {
+            let a = sp.alpha_hz.get(m).copied().unwrap_or(0.0);
+            if a.is_finite() && a > 1.0e-2 && !is_nonlinear {
+                reasons.push(format!(
+                    "spectator mode '{name}' yielded unphysical positive self-Kerr alpha_Hz={a:.3e} > 0 at fock_trunc={dim} (likely level collision or Fock truncation artifact); use basis='craig_bampton' or increase fock_trunc"
+                ));
+            }
+        }
         if !is_nonlinear {
             continue;
         }
-        let name = subsystems.get(m).map_or("subsystem", String::as_str);
         if dim < 6 {
             reasons.push(format!(
                 "nonlinear mode '{name}' uses fock_trunc={dim} < 6; increase fock_trunc to >= 6 for converged anharmonic levels"
@@ -116,6 +140,21 @@ fn normal_fock_truncation_warning(
                 reasons.push(format!(
                     "JJ/transmon mode '{name}' yielded positive anharmonicity alpha_Hz={a:.3e} > 0 at fock_trunc={dim} due to Fock truncation; increase fock_trunc"
                 ));
+            }
+            if let Some(j) = dom_j {
+                let ej = active_ejs.get(j).copied().unwrap_or(0.0);
+                let phi_zpf = if ej > 0.0 {
+                    // Approximate phi_zpf from mode participation ratio (p_mj ~ 2 * ej * phi_zpf^2 / f_m)
+                    (row[j] * sp.f01_hz.get(m).copied().unwrap_or(0.0) / (2.0 * ej)).max(0.0).sqrt()
+                } else {
+                    0.0
+                };
+                if phi_zpf * (2.0 * dim as f64).sqrt() > PI && sp.min_overlap < 0.90 {
+                    reasons.push(format!(
+                        "unshunted JJ/transmon mode '{name}' harmonic grid reaches beyond cosine barrier (phi_max > pi) at fock_trunc={dim} with min_overlap={:.3}; prefer basis='craig_bampton'",
+                        sp.min_overlap
+                    ));
+                }
             }
         }
     }
@@ -154,6 +193,7 @@ impl FluxSweepPoint {
             "f02_Hz": self.f02_hz,
             "alpha_Hz": self.alpha_hz,
             "chi_matrix_Hz": self.chi_matrix_hz,
+            "chi_convention": "full_shift_2chi",
             "eigenvalues_Hz": self.eigenvalues_hz,
             "min_overlap": self.min_overlap,
             "max_fock_boundary_occupation": self.max_fock_boundary_occupation,
@@ -209,11 +249,17 @@ impl HamiltonianReport {
             "f02_Hz": self.f02_hz,
             "alpha_Hz": self.alpha_hz,
             "chi_matrix_Hz": self.chi_matrix_hz,
+            "chi_convention": "full_shift_2chi",
             "eigenvalues_Hz": self.eigenvalues_hz,
             "min_overlap": self.min_overlap,
             "max_fock_boundary_occupation": self.max_fock_boundary_occupation,
             "fock_boundary_occupation_by_subsystem": self.fock_boundary_occupation_by_subsystem,
             "fock_truncation_adequate": self.fock_truncation_warning.is_none(),
+            "fock_truncation_adequate_by_subsystem": self
+                .fock_boundary_occupation_by_subsystem
+                .iter()
+                .map(|&occ| self.fock_truncation_warning.is_none() && !occ.is_nan() && occ <= FOCK_BOUNDARY_WARN_THRESHOLD)
+                .collect::<Vec<_>>(),
             "elapsed_s": self.elapsed_s,
             "f_cav_Hz": self.f_cav_hz,
             "g_matrix_Hz": self.g_matrix_hz,
@@ -1489,6 +1535,99 @@ impl PreparedNormalFock {
     }
 }
 
+fn subset_epr_modes(epr: &crate::epr::EprReport, keep: &[usize]) -> crate::epr::EprReport {
+    let mut sub = epr.clone();
+    sub.modes_hz = keep.iter().map(|&m| epr.modes_hz[m]).collect();
+    sub.p_matrix = keep.iter().map(|&m| epr.p_matrix[m].clone()).collect();
+    sub.s_matrix = keep.iter().map(|&m| epr.s_matrix[m].clone()).collect();
+    sub.phi_zpf_matrix = keep.iter().map(|&m| epr.phi_zpf_matrix[m].clone()).collect();
+    sub.alpha_hz = keep.iter().map(|&m| epr.alpha_hz[m]).collect();
+    sub.f_dressed_pert_hz = keep.iter().map(|&m| epr.f_dressed_pert_hz[m]).collect();
+    sub.chi_matrix_hz = keep.iter().map(|&a| keep.iter().map(|&b| epr.chi_matrix_hz[a][b]).collect()).collect();
+    sub.q_factors = keep.iter().map(|&m| epr.q_factors.get(m).copied().flatten()).collect();
+    sub
+}
+
+fn merge_spectator_spectrum(
+    sub_sp: LabeledSpectrum,
+    epr: &crate::epr::EprReport,
+    keep: &[usize],
+    active_ejs: &[f64],
+    phi_exts: &[f64],
+) -> LabeledSpectrum {
+    let n_modes = epr.modes_hz.len();
+    let mut full_pos = vec![None; n_modes];
+    for (local_i, &m) in keep.iter().enumerate() {
+        full_pos[m] = Some(local_i);
+    }
+    let mut f01_hz = vec![0.0_f64; n_modes];
+    let mut f12_hz = vec![0.0_f64; n_modes];
+    let mut f02_hz = vec![0.0_f64; n_modes];
+    let mut alpha_hz = vec![0.0_f64; n_modes];
+    let mut chi_matrix_hz = vec![vec![0.0_f64; n_modes]; n_modes];
+    let mut fock_boundary_occupation_by_subsystem = vec![0.0_f64; n_modes];
+
+    let epr_kerr = |a: usize, b: usize| -> f64 {
+        let fa = epr.modes_hz[a];
+        let fb = epr.modes_hz[b];
+        let mut acc = 0.0_f64;
+        for (j, (&ej, &phi)) in active_ejs.iter().zip(phi_exts).enumerate() {
+            if ej > 0.0 {
+                let pa = epr.p_matrix[a].get(j).copied().unwrap_or(0.0);
+                let pb = epr.p_matrix[b].get(j).copied().unwrap_or(0.0);
+                let scale = if a == b { 8.0 * ej } else { 4.0 * ej };
+                acc -= ((fa * fb) / scale) * pa * pb * phi.cos();
+            }
+        }
+        acc
+    };
+
+    for m in 0..n_modes {
+        if let Some(li) = full_pos[m] {
+            f01_hz[m] = sub_sp.f01_hz[li];
+            f12_hz[m] = sub_sp.f12_hz[li];
+            f02_hz[m] = sub_sp.f02_hz[li];
+            alpha_hz[m] = sub_sp.alpha_hz[li];
+            fock_boundary_occupation_by_subsystem[m] =
+                sub_sp.fock_boundary_occupation_by_subsystem.get(li).copied().unwrap_or(0.0);
+        } else {
+            let am = epr_kerr(m, m);
+            let mut sum_chi_half = 0.0_f64;
+            for q in 0..n_modes {
+                if q != m {
+                    sum_chi_half += 0.5 * epr_kerr(m, q);
+                }
+            }
+            let f01 = epr.modes_hz[m] + am + sum_chi_half;
+            alpha_hz[m] = am;
+            f01_hz[m] = f01;
+            f12_hz[m] = f01 + am;
+            f02_hz[m] = 2.0 * f01 + am;
+        }
+    }
+    for a in 0..n_modes {
+        for b in (a + 1)..n_modes {
+            let chi = match (full_pos[a], full_pos[b]) {
+                (Some(la), Some(lb)) => sub_sp.chi_matrix_hz[la][lb],
+                _ => epr_kerr(a, b),
+            };
+            chi_matrix_hz[a][b] = chi;
+            chi_matrix_hz[b][a] = chi;
+        }
+    }
+    LabeledSpectrum {
+        f01_hz,
+        f12_hz,
+        f02_hz,
+        alpha_hz,
+        chi_matrix_hz,
+        eigenvalues_hz: sub_sp.eigenvalues_hz,
+        min_overlap: sub_sp.min_overlap,
+        max_fock_boundary_occupation: sub_sp.max_fock_boundary_occupation,
+        fock_boundary_occupation_by_subsystem,
+    }
+}
+
 fn run_normal_fock(result: &SolveResult, params: &Value) -> Result<HamiltonianReport, Error> {
     let t0 = Instant::now();
     let rom = CircuitRom::of(result).ok_or_else(|| Error::invalid("the result carries no CircuitRom"))?;
@@ -1560,19 +1699,33 @@ fn run_normal_fock(result: &SolveResult, params: &Value) -> Result<HamiltonianRe
         })
         .collect();
     let dims = parse_fock_trunc(params, n_modes, &default_dims)?;
-    let (d_tot, strides) = compute_strides(&dims);
+
+    // Decouple ultra-weak spectator modes (p_tot < 1e-5) from the dense nonlinear Fock tensor product
+    // to prevent spurious level collisions with unconverged upper qubit Fock states (N20).
+    let active_modes: Vec<usize> =
+        (0..n_modes).filter(|&m| epr_rep.p_matrix[m].iter().sum::<f64>() >= 1.0e-5).collect();
+    let use_decoupled = !active_modes.is_empty() && active_modes.len() < n_modes;
+    let fock_modes: Vec<usize> = if use_decoupled { active_modes } else { (0..n_modes).collect() };
+    let fock_dims: Vec<usize> = fock_modes.iter().map(|&m| dims[m]).collect();
+    let (d_tot, strides) = compute_strides(&fock_dims);
     if d_tot > 4096 {
         return Err(Error::invalid(format!(
             "normal_fock Hilbert space dimension {d_tot} exceeds 4096; reduce fock_trunc"
         )));
     }
+    let epr_fock = if use_decoupled { subset_epr_modes(&epr_rep, &fock_modes) } else { epr_rep.clone() };
 
-    let prep_base = PreparedNormalFock::from_epr(&epr_rep, &dims, &strides, d_tot);
+    let prep_base = PreparedNormalFock::from_epr(&epr_fock, &fock_dims, &strides, d_tot);
     let base_phi_exts: Vec<f64> = nl_ports
         .iter()
         .map(|p| if p.e_l_hz.unwrap_or(0.0) <= 1.0e3 && p.squid_asymmetry.is_some() { 0.0 } else { p.phi_ext_rad })
         .collect();
-    let spec = prep_base.solve_at_biases(&dims, &strides, d_tot, &base_phi_exts)?;
+    let spec_fock = prep_base.solve_at_biases(&fock_dims, &strides, d_tot, &base_phi_exts)?;
+    let spec = if use_decoupled {
+        merge_spectator_spectrum(spec_fock, &epr_rep, &fock_modes, &epr_rep.e_j_hz, &base_phi_exts)
+    } else {
+        spec_fock
+    };
     let elapsed_s = t0.elapsed().as_secs_f64();
 
     // Shared linear Craig-Bampton cavity decomposition (FR-03 Pt 2 + FR-22), guarding gracefully if r < n_nl or singular
@@ -1667,7 +1820,12 @@ fn run_normal_fock(result: &SolveResult, params: &Value) -> Result<HamiltonianRe
                     match pt {
                         SweepPointSpec::LoopPhase { phi_ext_rad, flux_phi0 } => {
                             phis[sweep_port] = phi_ext_rad;
-                            let sp = prep_base.solve_at_biases(&dims, &strides, d_tot, &phis)?;
+                            let sp_f = prep_base.solve_at_biases(&fock_dims, &strides, d_tot, &phis)?;
+                            let sp = if use_decoupled {
+                                merge_spectator_spectrum(sp_f, &epr_rep, &fock_modes, &epr_rep.e_j_hz, &phis)
+                            } else {
+                                sp_f
+                            };
                             let warn = normal_fock_truncation_warning(
                                 &sp,
                                 &subsystems,
@@ -3781,5 +3939,92 @@ mod tests {
         )
         .expect("expected warning on positive transmon alpha_Hz");
         assert!(w_pos.contains("alpha_Hz"), "warning={w_pos}");
+    }
+
+    #[test]
+    fn n20_spectator_kerr_invariant_to_fock_trunc_and_warning_covers_spectator() {
+        let scale = jj_flux_scale();
+        let ej_hz = 14.0e9_f64;
+        let ec_hz = 0.25e9_f64;
+        let c_q = (E_CHARGE * E_CHARGE) / (2.0 * PLANCK_H * ec_hz);
+        let c_s = 70.0e-15_f64;
+        // Ultra-weak coupling giving p_1 ~ 5.6e-10 for the 41.4 GHz substrate spectator mode
+        let c_g = 2.0e-19_f64;
+        let omega_s = 2.0 * PI * 41.4e9_f64;
+        let l_s_inv = omega_s * omega_s * (c_s + c_g);
+
+        let mut rom = CircuitRom {
+            ports: vec![RomPort {
+                name: "jj1".into(),
+                kind: "lumped_jj".into(),
+                l_j_h: Some(scale / ej_hz),
+                e_j_hz: Some(ej_hz),
+                c_j_f: 0.0,
+                e_l_hz: None,
+                phi_ext_rad: 0.0,
+                n_g: 0.0,
+                squid_asymmetry: None,
+                z0_ohm: None,
+                direction: [0.0, 1.0, 0.0],
+                formulation: "rank1".into(),
+                dc_shunted: None,
+            }],
+            r_static: 0,
+            r_dyn: 2,
+            k_r: vec![vec![0.0, 0.0], vec![0.0, MU0 * l_s_inv]],
+            c_r: vec![],
+            m_r: vec![vec![(c_q + c_g) / EPS0, -c_g / EPS0], vec![-c_g / EPS0, (c_s + c_g) / EPS0]],
+            b_r: vec![vec![1.0], vec![0.0]],
+            c_port_f: vec![],
+            modes: vec![],
+        };
+        rom.modes = project_rom_modes(&rom, &rom.ports).unwrap();
+        let res = SolveResult { scalars: vec![rom.scalar()], ..Default::default() };
+        let epr = epr_with_params(&res, &json!({})).unwrap();
+        let epr_chi = epr.chi_matrix_hz[0][1];
+        let epr_alpha_s = epr.alpha_hz[1];
+
+        for ft in [8usize, 12, 20] {
+            let rep = hamiltonian_with_params(&res, &json!({ "basis": "normal_fock", "fock_trunc": ft })).unwrap();
+            let rep_json = rep.to_json();
+            assert_eq!(rep_json["chi_convention"], "full_shift_2chi");
+            assert!(
+                (rep.chi_matrix_hz[0][1] - epr_chi).abs() <= 1e-6 * epr_chi.abs().max(1.0),
+                "ft={ft}: chi_01={} vs epr={epr_chi}",
+                rep.chi_matrix_hz[0][1]
+            );
+            assert!(
+                (rep.alpha_hz[1] - epr_alpha_s).abs() <= 1e-6 * epr_alpha_s.abs().max(1e-6),
+                "ft={ft}: alpha_1={} vs epr={epr_alpha_s}",
+                rep.alpha_hz[1]
+            );
+            assert!(rep.alpha_hz[1] <= 0.0);
+        }
+
+        // Verify blind-spot fixes: low min_overlap and positive spectator alpha both trigger warnings.
+        let bad_sp = LabeledSpectrum {
+            f01_hz: vec![4.9e9, 41.4e9],
+            f12_hz: vec![4.65e9, 41.4e9],
+            f02_hz: vec![9.55e9, 82.8e9],
+            alpha_hz: vec![-250e6, 4.3e4],
+            chi_matrix_hz: vec![vec![0.0, -2.2], vec![-2.2, 0.0]],
+            eigenvalues_hz: vec![0.0],
+            min_overlap: 0.55,
+            max_fock_boundary_occupation: 0.0,
+            fock_boundary_occupation_by_subsystem: vec![0.0, 0.0],
+        };
+        let w = normal_fock_truncation_warning(
+            &bad_sp,
+            &["mode_1".into(), "mode_2".into()],
+            &[12, 12],
+            &[vec![0.99], vec![5.6e-10]],
+            &rom.ports,
+            &[ej_hz],
+            &[0.0],
+            &[false],
+        )
+        .expect("expected warnings for low min_overlap and positive spectator alpha");
+        assert!(w.contains("min_overlap"), "missing min_overlap warning: {w}");
+        assert!(w.contains("spectator mode"), "missing spectator alpha warning: {w}");
     }
 }

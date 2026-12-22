@@ -475,7 +475,7 @@ impl Engine {
         let mut foster = FosterOptions::default();
         let mut port_foster = PortFosterOptions::default();
         if let Some(mm) = fem.get("max_modes").and_then(Value::as_u64) {
-            foster.max_modes = mm.max(1) as usize;
+            foster.max_modes = mm as usize;
             port_foster.max_modes = foster.max_modes;
         }
         if let Some(fmin) = fem.get("f_min_ghz").and_then(Value::as_f64) {
@@ -487,9 +487,11 @@ impl Engine {
         }
         if let Some(fmax) = fem.get("f_max_ghz").and_then(Value::as_f64) {
             foster.f_max_hz = fmax.max(0.1) * 1.0e9;
+            foster.f_max_explicit = true;
             port_foster.f_max_hz = foster.f_max_hz;
         } else if let Some(fmax) = fem.get("f_max_hz").and_then(Value::as_f64) {
             foster.f_max_hz = fmax.max(1.0e6);
+            foster.f_max_explicit = true;
             port_foster.f_max_hz = foster.f_max_hz;
         }
         if let Some(fdc) = fem.get("f_dc_cutoff_hz").and_then(Value::as_f64) {

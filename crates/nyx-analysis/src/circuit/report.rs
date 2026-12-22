@@ -69,6 +69,39 @@ impl CircuitQuantizeReport {
     /// Serializes a compact JSON summary kept within `[16 KiB, 48 KiB]` for engine/MCP tool responses.
     pub fn to_summary_json(&self) -> Value {
         let mut val = serde_json::to_value(self).unwrap_or_else(|_| json!({}));
+        let sp = &self.spectrum;
+        if let Some(spec) = val.get_mut("spectrum").and_then(Value::as_object_mut) {
+            let opt_vec = |vals: &[f64], flags: &[bool]| -> Value {
+                json!(vals
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| flags.get(i).copied().unwrap_or(true).then_some(v))
+                    .collect::<Vec<_>>())
+            };
+            spec.insert("f01_hz".into(), opt_vec(&sp.f01_hz, &sp.labeled_modes));
+            spec.insert("f12_hz".into(), opt_vec(&sp.f12_hz, &sp.f12_labeled));
+            spec.insert("f02_hz".into(), opt_vec(&sp.f02_hz, &sp.f12_labeled));
+            spec.insert("alpha_hz".into(), opt_vec(&sp.alpha_hz, &sp.f12_labeled));
+            let chi_opt: Vec<Vec<Option<f64>>> = sp
+                .chi_matrix_hz
+                .iter()
+                .enumerate()
+                .map(|(a, row)| {
+                    row.iter()
+                        .enumerate()
+                        .map(|(b, &v)| {
+                            let ok = if a == b {
+                                sp.labeled_modes.get(a).copied().unwrap_or(true)
+                            } else {
+                                sp.chi_labeled.get(a).and_then(|r| r.get(b)).copied().unwrap_or(true)
+                            };
+                            ok.then_some(v)
+                        })
+                        .collect()
+                })
+                .collect();
+            spec.insert("chi_matrix_hz".into(), json!(chi_opt));
+        }
         let serialized_len = |v: &Value| serde_json::to_vec(v).map_or(0, |b| b.len());
 
         if serialized_len(&val) > TARGET_SUMMARY_BYTES {
@@ -406,17 +439,43 @@ pub fn inspect_circuit_with_rom(
     rom: Option<&CircuitRom>,
 ) -> Result<Value, Error> {
     match query {
-        CircuitInspectQuery::Levels => Ok(json!({
-            "evals_hz": state.report.spectrum.evals_hz,
-            "evals_rel_hz": state.report.spectrum.evals_rel_hz,
-            "f01_hz": state.report.spectrum.f01_hz,
-            "f12_hz": state.report.spectrum.f12_hz,
-            "f02_hz": state.report.spectrum.f02_hz,
-            "alpha_hz": state.report.spectrum.alpha_hz,
-            "chi_matrix_hz": state.report.spectrum.chi_matrix_hz,
-            "labeled_states": state.report.spectrum.labeled_states,
-            "min_label_overlap": state.report.spectrum.min_label_overlap,
-        })),
+        CircuitInspectQuery::Levels => {
+            let sp = &state.report.spectrum;
+            let opt_vec = |vals: &[f64], flags: &[bool]| -> Vec<Option<f64>> {
+                vals.iter().enumerate().map(|(i, &v)| flags.get(i).copied().unwrap_or(true).then_some(v)).collect()
+            };
+            let chi_opt: Vec<Vec<Option<f64>>> = sp
+                .chi_matrix_hz
+                .iter()
+                .enumerate()
+                .map(|(a, row)| {
+                    row.iter()
+                        .enumerate()
+                        .map(|(b, &v)| {
+                            let ok = if a == b {
+                                sp.labeled_modes.get(a).copied().unwrap_or(true)
+                            } else {
+                                sp.chi_labeled.get(a).and_then(|r| r.get(b)).copied().unwrap_or(true)
+                            };
+                            ok.then_some(v)
+                        })
+                        .collect()
+                })
+                .collect();
+            Ok(json!({
+                "evals_hz": sp.evals_hz,
+                "evals_rel_hz": sp.evals_rel_hz,
+                "f01_hz": opt_vec(&sp.f01_hz, &sp.labeled_modes),
+                "f12_hz": opt_vec(&sp.f12_hz, &sp.f12_labeled),
+                "f02_hz": opt_vec(&sp.f02_hz, &sp.f12_labeled),
+                "alpha_hz": opt_vec(&sp.alpha_hz, &sp.f12_labeled),
+                "chi_matrix_hz": chi_opt,
+                "labeled_modes": sp.labeled_modes,
+                "labeled_states": sp.labeled_states,
+                "min_label_overlap": sp.min_label_overlap,
+                "warnings": sp.warnings,
+            }))
+        }
         CircuitInspectQuery::EffectiveHamiltonian => Ok(json!({
             "h_eff": state.report.spectrum.h_eff,
         })),

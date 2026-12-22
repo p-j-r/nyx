@@ -2465,6 +2465,38 @@ mod tests {
     }
 
     #[test]
+    fn trigonal_32_quartz_alpha_piezo_ed_consistency() {
+        // Bechmann (1958) right-handed alpha-quartz (point group 32, IEEE-1987):
+        // c14 = -17.91 GPa, d11 = +2.31 pC/N, d14 = +0.727 pC/N => e11 = +0.1712, e14 = -0.0406 C/m^2.
+        let ce = stiffness_to_textbook_voigt(&Stiffness::Trigonal {
+            c11: 86.74e9,
+            c12: 6.99e9,
+            c13: 11.91e9,
+            c14: -17.91e9,
+            c33: 107.2e9,
+            c44: 57.94e9,
+        });
+        let d_toml = "unit = \"pC/N\"\nd11 = 2.31\nd14 = 0.727\n";
+        let dtbl: toml::Table = d_toml.parse().unwrap();
+        let mut ds = Section::new("quartz_alpha", "piezoelectric", &dtbl);
+        let d_pz = Piezoelectric::read(&mut ds, Some(PointGroup::D3)).unwrap();
+        let e = d_pz.stress_charge(Some(&ce)).unwrap();
+        assert!(
+            (e[0][0] - 0.1712).abs() < 5e-4,
+            "quartz_alpha e11 = {}",
+            e[0][0]
+        );
+        assert!(
+            (e[0][3] - (-0.0406)).abs() < 5e-4,
+            "quartz_alpha e14 = {}",
+            e[0][3]
+        );
+        assert!((e[0][1] + e[0][0]).abs() < 1e-12, "e12 = -e11 for class 32");
+        assert!((e[1][5] + e[0][0]).abs() < 1e-12, "e26 = -e11 for class 32");
+        assert!((e[1][4] + e[0][3]).abs() < 1e-12, "e25 = -e14 for class 32");
+    }
+
+    #[test]
     fn scaln_6mm_legendre_dual_c33d_boost() {
         // Sc_0.3 Al_0.7 N (wurtzite 6mm): strongly enhanced e33 = 2.45 C/m^2, C^E, clamped eps_r = (14.5, 14.5, 15.8)
         let pz_toml =

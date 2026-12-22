@@ -339,6 +339,29 @@ pub(crate) fn solve_dfs_with_amr_opts(
             converged_streak = 0;
         }
         if converged_streak >= amr.min_converged_passes || pass_idx == amr.passes {
+            if amr.passes > 1 && converged_streak < amr.min_converged_passes {
+                let delta_msg = max_rel_delta.map_or_else(|| "n/a".to_string(), |d| format!("{d:.3e}"));
+                let hint = if resolved_mode == ResolvedAmrMode::Sheet2dZ {
+                    " (on 3D sheet stacks, fixed dz_min / max_z_slabs limits vertical refinement; try smaller dz_min <= gap/4, order=2 + singular_edges='quarter_point', or formulation='planar_bem' with richardson=True)"
+                } else {
+                    ""
+                };
+                let msg = format!(
+                    "electrostatic AMR reached adapt_passes={} without converging (max_rel_delta={delta_msg} > adapt_rel_tol={:.3e}){hint}",
+                    amr.passes, amr.rel_tol
+                );
+                let diag = result.diagnostics.get_or_insert_with(|| nyx_physics::SolverDiagnostics {
+                    solver_kind: "amr".into(),
+                    converged: false,
+                    ..Default::default()
+                });
+                diag.warnings.push(nyx_physics::DiagnosticWarning {
+                    code: "amr_not_converged".into(),
+                    severity: nyx_physics::DiagnosticSeverity::Warning,
+                    message: msg.clone(),
+                });
+                result.log.push(msg);
+            }
             return Ok((current_model, result));
         }
 
@@ -377,11 +400,20 @@ pub(crate) fn solve_dfs_with_amr_opts(
                 let (m2_next, _) = adapt_overlay_2d(&st.overlay, m2, &met2, &a2).map_err(Error::Invalid)?;
                 let ev_next = femcore::meshing::geomdrive::evaluate_with_assets(&project.geometry, &project.plc_assets)
                     .map_err(Error::Invalid)?;
-                let g_next =
+                let mut g_next =
                     extrude_overlay_2d_with_plan(ev_next, &m2_next, &plan, None, None).map_err(Error::Invalid)?;
                 m2_opt = Some(m2_next);
-                current_model =
-                    Arc::new(MeshedModel::new(g_next.mesh, g_next.eval, g_next.labels, false)?.with_amr_adapted());
+                if !g_next.warnings.is_empty() {
+                    if let Some(ev_mut) = Arc::get_mut(&mut g_next.eval) {
+                        for w in g_next.warnings {
+                            if !ev_mut.warnings.contains(&w) {
+                                ev_mut.warnings.push(w);
+                            }
+                        }
+                    }
+                }
+                let next_model = MeshedModel::new(g_next.mesh, g_next.eval, g_next.labels, false)?.with_amr_adapted();
+                current_model = Arc::new(next_model);
             }
             ResolvedAmrMode::Full3d => {
                 let sheet_labs = TlsMeta::of(&result).map(|t| t.sheet_labels).unwrap_or_default();

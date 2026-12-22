@@ -61,7 +61,12 @@ pub struct PiezoResonatorReport {
     pub q_m: Option<f64>,
     pub fom: Option<f64>,
     pub fit_residual: f64,
+    pub f_s_zero_hz: Option<f64>,
+    pub f_p_zero_hz: Option<f64>,
+    pub f_s_fit_hz: Option<f64>,
+    pub f_p_fit_hz: Option<f64>,
     pub additional_modes: Vec<PiezoModeMetrics>,
+    pub warnings: Vec<String>,
 }
 
 impl PiezoResonatorReport {
@@ -99,7 +104,12 @@ impl PiezoResonatorReport {
             "q_m": self.q_m,
             "fom": self.fom,
             "fit_residual": self.fit_residual,
+            "f_s_zero_hz": self.f_s_zero_hz,
+            "f_p_zero_hz": self.f_p_zero_hz,
+            "f_s_fit_hz": self.f_s_fit_hz,
+            "f_p_fit_hz": self.f_p_fit_hz,
             "additional_modes": extra,
+            "warnings": self.warnings,
         })
     }
 }
@@ -352,7 +362,7 @@ fn fit_mbvd_gamma_lm(
     if !k2_eff.is_finite() {
         k2_eff = 0.05;
     }
-    let cm0 = (c0_init * k2_eff).max(1e-18);
+    let cm0 = (c0_init * k2_eff).max(1e-24);
     let lm0 = 1.0 / ((2.0 * PI * f_s0).powi(2) * cm0);
     let z_min_re = y_data.iter().map(|y| (C64::ONE / *y).re.max(0.0)).fold(f64::INFINITY, f64::min);
     let rs0 = fix_r_s.unwrap_or_else(|| if z_min_re.is_finite() { z_min_re.max(0.0) } else { 0.0 });
@@ -376,23 +386,29 @@ fn fit_mbvd_gamma_lm(
     if fix_r_s.is_none() {
         p.push(rs0.sqrt());
     }
+    let z_fit = if c0_init.is_finite() && c0_init > 0.0 && f_s0.is_finite() && f_s0 > 0.0 {
+        (1.0 / (2.0 * PI * f_s0 * c0_init)).clamp(1.0, 1.0e12)
+    } else {
+        z_ref
+    };
+    let r_max = (1.0e6 * z_fit).max(1.0e12);
     let unpack = |u: &[f64]| -> (f64, f64, f64, f64, f64, f64) {
         let c0 = u[0].exp().clamp(1e-22, 1e-3);
         let cm = u[1].exp().clamp(1e-24, 1e-3);
         let lm = u[2].exp().clamp(1e-16, 1e2);
-        let rm = (u[3] * u[3]).min(1e7);
-        let r0 = (u[4] * u[4]).min(1e7);
-        let rs = fix_r_s.unwrap_or_else(|| (u[5] * u[5]).min(1e7));
+        let rm = (u[3] * u[3]).min(r_max);
+        let r0 = (u[4] * u[4]).min(r_max);
+        let rs = fix_r_s.unwrap_or_else(|| (u[5] * u[5]).min(r_max));
         (c0, r0, rs, cm, lm, rm)
     };
 
     let n_pts = freqs.len();
-    let gamma_target: Vec<C64> = y_data.iter().map(|&y| gamma_of(y, z_ref)).collect();
+    let gamma_target: Vec<C64> = y_data.iter().map(|&y| gamma_of(y, z_fit)).collect();
     let residuals = |u: &[f64]| -> Vec<f64> {
         let (c0, r0, rs, cm, lm, rm) = unpack(u);
         let mut r = Vec::with_capacity(2 * n_pts);
         for (&f, &gt) in freqs.iter().zip(&gamma_target) {
-            let gm = gamma_of(mbvd_admittance(2.0 * PI * f, c0, r0, rs, cm, lm, rm), z_ref);
+            let gm = gamma_of(mbvd_admittance(2.0 * PI * f, c0, r0, rs, cm, lm, rm), z_fit);
             r.push(gm.re - gt.re);
             r.push(gm.im - gt.im);
         }
@@ -440,6 +456,7 @@ fn fit_mbvd_gamma_lm(
         if step_norm < 1e-11 {
             break;
         }
+        let r_sqrt_max = r_max.sqrt();
         let p_try: Vec<f64> = p
             .iter()
             .zip(&dp)
@@ -449,7 +466,7 @@ fn fit_mbvd_gamma_lm(
                 if j < 3 {
                     nv.clamp(-55.0, 5.0)
                 } else {
-                    nv.clamp(-1e4, 1e4)
+                    nv.clamp(-r_sqrt_max, r_sqrt_max)
                 }
             })
             .collect();
@@ -470,7 +487,16 @@ fn fit_mbvd_gamma_lm(
     }
 
     let (c0, r0, rs, cm, lm, rm) = unpack(&p);
-    let rms = (err_cur / (n_pts as f64)).sqrt();
+    let err_ref: f64 = freqs
+        .iter()
+        .zip(y_data)
+        .map(|(&f, &yt)| {
+            let gt = gamma_of(yt, z_ref);
+            let gm = gamma_of(mbvd_admittance(2.0 * PI * f, c0, r0, rs, cm, lm, rm), z_ref);
+            (gm - gt).norm_sqr()
+        })
+        .sum();
+    let rms = (err_ref / (n_pts as f64)).sqrt();
     ([c0, r0, rs, cm, lm, rm], rms)
 }
 
@@ -669,7 +695,12 @@ fn piezo_resonator_from_eigen(result: &SolveResult, params: &Value) -> Result<Pi
         q_m,
         fom,
         fit_residual: 0.0,
+        f_s_zero_hz: None,
+        f_p_zero_hz: None,
+        f_s_fit_hz: None,
+        f_p_fit_hz: None,
         additional_modes,
+        warnings: Vec::new(),
     })
 }
 
@@ -789,7 +820,8 @@ pub fn piezo_resonator_with_params(result: &SolveResult, params: &Value) -> Resu
         }
     }
 
-    let (f_s_hz, f_p_hz, extra_pairs) = if !pairs.is_empty() {
+    let had_zero_crossings = !pairs.is_empty();
+    let (f_s_hz, f_p_hz, extra_pairs) = if had_zero_crossings {
         let best_idx = pairs.iter().enumerate().max_by(|(_, a), (_, b)| a.2.total_cmp(&b.2)).map(|(i, _)| i).unwrap();
         let (fs0, fp0, _) = pairs[best_idx];
         let mut extras = Vec::new();
@@ -826,14 +858,39 @@ pub fn piezo_resonator_with_params(result: &SolveResult, params: &Value) -> Resu
     let ([c0_f, r0_ohm, r_s_ohm, cm_f, lm_h, rm_ohm], fit_residual) =
         fit_mbvd_gamma_lm(&freqs, &y_vec, z_ref_ohm, f_s_hz, f_p_hz, c0_init, fix_r_s);
 
-    // Compute precise fs, fp from fitted mBVD (matches resonance/antiresonance cleanly even between discrete grid points)
+    // Compute precise fs, fp from fitted mBVD, and compare against direct zero crossings when present.
     let f_s_fit = 1.0 / (2.0 * PI * (lm_h * cm_f).sqrt());
     let f_p_fit = f_s_fit * (1.0 + cm_f / c0_f).sqrt();
-    let k_eff2 = if f_p_fit > f_s_fit { (f_p_fit * f_p_fit - f_s_fit * f_s_fit) / (f_p_fit * f_p_fit) } else { 0.0 };
-    let k_t2_ieee = compute_kt2_ieee(f_s_fit, f_p_fit);
 
     let q_s = phase_slope_q(&freqs, &z_vec, f_s_hz, true);
     let q_p = phase_slope_q(&freqs, &y_vec, f_p_hz, true);
+
+    let mut warnings = Vec::new();
+    let (f_s_zero_hz, f_p_zero_hz, f_s_out, f_p_out) = if had_zero_crossings {
+        let bw = (f_p_hz - f_s_hz).abs().max(1.0);
+        let dfs = (f_s_fit - f_s_hz).abs();
+        let dfp = (f_p_fit - f_p_hz).abs();
+        if dfs > 0.02 * bw || dfp > 0.02 * bw {
+            warnings.push(format!(
+                "mBVD fit (f_s_fit = {:.6} MHz, f_p_fit = {:.6} MHz) disagrees with direct zero crossings (f_s_zero = {:.6} MHz, f_p_zero = {:.6} MHz); reporting direct zero crossings",
+                f_s_fit / 1e6,
+                f_p_fit / 1e6,
+                f_s_hz / 1e6,
+                f_p_hz / 1e6
+            ));
+        }
+        // Prefer direct zero crossings when lossless (exact resonances) or when mBVD fit drifts from crossings.
+        if q_s.is_none() || dfs > 0.01 * bw || dfp > 0.01 * bw {
+            (Some(f_s_hz), Some(f_p_hz), f_s_hz, f_p_hz)
+        } else {
+            (Some(f_s_hz), Some(f_p_hz), f_s_fit, f_p_fit)
+        }
+    } else {
+        (None, None, f_s_fit, f_p_fit)
+    };
+    let k_eff2 = if f_p_out > f_s_out { (f_p_out * f_p_out - f_s_out * f_s_out) / (f_p_out * f_p_out) } else { 0.0 };
+    let k_t2_ieee = compute_kt2_ieee(f_s_out, f_p_out);
+
     let q_m = if rm_ohm > 1e-12 && cm_f > 0.0 {
         let qm_raw = (2.0 * PI * f_s_fit * lm_h) / rm_ohm;
         if qm_raw.is_finite() && qm_raw < 1e9 && q_s.is_some() {
@@ -861,8 +918,8 @@ pub fn piezo_resonator_with_params(result: &SolveResult, params: &Value) -> Resu
     Ok(PiezoResonatorReport {
         port: port_name,
         z_ref_ohm,
-        f_s_hz: f_s_fit,
-        f_p_hz: f_p_fit,
+        f_s_hz: f_s_out,
+        f_p_hz: f_p_out,
         k_eff2,
         k_t2_ieee,
         c_0_raw_f,
@@ -877,7 +934,12 @@ pub fn piezo_resonator_with_params(result: &SolveResult, params: &Value) -> Resu
         q_m,
         fom,
         fit_residual,
+        f_s_zero_hz,
+        f_p_zero_hz,
+        f_s_fit_hz: Some(f_s_fit),
+        f_p_fit_hz: Some(f_p_fit),
         additional_modes,
+        warnings,
     })
 }
 
@@ -1035,6 +1097,8 @@ pub struct SawOptions {
     pub propagation_axis: Option<[f64; 3]>,
     /// Depth fraction of active solid thickness defining the surface skin zone (default `0.25`).
     pub surface_fraction: f64,
+    /// True when `surface_fraction` was explicitly passed by the caller.
+    pub surface_fraction_explicit: bool,
     /// Optional explicit physical skin depth in meters (`> 0`), overriding `surface_fraction`.
     pub skin_depth_m: Option<f64>,
     /// Optional skin depth measured in SAW wavelengths $\lambda = 2\pi / k$ when wavevector is known.
@@ -1066,6 +1130,7 @@ impl Default for SawOptions {
             polarization: SawPolarization::Rayleigh,
             propagation_axis: None,
             surface_fraction: 0.25,
+            surface_fraction_explicit: false,
             skin_depth_m: None,
             skin_depth_wavelengths: None,
             min_freq_hz: 1.0e3,
@@ -1207,6 +1272,7 @@ impl SawOptions {
                 .filter(|&x| x.is_finite() && x > 0.0 && x < 1.0)
                 .ok_or_else(|| Error::invalid("parameter 'surface_fraction' must lie in (0, 1)"))?;
             out.surface_fraction = f;
+            out.surface_fraction_explicit = true;
         }
         if let Some(v) = obj.get("skin_depth_m").or_else(|| obj.get("surface_skin_depth_m")).filter(|v| !v.is_null()) {
             let d = v
@@ -1339,6 +1405,7 @@ pub struct SawResultReport {
     pub picked_mode: SawModeCandidate,
     pub k_eff2_estimate: Option<f64>,
     pub candidates: Vec<SawModeCandidate>,
+    pub warnings: Vec<String>,
 }
 
 impl SawResultReport {
@@ -1364,6 +1431,7 @@ impl SawResultReport {
             "sh_share": self.picked_mode.sh_share,
             "k_eff2_estimate": self.k_eff2_estimate,
             "candidates": rows,
+            "warnings": self.warnings,
         })
     }
 }
@@ -1385,11 +1453,14 @@ pub struct SawPairReport {
     pub v_open_m_s: Option<f64>,
     pub v_short_m_s: Option<f64>,
     /// Surface Acoustic Wave electromechanical coupling $K^2 = 2 (v_{\text{open}} - v_{\text{short}}) / v_{\text{open}} = 2(f_{\text{open}} - f_{\text{short}}) / f_{\text{open}}$.
-    pub k2_saw: f64,
+    pub k2_saw: Option<f64>,
     /// Resonator-definition coupling $k_{\text{eff}}^2 = (f_{\text{open}}^2 - f_{\text{short}}^2) / f_{\text{open}}^2$.
-    pub k_eff2: f64,
+    pub k_eff2: Option<f64>,
+    /// True when open/short picks represent a physically consistent matched surface-wave pair.
+    pub pair_valid: bool,
     pub open_candidates: Vec<SawModeCandidate>,
     pub short_candidates: Vec<SawModeCandidate>,
+    pub warnings: Vec<String>,
 }
 
 impl SawPairReport {
@@ -1414,12 +1485,14 @@ impl SawPairReport {
             "v_short_m_s": self.v_short_m_s,
             "k2_saw": self.k2_saw,
             "k_eff2": self.k_eff2,
+            "pair_valid": self.pair_valid,
             "surface_localization": self.open_mode.surface_localization,
             "decay_depth_fraction": self.open_mode.decay_depth_fraction,
             "sagittal_share": self.open_mode.sagittal_share,
             "sh_share": self.open_mode.sh_share,
             "open_candidates": open_rows,
             "short_candidates": short_rows,
+            "warnings": self.warnings,
         })
     }
 }
@@ -1496,6 +1569,7 @@ pub struct SawBlochSweepReport {
     pub stopband_width_hz: Option<f64>,
     pub stopband_center_hz: Option<f64>,
     pub stopband_rel_width: Option<f64>,
+    pub warnings: Vec<String>,
 }
 
 impl SawBlochSweepReport {
@@ -1517,6 +1591,7 @@ impl SawBlochSweepReport {
             "stopband_width_hz": self.stopband_width_hz,
             "stopband_center_hz": self.stopband_center_hz,
             "stopband_rel_width": self.stopband_rel_width,
+            "warnings": self.warnings,
         })
     }
 }
@@ -1798,6 +1873,14 @@ fn resolve_skin_depth_m(grid: &SawSolidGrid, opts: &SawOptions, k_opt: Option<f6
         let lambda = 2.0 * PI / k;
         return (nw * lambda).min(grid.thickness);
     }
+    if !opts.surface_fraction_explicit {
+        if let Some(k) = k_opt.filter(|&k| k > 0.0) {
+            let lambda = 2.0 * PI / k;
+            if lambda < 0.5 * grid.thickness {
+                return lambda;
+            }
+        }
+    }
     opts.surface_fraction * grid.thickness
 }
 
@@ -1856,8 +1939,8 @@ fn score_saw_candidate(
     };
 
     let pol_weight = match opts.polarization {
-        SawPolarization::Rayleigh => 0.25 + 0.75 * sagittal_share,
-        SawPolarization::Sh => 0.25 + 0.75 * sh_share,
+        SawPolarization::Rayleigh => 0.05 + 0.95 * sagittal_share,
+        SawPolarization::Sh => 0.05 + 0.95 * sh_share,
         SawPolarization::Any => 1.0,
     };
     let rayleigh_score = surface_localization * (1.0 - 0.5 * decay_depth_fraction) * pol_weight;
@@ -1997,6 +2080,53 @@ fn pick_matched_short_idx(
     Ok((pos, best_mac))
 }
 
+fn saw_pol_share(cand: &SawModeCandidate, pol: SawPolarization) -> f64 {
+    match pol {
+        SawPolarization::Rayleigh => cand.sagittal_share,
+        SawPolarization::Sh => cand.sh_share,
+        SawPolarization::Any => 1.0,
+    }
+}
+
+fn validate_single_saw_mode(cand: &SawModeCandidate, opts: &SawOptions, role: &str, warnings: &mut Vec<String>) {
+    if cand.surface_localization < 0.5 {
+        warnings.push(format!(
+            "{role} mode {} (f = {:.4e} Hz) is weakly confined (surface_localization = {:.3} < 0.50); it may be a bulk mode",
+            cand.mode, cand.f_hz, cand.surface_localization
+        ));
+    }
+    if opts.polarization != SawPolarization::Any {
+        let share = saw_pol_share(cand, opts.polarization);
+        if share < 0.5 {
+            warnings.push(format!(
+                "{role} mode {} polarization mismatch: requested '{}' but matching share is {:.3} < 0.50 (sagittal = {:.3}, SH = {:.3})",
+                cand.mode,
+                opts.polarization.as_str(),
+                share,
+                cand.sagittal_share,
+                cand.sh_share
+            ));
+        }
+    }
+}
+
+fn demodulate_bloch_uq(grid: &SawSolidGrid, u_q: &[[C64; 3]], opts: &SawOptions, k_opt: Option<f64>) -> Vec<[C64; 3]> {
+    let Some(k) = k_opt.filter(|&k| k.is_finite() && k > 0.0) else {
+        return u_q.to_vec();
+    };
+    let (e_prop, _, _) = saw_basis_vecs(opts);
+    grid.pts
+        .iter()
+        .zip(u_q.iter())
+        .map(|(pt, u)| {
+            let x_prop = pt.pos_wafer[0] * e_prop[0] + pt.pos_wafer[1] * e_prop[1] + pt.pos_wafer[2] * e_prop[2];
+            let phase = k * x_prop;
+            let fac = C64::new(phase.cos(), phase.sin());
+            [u[0] * fac, u[1] * fac, u[2] * fac]
+        })
+        .collect()
+}
+
 /// Evaluates surface localization and polarization breakdown across all valid eigenmodes of a 2D/3D
 /// SAW / piezoelectric unit-cell `SolveResult` and automatically picks the target Rayleigh / SH-SAW mode (`F1-3`).
 pub fn analyze_saw_modes(mesh: &Mesh, result: &SolveResult, opts: &SawOptions) -> Result<SawResultReport, Error> {
@@ -2009,6 +2139,8 @@ pub fn analyze_saw_modes(mesh: &Mesh, result: &SolveResult, opts: &SawOptions) -
     let mut cands = eval_result_candidates(&grid, result, &sets[0].1, opts, k_opt);
     let pick_pos = pick_best_saw_idx(&cands, opts.open_mode_index)?;
     let picked_mode = cands[pick_pos].0.clone();
+    let mut warnings = Vec::new();
+    validate_single_saw_mode(&picked_mode, opts, "picked", &mut warnings);
     cands.sort_by(|(a, _), (b, _)| b.rayleigh_score.total_cmp(&a.rayleigh_score));
     let candidates: Vec<SawModeCandidate> = cands.into_iter().map(|(c, _)| c).collect();
     let k_eff2_estimate = picked_mode.electrical_energy_share.filter(|&e| (0.0..1.0).contains(&e));
@@ -2023,6 +2155,7 @@ pub fn analyze_saw_modes(mesh: &Mesh, result: &SolveResult, opts: &SawOptions) -
         picked_mode,
         k_eff2_estimate,
         candidates,
+        warnings,
     })
 }
 
@@ -2045,16 +2178,87 @@ pub fn analyze_saw_pair(
     let open_cands = eval_result_candidates(&grid, open_result, &sets[0].1, opts, k_opt);
     let short_cands = eval_result_candidates(&grid, short_result, &sets[1].1, opts, k_opt);
 
-    let o_pos = pick_best_saw_idx(&open_cands, opts.open_mode_index)?;
-    let (s_pos, mac_overlap) =
-        pick_matched_short_idx(&open_cands[o_pos].1, &grid, &short_cands, opts.short_mode_index)?;
+    let (o_pos, s_pos, mac_overlap) = if opts.open_mode_index.is_none() && opts.short_mode_index.is_none() {
+        // First search jointly for a physically consistent matched surface-wave pair.
+        let mut best_valid: Option<(usize, usize, f64, f64)> = None;
+        for (oi, (oc, ouq)) in open_cands.iter().enumerate() {
+            if oc.surface_localization < 0.5 || saw_pol_share(oc, opts.polarization) < 0.5 {
+                continue;
+            }
+            for (si, (sc, suq)) in short_cands.iter().enumerate() {
+                if sc.surface_localization < 0.5
+                    || saw_pol_share(sc, opts.polarization) < 0.5
+                    || sc.f_hz > oc.f_hz * (1.0 + 1.0e-6)
+                {
+                    continue;
+                }
+                let mac = saw_mac_overlap(&grid, ouq, suq);
+                if mac < 0.5 {
+                    continue;
+                }
+                let score = (oc.rayleigh_score + sc.rayleigh_score) * 0.5 * (0.4 + 0.6 * mac);
+                if best_valid.is_none_or(|(_, _, _, bs)| score > bs) {
+                    best_valid = Some((oi, si, mac, score));
+                }
+            }
+        }
+        if let Some((oi, si, mac, _)) = best_valid {
+            (oi, si, mac)
+        } else {
+            let oi = pick_best_saw_idx(&open_cands, None)?;
+            let (si, mac) = pick_matched_short_idx(&open_cands[oi].1, &grid, &short_cands, None)?;
+            (oi, si, mac)
+        }
+    } else {
+        let oi = pick_best_saw_idx(&open_cands, opts.open_mode_index)?;
+        let (si, mac) = pick_matched_short_idx(&open_cands[oi].1, &grid, &short_cands, opts.short_mode_index)?;
+        (oi, si, mac)
+    };
 
     let open_mode = open_cands[o_pos].0.clone();
     let short_mode = short_cands[s_pos].0.clone();
     let f_open_hz = open_mode.f_hz;
     let f_short_hz = short_mode.f_hz;
-    let k2_saw = 2.0 * (f_open_hz - f_short_hz) / f_open_hz;
-    let k_eff2 = (f_open_hz * f_open_hz - f_short_hz * f_short_hz) / (f_open_hz * f_open_hz);
+    let mut warnings = Vec::new();
+    let mut pair_valid = true;
+
+    validate_single_saw_mode(&open_mode, opts, "open", &mut warnings);
+    validate_single_saw_mode(&short_mode, opts, "short", &mut warnings);
+    if open_mode.surface_localization < 0.45 || short_mode.surface_localization < 0.45 {
+        pair_valid = false;
+    }
+    if opts.polarization != SawPolarization::Any
+        && (saw_pol_share(&open_mode, opts.polarization) < 0.5 || saw_pol_share(&short_mode, opts.polarization) < 0.5)
+    {
+        pair_valid = false;
+    }
+    if f_short_hz > f_open_hz * (1.0 + 1.0e-7) {
+        warnings.push(format!(
+            "shorted mode frequency ({:.6e} Hz) exceeds open mode frequency ({:.6e} Hz); branch crossing or unrelated mode pair (negative K^2 = {:.4e})",
+            f_short_hz,
+            f_open_hz,
+            2.0 * (f_open_hz - f_short_hz) / f_open_hz
+        ));
+        pair_valid = false;
+    }
+    if mac_overlap < 0.5 {
+        warnings.push(format!(
+            "low open/short modal assurance criterion (MAC = {:.3} < 0.50); open and short picks may belong to different wave branches",
+            mac_overlap
+        ));
+        if mac_overlap < 0.35 {
+            pair_valid = false;
+        }
+    }
+
+    let (k2_saw, k_eff2) = if pair_valid {
+        (
+            Some(2.0 * (f_open_hz - f_short_hz) / f_open_hz),
+            Some((f_open_hz * f_open_hz - f_short_hz * f_short_hz) / (f_open_hz * f_open_hz)),
+        )
+    } else {
+        (None, None)
+    };
     let wavelength_m = k_opt.map(|k| 2.0 * PI / k);
 
     let mut open_sorted: Vec<SawModeCandidate> = open_cands.into_iter().map(|(c, _)| c).collect();
@@ -2078,8 +2282,10 @@ pub fn analyze_saw_pair(
         f_short_hz,
         k2_saw,
         k_eff2,
+        pair_valid,
         open_candidates: open_sorted,
         short_candidates: short_sorted,
+        warnings,
     })
 }
 
@@ -2109,8 +2315,9 @@ pub fn analyze_saw_bloch_sweep(
     let grid = prepare_saw_solid_grid(&disc, &sets, opts)?;
 
     let mut set_iter = sets.iter();
-    let mut prev_uq: Option<Vec<[C64; 3]>> = None;
+    let mut prev_uq_env: Option<Vec<[C64; 3]>> = None;
     let mut points = Vec::with_capacity(order.len());
+    let mut warnings = Vec::new();
     let mut stopband_lower_hz = None;
     let mut stopband_upper_hz = None;
 
@@ -2125,12 +2332,13 @@ pub fn analyze_saw_bloch_sweep(
             continue;
         }
 
-        let (o_pos, mac_prev) = if let Some(ref p_uq) = prev_uq {
+        let (o_pos, mac_prev) = if let Some(ref p_env) = prev_uq_env {
             let mut best_i = 0usize;
             let mut best_score = -1.0_f64;
             let mut best_mac = 0.0_f64;
             for (i, (c, uq)) in open_cands.iter().enumerate() {
-                let mac = saw_mac_overlap(&grid, p_uq, uq);
+                let u_env = demodulate_bloch_uq(&grid, uq, opts, k_opt);
+                let mac = saw_mac_overlap(&grid, p_env, &u_env);
                 let s = c.rayleigh_score * (0.35 + 0.65 * mac);
                 if s > best_score {
                     best_score = s;
@@ -2146,6 +2354,7 @@ pub fn analyze_saw_bloch_sweep(
         let open_mode = open_cands[o_pos].0.clone();
         let f_open_hz = open_mode.f_hz;
         let open_uq = open_cands[o_pos].1.clone();
+        let open_env = demodulate_bloch_uq(&grid, &open_uq, opts, k_opt);
 
         // Detect Bragg standing-wave splitting near zone boundary theta ≈ pi
         if (pt.phase_rad - PI).abs() <= 0.05 * PI {
@@ -2174,14 +2383,22 @@ pub fn analyze_saw_bloch_sweep(
                 let sm = short_cands[s_pos].0.clone();
                 let fs = sm.f_hz;
                 let vs = sm.v_phase_m_s;
-                let k2 = 2.0 * (f_open_hz - fs) / f_open_hz;
-                let ke2 = (f_open_hz * f_open_hz - fs * fs) / (f_open_hz * f_open_hz);
-                (Some(sm), Some(fs), vs, Some(mac), Some(k2), Some(ke2))
+                if fs > f_open_hz * (1.0 + 1.0e-7) {
+                    warnings.push(format!(
+                        "phase {:.4} rad: shorted mode frequency ({:.6e} Hz) exceeds open mode ({:.6e} Hz)",
+                        pt.phase_rad, fs, f_open_hz
+                    ));
+                    (Some(sm), Some(fs), vs, Some(mac), None, None)
+                } else {
+                    let k2 = 2.0 * (f_open_hz - fs) / f_open_hz;
+                    let ke2 = (f_open_hz * f_open_hz - fs * fs) / (f_open_hz * f_open_hz);
+                    (Some(sm), Some(fs), vs, Some(mac), Some(k2), Some(ke2))
+                }
             } else {
                 (None, None, None, None, None, None)
             };
 
-        prev_uq = Some(open_uq);
+        prev_uq_env = Some(open_env);
         let wavelength_m = k_opt.map(|k| 2.0 * PI / k);
         points.push(SawBlochPoint {
             phase_rad: pt.phase_rad,
@@ -2245,6 +2462,7 @@ pub fn analyze_saw_bloch_sweep(
         stopband_width_hz,
         stopband_center_hz,
         stopband_rel_width,
+        warnings,
     })
 }
 
@@ -2751,7 +2969,8 @@ mod tests {
         assert!(pair.open_mode.surface_localization > 0.90);
         assert!(pair.open_mode.decay_depth_fraction < 0.20);
         assert!(pair.open_mode.sagittal_share > 0.99);
-        assert!((pair.k2_saw - 0.05).abs() < 1e-12);
+        assert!(pair.pair_valid);
+        assert!((pair.k2_saw.unwrap() - 0.05).abs() < 1e-12);
         let k_expected = (0.5 * PI) / pitch;
         assert!((pair.v_open_m_s.unwrap() - 2.0 * PI * f_open / k_expected).abs() < 1e-3);
 
