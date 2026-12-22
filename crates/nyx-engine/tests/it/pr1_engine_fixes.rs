@@ -535,7 +535,7 @@ fn step7_ux_e3_3_g1_1_ax_mech_3_and_5_hints_and_warnings() {
     )
     .unwrap();
     ax5.call("set_mesh", &json!({ "physics": "sms", "active_domains": ["core"] })).unwrap();
-    ax5.call("add_condition", &json!({ "physics": "sms", "on": "outer & plane(z = 0.0)", "kind": "fixed" })).unwrap();
+    ax5.call("add_condition", &json!({ "physics": "sms", "on": "outer & plane(x = 0.0)", "kind": "fixed" })).unwrap();
     let ax5_err = ax5.call("solve_run", &json!({ "physics": "sms" })).unwrap_err().to_string();
     assert!(
         ax5_err.contains("active_domains") && ax5_err.contains("boundary(region("),

@@ -502,6 +502,7 @@ fn structured_pml_native_with_curved_inner(
                 };
                 built.mesh.push_facet(&f, lab);
             }
+            append_interior_2d_facets(&mut built.mesh, &facet_label, n_phys_points);
         }
 
         let min_pml_scaled_jacobian = compute_min_pml_scaled_jacobian(&built.mesh, n_phys_cells);
@@ -591,6 +592,7 @@ fn structured_pml_native_with_curved_inner(
                 };
                 built.mesh.push_facet(&f, lab);
             }
+            append_interior_2d_facets(&mut built.mesh, &facet_label, n_phys_points);
         }
 
         let min_pml_scaled_jacobian = compute_min_pml_scaled_jacobian(&built.mesh, n_phys_cells);
@@ -716,6 +718,7 @@ fn structured_pml_native_with_curved_inner(
         };
         built.mesh.push_facet(&f, label);
     }
+    append_interior_2d_facets(&mut built.mesh, &facet_label, n_phys_points);
 
     let min_pml_scaled_jacobian = compute_min_pml_scaled_jacobian(&built.mesh, n_phys_cells);
     let report = PmlReport {
@@ -1261,6 +1264,54 @@ pub fn extract_physical_simplex_2d_from_mixed(
         &domain_of_region,
         phys_to_full,
     )
+}
+
+fn append_interior_2d_facets(
+    cm: &mut CellMesh<2>,
+    facet_label: &BTreeMap<(u32, u32), i32>,
+    n_phys_points: usize,
+) {
+    let mut emitted: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for f in 0..cm.n_facets() {
+        let fv = cm.facet(f);
+        if fv.len() == 2 {
+            emitted.insert(sorted_pair(fv[0], fv[1]));
+        }
+    }
+    type EdgeCells = BTreeMap<(u32, u32), Vec<(usize, u32, u32)>>;
+    let mut edge_cells: EdgeCells = BTreeMap::new();
+    for ci in 0..cm.n_cells() {
+        let vs = cm.cell(ci);
+        for k in 0..vs.len() {
+            let (a, b) = (vs[k], vs[(k + 1) % vs.len()]);
+            edge_cells
+                .entry(sorted_pair(a, b))
+                .or_default()
+                .push((ci, a, b));
+        }
+    }
+    for (&(a, b), &lab) in facet_label {
+        if (a as usize) >= n_phys_points || (b as usize) >= n_phys_points {
+            continue;
+        }
+        let key = sorted_pair(a, b);
+        if emitted.contains(&key) {
+            continue;
+        }
+        if let Some(owners) = edge_cells.get(&key) {
+            if owners.len() == 2 {
+                let (c0, oa0, ob0) = owners[0];
+                let (c1, oa1, ob1) = owners[1];
+                let (oa, ob) = if cm.label[c0] <= cm.label[c1] {
+                    (oa0, ob0)
+                } else {
+                    (oa1, ob1)
+                };
+                cm.push_facet(&[oa, ob], lab);
+                emitted.insert(key);
+            }
+        }
+    }
 }
 
 fn physical_part(m: &SimplexMesh, drop: &BTreeSet<i32>) -> PhysPart2d {

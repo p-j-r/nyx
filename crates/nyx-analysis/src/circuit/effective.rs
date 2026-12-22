@@ -57,6 +57,12 @@ pub struct SpectralSummary {
     pub f02_hz: Vec<f64>,
     pub alpha_hz: Vec<f64>,
     pub chi_matrix_hz: Vec<Vec<f64>>,
+    #[serde(default)]
+    pub labeled_modes: Vec<bool>,
+    #[serde(default)]
+    pub f12_labeled: Vec<bool>,
+    #[serde(default)]
+    pub chi_labeled: Vec<Vec<bool>>,
     pub labeled_states: BTreeMap<String, usize>,
     pub min_label_overlap: f64,
     pub max_boundary_occupation: f64,
@@ -759,6 +765,8 @@ pub fn analyze_spectrum(
         }
     }
 
+    const MIN_LABEL_OVERLAP_ACCEPT: f64 = 0.20;
+    const MIN_LABEL_OVERLAP_WARN: f64 = 0.50;
     let n_fit = targets.len().min(n_vecs);
     let mut matched: Vec<Option<(usize, f64)>> = vec![None; targets.len()];
     if n_fit > 0 {
@@ -774,7 +782,15 @@ pub fn analyze_spectrum(
         }
         let assign = hungarian_rectangular(&cost);
         for (t_idx, &k) in assign.iter().enumerate() {
-            matched[t_idx] = Some((k, ov_sq[t_idx][k]));
+            let ov = ov_sq[t_idx][k];
+            if ov >= MIN_LABEL_OVERLAP_ACCEPT {
+                matched[t_idx] = Some((k, ov));
+            } else {
+                warnings.push(format!(
+                    "target state {} was not present among the {n_vecs} computed eigenstates (best overlap {ov:.3e} < {MIN_LABEL_OVERLAP_ACCEPT:.2}); increase n_evals or filter out off-band modes with f_max_ghz",
+                    format_state_label(&targets[t_idx])
+                ));
+            }
         }
     }
 
@@ -794,6 +810,11 @@ pub fn analyze_spectrum(
             labeled_eig_indices.push(k);
         }
     }
+    if min_label_overlap < MIN_LABEL_OVERLAP_WARN {
+        warnings.push(format!(
+            "low bare-to-dressed state labeling overlap ({min_label_overlap:.3} < {MIN_LABEL_OVERLAP_WARN:.2}); check hybridization or basis cutoffs"
+        ));
+    }
     labeled_eig_indices.sort_unstable();
     labeled_eig_indices.dedup();
     if labeled_eig_indices.is_empty() && n_vecs > 0 {
@@ -806,6 +827,9 @@ pub fn analyze_spectrum(
     let mut f02_hz = vec![0.0_f64; n_sub];
     let mut alpha_hz = vec![0.0_f64; n_sub];
     let mut chi_matrix_hz = vec![vec![0.0_f64; n_sub]; n_sub];
+    let mut labeled_modes = vec![false; n_sub];
+    let mut f12_labeled = vec![false; n_sub];
+    let mut chi_labeled = vec![vec![false; n_sub]; n_sub];
 
     for a in 0..n_sub {
         if sub_dims[a] >= 2 {
@@ -813,21 +837,27 @@ pub fn analyze_spectrum(
             s1[a] = 1;
             if let Some(e1) = energy_of(&s1) {
                 f01_hz[a] = e1 - e0;
+                labeled_modes[a] = true;
+            } else {
+                warnings.push(format!(
+                    "mode {a} fundamental excitation |1_{a}> is missing from the computed spectrum; f01_hz[{a}] and alpha_hz[{a}] reported as null"
+                ));
             }
         }
-        if sub_dims[a] >= 3 {
+        if labeled_modes[a] && sub_dims[a] >= 3 {
             let mut s2 = vec![0; n_sub];
             s2[a] = 2;
             if let Some(e2) = energy_of(&s2) {
                 f02_hz[a] = e2 - e0;
                 f12_hz[a] = f02_hz[a] - f01_hz[a];
                 alpha_hz[a] = f12_hz[a] - f01_hz[a];
+                f12_labeled[a] = true;
             }
         }
     }
     for a in 0..n_sub {
         for b in (a + 1)..n_sub {
-            if sub_dims[a] >= 2 && sub_dims[b] >= 2 {
+            if labeled_modes[a] && labeled_modes[b] && sub_dims[a] >= 2 && sub_dims[b] >= 2 {
                 let mut s11 = vec![0; n_sub];
                 s11[a] = 1;
                 s11[b] = 1;
@@ -835,6 +865,8 @@ pub fn analyze_spectrum(
                     let chi = (e11 - e0) - f01_hz[a] - f01_hz[b];
                     chi_matrix_hz[a][b] = chi;
                     chi_matrix_hz[b][a] = chi;
+                    chi_labeled[a][b] = true;
+                    chi_labeled[b][a] = true;
                 }
             }
         }
@@ -865,6 +897,9 @@ pub fn analyze_spectrum(
         f02_hz,
         alpha_hz,
         chi_matrix_hz,
+        labeled_modes,
+        f12_labeled,
+        chi_labeled,
         labeled_states,
         min_label_overlap,
         max_boundary_occupation,

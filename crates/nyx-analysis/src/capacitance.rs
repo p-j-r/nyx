@@ -1320,6 +1320,12 @@ fn run_capacitance_matrix_impl(mesh: Option<&Mesh>, result: &SolveResult, params
         out.insert("mutual_matrix_F".into(), json!(cap.mutual_matrix_f));
         out.insert("ec_matrix_Hz".into(), json!(cap.ec_matrix_hz));
         insert_optional_bound_matrices(&mut out, cap);
+        if let Some(diag) = &result.diagnostics {
+            if !diag.warnings.is_empty() {
+                let ws: Vec<String> = diag.warnings.iter().map(|w| w.message.clone()).collect();
+                out.insert("warnings".into(), json!(ws));
+            }
+        }
         Value::Object(out)
     };
     let params_map = match params {
@@ -1378,7 +1384,14 @@ fn run_capacitance_matrix_impl(mesh: Option<&Mesh>, result: &SolveResult, params
         }
     };
 
-    run_capacitance_matrix_from_thickness(&cap, thickness_corr, params_map)
+    let mut reply = run_capacitance_matrix_from_thickness(&cap, thickness_corr, params_map)?;
+    if let (Some(diag), Value::Object(out)) = (&result.diagnostics, &mut reply) {
+        if !diag.warnings.is_empty() {
+            let ws: Vec<String> = diag.warnings.iter().map(|w| w.message.clone()).collect();
+            out.insert("warnings".into(), json!(ws));
+        }
+    }
+    Ok(reply)
 }
 
 /// Evaluates Schur/ground reduction, qubit extraction, and resonator couplings from `cap` and an optional
@@ -1531,6 +1544,8 @@ pub(crate) fn run_capacitance_matrix_from_thickness(
                     c_obj.insert("g_Hz".into(), json!(g_hz));
                     c_obj.insert("Delta_Hz".into(), json!(delta_hz));
                     c_obj.insert("chi_Hz".into(), json!(chi_hz));
+                    c_obj.insert("chi_convention".into(), json!("half_shift_chi"));
+                    c_obj.insert("chi_full_Hz".into(), json!(chi_hz.map(|v| 2.0 * v)));
                 }
                 couplings.push(Value::Object(c_obj));
             }

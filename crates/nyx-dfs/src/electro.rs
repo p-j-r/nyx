@@ -35,13 +35,22 @@ pub const EPS0: f64 = 8.8541878128e-12;
 const E_CHARGE: f64 = 1.602_176_634e-19;
 const PLANCK_H: f64 = 6.626_070_15e-34;
 
-fn maybe_warn_uncertified_spatial_discretization(spec: &Problem, diag: &mut DfsDiag) {
+fn maybe_warn_uncertified_spatial_discretization(spec: &Problem, dim: usize, has_sheets: bool, diag: &mut DfsDiag) {
     if spec.adapt_passes == 1 && spec.flux_bounds == "none" {
-        diag.push_warning(
-            "uncertified_spatial_discretization",
-            DiagnosticSeverity::Warning,
-            "spatial discretization is uncertified (adapt_passes=1 with flux_bounds=\"none\"); recommend adapt_passes >= 4 or flux_bounds for converged capacitance",
-        );
+        let msg = if dim == 3 && has_sheets {
+            "spatial discretization is uncertified (adapt_passes=1 with flux_bounds=\"none\"); on 3D sheet stacks check near-sheet dz_min (<= gap/4), order=2 with singular_edges=\"quarter_point\", or formulation=\"planar_bem\" with richardson=True (adapt_passes alone only adapts the 2D overlay unless dz_min is small)"
+        } else {
+            "spatial discretization is uncertified (adapt_passes=1 with flux_bounds=\"none\"); recommend adapt_passes >= 4 or flux_bounds for converged capacitance"
+        };
+        diag.push_warning("uncertified_spatial_discretization", DiagnosticSeverity::Warning, msg);
+    }
+}
+
+fn maybe_warn_quarter_point_order_1(spec: &Problem, mesh_has_qp: bool, diag: &mut DfsDiag, log: &mut Vec<String>) {
+    if spec.order < 2 && (spec.singular_edges == "quarter_point" || mesh_has_qp) {
+        let msg = "singular_edges='quarter_point' has no effect at order=1 (Barsoum quarter-point enrichment requires P2 mid-edge nodes); set order=2 to enable quarter-point enrichment";
+        diag.push_warning("quarter_point_requires_order_2", DiagnosticSeverity::Warning, msg);
+        log.push(msg.to_string());
     }
 }
 
@@ -1456,7 +1465,9 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
             scalars.push(amr.scalar());
         }
         scalars.push(tls.scalar());
-        maybe_warn_uncertified_spatial_discretization(spec, &mut diag);
+        maybe_warn_uncertified_spatial_discretization(spec, m_work.dim, !tls.sheet_labels.is_empty(), &mut diag);
+        let mut log: Vec<String> = solver_note.into_iter().collect();
+        maybe_warn_quarter_point_order_1(spec, mesh.has_qp(), &mut diag, &mut log);
         let (diagnostics, error_budget) = diag.finish();
         return Ok(SolveResult {
             physics: "dfs".into(),
@@ -1466,7 +1477,7 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
             solutions: vec![Solution { label: "stationary".into(), fields, cell_fields, ..Default::default() }],
             scalars,
             mode_scalars: Vec::new(),
-            log: solver_note.into_iter().collect(),
+            log,
             seconds: t0.elapsed().as_secs_f64(),
             dofs: asm.k.nrows(),
             diagnostics: Some(diagnostics),
@@ -1784,7 +1795,8 @@ pub fn solve_electrostatics_with_source_and_robin<const D: usize, S: SourceField
     };
     scalars.push(cap_data.scalar());
     scalars.push(tls.scalar());
-    maybe_warn_uncertified_spatial_discretization(spec, &mut diag);
+    maybe_warn_uncertified_spatial_discretization(spec, m_work.dim, !tls.sheet_labels.is_empty(), &mut diag);
+    maybe_warn_quarter_point_order_1(spec, mesh.has_qp(), &mut diag, &mut log);
     let (diagnostics, error_budget) = diag.finish();
 
     Ok(SolveResult {
@@ -1988,6 +2000,8 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
 
     let t0 = Instant::now();
     let order = spec.order;
+    let mesh_has_qp_raw =
+        matches!(mesh, Mesh::D2(m) if !m.qp_edges.is_empty()) || matches!(mesh, Mesh::D3(m) if !m.qp_edges.is_empty());
     let (mixed, qp_info, already_qp) = if mesh.is_pure_simplex()
         && (spec.singular_edges == "quarter_point"
             || matches!(mesh, Mesh::D2(m) if !m.qp_edges.is_empty())
@@ -2230,7 +2244,9 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
             ));
         }
         scalars.push(tls.scalar());
-        maybe_warn_uncertified_spatial_discretization(spec, &mut diag);
+        maybe_warn_uncertified_spatial_discretization(spec, mixed.dim, !tls.sheet_labels.is_empty(), &mut diag);
+        let mut log: Vec<String> = solver_note.into_iter().collect();
+        maybe_warn_quarter_point_order_1(spec, mesh_has_qp_raw, &mut diag, &mut log);
         let (diagnostics, error_budget) = diag.finish();
         return Ok(SolveResult {
             physics: "dfs".into(),
@@ -2240,7 +2256,7 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
             solutions: vec![Solution { label: "stationary".into(), fields, cell_fields, ..Default::default() }],
             scalars,
             mode_scalars: Vec::new(),
-            log: solver_note.into_iter().collect(),
+            log,
             seconds: t0.elapsed().as_secs_f64(),
             dofs: n,
             diagnostics: Some(diagnostics),
@@ -2462,7 +2478,8 @@ pub fn solve_electrostatics_mixed(mesh: &Mesh, spec: &Problem) -> Result<SolveRe
     };
     scalars.push(cap_data.scalar());
     scalars.push(tls.scalar());
-    maybe_warn_uncertified_spatial_discretization(spec, &mut diag);
+    maybe_warn_uncertified_spatial_discretization(spec, mixed.dim, !tls.sheet_labels.is_empty(), &mut diag);
+    maybe_warn_quarter_point_order_1(spec, mesh_has_qp_raw, &mut diag, &mut log);
     let (diagnostics, error_budget) = diag.finish();
 
     Ok(SolveResult {

@@ -42,8 +42,8 @@ source = [
 form = "strain_charge"
 unit = "pC/N"
 d11 = 2.31
-d14 = -0.727
-source = { cite = "APPROXIMATE Bechmann 1958 right-handed alpha-quartz piezoelectric constants (d11 = 2.31, d14 = -0.727 pC/N)", doi = "10.1103/PhysRev.110.1060" }
+d14 = 0.727
+source = { cite = "R. Bechmann, Elastic and piezoelectric constants of alpha-quartz, Phys. Rev. 110, 1060-1061 (1958): right-handed class 32 IEEE-1987 convention consistent with c14 = -17.91 GPa (d11 = 2.31, d14 = +0.727 pC/N -> e11 = +0.1712, e14 = -0.0406 C/m^2)", doi = "10.1103/PhysRev.110.1060", verified = "2026-12-21" }
 
 [photoelastic]
 wavelength = "589 nm"
