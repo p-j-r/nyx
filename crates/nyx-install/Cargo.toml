@@ -35,7 +35,7 @@ flate2 = { workspace = true }
 zip = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
 eframe = { version = "0.37", optional = true, default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
-rfd = { version = "0.17", optional = true }
+rfd = { version = "0.18", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
