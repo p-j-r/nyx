@@ -412,32 +412,48 @@ fn structured_layers_have_the_labels_areas_and_walls_of_the_inline_ones() {
         !st.domains("air*").is_empty()
             && st.pml_materials(3.0).len() == inline.pml_materials(3.0).len()
     );
-    // every outer edge has exactly one facet, interior edges none, and the facets carry the labels of the inline mesh's walls
-    let mut count = std::collections::HashMap::new();
+    // every outer edge has one facet, interior edges only when separating distinct domains (P3), and the facets carry the inline mesh's labels
+    let mut owners: std::collections::HashMap<(u32, u32), Vec<i32>> =
+        std::collections::HashMap::new();
     for c in 0..st_md.n_cells() {
         let v = st_md.cell(c);
         let nv = v.len();
+        let dom = st_md.cell_labels[c];
         for k in 0..nv {
             let (a, b) = (v[k].min(v[(k + 1) % nv]), v[k].max(v[(k + 1) % nv]));
-            *count.entry((a, b)).or_insert(0usize) += 1;
+            owners.entry((a, b)).or_default().push(dom);
         }
     }
     let mut seen = BTreeSet::new();
+    let mut st_outer = BTreeSet::new();
     for f in 0..st_md.n_facets() {
         let v = st_md.facet(f);
         let key = (v[0].min(v[1]), v[0].max(v[1]));
-        assert_eq!(count[&key], 1, "a facet on an interior edge");
+        let cell_doms = &owners[&key];
+        assert!(
+            cell_doms.len() == 1 || (cell_doms.len() == 2 && cell_doms[0] != cell_doms[1]),
+            "a facet on a same-domain interior edge"
+        );
+        if cell_doms.len() == 1 {
+            st_outer.insert(st_md.facet_labels[f]);
+        }
         assert!(seen.insert(key), "a facet twice");
     }
     assert_eq!(
-        seen.len(),
-        count.values().filter(|&&n| n == 1).count(),
+        seen.iter().filter(|k| owners[*k].len() == 1).count(),
+        owners.values().filter(|o| o.len() == 1).count(),
         "an outer edge without a facet"
     );
-    assert_eq!(
-        st_md.boundary_labels().into_iter().collect::<BTreeSet<_>>(),
-        labels(&inline.mesh).1,
-        "the same boundary numbers"
+    let inline_ext = inline.mesh.exterior_facets();
+    let inline_outer: BTreeSet<i32> = (0..inline.mesh.n_facets())
+        .filter(|&f| inline_ext[f])
+        .map(|f| inline.mesh.facet_labels[f])
+        .collect();
+    assert_eq!(st_outer, inline_outer, "the same outer boundary numbers");
+    let st_all: BTreeSet<i32> = st_md.boundary_labels().into_iter().collect();
+    assert!(
+        st_all.is_subset(&labels(&inline.mesh).1),
+        "structured facet labels are a subset of inline labels"
     );
     // four layers across the thickness on the right: the x coordinates beyond the window are 4 distinct values
     let mut xs: Vec<f64> = (0..st_md.n_points())

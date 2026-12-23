@@ -15,6 +15,10 @@ updates:
       # shares a single wgpu/naga graph and doesn't break release builds on upstream API changes.
       - dependency-name: "wgpu"
         update-types: ["version-update:semver-major"]
+      # Hold egui_plot on 0.38.x (targeting egui/emath 0.37) until eframe 0.38 ships;
+      # egui_plot 0.39 pulls egui/emath 0.38 and splits the crate graph in crates/app.
+      - dependency-name: "egui_plot"
+        versions: [">= 0.39.0"]
     groups:
       monty:
         patterns:
