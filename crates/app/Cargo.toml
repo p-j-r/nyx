@@ -23,7 +23,7 @@ nyx-script = { path = "../nyx-script" }
 rayon = "1"
 eframe = "0.37"
 winit = { version = "0.30", default-features = false }
-rfd = "0.17"
+rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
 egui_plot = "0.38"
@@ -41,7 +41,7 @@ hdf5 = ["nyx-engine/hdf5"]
 gpu = ["nyx-engine/gpu"]
 
 [target."cfg(windows)".dependencies]
-muda = { version = "0.21.2", default-features = false }
+muda = { version = "0.22.3", default-features = false }
 raw-window-handle = "0.6"
 
 [target.'cfg(unix)'.dependencies]

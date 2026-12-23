@@ -1661,19 +1661,33 @@ fn extrude_with(
             + a[2] * (b[0] * c[1] - b[1] * c[0])
     };
     let sub3 = |a: [f64; 3], b: [f64; 3]| -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] };
+    let slab_dom = |c: usize, k: usize| -> i32 {
+        let (l, remap) = &layers[layer_of_slab[k]];
+        let base = m2.cell_labels[c];
+        l.fill
+            .or_else(|| remap.get(&base).copied())
+            .unwrap_or(base + l.domain_offset)
+    };
+    let mut edge_cells_2d: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
     let (mut cells, mut cell_labels) = (vec![], vec![]);
     for c in 0..m2.n_cells() {
-        let mut v = m2.cell(c).to_vec();
+        let raw_v = m2.cell(c);
+        for (a, b) in [
+            (raw_v[0], raw_v[1]),
+            (raw_v[1], raw_v[2]),
+            (raw_v[2], raw_v[0]),
+        ] {
+            edge_cells_2d
+                .entry((a.min(b), a.max(b)))
+                .or_default()
+                .push(c);
+        }
+        let mut v = raw_v.to_vec();
         v.sort_unstable();
         for k in 0..nslab {
             let (b0, b1, b2) = (id(v[0], k), id(v[1], k), id(v[2], k));
             let (t0, t1, t2) = (id(v[0], k + 1), id(v[1], k + 1), id(v[2], k + 1));
-            let (l, remap) = &layers[layer_of_slab[k]];
-            let base = m2.cell_labels[c];
-            let dom = l
-                .fill
-                .or_else(|| remap.get(&base).copied())
-                .unwrap_or(base + l.domain_offset);
+            let dom = slab_dom(c, k);
             for mut tet in [[b0, b1, b2, t2], [b0, b1, t1, t2], [b0, t0, t1, t2]] {
                 let (p0, p1, p2, p3) = (pt3(tet[0]), pt3(tet[1]), pt3(tet[2]), pt3(tet[3]));
                 if det3(sub3(p1, p0), sub3(p2, p0), sub3(p3, p0)) < 0.0 {
@@ -1696,7 +1710,16 @@ fn extrude_with(
     for f in 0..m2.n_facets() {
         let e = m2.facet(f);
         let (a, b) = (e[0].min(e[1]), e[0].max(e[1]));
+        let iface_pair = edge_cells_2d.get(&(a, b)).and_then(|owners| {
+            (owners.len() == 2 && m2.cell_labels[owners[0]] != m2.cell_labels[owners[1]])
+                .then(|| (owners[0], owners[1]))
+        });
         for k in 0..nslab {
+            if let Some((c0, c1)) = iface_pair {
+                if slab_dom(c0, k) == slab_dom(c1, k) {
+                    continue;
+                }
+            }
             facets.extend_from_slice(&[id(a, k), id(b, k), id(b, k + 1)]);
             facets.extend_from_slice(&[id(a, k), id(b, k + 1), id(a, k + 1)]);
             facet_labels.push(m2.facet_labels[f]);
