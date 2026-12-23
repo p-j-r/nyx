@@ -663,14 +663,14 @@ impl Native {
         }
         let clicked = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
         let (q, ctx) = (clicked.clone(), cc.egui_ctx.clone());
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
             if let Ok(i) = e.id().as_ref().parse::<usize>() {
                 if let Ok(mut v) = q.lock() {
                     v.push(i);
                 }
                 ctx.request_repaint();
             }
-        }));
+        })));
         // SAFETY: the handle comes from the live window of this creation context and passed `IsWindow`.
         unsafe {
             menu.init_for_hwnd_with_theme(hwnd, muda::MenuTheme::Auto)
