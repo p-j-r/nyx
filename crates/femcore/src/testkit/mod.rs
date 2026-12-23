@@ -18,11 +18,12 @@ use crate::mesh::SimplexMesh;
 
 fn relabel(mesh: &mut SimplexMesh, map: &[(&[i32], i32)]) {
     let old = mesh.facet_labels.clone();
+    let offset = map.iter().map(|(_, to)| *to).max().unwrap_or(0);
     for (f, l) in mesh.facet_labels.iter_mut().enumerate() {
         *l = map
             .iter()
             .find(|(from, _)| from.contains(&old[f]))
-            .map_or(old[f], |(_, to)| *to);
+            .map_or(offset + old[f], |(_, to)| *to);
     }
 }
 
