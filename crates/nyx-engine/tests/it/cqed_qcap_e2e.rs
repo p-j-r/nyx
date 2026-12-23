@@ -171,7 +171,9 @@ fn cqed_gds_sheet_qcap_solvers_extrapolation_promotion_and_reduction_e2e() {
     let guide = call(&mut e, "get_guide", json!({ "topic": "cqed" }));
     assert_eq!(guide["topic"], json!("cqed"));
     let guide_text = guide["text"].as_str().unwrap();
-    assert!(guide_text.len() > 500 && guide_text.len() < 3600);
+    // Ignore Windows CRLF `\r` bytes if checked out with autocrlf, matching `guide::tests`.
+    let guide_len = guide_text.bytes().filter(|&b| b != b'\r').count();
+    assert!(guide_len > 500 && guide_len < 3600, "cqed guide has {guide_len} non-CR bytes");
     assert!(guide_text.contains("import_gds") && guide_text.contains("capacitance_matrix"));
 
     // QFR-5: Import synthetic binary GDSII via `Engine::call("import_gds", ...)`
