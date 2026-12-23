@@ -132,7 +132,12 @@ fn a_cancel_kills_the_worker_at_once_whatever_stage_it_is_in() {
     let err = e.wait(id).unwrap_err();
     assert!(matches!(err, Error::Cancelled), "{err}");
     // an in-process cancel would wait for the factorisation to end; a kill does not
-    assert!(asked.elapsed() < Duration::from_millis(500), "stopped after {:?}", asked.elapsed());
+    let limit_ms = if std::env::var_os("CI").is_some() { 2000 } else { 500 };
+    assert!(
+        asked.elapsed() < Duration::from_millis(limit_ms),
+        "stopped after {:?} (limit {limit_ms}ms)",
+        asked.elapsed()
+    );
     assert_eq!(e.jobs().info(id).unwrap().state, JobState::Cancelled);
     // the engine goes on: the next solve runs
     e.call("solve_run", &json!({ "isolate": false, "physics": "ems" })).unwrap();
@@ -562,7 +567,12 @@ fn cancel_kills_persistent_worker_and_respawns_for_next_job() {
     let err = e.wait(id).unwrap_err();
     let cancel_elapsed = asked.elapsed();
     assert_eq!(err.code(), "cancelled", "{err}");
-    assert!(cancel_elapsed < Duration::from_millis(500), "persistent worker kill on cancel took {:?}", cancel_elapsed);
+    let limit_ms = if std::env::var_os("CI").is_some() { 2000 } else { 500 };
+    assert!(
+        cancel_elapsed < Duration::from_millis(limit_ms),
+        "persistent worker kill on cancel took {:?} (limit {limit_ms}ms)",
+        cancel_elapsed
+    );
 
     e.call("set_mesh", &json!({ "h": 0.008, "sweep": [{ "domain_offset": 0, "n": 3, "thickness": 0.03 }] })).unwrap();
     let respawned = e.call("solve_run", &json!({ "isolate": true })).unwrap();

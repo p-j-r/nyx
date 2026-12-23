@@ -8,3 +8,5 @@ formal/lean-toolchain text eol=lf
 formal/**/lean-toolchain text eol=lf
 *.elf binary
 *.bin binary
+# Keep embedded guide cards LF so include_str! byte counts match across Linux and Windows
+crates/nyx-engine/cards/*.md text eol=lf
