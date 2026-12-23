@@ -657,11 +657,18 @@ fn multi_slot_concurrent_execution_and_scout_first_same_band_unlock() {
 
     let ws2_c = ws2.clone();
     let runner2 = std::thread::spawn(move || run_queue(&ws2_c, &opts2).unwrap());
-    wait_for("scout #1 starts solo", 30, || state_of(&q2, &s1) == "running");
-    assert!(
-        q2.runner_status().is_some_and(|st| st.active_slots == 1),
-        "Scout-First must keep slots at 1 while unestimated scout runs"
-    );
+    let mut scout_status = None;
+    wait_for("scout #1 starts solo", 30, || {
+        if let Some(st) = q2.runner_status() {
+            if st.slots.iter().any(|sl| sl.id == s1) {
+                scout_status = Some(st);
+                return true;
+            }
+        }
+        false
+    });
+    let st = scout_status.expect("runner_status containing scout #1");
+    assert_eq!(st.active_slots, 1, "Scout-First must keep slots at 1 while unestimated scout runs (got {st:?})");
     wait_for("after scout finishes, s2 and s3 unlock multi-slot concurrency", 90, || {
         state_of(&q2, &s1) == "done" && q2.runner_status().is_some_and(|st| st.active_slots == 2)
     });
