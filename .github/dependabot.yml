@@ -4,19 +4,28 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+      day: "monday"
     open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
     ignore:
       # Pinned in lockstep to the exact parser version used by monty (see crates/nyx-script/Cargo.toml).
       # Bump these manually only when monty itself moves to a newer ruff_* version.
       - dependency-name: "ruff_python_ast"
       - dependency-name: "ruff_python_parser"
       - dependency-name: "ruff_text_size"
+      # Transitive dep of monty-type-checking 1.7.0 / ty_python_core 0.0.21 (uses salsa_unstable);
+      # salsa 0.28.7 breaks ty_python_core's #[salsa::tracked(cycle_initial=...)] signature.
+      - dependency-name: "salsa*"
+        versions: [">= 0.28.6"]
       # Keep wgpu major version aligned with eframe/egui-wgpu (currently wgpu 30) so --features gpu
       # shares a single wgpu/naga graph and doesn't break release builds on upstream API changes.
       - dependency-name: "wgpu"
         update-types: ["version-update:semver-major"]
-      # Hold egui_plot on 0.38.x (targeting egui/emath 0.37) until eframe 0.38 ships;
-      # egui_plot 0.39 pulls egui/emath 0.38 and splits the crate graph in crates/app.
+      # Hold the egui stack on eframe 0.37 / egui_plot 0.38 until upgraded together in a dedicated PR;
+      # bumping either alone splits egui/emath across crates/app and crates/nyx-install.
+      - dependency-name: "eframe"
+        versions: [">= 0.38.0"]
       - dependency-name: "egui_plot"
         versions: [">= 0.39.0"]
     groups:
@@ -28,9 +37,28 @@ updates:
           - "eframe"
           - "egui*"
           - "epaint*"
+      cargo-minor-patch:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "monty*"
+          - "eframe"
+          - "egui*"
+          - "epaint*"
+          - "salsa*"
+        update-types:
+          - "minor"
+          - "patch"
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+      day: "monday"
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - "*"
