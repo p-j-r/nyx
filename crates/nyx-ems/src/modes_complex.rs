@@ -1862,6 +1862,65 @@ pub(crate) fn push_waveguide_cutoff_and_warnings(
     }
 }
 
+const COMPLEX_MODE_RESIDUAL_REJECT: f64 = 1e-6;
+
+struct PrunedComplexModesInfo {
+    dropped_unconverged: usize,
+    worst_dropped_residual: f64,
+}
+
+fn retain_complex_mode_indices(modes: &mut ModesC, mode_metrics: &mut Vec<WaveguideModeMetrics>, keep: &[usize]) {
+    modes.neff = keep.iter().map(|&i| modes.neff[i]).collect();
+    modes.et = keep.iter().map(|&i| modes.et[i].clone()).collect();
+    modes.phi = keep.iter().map(|&i| modes.phi[i].clone()).collect();
+    if !modes.et_left.is_empty() {
+        modes.et_left = keep.iter().map(|&i| modes.et_left[i].clone()).collect();
+    }
+    if !modes.phi_left.is_empty() {
+        modes.phi_left = keep.iter().map(|&i| modes.phi_left[i].clone()).collect();
+    }
+    if !modes.biorth_norms.is_empty() {
+        modes.biorth_norms = keep.iter().map(|&i| modes.biorth_norms[i]).collect();
+    }
+    modes.residuals = keep.iter().map(|&i| modes.residuals[i]).collect();
+    *mode_metrics = keep
+        .iter()
+        .map(|&i| {
+            std::mem::replace(
+                &mut mode_metrics[i],
+                WaveguideModeMetrics { vg: 0.0, comp_shares: [0.0; 3], domain_shares: Vec::new(), layer_fraction: 1.0 },
+            )
+        })
+        .collect();
+}
+
+fn record_complex_mode_prune_diag(
+    modes: &ModesC,
+    prune: &PrunedComplexModesInfo,
+    diag: &mut crate::diag::EmsDiag,
+    log: &mut Vec<String>,
+) {
+    if prune.dropped_unconverged > 0 {
+        let sev = if modes.neff.is_empty() { DiagnosticSeverity::Error } else { DiagnosticSeverity::Warning };
+        let msg = format!(
+            "dropped {} unconverged mode estimate(s) with residual > {COMPLEX_MODE_RESIDUAL_REJECT:.0e} (worst residual = {:.3e})",
+            prune.dropped_unconverged, prune.worst_dropped_residual
+        );
+        log.push(format!("warning [unconverged_modes_dropped]: {msg}"));
+        diag.push_warning("unconverged_modes_dropped", sev, &msg);
+    }
+    let kept_converged = !modes.residuals.is_empty()
+        && modes.residuals.iter().all(|&r| r.is_finite() && r <= COMPLEX_MODE_RESIDUAL_REJECT);
+    let diag_converged = if modes.neff.is_empty() && prune.dropped_unconverged > 0 {
+        false
+    } else if prune.dropped_unconverged > 0 {
+        kept_converged
+    } else {
+        modes.converged
+    };
+    diag.record_mode_residuals("shift_invert_complex", modes.residuals.clone(), diag_converged, Some(modes.restarts));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_modes_with_pml_expansion<F>(
     asm: &ModeAssemblyC,
@@ -1872,7 +1931,7 @@ fn solve_modes_with_pml_expansion<F>(
     min_neff: Option<f64>,
     max_neff: Option<f64>,
     mut compute_metrics: F,
-) -> Result<(ModesC, Vec<WaveguideModeMetrics>), String>
+) -> Result<(ModesC, Vec<WaveguideModeMetrics>, PrunedComplexModesInfo), String>
 where
     F: FnMut(&ModesC) -> Result<Vec<WaveguideModeMetrics>, String>,
 {
@@ -1884,14 +1943,16 @@ where
     let mut sess = ModeComplexSession::new(asm, target)?;
     let mut modes = sess.solve(n_ask, false)?;
     let mut mode_metrics = compute_metrics(&modes)?;
+    let res_ok = |r: f64| r.is_finite() && r <= COMPLEX_MODE_RESIDUAL_REJECT;
+    let filter_pass = |i: usize, m: &ModesC, met: &[WaveguideModeMetrics]| {
+        (!has_pml || met[i].layer_fraction < 0.25)
+            && min_neff.is_none_or(|mn| m.neff[i].re >= mn)
+            && max_neff.is_none_or(|mx| m.neff[i].re <= mx)
+    };
     if need_expansion && !modes.neff.is_empty() {
         let keep_indices = |m: &ModesC, met: &[WaveguideModeMetrics]| -> Vec<usize> {
             (0..m.neff.len())
-                .filter(|&i| {
-                    (!has_pml || met[i].layer_fraction < 0.25)
-                        && min_neff.is_none_or(|mn| m.neff[i].re >= mn)
-                        && max_neff.is_none_or(|mx| m.neff[i].re <= mx)
-                })
+                .filter(|&i| res_ok(m.residuals.get(i).copied().unwrap_or(0.0)) && filter_pass(i, m, met))
                 .take(n_modes)
                 .collect()
         };
@@ -1906,49 +1967,58 @@ where
             mode_metrics = compute_metrics(&modes)?;
             keep = keep_indices(&modes, &mode_metrics);
         }
-        if !keep.is_empty() || guided_filter_active {
-            modes.neff = keep.iter().map(|&i| modes.neff[i]).collect();
-            modes.et = keep.iter().map(|&i| modes.et[i].clone()).collect();
-            modes.phi = keep.iter().map(|&i| modes.phi[i].clone()).collect();
-            if !modes.et_left.is_empty() {
-                modes.et_left = keep.iter().map(|&i| modes.et_left[i].clone()).collect();
+        let mut dropped_unconverged = 0usize;
+        let mut worst_dropped_residual = 0.0_f64;
+        for i in 0..modes.neff.len() {
+            let r = modes.residuals.get(i).copied().unwrap_or(0.0);
+            if !res_ok(r) && (filter_pass(i, &modes, &mode_metrics) || !guided_filter_active) {
+                dropped_unconverged += 1;
+                if !r.is_finite() {
+                    worst_dropped_residual = f64::INFINITY;
+                } else if worst_dropped_residual.is_finite() {
+                    worst_dropped_residual = worst_dropped_residual.max(r);
+                }
             }
-            if !modes.phi_left.is_empty() {
-                modes.phi_left = keep.iter().map(|&i| modes.phi_left[i].clone()).collect();
-            }
-            if !modes.biorth_norms.is_empty() {
-                modes.biorth_norms = keep.iter().map(|&i| modes.biorth_norms[i]).collect();
-            }
-            modes.residuals = keep.iter().map(|&i| modes.residuals[i]).collect();
-            mode_metrics = keep
-                .into_iter()
-                .map(|i| {
-                    std::mem::replace(
-                        &mut mode_metrics[i],
-                        WaveguideModeMetrics {
-                            vg: 0.0,
-                            comp_shares: [0.0; 3],
-                            domain_shares: Vec::new(),
-                            layer_fraction: 1.0,
-                        },
-                    )
-                })
-                .collect();
-        } else {
-            modes.neff.truncate(n_modes);
-            modes.et.truncate(n_modes);
-            modes.phi.truncate(n_modes);
-            modes.et_left.truncate(n_modes);
-            modes.phi_left.truncate(n_modes);
-            modes.biorth_norms.truncate(n_modes);
-            modes.residuals.truncate(n_modes);
-            mode_metrics.truncate(n_modes);
         }
+        if !keep.is_empty() || guided_filter_active {
+            retain_complex_mode_indices(&mut modes, &mut mode_metrics, &keep);
+        } else {
+            let conv_keep: Vec<usize> = (0..modes.neff.len())
+                .filter(|&i| res_ok(modes.residuals.get(i).copied().unwrap_or(0.0)))
+                .take(n_modes)
+                .collect();
+            retain_complex_mode_indices(&mut modes, &mut mode_metrics, &conv_keep);
+        }
+        if asm.a1.is_some() && !asm.is_non_symmetric && !modes.neff.is_empty() {
+            sess.populate_backward_transpose(&mut modes)?;
+        }
+        return Ok((modes, mode_metrics, PrunedComplexModesInfo { dropped_unconverged, worst_dropped_residual }));
+    }
+    let mut dropped_unconverged = 0usize;
+    let mut worst_dropped_residual = 0.0_f64;
+    let mut conv_keep = Vec::with_capacity(modes.neff.len());
+    for i in 0..modes.neff.len() {
+        let r = modes.residuals.get(i).copied().unwrap_or(0.0);
+        if res_ok(r) {
+            if conv_keep.len() < n_modes {
+                conv_keep.push(i);
+            }
+        } else {
+            dropped_unconverged += 1;
+            if !r.is_finite() {
+                worst_dropped_residual = f64::INFINITY;
+            } else if worst_dropped_residual.is_finite() {
+                worst_dropped_residual = worst_dropped_residual.max(r);
+            }
+        }
+    }
+    if dropped_unconverged > 0 || conv_keep.len() < modes.neff.len() {
+        retain_complex_mode_indices(&mut modes, &mut mode_metrics, &conv_keep);
     }
     if asm.a1.is_some() && !asm.is_non_symmetric && !modes.neff.is_empty() {
         sess.populate_backward_transpose(&mut modes)?;
     }
-    Ok((modes, mode_metrics))
+    Ok((modes, mode_metrics, PrunedComplexModesInfo { dropped_unconverged, worst_dropped_residual }))
 }
 
 /// The modes of a `Modes` study in the complex solver: absorbing layers, lossy or complex materials, a crystal tilted against the guide.
@@ -1966,6 +2036,13 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
     if freq <= 0.0 || n_modes < 1 {
         return Err("frequency must be positive and at least one mode is needed".into());
     }
+    let prob_eff;
+    let problem = if problem.materials.has_conductive_loss() {
+        prob_eff = problem.with_conductive_loss_at(freq);
+        &prob_eff
+    } else {
+        problem
+    };
     let (eps, mu) = cell_materials(mesh, &problem.materials)?;
     let pml_table = EmPmlTable::from_simplex(mesh, &problem.materials, freq, true, false);
     let needs_quad_pml = pml_table.has_any()
@@ -2011,7 +2088,7 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
             problem.symmetry,
         )?
     };
-    let (modes, mode_metrics) = solve_modes_with_pml_expansion(
+    let (modes, mode_metrics, prune) = solve_modes_with_pml_expansion(
         &asm,
         target,
         n_modes,
@@ -2104,7 +2181,7 @@ pub fn solve_waveguide_complex(mesh: &Discretisation, problem: &Problem) -> Resu
         &mut log,
         &mut diag,
     );
-    diag.record_mode_residuals("shift_invert_complex", modes.residuals.clone(), modes.converged, Some(modes.restarts));
+    record_complex_mode_prune_diag(&modes, &prune, &mut diag, &mut log);
     let (diagnostics, error_budget) = diag.finish();
     let result = SolveResult {
         physics: "ems".into(),
@@ -2813,6 +2890,13 @@ pub fn solve_waveguide_complex_mixed(
     if freq <= 0.0 || n_modes < 1 {
         return Err("frequency must be positive and at least one mode is needed".into());
     }
+    let prob_eff;
+    let problem = if problem.materials.has_conductive_loss() {
+        prob_eff = problem.with_conductive_loss_at(freq);
+        &prob_eff
+    } else {
+        problem
+    };
     let mats_f = MixedCellMaterials::from_problem(mixed, problem)?;
     let cutoff = compute_cladding_cutoff_mixed(mixed, problem, &mats_f);
     let (eff_n_target, min_neff, max_neff) = resolve_guided_filter(problem, &cutoff, n_target, evanescent);
@@ -2820,7 +2904,7 @@ pub fn solve_waveguide_complex_mixed(
     let (asm, ned, phi_map) = assemble_modes_complex_mixed(mixed, problem, freq)?;
     let target = if evanescent { c(0.0, eff_n_target) } else { c(eff_n_target, 0.0) };
     let has_pml = problem.materials.has_pml();
-    let (modes, mode_metrics) = solve_modes_with_pml_expansion(
+    let (modes, mode_metrics, prune) = solve_modes_with_pml_expansion(
         &asm,
         target,
         n_modes,
@@ -2919,7 +3003,7 @@ pub fn solve_waveguide_complex_mixed(
         &mut log,
         &mut diag,
     );
-    diag.record_mode_residuals("shift_invert_complex", modes.residuals.clone(), modes.converged, Some(modes.restarts));
+    record_complex_mode_prune_diag(&modes, &prune, &mut diag, &mut log);
     let (diagnostics, error_budget) = diag.finish();
     Ok(SolveResult {
         physics: "ems".into(),
@@ -2961,7 +3045,12 @@ pub fn assemble_modes_complex_mixed(
     let k0 = 2.0 * std::f64::consts::PI * freq / C0;
     let k2 = c(k0 * k0, 0.0);
 
-    let mats = MixedCellMaterials::from_problem(mesh, problem)?;
+    let mats = if problem.materials.has_conductive_loss() {
+        let p_eff = problem.with_conductive_loss_at(freq);
+        MixedCellMaterials::from_problem(mesh, &p_eff)?
+    } else {
+        MixedCellMaterials::from_problem(mesh, problem)?
+    };
     let pml_table = EmPmlTable::from_mixed(mesh, &problem.materials, freq, true, false);
     let nc = mesh.n_cells();
     let mut eps_loc = Vec::with_capacity(nc);
@@ -3391,7 +3480,12 @@ pub(crate) fn compute_waveguide_2d_metrics_mixed(
     }
     let omega = (2.0 * std::f64::consts::PI * freq).max(1e-300);
     let k0 = omega / C0;
-    let mats = MixedCellMaterials::from_problem(mesh, problem)?;
+    let mats = if problem.materials.has_conductive_loss() {
+        let p_eff = problem.with_conductive_loss_at(freq);
+        MixedCellMaterials::from_problem(mesh, &p_eff)?
+    } else {
+        MixedCellMaterials::from_problem(mesh, problem)?
+    };
     let pml_cells: Vec<bool> = (0..mesh.n_cells())
         .map(|ci| problem.materials.pml.get(&mesh.cell_labels[ci]).is_some_and(Pml::is_active))
         .collect();

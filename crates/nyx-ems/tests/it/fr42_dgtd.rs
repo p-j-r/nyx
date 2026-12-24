@@ -223,6 +223,7 @@ fn broadband_s_parameters_match_frequency_domain_driven_across_telecom_band() {
             max_hdm_solves: 12,
             strict_prom_tol: false,
             seed_freqs_hz: Vec::new(),
+            store_fields_at: Vec::new(),
             solver: "direct".into(),
             blr_tol: 1e-6,
             sweep_mode: "auto".into(),

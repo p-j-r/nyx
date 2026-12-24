@@ -1132,6 +1132,7 @@ pub struct DrivenAssembly {
     pub max_hdm_solves: usize,
     pub strict_prom_tol: bool,
     pub seed_freqs_hz: Vec<f64>,
+    pub store_fields_at: Vec<f64>,
     pub solver: String,
     pub auto_ams_fallback: bool,
     pub(crate) init_warnings: Vec<DiagnosticWarning>,
@@ -1156,6 +1157,8 @@ pub struct DrivenAssembly {
     pub mu_inv: CellProp<C3>,
     pub mur_phys: CellProp<f64>,
     pub eps_phys_im: CellProp<[[f64; 3]; 3]>,
+    pub sigma_phys: CellProp<[[f64; 3]; 3]>,
+    pub has_conductive_loss: bool,
     pub pml_cells: Vec<bool>,
     pub pec_labels: Vec<i32>,
     pub surface_impedance: Vec<crate::problem::SurfaceImpedanceBc>,
@@ -1335,10 +1338,12 @@ impl DrivenAssembly {
     }
 
     pub(crate) fn effective_eps_im_at(&self, cell_labels: &[i32], freq_hz: f64) -> Option<CellProp<[[f64; 3]; 3]>> {
-        if self.domain_dispersions.is_empty() {
+        if self.domain_dispersions.is_empty() && !self.has_conductive_loss {
             return None;
         }
-        let w_c = c(2.0 * PI * freq_hz.max(1.0), 0.0);
+        let omega = 2.0 * PI * freq_hz.max(1.0);
+        let w_c = c(omega, 0.0);
+        let omega_eps0 = omega * crate::ibc::EPS0;
         let mut override_im: BTreeMap<i32, [[f64; 3]; 3]> = BTreeMap::new();
         for (&dom, disp) in &self.domain_dispersions {
             let t = disp.eval_tensor(w_c);
@@ -1354,7 +1359,17 @@ impl DrivenAssembly {
             .iter()
             .enumerate()
             .map(|(ci, dom)| {
-                override_im.get(dom).copied().unwrap_or_else(|| *self.eps_phys_im.get_cell(cell_labels, ci))
+                let mut im =
+                    override_im.get(dom).copied().unwrap_or_else(|| *self.eps_phys_im.get_cell(cell_labels, ci));
+                if self.has_conductive_loss {
+                    let sig = self.sigma_phys.get_cell(cell_labels, ci);
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            im[a][b] += sig[a][b] / omega_eps0;
+                        }
+                    }
+                }
+                im
             })
             .collect();
         Some(CellProp::from_cells(cells))
@@ -1568,6 +1583,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         max_hdm_solves,
         strict_prom_tol,
         seed_freqs_hz,
+        store_fields_at,
         solver,
         blr_tol,
         sweep_mode,
@@ -1871,6 +1887,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         if ij.c_ibc_full.nnz() > 0 {
             c_tot_r_full = c_tot_r_full.add_scaled(&ij.c_ibc_full, 1.0);
         }
+        init_warnings.extend(ij.diag_warnings.iter().cloned());
         for port in &mut ij.jj_ports {
             port.b_red = reduce_real_vec(&red, &port.b_full);
             port.k_jj_red = reduce_real_csr(&red, &pmat, &port.k_jj_red);
@@ -1907,6 +1924,12 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     if c_rad_full.nnz() > 0 {
         c_tot_r_full = c_tot_r_full.add_scaled(&c_rad_full, 1.0);
     }
+    let c_sigma_full = crate::cavity::assemble_sigma_damp_simplex(mesh, &ned, &problem.materials, &pml_cells);
+    if c_sigma_full.nnz() > 0 {
+        c_tot_r_full = c_tot_r_full.add_scaled(&c_sigma_full, 1.0);
+    }
+    let sigma_phys = crate::cavity::domain_sigma_prop(&mesh.cell_labels, &problem.materials);
+    let has_conductive_loss = problem.materials.has_conductive_loss();
     for wp in &mut waveports {
         if wp.interior_huygens.is_none() {
             if let Some(ref b_c_full) = wp.b_complex_full {
@@ -2168,6 +2191,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
             max_hdm_solves,
             strict_prom_tol,
             seed_freqs_hz,
+            store_fields_at,
             solver,
             auto_ams_fallback,
             init_warnings,
@@ -2189,6 +2213,8 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
             mu_inv: mats.mu_inv_0,
             mur_phys: mats.mur_phys,
             eps_phys_im: mats.eps_phys_im,
+            sigma_phys,
+            has_conductive_loss,
             pml_cells,
             pec_labels: problem.pec.clone(),
             surface_impedance: problem.surface_impedance.clone(),
@@ -2247,6 +2273,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         max_hdm_solves,
         strict_prom_tol,
         seed_freqs_hz,
+        store_fields_at,
         solver,
         auto_ams_fallback,
         init_warnings,
@@ -2268,6 +2295,8 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
         mu_inv: mats.mu_inv_0,
         mur_phys: mats.mur_phys,
         eps_phys_im: mats.eps_phys_im,
+        sigma_phys,
+        has_conductive_loss,
         pml_cells,
         pec_labels: problem.pec.clone(),
         surface_impedance: problem.surface_impedance.clone(),
@@ -3296,10 +3325,42 @@ fn excitation_records(
         .collect()
 }
 
-/// Frequency indices whose excitation fields are emitted: all when `n_freq * n_exc <= 8`, else the one nearest midband.
-fn excitation_field_freqs(freqs_hz: &[f64], n_exc: usize) -> BTreeSet<usize> {
+/// Maps requested `store_fields_at` frequencies (Hz) to deduplicated nearest indices in `freqs_hz`.
+fn resolve_store_field_indices(freqs_hz: &[f64], store_fields_at: &[f64]) -> (BTreeSet<usize>, Vec<DiagnosticWarning>) {
+    let mut out = BTreeSet::new();
+    let mut warnings = Vec::new();
+    if freqs_hz.is_empty() || store_fields_at.is_empty() {
+        return (out, warnings);
+    }
+    let f_lo = freqs_hz.iter().copied().fold(f64::INFINITY, f64::min);
+    let f_hi = freqs_hz.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    for &f_req in store_fields_at {
+        if let Some((idx, &f_best)) =
+            freqs_hz.iter().enumerate().min_by(|(_, a), (_, b)| (*a - f_req).abs().total_cmp(&(*b - f_req).abs()))
+        {
+            out.insert(idx);
+            if f_req < f_lo * (1.0 - 1e-3) || f_req > f_hi * (1.0 + 1e-3) {
+                warnings.push(DiagnosticWarning {
+                    code: "driven_snapshot_freq_snapped".into(),
+                    severity: DiagnosticSeverity::Info,
+                    message: format!(
+                        "store_fields_at frequency {f_req:.6e} Hz lies outside sweep range [{f_lo:.6e}, {f_hi:.6e}] Hz; storing nearest sweep frequency {f_best:.6e} Hz"
+                    ),
+                });
+            }
+        }
+    }
+    (out, warnings)
+}
+
+/// Frequency indices whose excitation fields are emitted: explicit `store_fields_at` if non-empty,
+/// else all when `n_freq * n_exc <= 8`, else the one nearest midband.
+fn excitation_field_freqs(freqs_hz: &[f64], n_exc: usize, store_fields_at: &[f64]) -> BTreeSet<usize> {
     if n_exc == 0 || freqs_hz.is_empty() {
         return BTreeSet::new();
+    }
+    if !store_fields_at.is_empty() {
+        return resolve_store_field_indices(freqs_hz, store_fields_at).0;
     }
     if freqs_hz.len() * n_exc <= 8 {
         return (0..freqs_hz.len()).collect();
@@ -3607,9 +3668,23 @@ fn eval_driven_sweep_pass(
     let mut circuit_rom: Option<CircuitRom> = None;
 
     let n_exc = asm.excitations.len();
-    let field_freqs = excitation_field_freqs(freqs_hz, n_exc);
-    let keep_all_port_fields = p_ports > 0 && n_exc == 0 && n_points <= 8;
-    let mut port_fields: Vec<(usize, Vec<C>)> = Vec::with_capacity(if keep_all_port_fields { n_points } else { 0 });
+    let has_explicit_snapshots = !asm.store_fields_at.is_empty();
+    let (explicit_snapshot_indices, snapshot_warnings) = resolve_store_field_indices(freqs_hz, &asm.store_fields_at);
+    diag.warnings.extend(snapshot_warnings);
+    let field_freqs = excitation_field_freqs(freqs_hz, n_exc, &asm.store_fields_at);
+    let keep_all_port_fields = !has_explicit_snapshots && p_ports > 0 && n_exc == 0 && n_points <= 8;
+    let store_port_indices: BTreeSet<usize> = if p_ports > 0 && n_exc == 0 {
+        if has_explicit_snapshots {
+            explicit_snapshot_indices
+        } else if keep_all_port_fields {
+            (0..n_points).collect()
+        } else {
+            BTreeSet::new()
+        }
+    } else {
+        BTreeSet::new()
+    };
+    let mut port_fields: Vec<(usize, Vec<C>)> = Vec::with_capacity(store_port_indices.len());
     let mut exc_records: Vec<Vec<ExcitationRecord>> = Vec::with_capacity(if n_exc > 0 { n_points } else { 0 });
     let exc_mesh = match (n_exc > 0, mesh) {
         (true, Some(m)) => Some(m),
@@ -3738,7 +3813,7 @@ fn eval_driven_sweep_pass(
                         rep_freq_idx = band.start + k_loc;
                         band_best_local = Some(k_loc);
                     }
-                    if keep_all_port_fields {
+                    if store_port_indices.contains(&(band.start + k_loc)) {
                         let mut x_k = prom.reconstruct_unscaled(&xr_band[k_loc][0]);
                         x_k.truncate(asm.nred);
                         port_fields.push((band.start + k_loc, x_k));
@@ -3959,10 +4034,8 @@ fn eval_driven_sweep_pass(
         };
         if p_ports > 0 {
             rep_x_red = fetch_port0_field(freqs_hz[rep_freq_idx])?;
-            if keep_all_port_fields {
-                for (k, &f_hz) in freqs_hz.iter().enumerate() {
-                    port_fields.push((k, fetch_port0_field(f_hz)?));
-                }
+            for &k in &store_port_indices {
+                port_fields.push((k, fetch_port0_field(freqs_hz[k])?));
             }
         }
         if let Some(m) = exc_mesh {
@@ -4105,7 +4178,8 @@ fn eval_driven_sweep_pass(
                 1 => s_k[0][0].norm(),
                 _ => s_k[1][0].norm(),
             };
-            if p_ports > 0 && (metric < min_s_metric || keep_all_port_fields) {
+            let want_store_k = store_port_indices.contains(&k);
+            if p_ports > 0 && (metric < min_s_metric || want_store_k) {
                 let x_red_k: Vec<C> =
                     y_cols[0].iter().take(asm.nred).zip(&asm.d_ruiz[..asm.nred]).map(|(&yi, &di)| yi * di).collect();
                 if metric < min_s_metric {
@@ -4113,7 +4187,7 @@ fn eval_driven_sweep_pass(
                     rep_freq_idx = k;
                     rep_x_red = x_red_k.clone();
                 }
-                if keep_all_port_fields {
+                if want_store_k {
                     port_fields.push((k, x_red_k));
                 }
             }
@@ -5006,6 +5080,7 @@ pub fn assemble_emw_driven_mixed(
         max_hdm_solves,
         strict_prom_tol,
         seed_freqs_hz,
+        store_fields_at,
         solver,
         blr_tol,
         sweep_mode,
@@ -5276,6 +5351,7 @@ pub fn assemble_emw_driven_mixed(
         if ij.c_ibc_full.nnz() > 0 {
             c_tot_r_full = c_tot_r_full.add_scaled(&ij.c_ibc_full, 1.0);
         }
+        init_warnings.extend(ij.diag_warnings.iter().cloned());
         for port in &mut ij.jj_ports {
             port.b_red = reduce_real_vec(&red, &port.b_full);
             port.k_jj_red = reduce_real_csr(&red, &pmat, &port.k_jj_red);
@@ -5312,6 +5388,12 @@ pub fn assemble_emw_driven_mixed(
     if c_rad_full.nnz() > 0 {
         c_tot_r_full = c_tot_r_full.add_scaled(&c_rad_full, 1.0);
     }
+    let c_sigma_full = crate::cavity::assemble_sigma_damp_mixed(mesh, &ned, &problem.materials, &pml_cells);
+    if c_sigma_full.nnz() > 0 {
+        c_tot_r_full = c_tot_r_full.add_scaled(&c_sigma_full, 1.0);
+    }
+    let sigma_phys = crate::cavity::domain_sigma_prop(&mesh.cell_labels, &problem.materials);
+    let has_conductive_loss = problem.materials.has_conductive_loss();
     for wp in &mut waveports {
         if wp.interior_huygens.is_none() {
             if let Some(ref b_c_full) = wp.b_complex_full {
@@ -5461,6 +5543,7 @@ pub fn assemble_emw_driven_mixed(
             max_hdm_solves,
             strict_prom_tol,
             seed_freqs_hz,
+            store_fields_at,
             solver,
             auto_ams_fallback,
             init_warnings,
@@ -5482,6 +5565,8 @@ pub fn assemble_emw_driven_mixed(
             mu_inv: mats.mu_inv_0,
             mur_phys: mats.mur_phys,
             eps_phys_im: mats.eps_phys_im,
+            sigma_phys,
+            has_conductive_loss,
             pml_cells,
             pec_labels: problem.pec.clone(),
             surface_impedance: problem.surface_impedance.clone(),
@@ -5636,6 +5721,7 @@ mod tests {
                 max_hdm_solves: 6,
                 strict_prom_tol: false,
                 seed_freqs_hz: Vec::new(),
+                store_fields_at: Vec::new(),
                 solver: solver.to_string(),
                 blr_tol: 0.0,
                 sweep_mode: "auto".into(),

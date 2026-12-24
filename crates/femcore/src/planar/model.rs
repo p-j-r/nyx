@@ -51,6 +51,10 @@ pub struct LayerPropInput {
     pub eps_r: f64,
     pub mu_r: f64,
     pub tan_delta: f64,
+    #[serde(default)]
+    pub sigma: f64,
+    #[serde(default)]
+    pub eps_tensor: Option<[[f64; 3]; 3]>,
 }
 
 impl Default for LayerPropInput {
@@ -59,6 +63,8 @@ impl Default for LayerPropInput {
             eps_r: 1.0,
             mu_r: 1.0,
             tan_delta: 0.0,
+            sigma: 0.0,
+            eps_tensor: None,
         }
     }
 }
@@ -396,12 +402,20 @@ impl PlanarModel {
                     l.z0, l.z1, prop.tan_delta
                 )));
             }
+            if !(prop.sigma.is_finite() && prop.sigma >= 0.0) {
+                return Err(PlanarBuildError::Invalid(format!(
+                    "layer '{name}' (z=[{:.3e}, {:.3e}]) has invalid sigma={}",
+                    l.z0, l.z1, prop.sigma
+                )));
+            }
             layers.push(DielectricLayer {
                 z0: l.z0,
                 z1: l.z1,
                 eps_r: prop.eps_r,
                 mu_r: prop.mu_r,
                 tan_delta: prop.tan_delta,
+                sigma: prop.sigma,
+                eps_tensor: prop.eps_tensor,
                 label: dom_opt,
                 name,
             });
@@ -413,20 +427,30 @@ impl PlanarModel {
         }
 
         // Outer half-spaces when !bottom_pec / !top_pec: ambient vacuum unless layer is tagged halfspace/inf.
-        let (bot_eps_r, bot_tan_delta) = if bottom_pec {
-            (1.0, 0.0)
+        let (bot_eps_r, bot_tan_delta, bot_sigma, bot_eps_tensor) = if bottom_pec {
+            (1.0, 0.0, 0.0, None)
         } else if is_halfspace_name(&layers[0].name) {
-            (layers[0].eps_r, layers[0].tan_delta)
+            (
+                layers[0].eps_r,
+                layers[0].tan_delta,
+                layers[0].sigma,
+                layers[0].eps_tensor,
+            )
         } else {
-            (1.0, 0.0)
+            (1.0, 0.0, 0.0, None)
         };
         let last_l = layers.last().expect("layers non-empty");
-        let (top_eps_r, top_tan_delta) = if top_pec {
-            (1.0, 0.0)
+        let (top_eps_r, top_tan_delta, top_sigma, top_eps_tensor) = if top_pec {
+            (1.0, 0.0, 0.0, None)
         } else if is_halfspace_name(&last_l.name) {
-            (last_l.eps_r, last_l.tan_delta)
+            (
+                last_l.eps_r,
+                last_l.tan_delta,
+                last_l.sigma,
+                last_l.eps_tensor,
+            )
         } else {
-            (1.0, 0.0)
+            (1.0, 0.0, 0.0, None)
         };
 
         // Lateral enclosure box bounds from overlay region AABBs.
@@ -447,8 +471,12 @@ impl PlanarModel {
             top_pec,
             bot_eps_r,
             bot_tan_delta,
+            bot_sigma,
             top_eps_r,
             top_tan_delta,
+            top_sigma,
+            top_eps_tensor,
+            bot_eps_tensor,
             box_bounds,
         };
 
@@ -1234,6 +1262,8 @@ mod tests {
                 eps_r: 9.8,
                 mu_r: 1.0,
                 tan_delta: 1.0e-4,
+                sigma: 0.0,
+                eps_tensor: None,
             },
         );
         layer_props.insert(
@@ -1242,6 +1272,8 @@ mod tests {
                 eps_r: 11.45,
                 mu_r: 1.0,
                 tan_delta: 2.0e-5,
+                sigma: 0.0,
+                eps_tensor: None,
             },
         );
         layer_props.insert(
@@ -1250,6 +1282,8 @@ mod tests {
                 eps_r: 1.0,
                 mu_r: 1.0,
                 tan_delta: 0.0,
+                sigma: 0.0,
+                eps_tensor: None,
             },
         );
 

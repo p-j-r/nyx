@@ -408,7 +408,7 @@ impl Physics for Ems {
             StudyDesc {
                 kind: "driven".into(),
                 name: "Driven frequency sweep".into(),
-                doc: "Driven frequency-domain multi-port S/Z/Y sweep on a 3D mesh with lumped and waveguide ports, accelerated by greedy Hermite/Galerkin reduced-order modeling.".into(),
+                doc: "Driven frequency-domain multi-port S/Z/Y sweep and scattered-field sweep on a 3D mesh with lumped, waveguide, and Floquet ports, accelerated by greedy Hermite/Galerkin reduced-order modeling or Adaptive AAA. By default, port sweeps retain field solutions at all frequencies when n_points <= 8 (and no analytical excitations are present), otherwise storing one representative solution at the sweep frequency minimizing |S11| (1-port) or |S21| (multi-port), and excitation sweeps retain all solutions when n_points * n_excitations <= 8 else nearest midband; set store_fields_at to capture field snapshots at specific sweep frequencies.".into(),
                 dims: Dims::Three,
                 params: vec![
                     ParamDesc::number("f_min", "Start frequency", "Hz", 4.0e9, "minimum sweep frequency (required unless freqs_hz is given)").range(Some(f64::MIN_POSITIVE), None),
@@ -419,6 +419,7 @@ impl Physics for Ems {
                     ParamDesc::integer("max_hdm_solves", "Maximum HDM solves", 16, 1, "maximum number of greedy full-order HDM anchor factorizations during PROM sweep").range(Some(1.0), Some(64.0)),
                     ParamDesc::boolean("strict_prom_tol", "Strict PROM tolerance", false, "return an error if max_prom_residual still exceeds prom_tol after max_hdm_solves"),
                     ParamDesc::numbers("seed_freqs_hz", "Seed anchor frequencies", "Hz", "optional initial PROM anchor frequencies merged with [f_min, f_mid, f_max]"),
+                    ParamDesc::numbers("store_fields_at", "Store field snapshots at frequencies", "Hz", "optional list of frequencies (Hz) at which to retain full 3D field solutions (each mapped to the nearest sweep frequency)"),
                     ParamDesc::choice(
                         "solver",
                         "Linear solver backend",
@@ -1141,7 +1142,7 @@ impl Physics for Ems {
             BcDesc {
                 kind: "surface_impedance".into(),
                 name: "Superconducting / resistive surface impedance".into(),
-                doc: "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 or `copper_foil` is set (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)) with optional Hammerstad-Jensen or Huray surface-roughness resistance scaling. When `material` or inline BCS parameters (`tc`, `gap_0_eV`, `lambda_l`, `xi_0`, `mean_free_path`, `sigma_n`, `dynes_gamma_eV`, `r_res`, `x_qp_floor`) are supplied, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.".into(),
+                doc: "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 or `copper_foil` is set (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)) with optional Hammerstad-Jensen or Huray surface-roughness resistance scaling. When `material` or inline BCS parameters (`tc`, `gap_0_eV`, `lambda_l`, `xi_0`, `mean_free_path`, `sigma_n`, `dynes_gamma_eV`, `r_res`, `x_qp_floor`) are supplied, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`. For kinetic-inductance sheets (`L_k_sq > 0`) in `direct` mode, resolve strips and gaps with at least 4 elements across strip width at order 1 (at least 2 at order 2), or use `ibc_mode = \"perturbative\"` / `\"auto\"` when `L_k_sq / mu_0` is much smaller than the strip width.".into(),
                 applies: Applies::Boundary,
                 params: vec![
                     ParamDesc::number("L_k_sq", "Sheet kinetic inductance", "H/sq", 0.0, "sheet kinetic inductance per square").range(Some(0.0), None),
@@ -1380,6 +1381,7 @@ impl Physics for Ems {
             PropDesc::new("eps_r", "Relative permittivity", "", Tensor, &[], Some(1.0)),
             PropDesc::new("eps_r_im", "Imaginary permittivity", "", Tensor, &[], Some(0.0)),
             PropDesc::new("loss_tangent", "Dielectric loss tangent", "", Tensor, &[], Some(0.0)),
+            PropDesc::new("sigma", "Bulk electrical conductivity", "S/m", Tensor, &[], Some(0.0)),
             PropDesc::new("mu_r", "Relative permeability", "", Scalar, &[], Some(1.0)),
             PropDesc::new(
                 "djordjevic_sarkar",
@@ -1814,7 +1816,7 @@ impl Physics for Ems {
                 });
             let lam = f_ref.filter(|f| *f > 0.0 && f.is_finite()).map(|f| C0 / f);
             match nyx_physics::decode::materials_by_region(spec, library, lam, &self.properties()) {
-                Ok((_, mats)) => mats.has_complex_permittivity(),
+                Ok((_, mats)) => mats.has_complex_permittivity() || mats.has_conductive_loss(),
                 Err(_) => true,
             }
         };

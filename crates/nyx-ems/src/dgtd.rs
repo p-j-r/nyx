@@ -2191,12 +2191,11 @@ pub fn assemble_dgtd(mesh: &Mesh, problem: &Problem) -> Result<DgtdAssembly, Str
             [[mur, 0.0, 0.0], [0.0, mur, 0.0], [0.0, 0.0, mur]]
         };
 
-        let sigma_scalar = problem.materials.get(dom, "sigma").unwrap_or(0.0);
+        let sig_t = problem.materials.sigma_tensor(dom);
         let mut sig = [[0.0; 3]; 3];
         for a in 0..3 {
-            sig[a][a] += sigma_scalar;
             for b in 0..3 {
-                sig[a][b] += omega_ref * EPS0 * eps_im[a][b];
+                sig[a][b] += sig_t[a][b] + omega_ref * EPS0 * eps_im[a][b];
             }
         }
         // Gyrotropic skew-symmetric off-diagonal coupling g x E (FR-34)

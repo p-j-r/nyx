@@ -67,6 +67,8 @@ fn build_sapphire_strip_model(
             eps_r: 9.8,
             mu_r: 1.0,
             tan_delta: 0.0,
+            sigma: 0.0,
+            eps_tensor: None,
         },
         DielectricLayer {
             name: "air".into(),
@@ -76,6 +78,8 @@ fn build_sapphire_strip_model(
             eps_r: 1.0,
             mu_r: 1.0,
             tan_delta: 0.0,
+            sigma: 0.0,
+            eps_tensor: None,
         },
     ];
     let stack = LayeredStack {
@@ -85,8 +89,12 @@ fn build_sapphire_strip_model(
         top_pec,
         bot_eps_r: 1.0,
         bot_tan_delta: 0.0,
+        bot_sigma: 0.0,
         top_eps_r: 1.0,
         top_tan_delta: 0.0,
+        top_sigma: 0.0,
+        top_eps_tensor: None,
+        bot_eps_tensor: None,
         box_bounds,
     };
     PlanarModel::from_mesh_2d(
@@ -201,6 +209,8 @@ fn build_two_island_model(nx_each: usize, ny: usize) -> (PlanarModel, f64) {
             eps_r: 9.8,
             mu_r: 1.0,
             tan_delta: 0.0,
+            sigma: 0.0,
+            eps_tensor: None,
         },
         DielectricLayer {
             name: "air".into(),
@@ -210,6 +220,8 @@ fn build_two_island_model(nx_each: usize, ny: usize) -> (PlanarModel, f64) {
             eps_r: 1.0,
             mu_r: 1.0,
             tan_delta: 0.0,
+            sigma: 0.0,
+            eps_tensor: None,
         },
     ];
     let stack = LayeredStack {
@@ -219,8 +231,12 @@ fn build_two_island_model(nx_each: usize, ny: usize) -> (PlanarModel, f64) {
         top_pec: true,
         bot_eps_r: 1.0,
         bot_tan_delta: 0.0,
+        bot_sigma: 0.0,
         top_eps_r: 1.0,
         top_tan_delta: 0.0,
+        top_sigma: 0.0,
+        top_eps_tensor: None,
+        bot_eps_tensor: None,
         box_bounds: Some(([0.0, a], [0.0, b])),
     };
     let pm = PlanarModel::from_mesh_2d(&m2, &BTreeSet::from([1]), stack, true, &PlanarModelOptions::default()).unwrap();
@@ -505,4 +521,170 @@ fn planar_ie_zero_ulp_determinism_across_threads() {
             "0-ULP planar_ie determinism mismatch at word {idx}: NYX_THREADS=1 ({a:#018x}) != NYX_THREADS=4 ({b:#018x})"
         );
     }
+}
+
+#[test]
+fn w3_planar_ie_gap_port_excision_and_shorted_warning() {
+    // 300 um outer square loop on sheet_label=1 with a 20 um gap filled by gap-port sheet_label=2.
+    // Loop occupies [0, 300 um]^2 minus [40, 260 um]^2 on a structured 15x15 grid (20 um step) inside a 1.2 mm box.
+    // Bottom arm at y = 0..20 um has x = 140..160 um tagged as gap sheet (label 2); all other loop arms have label 1.
+    let step = 20.0e-6;
+    let ox = 450.0e-6;
+    let oy = 450.0e-6;
+    let box_len = 1.2e-3;
+    let h_sub = 250.0e-6;
+    let h_air = 1.0e-3;
+    let n = 15usize;
+    let mut pts = Vec::with_capacity((n + 1) * (n + 1) * 2);
+    for iy in 0..=n {
+        for ix in 0..=n {
+            pts.push(ox + ix as f64 * step);
+            pts.push(oy + iy as f64 * step);
+        }
+    }
+    let stride = (n + 1) as u32;
+    let mut cells = Vec::new();
+    let mut clabs_split = Vec::new();
+    let mut clabs_shorted = Vec::new();
+    for iy in 0..n {
+        for ix in 0..n {
+            let in_loop = ix < 1 || ix + 1 == n || iy < 1 || iy + 1 == n;
+            if !in_loop {
+                continue;
+            }
+            let a = (iy as u32) * stride + (ix as u32);
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            let is_gap = iy == 0 && ix == n / 2;
+            let lab = if is_gap { 2 } else { 1 };
+            cells.extend_from_slice(&[a, b, d, a, d, c]);
+            clabs_split.push(lab);
+            clabs_split.push(lab);
+            clabs_shorted.push(1);
+            clabs_shorted.push(1);
+        }
+    }
+
+    let layers = vec![
+        DielectricLayer {
+            name: "sapphire".into(),
+            label: Some(1),
+            z0: 0.0,
+            z1: h_sub,
+            eps_r: 9.8,
+            mu_r: 1.0,
+            tan_delta: 0.0,
+            sigma: 0.0,
+            eps_tensor: None,
+        },
+        DielectricLayer {
+            name: "air".into(),
+            label: Some(2),
+            z0: h_sub,
+            z1: h_sub + h_air,
+            eps_r: 1.0,
+            mu_r: 1.0,
+            tan_delta: 0.0,
+            sigma: 0.0,
+            eps_tensor: None,
+        },
+    ];
+    let stack = LayeredStack {
+        layers,
+        z_sheet: h_sub,
+        bottom_pec: true,
+        top_pec: true,
+        bot_eps_r: 1.0,
+        bot_tan_delta: 0.0,
+        bot_sigma: 0.0,
+        top_eps_r: 1.0,
+        top_tan_delta: 0.0,
+        top_sigma: 0.0,
+        top_eps_tensor: None,
+        bot_eps_tensor: None,
+        box_bounds: Some(([0.0, box_len], [0.0, box_len])),
+    };
+
+    let m_split = SimplexMesh::new(2, pts.clone(), cells.clone(), clabs_split, Vec::new(), Vec::new());
+    let pm_split = PlanarModel::from_mesh_2d(
+        &m_split,
+        &BTreeSet::from([1, 2]),
+        stack.clone(),
+        true,
+        &PlanarModelOptions::default(),
+    )
+    .unwrap();
+
+    struct LoopTable;
+    impl LabelResolver for LoopTable {
+        fn domains(&self, r: &str) -> Result<Vec<i32>, Error> {
+            match r {
+                "sapphire" => Ok(vec![1]),
+                _ => Err(Error::invalid(r)),
+            }
+        }
+        fn boundaries(&self, s: &str) -> Result<Vec<i32>, Error> {
+            match s {
+                "cond" => Ok(vec![1]),
+                "gap_port" => Ok(vec![2]),
+                _ => Err(Error::invalid(s)),
+            }
+        }
+    }
+
+    let mut spec = ProblemSpec::new("ems", 1, "planar_ie");
+    spec.study.params = json!({
+        "f_min": 5.0e9,
+        "f_max": 10.0e9,
+        "n_points": 3,
+        "sweep_mode": "uniform",
+        "solver": "direct",
+        "grid_nx": 64,
+        "grid_ny": 64,
+    });
+    spec.materials.insert("sapphire".into(), MaterialAssign::Props([("eps_r".into(), 9.8)].into()));
+    spec.bcs.push(BcSpec {
+        on: "gap_port".into(),
+        kind: "lumped_port".into(),
+        params: json!({
+            "name": "p1",
+            "Z_0": 50.0,
+            "direction": [1.0, 0.0, 0.0],
+        }),
+    });
+
+    let empty = empty_3d_placeholder();
+    let mut ctx_split = Ctx::new(&LoopTable);
+    ctx_split.planar_model = Some(Arc::new(pm_split));
+    let res_split = Ems.solve(&empty, &spec, &mut ctx_split).unwrap();
+    let dp_split = DrivenPortData::of(&res_split).unwrap();
+    let z11_re = dp_split.z_matrix[0][0][0][0];
+    let z11_im = dp_split.z_matrix[0][0][0][1];
+    assert!(
+        z11_im > 1.0 && z11_re.abs() < 1e-6,
+        "excised gap port across 300 um loop must give inductive Im(Z11) > 1 Ohm (not shorted): Z11={z11_re:.4}+i{z11_im:.4}"
+    );
+    let diag_split = res_split.diagnostics.as_ref().unwrap();
+    assert!(
+        !diag_split.warnings.iter().any(|w| w.code == "planar_ie_port_shorted_by_metal"),
+        "excised gap port should not warn about metal short: {:?}",
+        diag_split.warnings
+    );
+
+    // Now test a deliberately shorted single-sheet port placed directly across metal (sheet_label=1 only).
+    let m_short = SimplexMesh::new(2, pts, cells, clabs_shorted, Vec::new(), Vec::new());
+    let pm_short =
+        PlanarModel::from_mesh_2d(&m_short, &BTreeSet::from([1]), stack, true, &PlanarModelOptions::default()).unwrap();
+    let mut spec_short = spec;
+    spec_short.bcs[0].on = "cond".into();
+    let mut ctx_short = Ctx::new(&LoopTable);
+    ctx_short.planar_model = Some(Arc::new(pm_short));
+    let res_short = Ems.solve(&empty, &spec_short, &mut ctx_short).unwrap();
+    let diag_short = res_short.diagnostics.as_ref().unwrap();
+    assert!(
+        diag_short.warnings.iter().any(|w| w.code == "planar_ie_port_shorted_by_metal"),
+        "single-sheet metal-shorted port must emit planar_ie_port_shorted_by_metal warning: {:?}",
+        diag_short.warnings
+    );
 }

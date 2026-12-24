@@ -793,6 +793,13 @@ pub fn assemble_eme(mesh: &Mesh, problem: &Problem) -> Result<EmeAssembly, Strin
     if !mesh.is_pure_simplex() {
         return Err("unsupported: EME requires a pure-simplex mesh without Quad, Prism, or Hex cells".into());
     }
+    let prob_eff;
+    let problem = if problem.materials.has_conductive_loss() {
+        prob_eff = problem.with_conductive_loss_at(freq);
+        &prob_eff
+    } else {
+        problem
+    };
     let d3 = discretise(mesh).map_err(|e| e.to_string())?;
     let (lo3, hi3) = d3.bbox();
     let [y0, y1] = y_range.unwrap_or([lo3[1], hi3[1]]);

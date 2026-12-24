@@ -441,7 +441,7 @@
     },
     {
       "applies": "boundary",
-      "doc": "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 or `copper_foil` is set (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)) with optional Hammerstad-Jensen or Huray surface-roughness resistance scaling. When `material` or inline BCS parameters (`tc`, `gap_0_eV`, `lambda_l`, `xi_0`, `mean_free_path`, `sigma_n`, `dynes_gamma_eV`, `r_res`, `x_qp_floor`) are supplied, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.",
+      "doc": "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 or `copper_foil` is set (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)) with optional Hammerstad-Jensen or Huray surface-roughness resistance scaling. When `material` or inline BCS parameters (`tc`, `gap_0_eV`, `lambda_l`, `xi_0`, `mean_free_path`, `sigma_n`, `dynes_gamma_eV`, `r_res`, `x_qp_floor`) are supplied, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`. For kinetic-inductance sheets (`L_k_sq > 0`) in `direct` mode, resolve strips and gaps with at least 4 elements across strip width at order 1 (at least 2 at order 2), or use `ibc_mode = \"perturbative\"` / `\"auto\"` when `L_k_sq / mu_0` is much smaller than the strip width.",
       "kind": "surface_impedance",
       "name": "Superconducting / resistive surface impedance",
       "params": [
@@ -3656,6 +3656,14 @@
       "unit": ""
     },
     {
+      "default": 0.0,
+      "kind": "tensor",
+      "label": "Bulk electrical conductivity",
+      "name": "sigma",
+      "needed_by": [],
+      "unit": "S/m"
+    },
+    {
       "default": 1.0,
       "kind": "scalar",
       "label": "Relative permeability",
@@ -4518,7 +4526,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 or `copper_foil` is set (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)) with optional Hammerstad-Jensen or Huray surface-roughness resistance scaling. When `material` or inline BCS parameters (`tc`, `gap_0_eV`, `lambda_l`, `xi_0`, `mean_free_path`, `sigma_n`, `dynes_gamma_eV`, `r_res`, `x_qp_floor`) are supplied, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`.",
+              "description": "Kinetic-inductance, resistive, or normal-metal skin-effect sheet impedance Z_s = R_s + i omega L_k_sq on a 2D sheet or boundary face. When `sigma` > 0 or `copper_foil` is set (or `material` names a normal conductor carrying bulk conductivity), evaluates Z_s(omega) = (1 + i) sqrt(omega mu_0 mu_r / (2 sigma)) with optional Hammerstad-Jensen or Huray surface-roughness resistance scaling. When `material` or inline BCS parameters (`tc`, `gap_0_eV`, `lambda_l`, `xi_0`, `mean_free_path`, `sigma_n`, `dynes_gamma_eV`, `r_res`, `x_qp_floor`) are supplied, evaluates arbitrary-purity BCS surface impedance at `(temperature, thickness, f_ref, film_model)`. For kinetic-inductance sheets (`L_k_sq > 0`) in `direct` mode, resolve strips and gaps with at least 4 elements across strip width at order 1 (at least 2 at order 2), or use `ibc_mode = \"perturbative\"` / `\"auto\"` when `L_k_sq / mu_0` is much smaller than the strip width.",
               "properties": {
                 "kind": {
                   "const": "surface_impedance"
@@ -6527,6 +6535,43 @@
                   "description": "Uniform QPM poling sign (+1 or -1) []",
                   "type": "number"
                 },
+                "sigma": {
+                  "description": "Bulk electrical conductivity [S/m]",
+                  "oneOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "items": {
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    },
+                    {
+                      "items": {
+                        "type": "number"
+                      },
+                      "maxItems": 6,
+                      "minItems": 6,
+                      "type": "array"
+                    },
+                    {
+                      "items": {
+                        "items": {
+                          "type": "number"
+                        },
+                        "maxItems": 3,
+                        "minItems": 3,
+                        "type": "array"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    }
+                  ]
+                },
                 "sigma_fca": {
                   "description": "Free-carrier absorption cross-section [m^2]",
                   "type": "number"
@@ -7089,7 +7134,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Driven frequency-domain multi-port S/Z/Y sweep on a 3D mesh with lumped and waveguide ports, accelerated by greedy Hermite/Galerkin reduced-order modeling.",
+            "description": "Driven frequency-domain multi-port S/Z/Y sweep and scattered-field sweep on a 3D mesh with lumped, waveguide, and Floquet ports, accelerated by greedy Hermite/Galerkin reduced-order modeling or Adaptive AAA. By default, port sweeps retain field solutions at all frequencies when n_points <= 8 (and no analytical excitations are present), otherwise storing one representative solution at the sweep frequency minimizing |S11| (1-port) or |S21| (multi-port), and excitation sweeps retain all solutions when n_points * n_excitations <= 8 else nearest midband; set store_fields_at to capture field snapshots at specific sweep frequencies.",
             "properties": {
               "kind": {
                 "const": "driven"
@@ -7168,6 +7213,14 @@
                       "ams_fgmres"
                     ],
                     "type": "string"
+                  },
+                  "store_fields_at": {
+                    "default": [],
+                    "description": "Store field snapshots at frequencies [Hz]. optional list of frequencies (Hz) at which to retain full 3D field solutions (each mapped to the nearest sweep frequency)",
+                    "items": {
+                      "type": "number"
+                    },
+                    "type": "array"
                   },
                   "strict_prom_tol": {
                     "default": false,
@@ -8927,7 +8980,7 @@
     },
     {
       "dims": "three",
-      "doc": "Driven frequency-domain multi-port S/Z/Y sweep on a 3D mesh with lumped and waveguide ports, accelerated by greedy Hermite/Galerkin reduced-order modeling.",
+      "doc": "Driven frequency-domain multi-port S/Z/Y sweep and scattered-field sweep on a 3D mesh with lumped, waveguide, and Floquet ports, accelerated by greedy Hermite/Galerkin reduced-order modeling or Adaptive AAA. By default, port sweeps retain field solutions at all frequencies when n_points <= 8 (and no analytical excitations are present), otherwise storing one representative solution at the sweep frequency minimizing |S11| (1-port) or |S21| (multi-port), and excitation sweeps retain all solutions when n_points * n_excitations <= 8 else nearest midband; set store_fields_at to capture field snapshots at specific sweep frequencies.",
       "kind": "driven",
       "name": "Driven frequency sweep",
       "params": [
@@ -9026,6 +9079,17 @@
           },
           "label": "Seed anchor frequencies",
           "name": "seed_freqs_hz",
+          "required": false,
+          "unit": "Hz"
+        },
+        {
+          "doc": "optional list of frequencies (Hz) at which to retain full 3D field solutions (each mapped to the nearest sweep frequency)",
+          "kind": {
+            "default": [],
+            "type": "numbers"
+          },
+          "label": "Store field snapshots at frequencies",
+          "name": "store_fields_at",
           "required": false,
           "unit": "Hz"
         },

@@ -210,6 +210,8 @@ pub struct IbcJjAssembly3D {
     pub cell_sheet: Vec<Option<SheetCellKind>>,
     /// Diagnostic warnings generated during IBC assembly (e.g. coarse P1 direct IBC resolution).
     pub warnings: Vec<String>,
+    /// Structured diagnostic warnings generated during IBC assembly.
+    pub diag_warnings: Vec<nyx_physics::DiagnosticWarning>,
     /// Frequency-independent tangential Gramians `(bc_idx, G_b)` split out for dispersive
     /// frequency sweeps (`bc.f_ref <= 0 && bc.is_dispersive_eval()`).
     pub dispersive_ibc_grams: Vec<(usize, RCsr)>,
@@ -944,6 +946,7 @@ fn assemble_ibc_and_jj_3d_with_mode(
     let mut pert_ibc_tris = Vec::new();
     let mut direct_ibc_labels = Vec::new();
     let mut warnings = Vec::new();
+    let mut diag_warnings = Vec::new();
     let mut k_ibc_coo = Coo::new(n, n);
     let mut c_ibc_coo = Coo::new(n, n);
     let mut kc_ibc_coo = CCoo::new(n, n);
@@ -985,6 +988,7 @@ fn assemble_ibc_and_jj_3d_with_mode(
         }
 
         let mut edge_len_sum = 0.0_f64;
+        let mut h_min_sum = 0.0_f64;
         let mut area_tot = 0.0_f64;
         let mut edge_counts: BTreeMap<(u32, u32), usize> = BTreeMap::new();
         for &tri in &bc_tris {
@@ -992,6 +996,7 @@ fn assemble_ibc_and_jj_3d_with_mode(
             let l12 = curved_edge_length(mesh, &curved_edges, tri[1], tri[2]);
             let l20 = curved_edge_length(mesh, &curved_edges, tri[2], tri[0]);
             edge_len_sum += (l01 + l12 + l20) / 3.0;
+            h_min_sum += l01.min(l12).min(l20);
             if let Some((area_t, _)) = curved_tri_area_and_normal(mesh, &face_to_cells, tri, false) {
                 area_tot += area_t;
             }
@@ -1000,16 +1005,14 @@ fn assemble_ibc_and_jj_3d_with_mode(
             }
         }
         let h_sheet_mean = edge_len_sum / (bc_tris.len() as f64);
+        let h_min_mean = h_min_sum / (bc_tris.len() as f64);
         let perim_tot: f64 = edge_counts
             .iter()
             .filter(|(_, &cnt)| cnt == 1)
             .map(|(&(a, b), _)| curved_edge_length(mesh, &curved_edges, a, b))
             .sum();
-        let est_tris_across_width = if perim_tot > 0.0 && h_sheet_mean > 0.0 {
-            (2.0 * area_tot / perim_tot) / h_sheet_mean
-        } else {
-            f64::INFINITY
-        };
+        let est_cells_across_width =
+            if perim_tot > 0.0 && h_min_mean > 0.0 { (2.0 * area_tot / perim_tot) / h_min_mean } else { f64::INFINITY };
         let lambda_k = l_k_sq / MU0;
         let z_s_mag = r_s.hypot(omega_ref * l_k_sq);
         let use_perturbative = allow_perturbative
@@ -1030,13 +1033,26 @@ fn assemble_ibc_and_jj_3d_with_mode(
         }
 
         direct_ibc_labels.extend(bc.labels.iter().copied());
-        if allow_perturbative
-            && ned.order == 1
-            && ((l_k_sq > 0.0 && h_sheet_mean > 20.0 * lambda_k) || est_tris_across_width < 3.0)
-        {
-            warnings.push(format!(
-                "warning: surface_impedance in 'direct' mode at order 1 has coarse strip resolution (h_tri = {h_sheet_mean:.3e} m, L_k_sq/mu_0 = {lambda_k:.3e} m, est_tris_across_width = {est_tris_across_width:.2}); consider ibc_mode = 'perturbative' or 'auto' or order = 2"
-            ));
+        let is_coarse_strip = l_k_sq > 0.0
+            && ((ned.order == 1 && (h_sheet_mean > 20.0 * lambda_k || est_cells_across_width < 3.5))
+                || (ned.order >= 2 && est_cells_across_width < 2.0));
+        if is_coarse_strip {
+            let msg = if allow_perturbative && ned.order == 1 {
+                format!(
+                    "warning: surface_impedance in 'direct' mode at order 1 has coarse strip resolution (h_tri = {h_sheet_mean:.3e} m, h_min = {h_min_mean:.3e} m, L_k_sq/mu_0 = {lambda_k:.3e} m, est_cells_across_width = {est_cells_across_width:.2}); resolve strip/gap width with >= 4 elements or consider ibc_mode = 'perturbative' or 'auto' or order = 2"
+                )
+            } else {
+                format!(
+                    "warning: surface_impedance with L_k_sq = {l_k_sq:.3e} H/sq in 'direct' mode at order {} has coarse transverse strip resolution (est_cells_across_width = {est_cells_across_width:.2}, h_min = {h_min_mean:.3e} m); resolve strip and gap width with >= 4 elements at order 1 (>= 2 at order 2) for accurate kinetic-inductance E_t representation",
+                    ned.order
+                )
+            };
+            warnings.push(msg.clone());
+            diag_warnings.push(nyx_physics::DiagnosticWarning {
+                code: "surface_impedance_coarse_strip_mesh".into(),
+                severity: nyx_physics::DiagnosticSeverity::Warning,
+                message: msg,
+            });
         }
 
         let is_dispersive_split = split_dispersive && bc.f_ref <= 0.0 && bc.is_dispersive_eval();
@@ -1276,6 +1292,7 @@ fn assemble_ibc_and_jj_3d_with_mode(
         jj_ports,
         cell_sheet,
         warnings,
+        diag_warnings,
         dispersive_ibc_grams,
     })
 }

@@ -25,6 +25,7 @@ fn driven_study_1pt(freq_hz: f64) -> Study {
         max_hdm_solves: 2,
         strict_prom_tol: false,
         seed_freqs_hz: Vec::new(),
+        store_fields_at: Vec::new(),
         solver: "auto".into(),
         blr_tol: 1e-6,
         sweep_mode: "auto".into(),

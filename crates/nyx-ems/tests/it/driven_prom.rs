@@ -1263,6 +1263,7 @@ fn mixed_cpw_even_lumped_port_matches_simplex_polarity_and_width() {
             max_hdm_solves: 4,
             strict_prom_tol: false,
             seed_freqs_hz: Vec::new(),
+            store_fields_at: Vec::new(),
             solver: "auto".into(),
             blr_tol: 1e-4,
             sweep_mode: "auto".into(),
@@ -1347,6 +1348,7 @@ fn mixed_port_validation_and_waveport_symmetry_parity() {
             max_hdm_solves: 2,
             strict_prom_tol: false,
             seed_freqs_hz: Vec::new(),
+            store_fields_at: Vec::new(),
             solver: "auto".into(),
             blr_tol: 1e-4,
             sweep_mode: "auto".into(),
@@ -1399,6 +1401,7 @@ fn mixed_port_validation_and_waveport_symmetry_parity() {
             max_hdm_solves: 2,
             strict_prom_tol: false,
             seed_freqs_hz: Vec::new(),
+            store_fields_at: Vec::new(),
             solver: "auto".into(),
             blr_tol: 1e-4,
             sweep_mode: "auto".into(),
@@ -1559,6 +1562,7 @@ fn driven_pml_split_and_ams_fgmres_zero_ruiz_match_direct() {
                 max_hdm_solves: 2,
                 strict_prom_tol: false,
                 seed_freqs_hz: Vec::new(),
+                store_fields_at: Vec::new(),
                 solver: solver.into(),
                 blr_tol: 1e-4,
                 sweep_mode: "auto".into(),
@@ -1653,6 +1657,7 @@ fn driven_prom_emits_passive_circuit_rom_matching_z_matrix() {
             max_hdm_solves: 6,
             strict_prom_tol: true,
             seed_freqs_hz: Vec::new(),
+            store_fields_at: Vec::new(),
             solver: "direct".into(),
             blr_tol: 1e-4,
             sweep_mode: "auto".into(),
@@ -1790,6 +1795,7 @@ fn driven_mixed_lu_and_monotonic_ams_gcrodr_match_direct() {
                 max_hdm_solves: 5,
                 strict_prom_tol: false,
                 seed_freqs_hz: Vec::new(),
+                store_fields_at: Vec::new(),
                 solver: solver_name.into(),
                 blr_tol: 1e-6,
                 sweep_mode: "auto".into(),
@@ -1878,6 +1884,7 @@ fn driven_retains_port_fields_up_to_8_freqs_mixed_and_caps_above_8() {
                 max_hdm_solves: 12,
                 strict_prom_tol: false,
                 seed_freqs_hz: Vec::new(),
+                store_fields_at: Vec::new(),
                 solver: "direct".into(),
                 blr_tol: 1e-6,
                 sweep_mode: "auto".into(),
@@ -2015,6 +2022,7 @@ fn pr1_microstrip_lossless_conservation_and_waveport_z0_renormalization() {
                 max_hdm_solves: 2,
                 strict_prom_tol: false,
                 seed_freqs_hz: Vec::new(),
+                store_fields_at: Vec::new(),
                 solver: "auto".into(),
                 blr_tol: 1e-6,
                 sweep_mode: "auto".into(),
@@ -2183,4 +2191,236 @@ fn pr1_lumped_element_thevenin_radiation_symmetry_and_all_off_pml() {
     });
     let err_off = Ems.solve(&blk_ex, &s_all_off, &mut Ctx::new(&BlockResolver)).unwrap_err().to_string();
     assert!(err_off.contains("off"), "expected Cartesian all-Off PML error, got: {err_off}");
+}
+
+#[test]
+fn w4_driven_lossy_substrate_sigma_varies_as_1_over_f() {
+    use femcore::material::Library;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let eps0 = 1.0 / (MU0 * C0 * C0);
+    let mut m = Model::new_3d();
+    let f1 = m.box_("sub_feed1", (-1.0e-3, 0.0, -0.4e-3), (1.0e-3, 0.5e-3, 0.0));
+    let s_loss = m.box_("sub_loss", (-1.0e-3, 0.5e-3, -0.4e-3), (1.0e-3, 2.5e-3, 0.0));
+    let f2 = m.box_("sub_feed2", (-1.0e-3, 2.5e-3, -0.4e-3), (1.0e-3, 3.0e-3, 0.0));
+    let air = m.box_("air", (-1.0e-3, 0.0, 0.0), (1.0e-3, 3.0e-3, 0.8e-3));
+    let strip_2d = m.rect("strip_2d", (-0.25e-3, 0.0), (0.25e-3, 3.0e-3));
+    m.sheet("strip", strip_2d, 0.0);
+    m.overlay(&[("sub_feed1", f1), ("sub_loss", s_loss), ("sub_feed2", f2), ("air", air)]);
+    let g = mesh_model(&m.list, &MeshPlan::simple(0.35e-3)).expect("microstrip mesh");
+    let ex = Mesh::from_solver_mesh(&g.mesh).unwrap();
+    let res = GeomResolver(&g);
+
+    let make_spec = |sub_props: MaterialAssign, study_params: serde_json::Value| {
+        let mut s = ProblemSpec::new("ems", 2, "driven");
+        s.study.params = study_params;
+        s.materials.insert("sub_feed1".into(), MaterialAssign::Props([("eps_r".to_string(), 4.0)].into()));
+        s.materials.insert("sub_feed2".into(), MaterialAssign::Props([("eps_r".to_string(), 4.0)].into()));
+        s.materials.insert("sub_loss".into(), sub_props);
+        s.materials.insert("air".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+        s.bcs.push(BcSpec { on: "strip".into(), kind: "pec".into(), params: json!({}) });
+        s.bcs.push(BcSpec {
+            on: "extreme(-y)".into(),
+            kind: "waveport".into(),
+            params: json!({ "name": "wp1", "mode": 1 }),
+        });
+        s.bcs.push(BcSpec {
+            on: "extreme(+y)".into(),
+            kind: "waveport".into(),
+            params: json!({ "name": "wp2", "mode": 1 }),
+        });
+        s
+    };
+
+    let sigma = 10.0_f64;
+    let s21_of = |r: &nyx_physics::SolveResult, idx: usize| {
+        let d = DrivenPortData::of(r).unwrap();
+        c(d.s_matrix[idx][1][0][0], d.s_matrix[idx][1][0][1]).norm()
+    };
+
+    // Multi-frequency direct sweep with bulk sigma = 10 S/m at 2 GHz and 9 GHz.
+    let spec_sigma_hdm = make_spec(
+        MaterialAssign::Props([("eps_r".to_string(), 4.0), ("sigma".to_string(), sigma)].into()),
+        json!({ "freqs_hz": [2.0e9, 9.0e9], "sweep_mode": "uniform" }),
+    );
+    let r_sigma_hdm = Ems.solve(&ex, &spec_sigma_hdm, &mut Ctx::new(&res)).expect("sigma hdm sweep");
+
+    // PROM sweep spanning 2..=9 GHz (8 points => indices 0 and 7 are 2 GHz and 9 GHz).
+    let spec_sigma_prom = make_spec(
+        MaterialAssign::Props([("eps_r".to_string(), 4.0), ("sigma".to_string(), sigma)].into()),
+        json!({ "f_min": 2.0e9, "f_max": 9.0e9, "n_points": 8, "prom_tol": 1e-4, "sweep_mode": "prom" }),
+    );
+    let r_sigma_prom = Ems.solve(&ex, &spec_sigma_prom, &mut Ctx::new(&res)).expect("sigma prom sweep");
+
+    // Single-frequency sigma runs (matching port template frequency) and exact equivalent eps_r_im = sigma / (2*pi*f*eps0).
+    let r_sigma_2g = Ems
+        .solve(
+            &ex,
+            &make_spec(
+                MaterialAssign::Props([("eps_r".to_string(), 4.0), ("sigma".to_string(), sigma)].into()),
+                json!({ "freqs_hz": [2.0e9] }),
+            ),
+            &mut Ctx::new(&res),
+        )
+        .unwrap();
+    let r_sigma_9g = Ems
+        .solve(
+            &ex,
+            &make_spec(
+                MaterialAssign::Props([("eps_r".to_string(), 4.0), ("sigma".to_string(), sigma)].into()),
+                json!({ "freqs_hz": [9.0e9] }),
+            ),
+            &mut Ctx::new(&res),
+        )
+        .unwrap();
+    let eps_im_2g = sigma / (2.0 * PI * 2.0e9 * eps0);
+    let eps_im_9g = sigma / (2.0 * PI * 9.0e9 * eps0);
+    let r_ref_2g = Ems
+        .solve(
+            &ex,
+            &make_spec(
+                MaterialAssign::Props([("eps_r".to_string(), 4.0), ("eps_r_im".to_string(), eps_im_2g)].into()),
+                json!({ "freqs_hz": [2.0e9] }),
+            ),
+            &mut Ctx::new(&res),
+        )
+        .unwrap();
+    let r_ref_9g = Ems
+        .solve(
+            &ex,
+            &make_spec(
+                MaterialAssign::Props([("eps_r".to_string(), 4.0), ("eps_r_im".to_string(), eps_im_9g)].into()),
+                json!({ "freqs_hz": [9.0e9] }),
+            ),
+            &mut Ctx::new(&res),
+        )
+        .unwrap();
+    // Counter-check: freezing eps_r_im(2 GHz) at 9 GHz would over-dampen ~4.5x in nepers/m.
+    let r_frozen_9g = Ems
+        .solve(
+            &ex,
+            &make_spec(
+                MaterialAssign::Props([("eps_r".to_string(), 4.0), ("eps_r_im".to_string(), eps_im_2g)].into()),
+                json!({ "freqs_hz": [9.0e9] }),
+            ),
+            &mut Ctx::new(&res),
+        )
+        .unwrap();
+
+    let (s21_sig1_2g, s21_sig1_9g) = (s21_of(&r_sigma_2g, 0), s21_of(&r_sigma_9g, 0));
+    let (s21_sig_2g, s21_sig_9g) = (s21_of(&r_sigma_hdm, 0), s21_of(&r_sigma_hdm, 1));
+    let (s21_ref_2g, s21_ref_9g) = (s21_of(&r_ref_2g, 0), s21_of(&r_ref_9g, 0));
+    let (s21_prom_2g, s21_prom_9g) = (s21_of(&r_sigma_prom, 0), s21_of(&r_sigma_prom, 7));
+    let s21_frozen_9g = s21_of(&r_frozen_9g, 0);
+
+    assert!(
+        (s21_sig1_2g - s21_ref_2g).abs() < 1e-11 && (s21_sig1_9g - s21_ref_9g).abs() < 1e-11,
+        "single-frequency sigma must match exact eps''=sigma/(omega*eps0) to machine precision at 2 GHz ({s21_sig1_2g} vs {s21_ref_2g}) and 9 GHz ({s21_sig1_9g} vs {s21_ref_9g})"
+    );
+    assert!(
+        (s21_sig_2g - s21_ref_2g).abs() < 2e-4 && (s21_sig_9g - s21_ref_9g).abs() < 2e-4,
+        "uniform sigma sweep must track 1/f loss within waveport midband approximation at 2 GHz ({s21_sig_2g} vs {s21_ref_2g}) and 9 GHz ({s21_sig_9g} vs {s21_ref_9g})"
+    );
+    assert!(
+        (s21_prom_2g - s21_ref_2g).abs() < 5e-3 && (s21_prom_9g - s21_ref_9g).abs() < 5e-3,
+        "sigma PROM sweep must track 1/f loss accurately ({s21_prom_2g} vs {s21_ref_2g}, {s21_prom_9g} vs {s21_ref_9g})"
+    );
+    assert!(
+        (s21_sig_9g - s21_frozen_9g).abs() > 0.05,
+        "constant sigma at 9 GHz ({s21_sig_9g}) must strongly diverge from frozen 2 GHz eps_r_im ({s21_frozen_9g})"
+    );
+
+    // Optical dispersion branch clears microwave conductivity sigma unless explicitly overridden.
+    let lib = Library::default()
+        .with_texts(&BTreeMap::from([(
+            "opt_plus_sigma".to_string(),
+            "format = 2\nname = \"opt_plus_sigma\"\nreference_temperature = \"293.15 K\"\n\
+             [electrical]\nconductivity = 1.0e4\nconductivity_unit = \"S/m\"\n\
+             [optical]\nmodel = \"constant\"\nn = 2.0\nk = 0.0\n"
+                .to_string(),
+        )]))
+        .expect("custom optical+sigma library");
+    let mut ctx_opt = Ctx::new(&res);
+    ctx_opt.library = Some(Arc::new(lib));
+    ctx_opt.wavelength = Some(1.55e-6);
+
+    let sub_loss_dom = res.domains("sub_loss").unwrap()[0];
+    let spec_opt_clear = make_spec(MaterialAssign::Named("opt_plus_sigma".into()), json!({ "freqs_hz": [1.93e14] }));
+    let mats_cleared = nyx_physics::decode::materials_by_label(&spec_opt_clear, &ctx_opt, &Ems.properties())
+        .expect("decode optical material");
+    assert!(
+        mats_cleared.aniso.get(&sub_loss_dom).and_then(|a| a.electrical_conductivity.as_ref()).is_none()
+            && mats_cleared.get(sub_loss_dom, "sigma").is_none_or(|v| v == 0.0),
+        "active [optical] branch must clear microwave sigma when not overridden"
+    );
+
+    let spec_opt_override = make_spec(
+        MaterialAssign::Override {
+            material: "opt_plus_sigma".into(),
+            euler_deg: None,
+            overrides: [("sigma".to_string(), nyx_physics::PropValue::Scalar(42.0))].into(),
+        },
+        json!({ "freqs_hz": [1.93e14] }),
+    );
+    let mats_over = nyx_physics::decode::materials_by_label(&spec_opt_override, &ctx_opt, &Ems.properties())
+        .expect("decode optical material with sigma override");
+    assert!(
+        (mats_over.get(sub_loss_dom, "sigma").unwrap_or(0.0) - 42.0).abs() < 1e-12,
+        "explicit Override sigma must survive [optical] clearing"
+    );
+}
+
+#[test]
+fn w5_driven_store_fields_at_captures_snapshots_on_long_sweep() {
+    let mut m = Model::new_3d();
+    let sub = m.box_("sub", (-1.0e-3, 0.0, -0.4e-3), (1.0e-3, 3.0e-3, 0.0));
+    let air = m.box_("air", (-1.0e-3, 0.0, 0.0), (1.0e-3, 3.0e-3, 0.8e-3));
+    let strip_2d = m.rect("strip_2d", (-0.25e-3, 0.0), (0.25e-3, 3.0e-3));
+    m.sheet("strip", strip_2d, 0.0);
+    m.overlay(&[("sub", sub), ("air", air)]);
+    let g = mesh_model(&m.list, &MeshPlan::simple(0.35e-3)).expect("microstrip mesh");
+    let ex = Mesh::from_solver_mesh(&g.mesh).unwrap();
+    let res = GeomResolver(&g);
+
+    let make_sweep = |extra: Option<Vec<f64>>| {
+        let mut s = ProblemSpec::new("ems", 2, "driven");
+        let mut params = json!({
+            "f_min": 2.0e9,
+            "f_max": 12.0e9,
+            "n_points": 11,
+            "prom_tol": 1e-3,
+        });
+        if let Some(freqs) = extra {
+            params["store_fields_at"] = json!(freqs);
+        }
+        s.study.params = params;
+        s.materials.insert("sub".into(), MaterialAssign::Props([("eps_r".to_string(), 4.0)].into()));
+        s.materials.insert("air".into(), MaterialAssign::Props([("eps_r".to_string(), 1.0)].into()));
+        s.bcs.push(BcSpec { on: "strip".into(), kind: "pec".into(), params: json!({}) });
+        s.bcs.push(BcSpec {
+            on: "extreme(-y)".into(),
+            kind: "waveport".into(),
+            params: json!({ "name": "wp1", "mode": 1 }),
+        });
+        s.bcs.push(BcSpec {
+            on: "extreme(+y)".into(),
+            kind: "waveport".into(),
+            params: json!({ "name": "wp2", "mode": 1 }),
+        });
+        s
+    };
+
+    let r_default = Ems.solve(&ex, &make_sweep(None), &mut Ctx::new(&res)).expect("default long sweep");
+    assert_eq!(r_default.solutions.len(), 1, "empty store_fields_at on n_points > 8 should store 1 snapshot");
+
+    // 11 points over [2 GHz, 12 GHz] step by 1 GHz; [3.2 GHz, 9.8 GHz] snaps to 3.0 GHz and 10.0 GHz.
+    let r_explicit = Ems
+        .solve(&ex, &make_sweep(Some(vec![3.2e9, 9.8e9])), &mut Ctx::new(&res))
+        .expect("explicit store_fields_at long sweep");
+    assert_eq!(r_explicit.solutions.len(), 2, "expected 2 stored snapshots for 2 requested frequencies");
+    let freqs: Vec<f64> = r_explicit.solutions.iter().map(|s| s.value.expect("solution freq")).collect();
+    assert!((freqs[0] - 3.0e9).abs() < 1e3, "expected 3.0 GHz nearest snapshot, got {:?}", freqs);
+    assert!((freqs[1] - 10.0e9).abs() < 1e3, "expected 10.0 GHz nearest snapshot, got {:?}", freqs);
+    assert!(r_explicit.solutions.iter().all(|s| !s.fields.is_empty()), "stored field snapshots must be non-empty");
 }

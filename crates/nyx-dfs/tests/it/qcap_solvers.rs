@@ -1005,7 +1005,7 @@ fn layer_props_from_labels(
     let mut map = std::collections::BTreeMap::new();
     for &(name, eps_r, tan_delta) in entries {
         let dom = labels.domain(name).unwrap_or_else(|| panic!("missing domain '{name}'"));
-        map.insert(dom, femcore::planar::LayerPropInput { eps_r, mu_r: 1.0, tan_delta });
+        map.insert(dom, femcore::planar::LayerPropInput { eps_r, mu_r: 1.0, tan_delta, sigma: 0.0, eps_tensor: None });
     }
     map
 }
@@ -1404,4 +1404,201 @@ fn planar_bem_squadds_3terminal_qcap_from_planar_model_under_2s() {
     let max_secs = if std::env::var_os("CI").is_some() { 90.0 } else { 2.0 };
     assert!(dt < max_secs, "SQuADDS 3-terminal PlanarModel solve took {dt:.3} s (>= {max_secs:.1} s)");
     assert!(TlsMeta::of(&res).is_some());
+}
+
+#[test]
+fn m2_planar_bem_r_plane_sapphire_orientation_anisotropy() {
+    use femcore::material::{tensor_global, Anisotropy, Tensor};
+    use femcore::planar::stack::{aniso_equiv_eps, LayeredStack as CoreLayeredStack};
+    use femcore::planar::{DielectricLayer, LayerPropInput, PlanarModel, PlanarModelOptions};
+    use nyx_dfs::{solve_planar_bem, solve_planar_bem_with_planar_model};
+
+    // Long parallel coplanar capacitor strips along x (gap along y) over thick R-plane sapphire
+    // (eps_o = 9.40, eps_e = 11.58, theta = 57.6 deg):
+    //   euler = [0, 57.6, 0]  => E across y probes c_proj (eps_eff = (1 + sqrt(9.40 * 11.58))/2 = 5.7166)
+    //   euler = [90, 57.6, 0] => E across y probes a-axis (eps_eff = (1 + sqrt(9.40 * 10.0259))/2 = 5.3540)
+    // Exact 2D half-space ratio C(c_proj) / C(a) = 1.06774 (~6.77%).
+    let (eps_o, eps_e) = (9.40_f64, 11.58_f64);
+    let sap_tensor = Tensor::Uniaxial { perp: eps_o, par: eps_e };
+    let theta_r = 57.6_f64.to_radians();
+    let eps_zz = eps_o * theta_r.sin().powi(2) + eps_e * theta_r.cos().powi(2);
+    let eps_eff_cproj = 0.5 * (1.0 + (eps_o * eps_e).sqrt());
+    let eps_eff_a = 0.5 * (1.0 + (eps_o * eps_zz).sqrt());
+    let exact_ratio_2d = eps_eff_cproj / eps_eff_a;
+
+    let mut m = Model::new_3d();
+    let sub = m.box_("sapphire", (-400e-6, -200e-6, -500e-6), (400e-6, 200e-6, 0.0));
+    let air = m.box_("air", (-400e-6, -200e-6, 0.0), (400e-6, 200e-6, 500e-6));
+    let s1 = m.rect("s1", (-300e-6, -50e-6), (300e-6, -10e-6));
+    let s2 = m.rect("s2", (-300e-6, 10e-6), (300e-6, 50e-6));
+    m.sheet("pad_a", s1, 0.0);
+    m.sheet("pad_b", s2, 0.0);
+    m.overlay(&[("sapphire", sub), ("air", air)]);
+    for sel in ["pad_a", "pad_b"] {
+        m.size(&format!("sz_{sel}"), Selector::Name(sel.into()), Some(Expr::Num(28e-6)), None, None);
+    }
+
+    // 1. 3D-mesh planar_bem path
+    let g = mesh_model(&m.list, &MeshPlan::simple(120e-6)).unwrap();
+    let sub_dom = g.domain("sapphire").unwrap();
+    let air_dom = g.domain("air").unwrap();
+    let run_3d = |euler: [f64; 3]| {
+        let mut p = Problem::new(Study::Electrostatic, 1).with_formulation("planar_bem");
+        p.materials.set(air_dom, "eps_r", 1.0);
+        p.materials.aniso.insert(
+            sub_dom,
+            Anisotropy { permittivity: Some(sap_tensor.clone()), euler_deg: euler, ..Default::default() },
+        );
+        p.bcs = vec![
+            Bc { labels: g.boundary("pad_a"), kind: BcKind::Terminal("a".into()) },
+            Bc { labels: g.boundary("pad_b"), kind: BcKind::Terminal("b".into()) },
+        ];
+        solve_planar_bem(&g.mesh, &p).unwrap()
+    };
+    let res_3d_c = run_3d([0.0, 57.6, 0.0]);
+    let res_3d_a = run_3d([90.0, 57.6, 0.0]);
+    let cm_3d_c = -CapacitanceMatrixData::of(&res_3d_c).unwrap().maxwell_matrix_f[0][1];
+    let cm_3d_a = -CapacitanceMatrixData::of(&res_3d_a).unwrap().maxwell_matrix_f[0][1];
+    let ratio_3d = cm_3d_c / cm_3d_a;
+    eprintln!(
+        "M2 3D-mesh planar_bem R-plane sapphire: C_m(c_proj)={cm_3d_c:.4e}, C_m(a)={cm_3d_a:.4e}, ratio={ratio_3d:.4} (2D ref={exact_ratio_2d:.4})"
+    );
+    assert!(
+        (ratio_3d - exact_ratio_2d).abs() / exact_ratio_2d < 0.03,
+        "3D-mesh planar_bem R-plane ratio {ratio_3d:.4} diverged > 3% from 2D ref {exact_ratio_2d:.4}"
+    );
+    assert!(
+        res_3d_c.diagnostics.as_ref().unwrap().warnings.iter().any(|w| w.code == "planar_bem_anisotropic_substrate"),
+        "expected planar_bem_anisotropic_substrate info diagnostic on 3D-mesh path"
+    );
+
+    // 2. Mesh-free PlanarModel path (with extracted global permittivity tensor -> LayerPropInput -> DielectricLayer)
+    let ev = evaluate(&m.list).unwrap();
+    let labels = ev.label_map().unwrap();
+    let sap_id = labels.domain("sapphire").unwrap();
+    let air_id = labels.domain("air").unwrap();
+    let mut sheets = BTreeSet::new();
+    sheets.extend(labels.boundary("pad_a"));
+    sheets.extend(labels.boundary("pad_b"));
+
+    let run_pm = |euler: [f64; 3]| {
+        let m_glob = tensor_global(&sap_tensor, euler);
+        let mut lprops = std::collections::BTreeMap::new();
+        lprops.insert(
+            sap_id,
+            LayerPropInput {
+                eps_r: aniso_equiv_eps(m_glob),
+                mu_r: 1.0,
+                tan_delta: 0.0,
+                sigma: 0.0,
+                eps_tensor: Some(m_glob),
+            },
+        );
+        lprops.insert(air_id, LayerPropInput::default());
+        let pm = PlanarModel::from_evaluated(
+            &ev,
+            &labels,
+            &MeshPlan::simple(120e-6),
+            None,
+            &lprops,
+            &sheets,
+            false,
+            false,
+            false,
+            &PlanarModelOptions::default(),
+        )
+        .unwrap();
+        let mut p = Problem::new(Study::Electrostatic, 1).with_formulation("planar_bem");
+        p.bcs = vec![
+            Bc { labels: labels.boundary("pad_a"), kind: BcKind::Terminal("a".into()) },
+            Bc { labels: labels.boundary("pad_b"), kind: BcKind::Terminal("b".into()) },
+        ];
+        solve_planar_bem_with_planar_model(&pm, &p).unwrap()
+    };
+    let res_pm_c = run_pm([0.0, 57.6, 0.0]);
+    let res_pm_a = run_pm([90.0, 57.6, 0.0]);
+    let cm_pm_c = -CapacitanceMatrixData::of(&res_pm_c).unwrap().maxwell_matrix_f[0][1];
+    let cm_pm_a = -CapacitanceMatrixData::of(&res_pm_a).unwrap().maxwell_matrix_f[0][1];
+    let ratio_pm = cm_pm_c / cm_pm_a;
+    eprintln!(
+        "M2 PlanarModel planar_bem R-plane sapphire: C_m(c_proj)={cm_pm_c:.4e}, C_m(a)={cm_pm_a:.4e}, ratio={ratio_pm:.4}"
+    );
+    assert!(
+        (ratio_pm - exact_ratio_2d).abs() / exact_ratio_2d < 0.03,
+        "PlanarModel planar_bem R-plane ratio {ratio_pm:.4} diverged > 3% from 2D ref {exact_ratio_2d:.4}"
+    );
+    assert!(
+        (ratio_pm - ratio_3d).abs() / ratio_3d < 0.015,
+        "PlanarModel ({ratio_pm:.4}) vs 3D-mesh ({ratio_3d:.4}) anisotropic ratio mismatch"
+    );
+    assert!(
+        res_pm_c.diagnostics.as_ref().unwrap().warnings.iter().any(|w| w.code == "planar_bem_anisotropic_substrate"),
+        "expected planar_bem_anisotropic_substrate info diagnostic on PlanarModel path"
+    );
+
+    // 3. Buried non-adjacent anisotropic layer triggers planar_bem_anisotropic_averaged warning.
+    let m_buried = tensor_global(&sap_tensor, [0.0, 57.6, 0.0]);
+    let m_2d = femcore::testkit::rect(100e-6, 40e-6, 4, 2);
+    let mut sheets_2d = BTreeSet::new();
+    for l in &m_2d.cell_labels {
+        sheets_2d.insert(*l);
+    }
+    let stack_buried = CoreLayeredStack {
+        layers: vec![
+            DielectricLayer {
+                name: "buried_sap".into(),
+                label: Some(1),
+                z0: -500e-6,
+                z1: -50e-6,
+                eps_r: aniso_equiv_eps(m_buried),
+                mu_r: 1.0,
+                tan_delta: 0.0,
+                sigma: 0.0,
+                eps_tensor: Some(m_buried),
+            },
+            DielectricLayer {
+                name: "sio2_cap".into(),
+                label: Some(2),
+                z0: -50e-6,
+                z1: 0.0,
+                eps_r: 3.9,
+                mu_r: 1.0,
+                tan_delta: 0.0,
+                sigma: 0.0,
+                eps_tensor: None,
+            },
+            DielectricLayer {
+                name: "air".into(),
+                label: Some(3),
+                z0: 0.0,
+                z1: 500e-6,
+                eps_r: 1.0,
+                mu_r: 1.0,
+                tan_delta: 0.0,
+                sigma: 0.0,
+                eps_tensor: None,
+            },
+        ],
+        z_sheet: 0.0,
+        bottom_pec: true,
+        top_pec: false,
+        bot_eps_r: 1.0,
+        bot_tan_delta: 0.0,
+        bot_sigma: 0.0,
+        top_eps_r: 1.0,
+        top_tan_delta: 0.0,
+        top_sigma: 0.0,
+        top_eps_tensor: None,
+        bot_eps_tensor: None,
+        box_bounds: None,
+    };
+    let pm_buried =
+        PlanarModel::from_mesh_2d(&m_2d, &sheets_2d, stack_buried, false, &PlanarModelOptions::default()).unwrap();
+    let mut p_b = Problem::new(Study::Electrostatic, 1).with_formulation("planar_bem");
+    p_b.bcs = vec![Bc { labels: sheets_2d.into_iter().collect(), kind: BcKind::Terminal("pad".into()) }];
+    let res_buried = solve_planar_bem_with_planar_model(&pm_buried, &p_b).unwrap();
+    assert!(
+        res_buried.diagnostics.as_ref().unwrap().warnings.iter().any(|w| w.code == "planar_bem_anisotropic_averaged"),
+        "expected planar_bem_anisotropic_averaged warning when buried non-adjacent layer is anisotropic"
+    );
 }

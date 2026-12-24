@@ -298,6 +298,7 @@ fn driven_study(freqs: Vec<f64>, sweep_mode: &str) -> Study {
         max_hdm_solves: 4,
         strict_prom_tol: false,
         seed_freqs_hz: Vec::new(),
+        store_fields_at: Vec::new(),
         solver: "direct".into(),
         blr_tol: 1e-6,
         sweep_mode: sweep_mode.into(),

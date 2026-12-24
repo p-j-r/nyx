@@ -33,7 +33,9 @@ pub use grid::{
     checked_fdtd_grid_dims, effective_max_fdtd_cells, Align64, AlignedSlab, AutoGridSpec, FdtdDim, GridOverrideBox,
     GridSpec, LayerRefinementSpec, Pol2d, YeeFields, YeeGrid, MAX_FDTD_CELLS,
 };
-pub use modes_bridge::{rh_uv_axes, solve_yee_plane_mode, ModePatchSample, YeeModeProfile};
+pub use modes_bridge::{
+    rh_uv_axes, solve_yee_plane_mode, solve_yee_plane_mode_with_mats, ModePatchSample, YeeModeProfile,
+};
 pub use sources_monitors::{
     dft_trace_at_freqs, find_resonances_prony, find_resonances_prony_stacked, find_resonances_prony_with_opts,
     Aux1dYeeLine, CompiledSource, DiffractionMonitorResult, DiffractionOrderRow, FdtdMonitorData, FdtdMonitorSpec,
@@ -67,6 +69,7 @@ use std::time::Instant;
 
 /// High-level serializable/typed configuration of an `ems` `Study::Fdtd` run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FdtdStudyConfig {
     /// Total physical simulation time `run_time_s` (s; `0.0` = automatic from domain transit + pulse width).
     #[serde(default)]
@@ -326,6 +329,7 @@ pub struct FdtdAssembly {
     pub time_monitors: Vec<PreparedTimeMonitor>,
     pub absorbing_domains: Vec<i32>,
     pub compute_cell_fields: bool,
+    pub assembly_seconds: f64,
     pub assembly_warnings: Vec<(&'static str, String)>,
 }
 
@@ -355,6 +359,7 @@ pub struct FdtdSolve {
 /// Stage 1 (`ADR 9`): assembles the Yee grid, subpixel dielectric & Dey–Mittra PEC arrays, Drude/Lorentz ADEs,
 /// CPML/Absorber/Bloch boundaries, and cross-sectional FEM `ModeSource`/`ModeMonitor` eigenmodes.
 pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, String> {
+    let t_asm = Instant::now();
     let Study::Fdtd(ref base_cfg) = problem.study else {
         return Err("assemble_fdtd requires Study::Fdtd".into());
     };
@@ -549,7 +554,18 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
     let mut sources = Vec::with_capacity(cfg.sources.len());
     for s in &cfg.sources {
         femcore::progress::check()?;
-        sources.push(CompiledSource::compile(s, &grid, &oracle, problem, &cfg.boundaries, &media, default_medium, dt)?);
+        sources.push(CompiledSource::compile_with_mats(
+            s,
+            &grid,
+            &oracle,
+            problem,
+            &cfg.boundaries,
+            &media,
+            default_medium,
+            Some(&mats),
+            dt,
+            &mut assembly_warnings,
+        )?);
     }
 
     // Compile monitors (and add one default full-domain FieldMonitor at `reference_freq_hz` if no volumetric FieldMonitor exists,
@@ -614,6 +630,7 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
                     &cfg.boundaries,
                     &media,
                     default_medium,
+                    &mats,
                     *axis,
                     *position_m,
                     *forward_sign,
@@ -622,6 +639,7 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
                     freqs_hz,
                     *mode_index,
                     *n_eff_guess,
+                    &mut assembly_warnings,
                 )?;
                 mode_monitors.push(PreparedModeMonitor {
                     name: name.clone(),
@@ -744,6 +762,7 @@ pub fn assemble_fdtd(mesh: &Mesh, problem: &Problem) -> Result<FdtdAssembly, Str
         time_monitors,
         absorbing_domains: crate::optical::absorbing_domains(problem),
         compute_cell_fields: problem.compute_cell_fields,
+        assembly_seconds: t_asm.elapsed().as_secs_f64(),
         assembly_warnings,
     })
 }
@@ -1364,7 +1383,7 @@ pub fn fdtd_fields(asm: &FdtdAssembly, solved: &FdtdSolve) -> Result<SolveResult
         _ => solved.backend_used.to_string(),
     };
     let log = vec![format!(
-        "FDTD {}x{}x{} Yee grid ({:?}, backend={}), dt = {:.3e} s, {}/{} steps (early_shutoff={}), solve {:.4} s",
+        "FDTD {}x{}x{} Yee grid ({:?}, backend={}), dt = {:.3e} s, {}/{} steps (early_shutoff={}), assembly {:.4} s, solve {:.4} s",
         asm.grid.nx,
         asm.grid.ny,
         asm.grid.nz,
@@ -1374,6 +1393,7 @@ pub fn fdtd_fields(asm: &FdtdAssembly, solved: &FdtdSolve) -> Result<SolveResult
         solved.n_steps_run,
         asm.n_steps,
         solved.early_shutoff,
+        asm.assembly_seconds,
         solved.solve_seconds
     )];
 
@@ -1383,7 +1403,7 @@ pub fn fdtd_fields(asm: &FdtdAssembly, solved: &FdtdSolve) -> Result<SolveResult
         order: asm.order as u8,
         dim: asm.mesh_simplex.dim as u8,
         dofs: asm.grid.n_cells() * 6,
-        seconds: solved.solve_seconds + t0.elapsed().as_secs_f64(),
+        seconds: asm.assembly_seconds + solved.solve_seconds + t0.elapsed().as_secs_f64(),
         solutions,
         scalars,
         mode_scalars: Vec::new(),
@@ -1526,22 +1546,27 @@ fn resolve_fdtd_media(
                         [[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, s]]
                     },
                 );
-            let ei = an
-                .permittivity_im
-                .as_ref()
-                .map(|t| femcore::material::tensor_global(t, an.euler_deg))
-                .unwrap_or([[0.0; 3]; 3]);
+            let ei =
+                an.permittivity_im.as_ref().map(|t| femcore::material::tensor_global(t, an.euler_deg)).unwrap_or_else(
+                    || {
+                        let s = problem.materials.get(dom, "eps_r_im").unwrap_or(0.0)
+                            + er[0][0] * problem.materials.get(dom, "loss_tangent").unwrap_or(0.0);
+                        [[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, s]]
+                    },
+                );
+            let sig_g = problem.materials.sigma_tensor(dom);
             let sig = [
-                (omega_ref * grid::EPS0 * ei[0][0]).max(0.0),
-                (omega_ref * grid::EPS0 * ei[1][1]).max(0.0),
-                (omega_ref * grid::EPS0 * ei[2][2]).max(0.0),
+                (sig_g[0][0] + omega_ref * grid::EPS0 * ei[0][0].max(0.0)).max(0.0),
+                (sig_g[1][1] + omega_ref * grid::EPS0 * ei[1][1].max(0.0)).max(0.0),
+                (sig_g[2][2] + omega_ref * grid::EPS0 * ei[2][2].max(0.0)).max(0.0),
             ];
             (er, sig)
         } else {
             let er_s = problem.materials.get(dom, "eps_r").unwrap_or(def_eps);
             let ei_s = problem.materials.get(dom, "eps_r_im").unwrap_or(0.0)
                 + er_s * problem.materials.get(dom, "loss_tangent").unwrap_or(0.0);
-            let sig_s = problem.materials.get(dom, "sigma").unwrap_or(0.0).max(omega_ref * grid::EPS0 * ei_s.max(0.0));
+            let sig_s =
+                (problem.materials.get(dom, "sigma").unwrap_or(0.0) + omega_ref * grid::EPS0 * ei_s.max(0.0)).max(0.0);
             ([[er_s, 0.0, 0.0], [0.0, er_s, 0.0], [0.0, 0.0, er_s]], [sig_s; 3])
         };
 
@@ -1700,6 +1725,7 @@ fn solve_broadband_mode_profiles(
     boundaries: &FdtdBoundaries,
     media: &BTreeMap<i32, DomainMedium>,
     default_medium: DomainMedium,
+    mats: &YeeMaterialCoeffs,
     axis: usize,
     position_m: f64,
     forward_sign: f64,
@@ -1708,17 +1734,21 @@ fn solve_broadband_mode_profiles(
     freqs_hz: &[f64],
     mode_index: usize,
     n_eff_guess: Option<f64>,
+    warnings: &mut Vec<(&'static str, String)>,
 ) -> Result<Vec<YeeModeProfile>, String> {
+    let mut local_warn_buf = Vec::new();
     if freqs_hz.len() <= 5 {
         let mut out = Vec::with_capacity(freqs_hz.len());
-        for &f in freqs_hz {
-            out.push(solve_yee_plane_mode(
+        for (i, &f) in freqs_hz.iter().enumerate() {
+            let w_dst = if i == 0 { &mut *warnings } else { &mut local_warn_buf };
+            out.push(solve_yee_plane_mode_with_mats(
                 grid,
                 oracle,
                 problem,
                 boundaries,
                 media,
                 default_medium,
+                Some(mats),
                 axis,
                 position_m,
                 forward_sign,
@@ -1727,6 +1757,7 @@ fn solve_broadband_mode_profiles(
                 f,
                 mode_index,
                 n_eff_guess,
+                w_dst,
             )?);
         }
         align_profile_phases(&mut out);
@@ -1736,13 +1767,14 @@ fn solve_broadband_mode_profiles(
     let f_lo = freqs_hz.iter().copied().fold(f64::INFINITY, f64::min);
     let f_hi = freqs_hz.iter().copied().fold(0.0_f64, f64::max);
     if (f_hi - f_lo) <= 1e-6 * f_hi {
-        let p0 = solve_yee_plane_mode(
+        let p0 = solve_yee_plane_mode_with_mats(
             grid,
             oracle,
             problem,
             boundaries,
             media,
             default_medium,
+            Some(mats),
             axis,
             position_m,
             forward_sign,
@@ -1751,6 +1783,7 @@ fn solve_broadband_mode_profiles(
             0.5 * (f_lo + f_hi),
             mode_index,
             n_eff_guess,
+            warnings,
         )?;
         return Ok(vec![p0; freqs_hz.len()]);
     }
@@ -1758,14 +1791,16 @@ fn solve_broadband_mode_profiles(
     let n_anc = 5usize;
     let anc_freqs: Vec<f64> = (0..n_anc).map(|k| f_lo + (f_hi - f_lo) * (k as f64) / ((n_anc - 1) as f64)).collect();
     let mut anc_profs = Vec::with_capacity(n_anc);
-    for &fa in &anc_freqs {
-        anc_profs.push(solve_yee_plane_mode(
+    for (i, &fa) in anc_freqs.iter().enumerate() {
+        let w_dst = if i == 0 { &mut *warnings } else { &mut local_warn_buf };
+        anc_profs.push(solve_yee_plane_mode_with_mats(
             grid,
             oracle,
             problem,
             boundaries,
             media,
             default_medium,
+            Some(mats),
             axis,
             position_m,
             forward_sign,
@@ -1774,6 +1809,7 @@ fn solve_broadband_mode_profiles(
             fa,
             mode_index,
             n_eff_guess,
+            w_dst,
         )?);
     }
     align_profile_phases(&mut anc_profs);

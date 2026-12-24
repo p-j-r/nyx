@@ -524,3 +524,162 @@ fn test_magnetostatics_2d_planar_stream_and_3d_mixed_flux_loop() {
     assert_eq!(ind_loop3.terminals, vec!["washer_loop"]);
     assert!(ind_loop3.inductance_matrix_h[0][0] > 0.0 && ind_loop3.inductance_matrix_h[0][0].is_finite());
 }
+
+#[test]
+fn m1_planar_stream_gap_port_matches_flux_loop() {
+    use femcore::planar::{LayeredStack, PlanarModel, PlanarModelOptions};
+    use std::collections::BTreeSet;
+
+    let pt = |x: f64, y: f64| [Expr::Num(x), Expr::Num(y)];
+    // 1. Reference closed superconducting square ring driven by FluxLoop on PlanarModel.
+    let outer_ring = vec![pt(-50e-6, -50e-6), pt(50e-6, -50e-6), pt(50e-6, 50e-6), pt(-50e-6, 50e-6)];
+    let inner_hole = vec![pt(-30e-6, -30e-6), pt(30e-6, -30e-6), pt(30e-6, 30e-6), pt(-30e-6, 30e-6)];
+
+    let mut m_closed = Model::new_3d();
+    let sub_c = m_closed.box_("sub", (-80e-6, -80e-6, -20e-6), (80e-6, 80e-6, 0.0));
+    let vac_c = m_closed.box_("vac", (-80e-6, -80e-6, 0.0), (80e-6, 80e-6, 20e-6));
+    let ring_poly = m_closed.polygons("ring_poly", vec![outer_ring.clone()], vec![inner_hole.clone()]);
+    m_closed.sheet("ring", ring_poly, 0.0);
+    m_closed.overlay(&[("sub", sub_c), ("vac", vac_c)]);
+
+    let ev_c = evaluate(&m_closed.list).unwrap();
+    let labels_c = ev_c.label_map().unwrap();
+    let mut layer_props_c = std::collections::BTreeMap::new();
+    for d in &labels_c.domains {
+        layer_props_c.insert(d.id, Default::default());
+    }
+    let sheets_c: BTreeSet<i32> = labels_c.boundary("ring").into_iter().collect();
+    let pm_closed = PlanarModel::from_evaluated(
+        &ev_c,
+        &labels_c,
+        &MeshPlan::simple(8.0e-6),
+        None,
+        &layer_props_c,
+        &sheets_c,
+        false,
+        false,
+        false,
+        &PlanarModelOptions::default(),
+    )
+    .unwrap();
+    let mut p_flux = Problem::new(Study::Magnetostatic { formulation: "planar_stream".into() }, 1);
+    p_flux.bcs = vec![
+        Bc { labels: labels_c.boundary("ring"), kind: BcKind::FluxLoop { name: "loop".into(), flux_wb: 1.0 } },
+        Bc { labels: labels_c.boundary("ring"), kind: BcKind::LondonSheet { l_k_sq: 1.0e-12 } },
+    ];
+    let r_flux = nyx_dfs::solve_planar_stream_from_model(&pm_closed, &p_flux).unwrap();
+    let l_flux = InductanceMatrixData::of(&r_flux).unwrap().inductance_matrix_h[0][0];
+
+    // 2. Slitted ring with 4 um gap at top arm (y in [30, 50] um, x in [-2, 2] um) bridged by CurrentTerminal gap port.
+    let gap_half = 2.0e-6;
+    let c_ring = vec![
+        pt(-gap_half, 30e-6),
+        pt(-30e-6, 30e-6),
+        pt(-30e-6, -30e-6),
+        pt(30e-6, -30e-6),
+        pt(30e-6, 30e-6),
+        pt(gap_half, 30e-6),
+        pt(gap_half, 50e-6),
+        pt(50e-6, 50e-6),
+        pt(50e-6, -50e-6),
+        pt(-50e-6, -50e-6),
+        pt(-50e-6, 50e-6),
+        pt(-gap_half, 50e-6),
+    ];
+    let mut m_gap = Model::new_3d();
+    let sub_g = m_gap.box_("sub", (-80e-6, -80e-6, -20e-6), (80e-6, 80e-6, 0.0));
+    let vac_g = m_gap.box_("vac", (-80e-6, -80e-6, 0.0), (80e-6, 80e-6, 20e-6));
+    let cond_poly = m_gap.polygons("cond_poly", vec![c_ring], vec![]);
+    let port_rect = m_gap.rect("port_rect", (-gap_half, 30e-6), (gap_half, 50e-6));
+    m_gap.sheet("ring", cond_poly, 0.0);
+    m_gap.sheet("gap_port", port_rect, 0.0);
+    m_gap.overlay(&[("sub", sub_g), ("vac", vac_g)]);
+    m_gap.size("sz_gap", geom::select::Selector::Name("gap_port".into()), Some(Expr::Num(3.0e-6)), None, None);
+
+    let ev_g = evaluate(&m_gap.list).unwrap();
+    let labels_g = ev_g.label_map().unwrap();
+    let mut layer_props_g = std::collections::BTreeMap::new();
+    for d in &labels_g.domains {
+        layer_props_g.insert(d.id, Default::default());
+    }
+    let mut sheets_g = BTreeSet::new();
+    sheets_g.extend(labels_g.boundary("ring"));
+    sheets_g.extend(labels_g.boundary("gap_port"));
+    let pm_gap = PlanarModel::from_evaluated(
+        &ev_g,
+        &labels_g,
+        &MeshPlan::simple(8.0e-6),
+        None,
+        &layer_props_g,
+        &sheets_g,
+        false,
+        false,
+        false,
+        &PlanarModelOptions::default(),
+    )
+    .unwrap();
+    let gap_labs = labels_g.boundary("gap_port");
+    let mut p_gap = Problem::new(Study::Magnetostatic { formulation: "planar_stream".into() }, 1);
+    p_gap.bcs = vec![
+        Bc {
+            labels: gap_labs.clone(),
+            kind: BcKind::CurrentTerminal { name: "gap".into(), current: 1.0, direction: [1.0, 0.0, 0.0] },
+        },
+        Bc { labels: labels_g.boundary("ring"), kind: BcKind::LondonSheet { l_k_sq: 1.0e-12 } },
+    ];
+    let r_gap = nyx_dfs::solve_planar_stream_from_model(&pm_gap, &p_gap).unwrap();
+    let l_gap = InductanceMatrixData::of(&r_gap).unwrap().inductance_matrix_h[0][0];
+    let rel_err = (l_gap - l_flux).abs() / l_flux;
+    eprintln!(
+        "M1 planar_stream gap-port L={l_gap:.6e} H vs flux_loop L={l_flux:.6e} H (rel_err={:.2}%)",
+        rel_err * 100.0
+    );
+    assert!(
+        rel_err < 0.05,
+        "gap-port L ({l_gap:.6e}) diverged from flux_loop L ({l_flux:.6e}) by {:.2}%",
+        rel_err * 100.0
+    );
+
+    // 3. Single-contact CurrentTerminal touching only one conductor edge must return an explicit error.
+    let mut m_bad = Model::new_3d();
+    let sub_b = m_bad.box_("sub", (-80e-6, -80e-6, -20e-6), (80e-6, 80e-6, 0.0));
+    let vac_b = m_bad.box_("vac", (-80e-6, -80e-6, 0.0), (80e-6, 80e-6, 20e-6));
+    let stub = m_bad.rect("stub_r", (-30e-6, -10e-6), (0.0, 10e-6));
+    let cap = m_bad.rect("cap_r", (0.0, -10e-6), (6e-6, 10e-6));
+    m_bad.sheet("stub", stub, 0.0);
+    m_bad.sheet("cap", cap, 0.0);
+    m_bad.overlay(&[("sub", sub_b), ("vac", vac_b)]);
+    let ev_b = evaluate(&m_bad.list).unwrap();
+    let labels_b = ev_b.label_map().unwrap();
+    let mut layer_props_b = std::collections::BTreeMap::new();
+    for d in &labels_b.domains {
+        layer_props_b.insert(d.id, Default::default());
+    }
+    let mut sheets_b = BTreeSet::new();
+    sheets_b.extend(labels_b.boundary("stub"));
+    sheets_b.extend(labels_b.boundary("cap"));
+    let pm_bad = PlanarModel::from_evaluated(
+        &ev_b,
+        &labels_b,
+        &MeshPlan::simple(8.0e-6),
+        None,
+        &layer_props_b,
+        &sheets_b,
+        false,
+        false,
+        false,
+        &PlanarModelOptions::default(),
+    )
+    .unwrap();
+    let _ = LayeredStack::homogeneous(1.0);
+    let mut p_bad = Problem::new(Study::Magnetostatic { formulation: "planar_stream".into() }, 1);
+    p_bad.bcs = vec![Bc {
+        labels: labels_b.boundary("cap"),
+        kind: BcKind::CurrentTerminal { name: "cap".into(), current: 1.0, direction: [1.0, 0.0, 0.0] },
+    }];
+    let err_bad = nyx_dfs::solve_planar_stream_from_model(&pm_bad, &p_bad).unwrap_err();
+    assert!(
+        err_bad.contains("contact chain") || err_bad.contains("gap-port"),
+        "expected single-contact gap-port error, got: {err_bad}"
+    );
+}

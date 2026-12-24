@@ -551,6 +551,20 @@ fn mode_fields_cells_with_mu(
     (fields, cells)
 }
 
+const MODE_RESIDUAL_REJECT: f64 = 1e-6;
+
+struct PrunedModesInfo {
+    dropped_unconverged: usize,
+    worst_dropped_residual: f64,
+}
+
+fn retain_real_mode_indices(modes: &mut Modes, keep: &[usize]) {
+    modes.neff = keep.iter().map(|&i| modes.neff[i]).collect();
+    modes.et = keep.iter().map(|&i| modes.et[i].clone()).collect();
+    modes.phi = keep.iter().map(|&i| modes.phi[i].clone()).collect();
+    modes.residuals = keep.iter().map(|&i| modes.residuals[i]).collect();
+}
+
 fn filter_real_modes(modes: &mut Modes, min_neff: Option<f64>, max_neff: Option<f64>, n_modes: usize) {
     let keep: Vec<usize> = (0..modes.neff.len())
         .filter(|&i| {
@@ -559,10 +573,92 @@ fn filter_real_modes(modes: &mut Modes, min_neff: Option<f64>, max_neff: Option<
         })
         .take(n_modes)
         .collect();
-    modes.neff = keep.iter().map(|&i| modes.neff[i]).collect();
-    modes.et = keep.iter().map(|&i| modes.et[i].clone()).collect();
-    modes.phi = keep.iter().map(|&i| modes.phi[i].clone()).collect();
-    modes.residuals = keep.iter().map(|&i| modes.residuals[i]).collect();
+    retain_real_mode_indices(modes, &keep);
+}
+
+fn finalize_real_modes(
+    modes: &mut Modes,
+    guided_filter_active: bool,
+    min_neff: Option<f64>,
+    max_neff: Option<f64>,
+    n_modes: usize,
+) -> PrunedModesInfo {
+    let mut dropped_unconverged = 0usize;
+    let mut worst_dropped_residual = 0.0_f64;
+    let mut converged_keep = Vec::with_capacity(modes.neff.len());
+    for i in 0..modes.neff.len() {
+        let r = modes.residuals.get(i).copied().unwrap_or(0.0);
+        if r.is_finite() && r <= MODE_RESIDUAL_REJECT {
+            converged_keep.push(i);
+        } else {
+            dropped_unconverged += 1;
+            if !r.is_finite() {
+                worst_dropped_residual = f64::INFINITY;
+            } else if worst_dropped_residual.is_finite() {
+                worst_dropped_residual = worst_dropped_residual.max(r);
+            }
+        }
+    }
+    if dropped_unconverged > 0 {
+        retain_real_mode_indices(modes, &converged_keep);
+    }
+    if guided_filter_active {
+        filter_real_modes(modes, min_neff, max_neff, n_modes);
+    } else if modes.neff.len() > n_modes {
+        let keep: Vec<usize> = (0..n_modes).collect();
+        retain_real_mode_indices(modes, &keep);
+    }
+    PrunedModesInfo { dropped_unconverged, worst_dropped_residual }
+}
+
+fn real_mode_request_count(
+    asm: &ModeAssembly,
+    n_modes: usize,
+    eff_n_target: f64,
+    n_max_core: f64,
+    evanescent: bool,
+    guided_filter_active: bool,
+    max_neff: Option<f64>,
+) -> usize {
+    let max_dof = asm.a.nrows().saturating_sub(2).max(1);
+    if !guided_filter_active {
+        return n_modes.min(max_dof);
+    }
+    if !evanescent && max_neff.is_none() && eff_n_target >= n_max_core - 1e-9 {
+        return (n_modes + 1).min(max_dof).max(n_modes.min(max_dof));
+    }
+    (n_modes + 4).min(max_dof).max(n_modes.min(max_dof))
+}
+
+fn record_real_mode_prune_diag(
+    modes: &Modes,
+    prune: &PrunedModesInfo,
+    diag: &mut crate::diag::EmsDiag,
+    log: &mut Vec<String>,
+) {
+    if prune.dropped_unconverged > 0 {
+        let sev = if modes.neff.is_empty() {
+            nyx_physics::DiagnosticSeverity::Error
+        } else {
+            nyx_physics::DiagnosticSeverity::Warning
+        };
+        let msg = format!(
+            "dropped {} unconverged mode estimate(s) with residual > {MODE_RESIDUAL_REJECT:.0e} (worst residual = {:.3e})",
+            prune.dropped_unconverged, prune.worst_dropped_residual
+        );
+        log.push(format!("warning [unconverged_modes_dropped]: {msg}"));
+        diag.push_warning("unconverged_modes_dropped", sev, &msg);
+    }
+    let kept_converged =
+        !modes.residuals.is_empty() && modes.residuals.iter().all(|&r| r.is_finite() && r <= MODE_RESIDUAL_REJECT);
+    let diag_converged = if modes.neff.is_empty() && prune.dropped_unconverged > 0 {
+        false
+    } else if prune.dropped_unconverged > 0 {
+        kept_converged
+    } else {
+        modes.converged
+    };
+    diag.record_mode_residuals("shift_invert_real", modes.residuals.clone(), diag_converged, Some(modes.restarts));
 }
 
 /// The guided modes of a 2D cross-section for a `Modes` study: stages 1 to 3 of the real solver, or the complex solver (`modes_complex`)
@@ -578,6 +674,7 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
     if problem.materials.has_pml()
         || problem.has_loss()
         || problem.materials.has_complex_permittivity()
+        || problem.materials.has_conductive_loss()
         || problem.materials.is_non_symmetric()
         || problem.materials.has_tensor(TensorKind::Permeability)
         || problem.materials.has_tensor(TensorKind::PermeabilityIm)
@@ -638,12 +735,15 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
             problem.symmetry,
         )?
     };
-    let n_ask = if guided_filter_active {
-        let max_dof = asm.a.nrows().saturating_sub(2).max(1);
-        (n_modes * 3).max(n_modes + 8).min(max_dof).max(n_modes.min(max_dof))
-    } else {
-        n_modes
-    };
+    let n_ask = real_mode_request_count(
+        &asm,
+        n_modes,
+        eff_n_target,
+        cutoff.n_max_core,
+        evanescent,
+        guided_filter_active,
+        max_neff,
+    );
     let mut modes = solve_mode_pairs(&asm, eff_n_target, evanescent, n_ask)?;
     if modes.complex_wanted {
         // a leaky or complex-propagation-constant mode is among the nearest eigenvalues: the complex solver represents it (complex vectors)
@@ -652,9 +752,7 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
         );
         return crate::modes_complex::solve_waveguide_complex(mesh, problem);
     }
-    if guided_filter_active {
-        filter_real_modes(&mut modes, min_neff, max_neff, n_modes);
-    }
+    let prune = finalize_real_modes(&mut modes, guided_filter_active, min_neff, max_neff, n_modes);
     let mut solutions = vec![];
     let mut scalars = vec![];
     let mut mode_scalars = vec![];
@@ -705,7 +803,7 @@ pub fn solve_waveguide(mesh: &Discretisation, problem: &Problem) -> Result<Solve
         &mut log,
         &mut diag,
     );
-    diag.record_mode_residuals("shift_invert_real", modes.residuals.clone(), modes.converged, Some(modes.restarts));
+    record_real_mode_prune_diag(&modes, &prune, &mut diag, &mut log);
     let (diagnostics, error_budget) = diag.finish();
     let result = SolveResult {
         physics: "ems".into(),
@@ -741,6 +839,7 @@ pub fn solve_waveguide_mixed(
     if problem.materials.has_pml()
         || problem.has_loss()
         || problem.materials.has_complex_permittivity()
+        || problem.materials.has_conductive_loss()
         || problem.materials.is_non_symmetric()
         || problem.materials.has_tensor(TensorKind::Permeability)
         || problem.materials.has_tensor(TensorKind::PermeabilityIm)
@@ -793,12 +892,15 @@ pub fn solve_waveguide_mixed(
         &problem.open,
         problem.symmetry,
     )?;
-    let n_ask = if guided_filter_active {
-        let max_dof = asm.a.nrows().saturating_sub(2).max(1);
-        (n_modes * 3).max(n_modes + 8).min(max_dof).max(n_modes.min(max_dof))
-    } else {
-        n_modes
-    };
+    let n_ask = real_mode_request_count(
+        &asm,
+        n_modes,
+        eff_n_target,
+        cutoff.n_max_core,
+        evanescent,
+        guided_filter_active,
+        max_neff,
+    );
     let mut modes = solve_mode_pairs(&asm, eff_n_target, evanescent, n_ask)?;
     if modes.complex_wanted {
         femcore::progress::note(
@@ -806,9 +908,7 @@ pub fn solve_waveguide_mixed(
         );
         return crate::modes_complex::solve_waveguide_complex_mixed(mesh, mixed, problem);
     }
-    if guided_filter_active {
-        filter_real_modes(&mut modes, min_neff, max_neff, n_modes);
-    }
+    let prune = finalize_real_modes(&mut modes, guided_filter_active, min_neff, max_neff, n_modes);
 
     let neff_c: Vec<_> = modes.neff.iter().map(|&(re, im)| c(re, im)).collect();
     let et_c: Vec<Vec<_>> = modes.et.iter().map(|v| v.iter().map(|&x| c(x, 0.0)).collect()).collect();
@@ -864,7 +964,7 @@ pub fn solve_waveguide_mixed(
         &mut log,
         &mut diag,
     );
-    diag.record_mode_residuals("shift_invert_real", modes.residuals.clone(), modes.converged, Some(modes.restarts));
+    record_real_mode_prune_diag(&modes, &prune, &mut diag, &mut log);
     let (diagnostics, error_budget) = diag.finish();
     Ok(SolveResult {
         physics: "ems".into(),

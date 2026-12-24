@@ -116,6 +116,7 @@ fn ems_driven_hdm_prom_bisection_and_waveport_cutoff_diagnostics() {
             max_hdm_solves: 10,
             strict_prom_tol: false,
             seed_freqs_hz: vec![],
+            store_fields_at: vec![],
             solver: "auto".into(),
             blr_tol: 0.0,
             sweep_mode: "auto".into(),
@@ -169,6 +170,7 @@ fn ems_driven_hdm_prom_bisection_and_waveport_cutoff_diagnostics() {
         max_hdm_solves: 6,
         strict_prom_tol: false,
         seed_freqs_hz: vec![],
+        store_fields_at: vec![],
         solver: "auto".into(),
         blr_tol: 0.0,
         sweep_mode: "auto".into(),
@@ -208,6 +210,7 @@ fn ems_driven_hdm_prom_bisection_and_waveport_cutoff_diagnostics() {
         max_hdm_solves: 6,
         strict_prom_tol: false,
         seed_freqs_hz: vec![],
+        store_fields_at: vec![],
         solver: "auto".into(),
         blr_tol: 0.0,
         sweep_mode: "auto".into(),
@@ -219,4 +222,47 @@ fn ems_driven_hdm_prom_bisection_and_waveport_cutoff_diagnostics() {
         "expected waveport_mode_overlap_low warning across cutoff transition"
     );
     let _ = std::mem::size_of::<AssembledLumpedPort>();
+}
+
+#[test]
+fn m5_surface_impedance_coarse_strip_warning() {
+    use femcore::meshing::{mesh_model, MeshPlan};
+    use geom::model::Model;
+    use nyx_ems::SurfaceImpedanceBc;
+
+    let prog = femcore::progress::Progress::new();
+    let run_strip = |strip_half_w: f64, h_mesh: f64, order: usize| {
+        let mut m = Model::new_3d();
+        let sub = m.box_("sub", (-2.0e-3, -2.0e-3, -0.5e-3), (2.0e-3, 2.0e-3, 0.0));
+        let air = m.box_("air", (-2.0e-3, -2.0e-3, 0.0), (2.0e-3, 2.0e-3, 1.0e-3));
+        let strip_2d = m.rect("strip_2d", (-0.8e-3, -strip_half_w), (0.8e-3, strip_half_w));
+        m.sheet("strip", strip_2d, 0.0);
+        m.overlay(&[("sub", sub), ("air", air)]);
+        let g = mesh_model(&m.list, &MeshPlan::simple(h_mesh)).expect("strip mesh");
+        let strip_labs = g.boundary("strip");
+        assert!(!strip_labs.is_empty(), "strip boundary labels missing");
+
+        let mut p = Problem::new(Study::Cavity { n_modes: 1, f_search: 2.0e9 }, order);
+        p.materials.default.insert("eps_r".into(), 1.0);
+        p.surface_impedance.push(SurfaceImpedanceBc { labels: strip_labs, l_k_sq: 1.0e-12, ..Default::default() });
+        run(&Mesh::from_solver_mesh(&g.mesh).unwrap(), &p, &prog).expect("cavity strip solve")
+    };
+
+    // Coarse 1-cell-wide strip (width = 0.2 mm, h = 0.35 mm) must warn at both order 1 and order 2.
+    for order in [1usize, 2usize] {
+        let res_coarse = run_strip(0.1e-3, 0.35e-3, order);
+        let warns = &res_coarse.diagnostics.as_ref().unwrap().warnings;
+        assert!(
+            warns.iter().any(|w| w.code == "surface_impedance_coarse_strip_mesh"),
+            "order {order}: expected surface_impedance_coarse_strip_mesh warning, got {warns:?}"
+        );
+    }
+
+    // Well-resolved strip (width = 1.6 mm, h = 0.25 mm => ~6+ cells across width, h <= 20*lambda_k) must not warn.
+    let res_fine = run_strip(0.8e-3, 0.25e-3, 2);
+    let fine_warns = &res_fine.diagnostics.as_ref().unwrap().warnings;
+    assert!(
+        !fine_warns.iter().any(|w| w.code == "surface_impedance_coarse_strip_mesh"),
+        "expected no coarse-strip warning on well-resolved strip, got {fine_warns:?}"
+    );
 }

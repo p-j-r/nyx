@@ -2415,9 +2415,15 @@ fn extract_planar_layer_props(
     let mut layer_props = BTreeMap::new();
     for dom in &labels.domains {
         let d = dom.id;
+        let mut eps_tensor = None;
         let eps_r = if let Some(t) = mats.aniso.get(&d).and_then(|a| a.permittivity.as_ref()) {
             let m = femcore::material::tensor_global(t, mats.aniso[&d].euler_deg);
-            (m[0][0] + m[1][1] + m[2][2]) / 3.0
+            if femcore::planar::stack::tensor_is_anisotropic(m) {
+                eps_tensor = Some(m);
+                femcore::planar::stack::aniso_equiv_eps(m)
+            } else {
+                (m[0][0] + m[1][1] + m[2][2]) / 3.0
+            }
         } else {
             mats.get(d, "eps_r").unwrap_or(1.0)
         };
@@ -2439,7 +2445,13 @@ fn extract_planar_layer_props(
         } else {
             mats.get(d, "tan_delta").or_else(|| mats.get(d, "loss_tangent")).unwrap_or(0.0)
         };
-        layer_props.insert(d, LayerPropInput { eps_r, mu_r, tan_delta });
+        let sigma = if let Some(t_sig) = mats.aniso.get(&d).and_then(|a| a.electrical_conductivity.as_ref()) {
+            let m_sig = femcore::material::tensor_global(t_sig, mats.aniso[&d].euler_deg);
+            (m_sig[0][0] + m_sig[1][1] + m_sig[2][2]) / 3.0
+        } else {
+            mats.get(d, "sigma").unwrap_or(0.0)
+        };
+        layer_props.insert(d, LayerPropInput { eps_r, mu_r, tan_delta, sigma, eps_tensor });
     }
     Ok(layer_props)
 }
