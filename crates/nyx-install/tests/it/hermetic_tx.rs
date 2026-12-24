@@ -807,11 +807,16 @@ fn workspace_config_persists_rejects_overlap_and_rolls_back_on_failure() {
         &[("nyx", FileBase::Bin, FileRole::Binary, b"NYX")],
     );
 
-    // 1. Overlapping workspace_dir inside install_root is rejected cleanly.
+    // 1. Overlapping workspace_dir inside install_root is rejected cleanly. On macOS the install root is the bundle inside the prefix.
+    let install_root = if os == TargetOs::Macos {
+        prefix.join("Nyx.app")
+    } else {
+        prefix.clone()
+    };
     let backend = FakePlatformBackend::new(os);
     let inspector = FakeProcessInspector::default();
     let mut bad_opts = base_tx_opts(prefix.clone());
-    bad_opts.workspace_dir = Some(prefix.join("ws"));
+    bad_opts.workspace_dir = Some(install_root.join("ws"));
     let err = run_install_or_upgrade(
         "install",
         &PayloadSource::NyxPack { path: pack.clone() },
