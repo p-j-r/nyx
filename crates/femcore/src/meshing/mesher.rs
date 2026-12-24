@@ -67,7 +67,8 @@ pub(crate) struct MeshParams {
     /// bounding box of the chains
     pub lo: [f64; 2],
     pub hi: [f64; 2],
-    /// cap on additional Steiner vertices as a multiple of initial vertices (`None`: `(20 * n_init).max(100_000)`)
+    /// cap on additional Steiner vertices as a multiple of initial vertices (`None`: area-scaled default, see
+    /// `default_steiner_budget`)
     pub max_steiner_multiplier: Option<usize>,
     /// fail with `Err` if Ruppert refinement stops before completion or leaves unhealed interior slivers
     pub strict_mesh: bool,
@@ -432,6 +433,42 @@ impl OctaveFillGrid {
     }
 }
 
+/// Ceiling on the default (area-scaled) Ruppert Steiner budget when neither `max_steiner_multiplier` nor `max_cells` is
+/// given, so a refinement that cannot reach its angle bound still terminates.
+pub(crate) const DEFAULT_STEINER_CEILING: usize = 20_000_000;
+
+/// Area of everything the refinement works on: the inner faces of the triangulation (its convex hull, since
+/// the refinement runs without `exclude_outer_faces`), in the triangulation's normalised coordinates.
+fn triangulated_area(cdt: &ConstrainedDelaunayTriangulation<Point2<f64>>) -> f64 {
+    cdt.inner_faces()
+        .map(|f| {
+            let [a, b, c] = f.positions();
+            0.5 * ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs()
+        })
+        .sum()
+}
+
+/// Default cap on the Steiner vertices Ruppert refinement may add (`max_steiner_multiplier` unset): the old
+/// `max(20 * n_init, 100_000)`, raised to 8 times the number of largest admissible triangles (area limit
+/// `h^2 / 2`) that tile the refined area. A uniform 25 degree mesh places about 2 vertices per such
+/// triangle (V3: a 2.6 um square at 10 nm needs ~290k vertices for ~135k area-limit triangles), so valid fine
+/// meshes and thin curved walls whose hull is mostly outside the shapes (LA4) complete, while a refinement
+/// that cannot terminate is still stopped (at most [`DEFAULT_STEINER_CEILING`], and `max_cells` when set).
+fn default_steiner_budget(n_init: usize, hull_area: f64, h_rel: f64) -> usize {
+    let area_limit = 0.5 * h_rel * h_rel;
+    let n_tri = if area_limit > 0.0 && hull_area.is_finite() {
+        (hull_area / area_limit).min(DEFAULT_STEINER_CEILING as f64)
+    } else {
+        0.0
+    };
+    let by_area = (8.0 * n_tri).ceil().min(DEFAULT_STEINER_CEILING as f64) as usize;
+    n_init
+        .saturating_mul(20)
+        .max(100_000)
+        .max(by_area)
+        .min(DEFAULT_STEINER_CEILING.max(n_init.saturating_mul(20)))
+}
+
 /// The shared tail of the meshers: constrained Delaunay triangulation of the chains (conforming, labelled), lattice points, Ruppert refinement,
 /// cells labelled by `domain_at` (None: no cell) and boundary facets labelled by the chain they lie on.
 pub(crate) fn mesh_chains(
@@ -575,7 +612,7 @@ pub(crate) fn mesh_chains_with_seeds(
     let n_init = cdt.num_vertices();
     let max_add = match mp.max_steiner_multiplier {
         Some(mult) => n_init.saturating_mul(mult),
-        None => n_init.saturating_mul(20).max(100_000),
+        None => default_steiner_budget(n_init, triangulated_area(&cdt), h_global / scale),
     };
     let max_add = match mp.max_cells {
         Some(mc) => max_add.min(mc),
@@ -1353,10 +1390,33 @@ pub(crate) fn mesh_chains_with_seeds(
         ));
     }
     if mp.strict_mesh && (!ref_res.refinement_complete || dropped_slivers > 0) {
-        return Err(format!(
+        let mut msg = format!(
             "strict_mesh check failed: refinement_complete={}, dropped_slivers={dropped_slivers} (n_init={n_init}, added_vertices={added_vertices}, max_additional_vertices={max_add})",
             ref_res.refinement_complete
-        ));
+        );
+        if !ref_res.refinement_complete {
+            let cap = match (mp.max_steiner_multiplier, mp.max_cells) {
+                (Some(m), _) => format!("max_steiner_multiplier={m}"),
+                (None, Some(mc)) if max_add >= mc => format!("max_cells={mc}"),
+                (None, _) => "the default area-scaled budget".to_string(),
+            };
+            if added_vertices >= max_add {
+                msg.push_str(&format!(
+                    "; 2D Ruppert refinement used its whole Steiner vertex budget (added_vertices == max_additional_vertices = {max_add}, set by {cap})"
+                ));
+            } else {
+                msg.push_str(
+                    "; 2D Ruppert refinement stopped before reaching the angle/size bounds",
+                );
+            }
+            msg.push_str(": increase max_steiner_multiplier, lower min_angle_deg, or increase h");
+        }
+        if dropped_slivers > 0 {
+            msg.push_str(&format!(
+                "; {dropped_slivers} collinear sliver triangle(s) could not be healed (healed_caps={healed_caps}): adjust h or move nearly-collinear points apart"
+            ));
+        }
+        return Err(msg);
     }
     if cells.is_empty() {
         return Err("the geometry encloses no area".into());

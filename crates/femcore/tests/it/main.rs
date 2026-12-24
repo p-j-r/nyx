@@ -27,6 +27,7 @@ mod material_range_and_uncertainty;
 mod materials;
 mod mesh3d;
 mod mesh3d_features;
+mod mesher2d_regressions;
 mod meshers;
 mod meshing;
 mod mis_parallel_3d;

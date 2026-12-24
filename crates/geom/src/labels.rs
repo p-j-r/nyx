@@ -341,6 +341,57 @@ mod tests {
     use crate::select::Selector;
 
     #[test]
+    fn polygon_edges_sharing_a_name_form_one_named_boundary() {
+        // LA6.2: closed polygon with three edges named "wall"
+        let mut m = Model::new_2d();
+        let p = m.polygon_named(
+            "p",
+            &[(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.5), (0.0, 1.0)],
+            &["wall", "wall", "roof", "roof", "wall"],
+        );
+        m.overlay(&[("p", p)]);
+        let ev = m.eval(Tier::Complex).unwrap();
+        let lm = ev.label_map().unwrap();
+        let wall: Vec<&super::BoundaryLabel> = lm.boundaries.iter().filter(|b| b.name.ends_with("wall")).collect();
+        let roof: Vec<&super::BoundaryLabel> = lm.boundaries.iter().filter(|b| b.name.ends_with("roof")).collect();
+        assert_eq!(wall.iter().map(|b| b.entities.len()).sum::<usize>(), 3, "{:?}", lm.boundaries);
+        assert_eq!(roof.iter().map(|b| b.entities.len()).sum::<usize>(), 2, "{:?}", lm.boundaries);
+        let wall_name = wall[0].name.clone();
+        assert!(wall.iter().all(|b| b.name == wall_name), "{:?}", lm.boundaries);
+        let mut wall_ids: Vec<i32> = wall.iter().map(|b| b.id).collect();
+        wall_ids.sort_unstable();
+        assert_eq!(lm.boundary(&wall_name), wall_ids);
+        assert_eq!(ev.select_labels(&Selector::Name(wall_name.clone())).unwrap(), wall_ids);
+        // the roof labels are disjoint from the wall labels
+        let roof_name = roof[0].name.clone();
+        assert!(lm.boundary(&roof_name).iter().all(|l| !wall_ids.contains(l)));
+
+        // open polyline (2D sheet) with repeated segment names evaluates cleanly and groups under the sheet name
+        let mut ms = Model::new_2d();
+        let air = ms.rect("air", (-2.0, -2.0), (2.0, 2.0));
+        let wire = ms.polygon_named("wire", &[(-1.0, 0.0), (0.0, 0.5), (1.0, 0.0)], &["strip", "strip"]);
+        ms.sheet("strip_sheet", wire, 0.0);
+        ms.overlay(&[("Air", air)]);
+        let evs = ms.eval(Tier::Complex).unwrap();
+        let lms = evs.label_map().unwrap();
+        let strip: Vec<&super::BoundaryLabel> = lms.boundaries.iter().filter(|b| b.name == "strip_sheet").collect();
+        assert_eq!(strip.iter().map(|b| b.entities.len()).sum::<usize>(), 2, "{:?}", lms.boundaries);
+        assert_eq!(lms.boundary("strip_sheet").len(), strip.len());
+
+        // 3D extruded closed polygon with repeated edge names merges lateral face names into one boundary group
+        let mut m3 = Model::new_3d();
+        let prof =
+            m3.polygon_named("p", &[(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0)], &["wall", "side", "wall", "side"]);
+        let solid = m3.extrude_along("blk", crate::model::Axis::Z, prof, 0.0, 1.0);
+        m3.overlay(&[("Blk", solid)]);
+        let ev3 = m3.eval(Tier::Complex).unwrap();
+        let lm3 = ev3.label_map().unwrap();
+        let wall3: Vec<&super::BoundaryLabel> = lm3.boundaries.iter().filter(|b| b.name.ends_with("wall")).collect();
+        assert_eq!(wall3.len(), 2, "{:?}", lm3.boundaries);
+        assert_eq!(lm3.boundary(&wall3[0].name).len(), 2);
+    }
+
+    #[test]
     fn rejects_3d_edge_pins_and_select_labels_and_excludes_from_boundary_groups() {
         let mut m = Model::new_3d();
         let bx = m.box_("b", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0));

@@ -88,6 +88,7 @@ mod vvuq_phase5_determinism;
 #[cfg(feature = "hdf5")]
 mod vvuq_phase5_provenance;
 mod vvuq_phase5_report;
+mod w1_interface_bcs;
 mod warm_sweep;
 mod worker;
 mod worker_crash;

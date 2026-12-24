@@ -48,18 +48,34 @@ use nyx_physics::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
+/// Refuses conditions none of whose boundary numbers are in the mesh, naming them. A condition that keeps some of its
+/// faces (e.g. the others belong to regions left out by `active_domains`) is applied to those, and the lost numbers are
+/// reported in the progress log instead of being dropped silently (M4).
 pub(crate) fn check_active_boundary_labels_groups(known_vec: &[i32], bcs: &[Bc]) -> Result<(), String> {
     let mut known: Vec<i32> = known_vec.to_vec();
     known.sort_unstable();
     known.dedup();
-    let mut bad = Vec::new();
+    let (mut bad, mut partial) = (Vec::new(), Vec::new());
     for b in bcs.iter().filter(|b| !b.kind.is_domain_condition()) {
-        if !b.labels.is_empty() && !b.labels.iter().any(|l| known.binary_search(l).is_ok()) {
-            bad.extend_from_slice(&b.labels);
+        let missing: Vec<i32> = b.labels.iter().copied().filter(|l| known.binary_search(l).is_err()).collect();
+        if missing.is_empty() {
+            continue;
+        }
+        if missing.len() == b.labels.len() {
+            bad.extend(missing);
+        } else {
+            partial.extend(missing);
         }
     }
     bad.sort_unstable();
     bad.dedup();
+    partial.sort_unstable();
+    partial.dedup();
+    if !partial.is_empty() {
+        femcore::progress::note(format!(
+            "warning: boundary number(s) {partial:?} of a condition are not in this mesh and are ignored; the condition is applied to its remaining faces"
+        ));
+    }
     if !bad.is_empty() {
         return Err(format!("boundary number(s) {bad:?} do not exist in this mesh (it has {known:?})"));
     }

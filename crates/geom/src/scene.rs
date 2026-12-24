@@ -999,9 +999,6 @@ fn eval_2d_profile_loops_with_aff(
             if open_by_names || open_by_zero_area {
                 let nm: Vec<String> =
                     if names.is_empty() { (0..p.len() - 1).map(|i| format!("s{i}")).collect() } else { names.clone() };
-                if (0..nm.len()).any(|i| nm[..i].contains(&nm[i])) {
-                    return Err(GeomError(format!("Polygon '{}' has repeated edge names", f.name)));
-                }
                 let s =
                     apply_aff2_to_shape(LShape::Polyline { pts: p, names: nm }, aff, &f.name, oblique_before_aniso)?;
                 return Ok((vec![s], vec![]));
@@ -1016,9 +1013,6 @@ fn eval_2d_profile_loops_with_aff(
             }
             let nm: Vec<String> =
                 if names.is_empty() { (0..p.len()).map(|i| format!("e{i}")).collect() } else { names.clone() };
-            if (0..nm.len()).any(|i| nm[..i].contains(&nm[i])) {
-                return Err(GeomError(format!("Polygon '{}' has repeated edge names", f.name)));
-            }
             if polygon_area(&p).abs() <= area_tol {
                 return Err(GeomError(format!("Polygon '{}' has zero area", f.name)));
             }
@@ -2032,9 +2026,6 @@ impl Builder<'_> {
                     } else {
                         names.clone()
                     };
-                    if (0..nm.len()).any(|i| nm[..i].contains(&nm[i])) {
-                        return Err(GeomError(format!("Polygon '{}' has repeated edge names", f.name)));
-                    }
                     return self.profile(f, LShape::Polyline { pts: p, names: nm }, xf, suffix);
                 }
                 if !names.is_empty() && names.len() != pts.len() {
@@ -2047,9 +2038,6 @@ impl Builder<'_> {
                 }
                 let nm: Vec<String> =
                     if names.is_empty() { (0..p.len()).map(|i| format!("e{i}")).collect() } else { names.clone() };
-                if (0..nm.len()).any(|i| nm[..i].contains(&nm[i])) {
-                    return Err(GeomError(format!("Polygon '{}' has repeated edge names", f.name)));
-                }
                 validate_polygon_segments(&f.name, &p, true)?;
                 if polygon_area(&p).abs() <= area_tol {
                     return Err(GeomError(format!("Polygon '{}' has zero area", f.name)));
@@ -5019,9 +5007,6 @@ impl Plc3Builder<'_> {
                 let p: Vec<V2> = pts.iter().map(|q| self.ev2(q, f, "point")).collect::<GeomResult<_>>()?;
                 let nm: Vec<String> =
                     if names.is_empty() { (0..p.len()).map(|i| format!("e{i}")).collect() } else { names.clone() };
-                if (0..nm.len()).any(|i| nm[..i].contains(&nm[i])) {
-                    return Err(GeomError(format!("Polygon '{}' has repeated edge names", f.name)));
-                }
                 validate_polygon_segments(&f.name, &p, true)?;
                 if polygon_area(&p).abs()
                     <= 1e-12 * p.iter().map(|q| q[0].abs().max(q[1].abs())).fold(0.0, f64::max).powi(2)

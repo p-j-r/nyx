@@ -740,14 +740,15 @@ impl MeshedModel {
             kept
         }
     }
-}
 
-impl LabelResolver for MeshedModel {
-    fn domains(&self, region: &str) -> Result<Vec<i32>, Error> {
-        resolve_domains(&self.labels, region)
+    /// Boundary labels selected by `selector` in the full geometry `LabelMap` before `retain_active_facets` filters
+    /// out facets absent from this (possibly `active_domains`-reduced) mesh.
+    pub(crate) fn raw_boundaries(&self, selector: &str) -> Result<Vec<i32>, Error> {
+        self.resolve_boundaries_inner(selector, false)
     }
 
-    fn boundaries(&self, selector: &str) -> Result<Vec<i32>, Error> {
+    fn resolve_boundaries_inner(&self, selector: &str, filter_active: bool) -> Result<Vec<i32>, Error> {
+        let maybe_retain = |v: Vec<i32>| if filter_active { self.retain_active_facets(v) } else { v };
         let s = selector.trim();
         if let Some(ax) = self.sweep_axis {
             let (min_name, max_name) = sweep_end_names(ax);
@@ -756,7 +757,7 @@ impl LabelResolver for MeshedModel {
                     return Ok(vec![a]);
                 }
                 if let Some((a, _)) = &self.ends_3d {
-                    return Ok(self.retain_active_facets(a.clone()));
+                    return Ok(maybe_retain(a.clone()));
                 }
             }
             if s == max_name {
@@ -764,7 +765,7 @@ impl LabelResolver for MeshedModel {
                     return Ok(vec![b]);
                 }
                 if let Some((_, b)) = &self.ends_3d {
-                    return Ok(self.retain_active_facets(b.clone()));
+                    return Ok(maybe_retain(b.clone()));
                 }
             }
         } else if s == "ymin" || s == "ymax" {
@@ -773,14 +774,14 @@ impl LabelResolver for MeshedModel {
         // a boundary name (`rib.top`, `air|rib`, or 3D box `.bottom`/`.top` alias) or a tag first
         let named = resolve_named_boundary_labels(&self.labels, self.eval.complex().dim, s);
         if !named.is_empty() {
-            return Ok(self.retain_active_facets(named));
+            return Ok(maybe_retain(named));
         }
         if let Some((lhs, rhs)) = s.split_once('|') {
             if !lhs.contains('(') && !rhs.contains('(') && !lhs.contains('|') && !rhs.contains('|') {
                 let swapped = format!("{}|{}", rhs.trim(), lhs.trim());
                 let named_swapped = self.labels.boundary(&swapped);
                 if !named_swapped.is_empty() {
-                    return Ok(self.retain_active_facets(named_swapped));
+                    return Ok(maybe_retain(named_swapped));
                 }
             }
         }
@@ -804,9 +805,19 @@ impl LabelResolver for MeshedModel {
                     };
                     return Err(Error::invalid(format!("'{s}' selects no boundary of this model{hint}")));
                 }
-                Ok(self.retain_active_facets(v))
+                Ok(maybe_retain(v))
             }
         }
+    }
+}
+
+impl LabelResolver for MeshedModel {
+    fn domains(&self, region: &str) -> Result<Vec<i32>, Error> {
+        resolve_domains(&self.labels, region)
+    }
+
+    fn boundaries(&self, selector: &str) -> Result<Vec<i32>, Error> {
+        self.resolve_boundaries_inner(selector, true)
     }
 
     fn sheet_thickness_m(&self) -> std::collections::BTreeMap<i32, f64> {
