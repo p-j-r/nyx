@@ -31,7 +31,8 @@ decisions:
 - `pml_box` provides structured 3D Cartesian PML sweeps directly over native `CellMesh<3>` (legacy `pml3.rs` wrapper retired in Stage 3A).
 - Curved non-QP tets pass 20-coeff Bernstein scaled-Jacobian certification (`> 0.10`); QP elements pass interior Q8 positivity (`> 0`).
 - `strict_mesh` defaults to `true`; `max_cells` and `z_coarsen` cap runaway allocations cleanly.
-- Non-periodic pure-prismatic `LayerStack` models with enclosed void holes in the active layer union (`n_bnd_comps > n_cell_comps`, excluding filled solid inclusions) or z-sandwiched cavities route through conformal `sheet3d` instead of `mesher3d`.
+- Pure-prismatic `LayerStack` models the lattice mesher cannot fit exactly (`stack_fits_lattice_exactly`), with enclosed void holes in the active layer union (`n_bnd_comps > n_cell_comps`, excluding filled solid inclusions) or with z-sandwiched cavities route through conformal `sheet3d` instead of `mesher3d`, also when the cell repeats in the plane of a Z stack. A periodic stack that only a thin slab or a size rule sends to `sheet3d` goes there when it has a curved wall.
+- `collect_3d_mesh_audit_warnings` allows a straight mesh 1.5 times the volume its chords cut off the curved faces (`Σ area/R · h²/8`, at most 8 %) before it reports a meshed volume that differs from the CAD volume.
 - Coupled periodic-orbit surface recovery in `cdt3d` (`crates/femcore/src/meshing/cdt3d/periodic.rs`) partitions periodic face orbits congruently and synchronizes Steiner splits across 1D, 2D rectangular/oblique/hexagonal, and 3D Bravais lattices (locking periodic patches/creases through Stage 5b `sliver.rs`, `adapt3d`, and `curve3`); lateral-periodic `sheet3d` models synchronize 2D overlay chains via `synchronize_periodic_chains_2d` and preserve periodic vertical wall diagonals under `z_coarsen`.
 
 ## Known Limits

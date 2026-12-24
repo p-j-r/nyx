@@ -1270,7 +1270,9 @@ pub(crate) fn collect_3d_mesh_audit_warnings(
     }
 
     let cx = eval.complex();
-    let mut min_curv_radius = vec![f64::INFINITY; eval.regions().len()];
+    // Area over radius, summed over the curved faces of each region: flat triangles of edge `h` cut a mean `h^2 / (8 R)` off a
+    // surface of radius `R`, so a straight mesh may miss the volume `h^2 / 8` times this sum.
+    let mut area_over_radius = vec![0.0_f64; eval.regions().len()];
     if cells.edge_nodes.is_empty() {
         for (fi, f) in cx.faces.iter().enumerate() {
             if let Some(rad) = cx
@@ -1278,8 +1280,8 @@ pub(crate) fn collect_3d_mesh_audit_warnings(
                 .filter(|&x| x > 0.0 && x.is_finite())
             {
                 for r in [f.first, f.second].into_iter().flatten() {
-                    if (r as usize) < min_curv_radius.len() {
-                        min_curv_radius[r as usize] = min_curv_radius[r as usize].min(rad);
+                    if let Some(sum) = area_over_radius.get_mut(r as usize) {
+                        *sum += f.area / rad;
                     }
                 }
             }
@@ -1303,15 +1305,14 @@ pub(crate) fn collect_3d_mesh_audit_warnings(
         let dom_id = labels.domains[r].id;
         let v_mesh = vol_by_dom.get(&dom_id).copied().unwrap_or(0.0);
         let rel_diff = (v_mesh - v_cad).abs() / v_cad;
-        // Planar regions and curved isoparametric meshes use strict 1%; straight P1 meshes of curved
-        // solids allow normal O((h/R)^2) chordal sagitta (capped at 8%) while flagging severe loss.
+        // Planar regions and curved isoparametric meshes use strict 1%; a straight mesh of a curved region is allowed 1.5 times
+        // the volume its chords cut off (capped at 8%), so one tight radius does not excuse a lost edge elsewhere.
         let mut tol_rel = 0.01_f64;
-        let r_curv = min_curv_radius[r];
         let n_dom = cnt_by_dom.get(&dom_id).copied().unwrap_or(0);
-        if r_curv.is_finite() && n_dom > 0 && v_mesh > 0.0 {
+        if n_dom > 0 && v_mesh > 0.0 {
             let h_char = (12.0 * v_mesh / (n_dom as f64)).cbrt();
-            let chord_sag = 0.8 * (h_char / r_curv).powi(2);
-            tol_rel = tol_rel.max(chord_sag.min(0.08));
+            let chords = area_over_radius[r] * h_char * h_char / 8.0 / v_cad;
+            tol_rel = tol_rel.max((1.5 * chords).min(0.08));
         }
         if rel_diff > tol_rel {
             out.push(format!(

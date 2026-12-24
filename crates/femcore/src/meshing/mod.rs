@@ -1245,6 +1245,17 @@ fn stack_fits_lattice_exactly(
     rect > 0.0 && (area - rect).abs() <= 1e-9 * rect
 }
 
+/// Whether the plan of a stack has a round or elliptical wall, whose rim the lattice mesher chamfers where it meets a cap.
+fn stack_has_curved_wall(st: &geom::stack::LayerStack) -> bool {
+    use geom::curve::Curve;
+    st.overlay.edges.iter().any(|e| {
+        matches!(
+            st.overlay.curves.get(e.curve as usize),
+            Some(Curve::Circle { .. } | Curve::Ellipse { .. })
+        )
+    })
+}
+
 fn layer_has_union_hole(st: &geom::stack::LayerStack) -> bool {
     use std::collections::{BTreeMap, VecDeque};
 
@@ -1409,8 +1420,14 @@ pub(crate) fn uses_prismatic_stack_mesher_with_active(
         .size_rules()
         .iter()
         .any(|r| r.region_box.is_some() || r.entities.kind == geom::select::EntityKind::Vertices);
-    if active_domains.is_none() && ev.periodic_pairs().is_empty() {
-        // A free (unswept, non-periodic) prismatic stack that the lattice cannot fit exactly goes to the conformal prism mesher, so
+    // The prism mesher pairs the side walls of a cell that repeats in the plane of a Z stack; it does not pair other faces.
+    let in_plane_periodic = st.axis == geom::model::Axis::Z
+        && ev
+            .periodic_pairs()
+            .iter()
+            .all(|pp| pp.translation[2].abs() <= cx.tol);
+    if active_domains.is_none() && (ev.periodic_pairs().is_empty() || in_plane_periodic) {
+        // A free (unswept) prismatic stack that the lattice cannot fit exactly goes to the conformal prism mesher, so
         // planar walls keep exact facets in their plane (C3: `symmetry` on `outer & plane(..)` of a notched film).
         let all_planar = (0..cx.faces.len() as u32).all(|fi| cx.facet_kind(fi) == "plane");
         if (matches!(plan.mesher, Mesher::Simple) || all_planar)
@@ -1420,7 +1437,7 @@ pub(crate) fn uses_prismatic_stack_mesher_with_active(
         {
             return true;
         }
-        // Route non-periodic pure-prismatic stacks with holed/annular faces or z-sandwiched cavities
+        // Route pure-prismatic stacks with holed/annular faces or z-sandwiched cavities
         // (such as coaxial lines, through-vias, or hollow bores) through the conformal 2.5D prism-split
         // mesher so sharp hole rims are never chamfered by the BCC lattice fallback.
         let has_holed_cap = layer_has_union_hole(st);
@@ -1444,8 +1461,8 @@ pub(crate) fn uses_prismatic_stack_mesher_with_active(
         }
     }
     // Route Z-axis planar layered stacks (`Cap | Lateral` only, full overlay present, no lateral periodic
-    // walls or `active_domains` filtering) to the graded prismatic slab mesher when either an active Z-slab
-    // is thin (`< 0.5 * opts.h`) or a region `SizeRule` sets `min_layers > 0` or `h < 0.5 * opts.h`.
+    // walls unless a curved wall needs them, no `active_domains` filtering) to the graded prismatic slab
+    // mesher when either an active Z-slab is thin (`< 0.5 * opts.h`) or a region `SizeRule` sets `min_layers > 0` or `h < 0.5 * opts.h`.
     if active_domains.is_some() || st.axis != geom::model::Axis::Z {
         return false;
     }
@@ -1453,7 +1470,7 @@ pub(crate) fn uses_prismatic_stack_mesher_with_active(
         .periodic_pairs()
         .iter()
         .any(|pp| pp.translation[0].abs() > cx.tol || pp.translation[1].abs() > cx.tol);
-    if has_lateral_periodic {
+    if has_lateral_periodic && !(in_plane_periodic && stack_has_curved_wall(st)) {
         return false;
     }
     let h_half = 0.5 * plan.opts.h;
