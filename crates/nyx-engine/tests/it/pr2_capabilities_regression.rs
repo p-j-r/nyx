@@ -1102,3 +1102,53 @@ fn pr3_engine_eme_sweep_nonlinear_eo_nrps_saw_and_triple_resonance() {
     assert!(pts[0].get("s_matrix").is_none() || pts[0]["s_matrix"].is_null(), "{sw}");
     assert!(sw["peaks"].is_array(), "{sw}");
 }
+
+#[test]
+fn w6_1_farfield_auto_defaults_surface_to_radiation_boundaries_when_omitted() {
+    let mut e = Engine::new();
+    let (a, l, b) = (22.86e-3, 12.0e-3, 10.16e-3);
+    cmd(
+        &mut e,
+        "project_new",
+        json!({ "title": "W6.1 Farfield Radiation Surface Auto Default", "dim": 3, "h": 5.5e-3, "ephemeral": true }),
+    );
+    cmd(&mut e, "add_box", json!({ "name": "guide", "min": [0.0, 0.0, 0.0], "max": [a, l, b] }));
+    cmd(&mut e, "add_overlay", json!({ "regions": [{ "name": "air", "input": "guide" }] }));
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "driven",
+            "order": 1,
+            "study_params": { "freqs_hz": [10.0e9] }
+        }),
+    );
+    cmd(&mut e, "set_material", json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0 } }));
+    cmd(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "ems", "on": "extreme(-y)", "kind": "waveport", "params": { "name": "wp1", "mode": 1 } }),
+    );
+    cmd(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "ems", "on": "outer - extreme(-y)", "kind": "radiation", "params": {} }),
+    );
+    cmd(&mut e, "solve_run", json!({}));
+
+    let ff = cmd(
+        &mut e,
+        "analyse",
+        json!({
+            "analysis": "farfield",
+            "physics": "ems",
+            "params": {
+                "n_theta": 5,
+                "n_phi": 5
+            }
+        }),
+    );
+    assert_eq!(ff["surface"]["kind"], "labels", "expected auto radiation surface: {ff}");
+    assert!(ff["P_rad_farfield_w"].as_f64().is_some_and(|p| p > 0.0), "{ff}");
+}

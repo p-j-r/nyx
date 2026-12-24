@@ -269,3 +269,28 @@ fn oracle_a_and_b_nanowire_backward_sbs_matches_stashed_negative_ntarget_and_lar
     assert!((g0_ring_scaled - g0_wg).abs() / g0_wg < 0.02, "g_0: ring={g0_ring_scaled:e} vs wg={g0_wg:e}");
     assert!((gb_ring - gb_wg).abs() / gb_wg < 0.03, "G_B: ring={gb_ring:e} vs wg={gb_wg:e}");
 }
+
+#[test]
+fn c4_optomechanics_rejects_out_of_range_optical_library_material() {
+    let mut eng = Engine::new();
+    // Solve with inline `si_optomech`, then switch the optical region to library `silicon`
+    // (1.2-14 um optical range) and evaluate optomechanics at 258 THz (~1.16 um, outside 1.2-14 um).
+    eng.set_project(build_nanowire_project(0.45e-6, 0.22e-6, 2.4, 1.8e7, 1.0e10));
+    let jr = eng.start_solve(None).unwrap();
+    eng.wait(jr).unwrap();
+
+    // Update the optical material assignment to library `silicon` and evaluate optomechanics at 258 THz.
+    eng.call("set_material", &json!({ "physics": "ems", "region": "core", "material": "silicon" })).unwrap();
+    let err = eng
+        .analyse_with(
+            "optomechanics",
+            "ems",
+            &json!({ "optical_freq_hz": 258.0e12, "optical_mode": 1, "mechanical_mode": 1 }),
+        )
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("optomechanics: failed to evaluate optical materials") && msg.contains("range"),
+        "expected explicit out-of-range optical material error, got: {msg}"
+    );
+}
