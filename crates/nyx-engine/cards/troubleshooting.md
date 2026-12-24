@@ -18,4 +18,5 @@ An error is JSON with an "error" code and a message that says what to change.
 - A lossless guide on a tilted crystal has an imaginary part of 1e-10 and Q of 1e10 that are rounding: convergence_check marks those rows `noise` and leaves them out of `converged`; do not quote that Q.
 - A script is refused when a loop variable is given different literal lists in turn: use a new name for each loop.
 - Driven ports: overlap sheets across `lumped_port` faces so vertices match (`pml_diagnostics` checks PML clearance).
+- 3D sheet antennas & absorbing boundaries: refine thin PEC/impedance strips (`add_size` with multiple elements across strip width) because coarse edge-current meshes shift half-wave resonances low (~5–7% on 1-element strips). Prefer `pml` (`add_absorbing_layer` + `add_pml_conditions`) over first-order `radiation` for grazing waves, broadband sweeps, or compact air boxes (`radiation` needs >= lambda/4–lambda/2 clearance and mostly normal incidence).
 - `nyx run FILE --progress --memory MB` streams stages to stderr and checks RAM before LU.

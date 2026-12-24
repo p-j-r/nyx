@@ -246,13 +246,13 @@ nyx-connect disconnect &lt;app|all&gt;</code></pre>
 
     <div class="solver-log">
       <div class="solver-log-head">
-        <span class="solver-log-title">PYTHON · WHEEL INSTALL OR OFFLINE BOOTSTRAP</span>
-        <button type="button" class="btn-copy" data-copy-btn data-copy-text="pip install nyx-photonics">Copy</button>
+        <span class="solver-log-title">PYTHON · GITHUB RELEASE WHEEL OR OFFLINE BOOTSTRAP</span>
+        <button type="button" class="btn-copy" data-copy-btn data-copy-text="pip install {{ repo }}/releases/download/{{ ver }}/nyx_photonics-{{ ver_num }}-py3-none-any.whl">Copy</button>
       </div>
-      <pre class="solver-log-pre"><code># Install from PyPI or a release wheel (nyx_photonics-{{ ver_num }}-py3-none-any.whl)
-pip install nyx-photonics            # stdlib only
-pip install "nyx-photonics[numpy]"   # zero-copy NumPy arrays
-pip install "nyx-photonics[all]"     # NumPy + h5py
+      <pre class="solver-log-pre"><code># Install from the GitHub Release wheel (not yet published on PyPI):
+pip install {{ repo }}/releases/download/{{ ver }}/nyx_photonics-{{ ver_num }}-py3-none-any.whl                         # stdlib only
+pip install "nyx-photonics[numpy] @ {{ repo }}/releases/download/{{ ver }}/nyx_photonics-{{ ver_num }}-py3-none-any.whl"   # zero-copy NumPy arrays
+pip install "nyx-photonics[all] @ {{ repo }}/releases/download/{{ ver }}/nyx_photonics-{{ ver_num }}-py3-none-any.whl"     # NumPy + h5py
 
 # Or emit a single-file client + typed stub offline from any nyx install:
 nyx api python &gt; nyx.py

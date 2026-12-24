@@ -19,15 +19,15 @@ plate_id = "PLATE 01.1"
 image = "figures/soi_wire_modes.png"
 badge = "PHOTONICS · 15_soi_wire"
 title = "SOI Wire Waveguide · Vector Nédélec(2)+P2 (15_soi_wire)"
-caption = "500 × 300 nm silicon wire at 1550 nm in the wafer frame: TE0 (neff = 2.671811, ng = 4.1969, 94.5% power in Si) and TM0 (neff = 2.333849, ng = 4.6294, 85.1% in Si)."
+caption = "500 × 300 nm silicon wire at 1550 nm in the wafer frame: TE0 (neff = 2.671811, ng = 4.1969, 94.5% electric energy in Si; 87.6% Poynting power) and TM0 (neff = 2.333849, ng = 4.6294, 85.1% electric energy in Si; 83.9% Poynting power)."
 alt = "Vector P2 optical mode gallery of a 500 by 300 nm silicon-on-insulator waveguide showing TE0 and TM0 electric field distributions at 1550 nm."
 command = "nyx --batch examples/15_soi_wire.nyx.json"
 metrics = "986 cells · 2,015 DOFs · 0.08 s"
 solver_log = [
   "986 cells, 515 points",
   "ems: solved in 0.08 s, 2015 dofs, 2 solution(s)",
-  "  neff 1 = 2.671811   (n_g = 4.1969, share in Si = 94.5%)",
-  "  neff 2 = 2.333849   (n_g = 4.6294, share in Si = 85.1%)",
+  "  neff 1 = 2.671811   (n_g = 4.1969, electric-energy share in Si = 94.5%)",
+  "  neff 2 = 2.333849   (n_g = 4.6294, electric-energy share in Si = 85.1%)",
   "  factorising sparse matrix (6819 unknowns, 150676 non-zeros): 0.04 s"
 ]
 
@@ -53,13 +53,13 @@ plate_id = "PLATE 01.3"
 image = "figures/anchor_loss_modes.png"
 badge = "SOLID MECHANICS · ANCHOR LOSS"
 title = "MEMS Cantilever on Elastic PML Substrate (11_anchor_loss)"
-caption = "Cartesian 5-layer elastic PML separating high-Q flexural modes (183.703 Hz, Q = 14,444.6) from leaky continuous substrate-PML modes (Q = 1.46–1.61)."
+caption = "Cartesian 5-layer elastic PML separating flexural beam modes (183.703 Hz, illustrative Q ≈ 1.44e4 on this 0.2 m PML mesh) from leaky continuous substrate-PML modes (Q ≈ 1.5–1.6)."
 alt = "Six-panel deformed elastic eigenfrequency gallery of a beam clamped to a Cartesian PML substrate."
 command = "nyx --batch examples/11_anchor_loss.nyx.json"
 metrics = "4,832 DOFs · 0.086 s · unstable_modes = 0"
 solver_log = [
   "sms: eigenfrequency, order=2, dim=2, dofs=4832, seconds=0.0858",
-  "  mode 1:  183.703 Hz + 6.359e-3i Hz   (Q = 14444.57, layer_frac = 2.71e-7)",
+  "  mode 1:  183.703 Hz + 6.359e-3i Hz   (illustrative Q ≈ 1.44e4, layer_frac = 2.71e-7)",
   "  mode 2: 1132.207 Hz + 0.4566i Hz    (Q =  1239.95, layer_frac = 9.09e-5)",
   "  mode 3: 2286.157 Hz + 710.22i Hz    (Q =     1.61, layer_frac = 0.2715)",
   "  mode 6: 3096.439 Hz + 12.979i Hz    (Q =   119.28, layer_frac = 5.75e-3)"
