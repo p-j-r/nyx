@@ -28,6 +28,7 @@ decisions:
 - Keep `ThreadPolicy::default().solve = Threads::Sequential` and `on_factor_pool()` cap `<= 8`; drop `SymLblt`/`f32` factor buffers before fallback to avoid 2x peak RAM spikes.
 - `FillOrdering::Auto` uses `Amd` when `avg_nnz_per_row < 35 && n < 20_000`; `Amg`/`Ams` default to `SmootherKind::Auto` (`Chebyshev { degree: 2 }` at `n >= 20_000` with runtime `GaussSeidel` fallback, `GaussSeidel` below threshold).
 - Iterative refinement (`refine_solves` above `60k`) is amortized/latched on pivot growth, first-RHS check, or `NYX_DETERMINISTIC_FACTOR=1` under `decisions/0011-two-tier-determinism.md`.
+- Block Krylov-Schur (`eps/krylov_schur.rs`) on a non-Hermitian pencil widens a default-size basis to `nev + 10·block` after 5 restarts without convergence (a caller's `ncv` or memory cap is kept), and stops after 12 stalled restarts when only the null space `λ = 0` is left among the wanted eigenvalues; null vectors are never returned as modes.
 - `warm.rs` is strictly opt-in (`reuse: "warm"`, tagged `exploratory: true`).
 
 ## Known Limits
