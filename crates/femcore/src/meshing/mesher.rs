@@ -2628,14 +2628,12 @@ pub fn sweep_model_3d_axis_with_curved(
         if j - i == 1 {
             let tri = outward(&keyed[i]);
             let r1 = cell_regions[keyed[i].1 as usize];
-            let (p0, p1, p2) = (pt3(tri[0]), pt3(tri[1]), pt3(tri[2]));
-            let cen = [
-                (p0[0] + p1[0] + p2[0]) / 3.0,
-                (p0[1] + p1[1] + p2[1]) / 3.0,
-                (p0[2] + p1[2] + p2[2]) / 3.0,
-            ];
             facets.extend_from_slice(&tri);
-            facet_labels.push(dom.boundary_label(cen, Some(r1), None));
+            facet_labels.push(dom.boundary_label_tri(
+                [pt3(tri[0]), pt3(tri[1]), pt3(tri[2])],
+                Some(r1),
+                None,
+            ));
         } else if j - i == 2 {
             let (c1, c2) = (keyed[i].1 as usize, keyed[i + 1].1 as usize);
             if cell_labels[c1] != cell_labels[c2] {
@@ -2646,19 +2644,17 @@ pub fn sweep_model_3d_axis_with_curved(
                 };
                 let tri = outward(&keyed[first]);
                 let (r1, r2) = (cell_regions[c1], cell_regions[c2]);
-                let (p0, p1, p2) = (pt3(tri[0]), pt3(tri[1]), pt3(tri[2]));
-                let cen = [
-                    (p0[0] + p1[0] + p2[0]) / 3.0,
-                    (p0[1] + p1[1] + p2[1]) / 3.0,
-                    (p0[2] + p1[2] + p2[2]) / 3.0,
-                ];
                 let sides = if r1 != r2 {
                     (Some(r1.min(r2)), Some(r1.max(r2)))
                 } else {
                     (Some(r1), None)
                 };
                 facets.extend_from_slice(&tri);
-                facet_labels.push(dom.boundary_label(cen, sides.0, sides.1));
+                facet_labels.push(dom.boundary_label_tri(
+                    [pt3(tri[0]), pt3(tri[1]), pt3(tri[2])],
+                    sides.0,
+                    sides.1,
+                ));
             }
         }
         i = j;

@@ -1194,6 +1194,57 @@ fn mesh_3d_physical_interior(
     Ok((g, report, use_structured))
 }
 
+/// Whether the BCC lattice mesher (`mesher3d`) reproduces a prismatic stack exactly: every layer that holds meshed cells fills the same
+/// rectangular footprint with a single region. Anything else (a step, a notch, an inclusion, a hole, two regions side by side) has a
+/// concave crease or a feature edge off the lattice lines, which isosurface stuffing chamfers: wall facets tilt off their plane and the
+/// drawn area is lost (C3). Such stacks are meshed by the conformal prism mesher instead, which keeps every drawn face exact.
+fn stack_fits_lattice_exactly(
+    st: &geom::stack::LayerStack,
+    is_meshable: &dyn Fn(u32) -> bool,
+) -> bool {
+    let n_cell = st.overlay.regions.len();
+    let active: Vec<usize> = (0..n_cell)
+        .filter(|&c| {
+            st.layers.iter().any(|l| {
+                l.region_of
+                    .get(c)
+                    .copied()
+                    .flatten()
+                    .is_some_and(is_meshable)
+            })
+        })
+        .collect();
+    if active.is_empty() {
+        return true;
+    }
+    for l in &st.layers {
+        let regs: Vec<Option<u32>> = active
+            .iter()
+            .map(|&c| {
+                l.region_of
+                    .get(c)
+                    .copied()
+                    .flatten()
+                    .filter(|&r| is_meshable(r))
+            })
+            .collect();
+        if regs.iter().all(|r| r.is_none()) {
+            continue;
+        }
+        if regs.iter().any(|r| *r != regs[0]) {
+            return false;
+        }
+    }
+    let mut bb = geom::math::Aabb::EMPTY;
+    let mut area = 0.0;
+    for &c in &active {
+        bb = bb.union(&st.overlay.regions[c].bbox);
+        area += st.overlay.regions[c].measure.abs();
+    }
+    let rect = (bb.hi[0] - bb.lo[0]) * (bb.hi[1] - bb.lo[1]);
+    rect > 0.0 && (area - rect).abs() <= 1e-9 * rect
+}
+
 fn layer_has_union_hole(st: &geom::stack::LayerStack) -> bool {
     use std::collections::{BTreeMap, VecDeque};
 
@@ -1332,7 +1383,43 @@ pub(crate) fn uses_prismatic_stack_mesher_with_active(
     if st.overlay.regions.is_empty() {
         return false;
     }
+    let nr = ev.regions().len();
+    let mut skip_reg = vec![false; nr];
+    if use_structured {
+        for p in ev.pml_regions() {
+            if (p.region as usize) < nr {
+                skip_reg[p.region as usize] = true;
+            }
+        }
+    }
+    let is_meshable = |r: u32| -> bool {
+        let idx = r as usize;
+        idx < nr
+            && !skip_reg[idx]
+            && !matches!(
+                ev.regions()[idx].kind,
+                geom::model::RegionKind::Hole | geom::model::RegionKind::Void
+            )
+    };
+    let wants_bl = plan.opts.boundary_layers.is_some_and(|n| n > 0)
+        || ev.size_rules().iter().any(|r| {
+            r.boundary_layers.is_some() || r.first_layer.is_some() || r.growth_ratio.is_some()
+        });
+    let has_box_or_vert_size = ev
+        .size_rules()
+        .iter()
+        .any(|r| r.region_box.is_some() || r.entities.kind == geom::select::EntityKind::Vertices);
     if active_domains.is_none() && ev.periodic_pairs().is_empty() {
+        // A free (unswept, non-periodic) prismatic stack that the lattice cannot fit exactly goes to the conformal prism mesher, so
+        // planar walls keep exact facets in their plane (C3: `symmetry` on `outer & plane(..)` of a notched film).
+        let all_planar = (0..cx.faces.len() as u32).all(|fi| cx.facet_kind(fi) == "plane");
+        if (matches!(plan.mesher, Mesher::Simple) || all_planar)
+            && !wants_bl
+            && !has_box_or_vert_size
+            && !stack_fits_lattice_exactly(st, &is_meshable)
+        {
+            return true;
+        }
         // Route non-periodic pure-prismatic stacks with holed/annular faces or z-sandwiched cavities
         // (such as coaxial lines, through-vias, or hollow bores) through the conformal 2.5D prism-split
         // mesher so sharp hole rims are never chamfered by the BCC lattice fallback.
@@ -1369,24 +1456,6 @@ pub(crate) fn uses_prismatic_stack_mesher_with_active(
     if has_lateral_periodic {
         return false;
     }
-    let nr = ev.regions().len();
-    let mut skip_reg = vec![false; nr];
-    if use_structured {
-        for p in ev.pml_regions() {
-            if (p.region as usize) < nr {
-                skip_reg[p.region as usize] = true;
-            }
-        }
-    }
-    let is_meshable = |r: u32| -> bool {
-        let idx = r as usize;
-        idx < nr
-            && !skip_reg[idx]
-            && !matches!(
-                ev.regions()[idx].kind,
-                geom::model::RegionKind::Hole | geom::model::RegionKind::Void
-            )
-    };
     let h_half = 0.5 * plan.opts.h;
     let has_thin_slab = st.layers.iter().any(|l| {
         let span = l.z1 - l.z0;

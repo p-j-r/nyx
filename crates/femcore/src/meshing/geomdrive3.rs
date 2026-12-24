@@ -350,6 +350,8 @@ pub struct GeomDomain3<'a> {
     sides: Vec<(Option<u32>, Option<u32>)>,
     boxes: Vec<geom::math::Aabb>,
     face_label: Vec<i32>,
+    /// per face: its unit normal when the face is planar (`None`: curved), so a mesh facet only takes the label of a plane it lies in
+    face_plane_n: Vec<Option<[f64; 3]>>,
     /// per face: the element size next to it that a `Size` rule or the chord limit asks for (infinite: none), ADR 83
     face_h: Vec<f64>,
     /// per 3D edge (`Complex::edges3`): target element size from `EntityKind::Edges` `Size` rules (`F0.5`)
@@ -527,6 +529,27 @@ impl<'a> GeomDomain3<'a> {
                     .ok_or_else(|| format!("face '{}' has no boundary label", cx.facet_name(i)))
             })
             .collect::<Result<Vec<i32>, String>>()?;
+        let face_plane_n = (0..nf as u32)
+            .map(|i| {
+                if cx.facet_kind(i) != "plane" {
+                    return None;
+                }
+                let ns = cx.facet_normals(i);
+                let n0 = *ns.first()?;
+                let l0 = norm3(n0);
+                if !(l0 > 0.0 && l0.is_finite()) {
+                    return None;
+                }
+                let u = [n0[0] / l0, n0[1] / l0, n0[2] / l0];
+                // a face whose sampled normals disagree is not flat: no orientation filter for it
+                ns.iter()
+                    .all(|n| {
+                        let l = norm3(*n);
+                        l > 0.0 && (dot3(*n, u) / l).abs() >= 1.0 - 1e-9
+                    })
+                    .then_some(u)
+            })
+            .collect();
         let mut periodic_axes: Vec<PeriodicAxis3> = Vec::new();
         for pp in ev.periodic_pairs() {
             if let Some(pa) = Self::extract_periodic_axis(pp, &boxes) {
@@ -544,6 +567,7 @@ impl<'a> GeomDomain3<'a> {
             sides,
             boxes,
             face_label,
+            face_plane_n,
             face_h,
             edge3_h,
             vert_h,
@@ -742,6 +766,49 @@ impl<'a> GeomDomain3<'a> {
         ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
     }
 
+    /// Label of the face nearest to `p` among the faces between `a` and `b` (`sides_only`) or all faces, whose plane (when `unit_n`
+    /// is given) is parallel to `unit_n` and contains `p` within `1e-3 * cap`, and which lies within `cap` of `p`.
+    fn nearest_face_label(
+        &self,
+        p: [f64; 3],
+        a: Option<u32>,
+        b: Option<u32>,
+        sides_only: bool,
+        unit_n: Option<[f64; 3]>,
+        cap: f64,
+    ) -> Option<i32> {
+        let plane_tol = 1e-3 * cap;
+        self.face_bvh
+            .nearest_point(p, cap, |id, cur_cap| {
+                let i = id as usize;
+                let s = self.sides[i];
+                if sides_only && !(s == (a, b) || s == (b, a)) {
+                    return None;
+                }
+                if let (Some(nt), Some(nf)) = (unit_n, self.face_plane_n[i]) {
+                    if dot3(nt, nf).abs() < 1.0 - 1e-6 {
+                        return None;
+                    }
+                    let bx = &self.boxes[i];
+                    let box_d2 = (0..3)
+                        .map(|k| (bx.lo[k] - p[k]).max(p[k] - bx.hi[k]).max(0.0).powi(2))
+                        .sum::<f64>();
+                    if cur_cap.is_finite() && box_d2 > cur_cap * cur_cap {
+                        return None;
+                    }
+                    let q = self.ev.complex().facet_project(i as u32, p);
+                    if dot3(sub3(p, q), nf).abs() > plane_tol {
+                        return None;
+                    }
+                    let d = Self::dist3(p, q);
+                    return (d <= cur_cap).then_some((d, self.face_label[i]));
+                }
+                let d = self.face_distance(i, p, cur_cap);
+                (d <= cur_cap).then_some((d, self.face_label[i]))
+            })
+            .map(|(_, _, lab)| lab)
+    }
+
     /// Projects an edge lying along a curved B-Rep crease (circular/elliptic `Edge3` or smooth curved
     /// face-intersection curve `S_i ∩ S_j`, including curved-face/cap rims and curved/periodic seams).
     /// Returns `None` for non-crease edges, straight creases, and unprojectable sharp corners.
@@ -866,21 +933,37 @@ impl Domain3 for GeomDomain3<'_> {
     }
     fn boundary_label(&self, p: [f64; 3], a: Option<u32>, b: Option<u32>) -> i32 {
         // Among the faces between exactly these two regions, the nearest; else the nearest of all (`Bvh3`, `F0.2`).
-        for pass in 0..2 {
-            let hit = self.face_bvh.nearest_point(p, f64::INFINITY, |id, cap| {
-                let i = id as usize;
-                let s = self.sides[i];
-                if pass == 0 && !(s == (a, b) || s == (b, a)) {
-                    return None;
-                }
-                let d = self.face_distance(i, p, cap);
-                (d <= cap).then_some((d, self.face_label[i]))
-            });
-            if let Some((_, _, lab)) = hit {
+        for sides_only in [true, false] {
+            if let Some(lab) = self.nearest_face_label(p, a, b, sides_only, None, f64::INFINITY) {
                 return lab;
             }
         }
         1
+    }
+    fn boundary_label_tri(&self, tri: [[f64; 3]; 3], a: Option<u32>, b: Option<u32>) -> i32 {
+        // The centroid alone can be as close to a wall the facet crosses at right angles as to the face it lies on (a floor facet at
+        // the foot of a wall, a tie broken by the BVH order, C5). A planar face is a candidate only when the facet lies in a parallel
+        // plane within one facet diameter; a facet that is not flat on any face (a chamfer of the lattice at a crease) keeps the nearest.
+        let cen = [
+            (tri[0][0] + tri[1][0] + tri[2][0]) / 3.0,
+            (tri[0][1] + tri[1][1] + tri[2][1]) / 3.0,
+            (tri[0][2] + tri[1][2] + tri[2][2]) / 3.0,
+        ];
+        let n = cross3(sub3(tri[1], tri[0]), sub3(tri[2], tri[0]));
+        let len = norm3(n);
+        let diam = Self::dist3(tri[0], tri[1])
+            .max(Self::dist3(tri[1], tri[2]))
+            .max(Self::dist3(tri[2], tri[0]));
+        if len > 0.0 && len.is_finite() && diam > 0.0 {
+            let unit = [n[0] / len, n[1] / len, n[2] / len];
+            for sides_only in [true, false] {
+                if let Some(lab) = self.nearest_face_label(cen, a, b, sides_only, Some(unit), diam)
+                {
+                    return lab;
+                }
+            }
+        }
+        self.boundary_label(cen, a, b)
     }
     fn project_edge(&self, mid: [f64; 3], pa: [f64; 3], pb: [f64; 3]) -> Option<[f64; 3]> {
         if let Some(q) = self.curved_crease_projection(mid, pa, pb) {
@@ -1472,6 +1555,161 @@ mod tests {
         assert!(
             (hv - 0.04).abs() < 1e-9,
             "expected 0.04 on targeted corner, got {hv}"
+        );
+    }
+
+    /// Facets of `mesh` whose label is selected by `sel`: (area, area of the facets whose normal is not along `axis`).
+    fn wall_area(
+        mesh: &SimplexMesh,
+        ev: &Evaluated,
+        labels: &LabelMap,
+        sel: &str,
+        axis: usize,
+    ) -> (f64, f64) {
+        let s = geom::select::Selector::parse(sel).unwrap();
+        let r = ev.resolve(&s).unwrap();
+        let labs: Vec<i32> = r
+            .set
+            .ids
+            .iter()
+            .filter_map(|&f| labels.label_of_edge(f))
+            .collect();
+        assert!(!labs.is_empty(), "{sel} selects no boundary");
+        let (mut area, mut off) = (0.0, 0.0);
+        for f in 0..mesh.n_facets() {
+            if !labs.contains(&mesh.facet_labels[f]) {
+                continue;
+            }
+            let v = mesh.facet(f);
+            let p = [0, 1, 2].map(|k| {
+                let q = mesh.point(v[k] as usize);
+                [q[0], q[1], q[2]]
+            });
+            let n = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]));
+            let len = norm3(n);
+            area += 0.5 * len;
+            if (n[axis] / len).abs() < 1.0 - 1e-9 {
+                off += 0.5 * len;
+            }
+        }
+        (area, off)
+    }
+
+    /// C5: a swept film with a hole that opens onto the `x = 0` wall. A substrate floor facet at the foot of the wall, inside the hole,
+    /// is as close (by its centroid) to the wall as to the floor; it must take the floor's label, never the wall's.
+    #[test]
+    fn c5_swept_wall_label_never_lands_on_hole_floor() {
+        use crate::meshing::mesher::{sweep_model_3d_axis, Layer};
+        let (t, d, ye, ym) = (100e-9, 247.487e-9, 483.103e-9, 763.103e-9);
+        let mut m = geom::model::Model::new_3d();
+        let strip = m.rect("strip", (0.0, -ye), (d, ye));
+        let mid = m.rect("mid", (0.0, -ym), (d, ym));
+        let pts: Vec<(f64, f64)> = [
+            (66.82, 24.75),
+            (51.97, 32.17),
+            (0.0, 185.62),
+            (0.0, -185.62),
+            (66.82, -24.75),
+            (185.62, 0.0),
+        ]
+        .iter()
+        .map(|p| (p.0 * 1e-9, p.1 * 1e-9))
+        .collect();
+        let hole = m.polygon("hole", &pts);
+        let strip_h = m.difference("strip_h", strip, &[hole]);
+        let film = m.extrude_along("film", geom::model::Axis::Z, strip_h, 0.0, t);
+        let sub = m.extrude_along("sub", geom::model::Axis::Z, mid, -t, 0.0);
+        m.overlay(&[("Sub", sub), ("Film", film)]);
+        let ev = crate::meshing::geomdrive::evaluate(&m.list).unwrap();
+        let labels = ev.label_map().unwrap();
+        let layer = |th: f64| {
+            (
+                Layer {
+                    thickness: th,
+                    n: 1,
+                    domain_offset: 0,
+                    fill: None,
+                },
+                std::collections::BTreeMap::new(),
+            )
+        };
+        // the x = 0 wall: the substrate (2 ym x t) and the film outside the opening of the hole (2 (ye - 185.62 nm) x t)
+        let drawn = 2.0 * ym * t + 2.0 * (ye - 185.62e-9) * t;
+        for h_nm in [100.0, 84.0, 77.0, 70.0, 60.0, 50.0] {
+            let mesh = sweep_model_3d_axis(
+                &ev,
+                &labels,
+                h_nm * 1e-9,
+                None,
+                25.0,
+                &Sizes3::default(),
+                &[layer(t), layer(t)],
+                geom::model::Axis::Z,
+            )
+            .unwrap();
+            let (area, off) = wall_area(&mesh, &ev, &labels, "outer & plane(x = 0.0)", 0);
+            assert_eq!(
+                off, 0.0,
+                "h = {h_nm} nm: facets off the x = 0 plane carry its label"
+            );
+            assert!(
+                (area - drawn).abs() <= 1e-9 * drawn,
+                "h = {h_nm} nm: x = 0 area {area:e} != drawn {drawn:e}"
+            );
+        }
+    }
+
+    /// C3: a free (unswept) mesh of a substrate and a film notched by two arms at the corner. The lattice chamfers the concave
+    /// creases of the notch (tilted wall facets, lost area); the stack goes to the conformal prism mesher, and every planar wall keeps
+    /// facets in its plane with the drawn area.
+    #[test]
+    fn c3_free_mesh_notched_film_keeps_exact_planar_walls() {
+        let mut m = geom::model::Model::new_3d();
+        let sub = m.box_("sub", (0.0, 0.0, -3e-6), (0.5e-6, 0.5e-6, 0.0));
+        let film = m.box_("film", (0.0, 0.0, 0.0), (0.5e-6, 0.5e-6, 0.6e-6));
+        let arm1 = m.box_("arm1", (-0.1e-6, -0.1e-6, 0.0), (0.4e-6, 0.1e-6, 0.7e-6));
+        let arm2 = m.box_("arm2", (-0.1e-6, -0.1e-6, 0.0), (0.1e-6, 0.4e-6, 0.7e-6));
+        let arms = m.union("arms", &[arm1, arm2]);
+        let slab = m.difference("slab", film, &[arms]);
+        m.overlay(&[("Sub", sub), ("Film", slab)]);
+        let g = crate::meshing::mesh_model(&m.list, &crate::meshing::MeshPlan::simple(0.15e-6))
+            .unwrap();
+        g.mesh.check().unwrap();
+        let walls = [
+            (
+                "outer & plane(x = 0)",
+                0usize,
+                0.5e-6 * 3.0e-6 + 0.1e-6 * 0.6e-6,
+            ),
+            ("outer & plane(x = 5e-7)", 0, 0.5e-6 * 3.6e-6),
+            ("outer & plane(y = 0)", 1, 0.5e-6 * 3.0e-6 + 0.1e-6 * 0.6e-6),
+            ("outer & plane(y = 5e-7)", 1, 0.5e-6 * 3.6e-6),
+        ];
+        for (sel, axis, drawn) in walls {
+            let (area, off) = wall_area(&g.mesh, &g.eval, &g.labels, sel, axis);
+            assert_eq!(off, 0.0, "{sel}: facets tilt off the wall plane");
+            assert!(
+                (area - drawn).abs() <= 1e-9 * drawn,
+                "{sel}: area {area:e} != drawn {drawn:e}"
+            );
+        }
+        // the volume of the film is the drawn one (the lattice lost 12 % of it)
+        let film_id = g.labels.domain("Film").unwrap();
+        let vol: f64 = (0..g.mesh.n_cells())
+            .filter(|&c| g.mesh.cell_labels[c] == film_id)
+            .map(|c| {
+                let v = g.mesh.cell(c);
+                let p = [0, 1, 2, 3].map(|k| {
+                    let q = g.mesh.point(v[k] as usize);
+                    [q[0], q[1], q[2]]
+                });
+                dot3(sub3(p[1], p[0]), cross3(sub3(p[2], p[0]), sub3(p[3], p[0]))).abs() / 6.0
+            })
+            .sum();
+        let drawn_vol = (0.25e-12 - 0.4e-6 * 0.1e-6 - 0.1e-6 * 0.3e-6) * 0.6e-6;
+        assert!(
+            (vol - drawn_vol).abs() <= 1e-9 * drawn_vol,
+            "film volume {vol:e} != drawn {drawn_vol:e}"
         );
     }
 }
