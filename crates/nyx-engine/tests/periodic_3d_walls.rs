@@ -113,7 +113,7 @@ fn solve_m3_cavity(case: &str, h_um: f64, wall: &str) -> Vec<f64> {
 fn m3_periodic_sheet_walls_match_mirror_eigenfrequencies() {
     for (case, h_um, rel_tol) in [
         ("no sheet", 40.0, 1e-3),
-        ("strip only", 40.0, 1.2e-2),
+        ("strip only", 40.0, 5e-3),
         ("strip only", 20.0, 2e-3),
         ("strip + ground", 40.0, 5e-3),
         ("strip + ground", 20.0, 2e-3),
