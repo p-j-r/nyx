@@ -45,8 +45,8 @@ function Build-Workers {
 try {
     switch ($Tier) {
         1 {
-            Invoke-Checked "Workspace formatting (all 15 crates)" {
-                foreach ($pkg in @("geom","femcore","nyx-physics","nyx-dfs","nyx-sms","nyx-ems","nyx-analysis","nyx-store","nyx-storage","nyx-engine","nyx-connect","nyx-install","nyx-mcp","nyx-script","nyx")) {
+            Invoke-Checked "Workspace formatting (all 16 crates)" {
+                foreach ($pkg in @("geom","femcore","nyx-physics","nyx-dfs","nyx-sms","nyx-ems","nyx-analysis","nyx-store","nyx-storage","nyx-materials","nyx-engine","nyx-connect","nyx-install","nyx-mcp","nyx-script","nyx")) {
                     cargo fmt -p $pkg -- --check
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                 }
