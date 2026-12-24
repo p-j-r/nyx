@@ -93,7 +93,7 @@ pub fn parse(text: &str, names: &mut dyn Names) -> Result<Tree, String> {
     let v = p.or()?;
     p.ws();
     if p.i != p.s.len() {
-        return p.fail(format!("unexpected '{}'", p.rest_char()));
+        return p.fail(unexpected_char_msg(p.rest_char()));
     }
     match v {
         V::S(t) => Ok(t),
@@ -530,7 +530,7 @@ impl<'a, 'n> P<'a, 'n> {
             }
             return self.named(name);
         }
-        self.fail(format!("unexpected '{}'", self.rest_char()))
+        self.fail(unexpected_char_msg(self.rest_char()))
     }
 
     fn args(&mut self) -> Result<Vec<V>, String> {
@@ -700,6 +700,15 @@ impl<'a, 'n> P<'a, 'n> {
 fn sum_terms(mut it: impl Iterator<Item = Tree>) -> Tree {
     let first = it.next().expect("a term");
     it.fold(first, |acc, t| Tree::Bin(Op::Add, b(acc), b(t)))
+}
+
+/// Formats an unexpected-character error with a ternary syntax hint when `?` is seen.
+fn unexpected_char_msg(ch: char) -> String {
+    if ch == '?' {
+        "unexpected '?' (ternary 'a ? b : c' is not supported; use where(cond, a, b))".into()
+    } else {
+        format!("unexpected '{ch}'")
+    }
 }
 
 #[cfg(test)]
@@ -879,6 +888,8 @@ mod tests {
             ("1 $ 2", "unexpected '$'"),
             ("`Ex", "not closed"),
             ("1..2", "bad number"),
+            ("x > 0 ? 1 : 0", "where(cond, a, b)"),
+            ("? + 1", "where(cond, a, b)"),
         ] {
             let e = parse(bad, &mut Map).expect_err(bad);
             assert!(e.contains(why), "{bad:?}: {e} (wanted {why:?})");

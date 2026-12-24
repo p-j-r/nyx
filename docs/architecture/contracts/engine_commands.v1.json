@@ -3473,6 +3473,9 @@
             }
           ]
         },
+        "time": {
+          "type": "number"
+        },
         "wavelength": {
           "type": "number"
         }
@@ -3575,6 +3578,9 @@
         },
         "solution": {
           "type": "integer"
+        },
+        "time": {
+          "type": "number"
         },
         "wavelength": {
           "type": "number"

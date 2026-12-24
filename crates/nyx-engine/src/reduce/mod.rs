@@ -127,6 +127,8 @@ pub(crate) struct Spec {
 pub(crate) struct Defaults {
     physics: Option<String>,
     solution: usize,
+    /// Matched `(solution_index, time_s)` when `time` resolved against a transient/FDTD result.
+    matched_time: Option<(usize, f64)>,
     /// `wavelength` of the request: where the materials are read for a dispersive model (m); None is the wavelength of the study
     wavelength: Option<f64>,
     /// the request integrates over a `boundary`, so `nx ny nz` mean something
@@ -414,10 +416,49 @@ impl Engine {
             Some(Value::String(s)) => Some(s.clone()),
             Some(o) => return invalid(format!("`physics` must be text, not {o}")),
         };
-        let solution = match args.get("solution") {
-            None | Some(Value::Null) => 0,
-            Some(v) => {
-                v.as_u64().ok_or_else(|| Error::invalid("`solution` must be a non-negative integer (>= 0)"))? as usize
+        let mut matched_time = None;
+        let solution = if let Some(t_val) = args.get("time").filter(|v| !v.is_null()) {
+            if args.get("solution").is_some_and(|v| !v.is_null()) || args.get("solutions").is_some_and(|v| !v.is_null())
+            {
+                return invalid("give `time` or `solution`/`solutions`, not both");
+            }
+            let target_t = t_val
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| Error::invalid("`time` must be a finite number of seconds"))?;
+            let phys = physics.as_deref().ok_or_else(|| {
+                Error::invalid(format!(
+                    "give `physics` with `time` (the results are: {})",
+                    self.available_result_keys().join(", ")
+                ))
+            })?;
+            let stored = self.require_stored_result(phys)?;
+            if !(stored.result.study.contains("transient") || stored.result.study == "fdtd") {
+                return invalid(format!(
+                    "`time` requires a transient or FDTD result with stored time steps, not study '{}'",
+                    stored.result.study
+                ));
+            }
+            let mut best: Option<(usize, f64, f64)> = None;
+            for (idx, sol) in stored.result.solutions.iter().enumerate() {
+                if let Some(t) = sol.value.filter(|v| v.is_finite()) {
+                    let diff = (t - target_t).abs();
+                    if best.is_none_or(|(_, _, bd)| diff < bd) {
+                        best = Some((idx, t, diff));
+                    }
+                }
+            }
+            let (best_idx, best_t, _) =
+                best.ok_or_else(|| Error::invalid(format!("the result of '{phys}' has no time-stamped solutions")))?;
+            matched_time = Some((best_idx, best_t));
+            best_idx
+        } else {
+            match args.get("solution") {
+                None | Some(Value::Null) => 0,
+                Some(v) => {
+                    v.as_u64().ok_or_else(|| Error::invalid("`solution` must be a non-negative integer (>= 0)"))?
+                        as usize
+                }
             }
         };
         let wavelength = match args.get("wavelength") {
@@ -428,7 +469,7 @@ impl Engine {
             },
         };
         let boundary = args.get("boundary").is_some_and(|v| !v.is_null());
-        Ok(Defaults { physics, solution, wavelength, boundary, batch_solutions: false })
+        Ok(Defaults { physics, solution, matched_time, wavelength, boundary, batch_solutions: false })
     }
 
     /// Resolves `solutions` (`"all"` or `[0, 1, ...]`) or falls back to `vec![d.solution]`.
@@ -1198,6 +1239,23 @@ impl Engine {
         args.get("revolution").and_then(Value::as_bool).unwrap_or(false)
     }
 
+    fn resolve_revolution(&self, args: &Value, p: &Prep) -> Result<bool, Error> {
+        match args.get("revolution") {
+            None | Some(Value::Null) => {
+                Ok(p.physics.iter().any(|k| self.stored_result(k).is_some_and(|s| s.result.study.contains("axisym"))))
+            }
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => invalid("`revolution` must be true or false"),
+        }
+    }
+
+    fn attach_matched_time(out: &mut Value, matched_time: Option<(usize, f64)>) {
+        if let Some((idx, time_s)) = matched_time {
+            out["solution"] = json!(idx);
+            out["time_s"] = json!(time_s);
+        }
+    }
+
     fn region_arg(args: &Value) -> Option<&str> {
         args.get("region").and_then(Value::as_str)
     }
@@ -1214,6 +1272,13 @@ impl Engine {
     }
 
     pub(crate) fn cmd_integrate(&self, args: &Value) -> R {
+        let d = self.defaults(args)?;
+        let mut out = self.cmd_integrate_inner(args, &d)?;
+        Self::attach_matched_time(&mut out, d.matched_time);
+        Ok(out)
+    }
+
+    fn cmd_integrate_inner(&self, args: &Value, d: &Defaults) -> R {
         let raw_expr = args
             .get("expr")
             .ok_or_else(|| Error::invalid("`expr` is required: a field name, a number or an expression"))?;
@@ -1223,12 +1288,11 @@ impl Engine {
             Some(Value::Bool(b)) => *b,
             Some(_) => return invalid("`by_region` must be true or false"),
         };
-        let d = self.defaults(args)?;
-        let (sol_indices, has_solutions_arg) = self.parse_solutions(args, &d)?;
+        let (sol_indices, has_solutions_arg) = self.parse_solutions(args, d)?;
         let is_batch = has_solutions_arg || by_region || batch_expr.is_multi();
-        let rev = Self::revolution(args);
         if !is_batch {
             let (tree, p) = self.one_expr(args, "expr")?;
+            let rev = self.resolve_revolution(args, &p)?;
             if let Some(b) = args.get("boundary").filter(|v| !v.is_null()) {
                 return self.integrate_over_boundary(args, &tree, &p, b, rev);
             }
@@ -1250,14 +1314,15 @@ impl Engine {
         }
 
         let expr_vals = batch_expr.values();
-        let (trees, p) = self.expressions_for_solutions(&d, &sol_indices, has_solutions_arg, &expr_vals)?;
+        let (trees, p) = self.expressions_for_solutions(d, &sol_indices, has_solutions_arg, &expr_vals)?;
+        let rev = self.resolve_revolution(args, &p)?;
         if let Some(b) = args.get("boundary").filter(|v| !v.is_null()) {
             if by_region {
                 return invalid(
                     "give `boundary` or `by_region`, not both: a boundary integral sums over facets, not regions",
                 );
             }
-            return self.integrate_over_boundary_batch(args, &batch_expr, &sol_indices, &trees, &p, b);
+            return self.integrate_over_boundary_batch(args, &batch_expr, &sol_indices, &trees, &p, b, rev);
         }
         if args.get("side").is_some_and(|v| !v.is_null()) {
             return invalid("`side` goes with `boundary`: the region an interface is read in");
@@ -1368,6 +1433,7 @@ impl Engine {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn integrate_over_boundary_batch(
         &self,
         args: &Value,
@@ -1376,8 +1442,8 @@ impl Engine {
         trees: &[Tree],
         p: &Prep,
         boundary: &Value,
+        rev: bool,
     ) -> R {
-        let rev = Self::revolution(args);
         let (name, side_arg, facets) = Self::resolve_boundary_facets(args, p, boundary)?;
         let batch = p.integrate_boundary_batch(trees, &facets, rev)?;
         let flags = p.complex_flags();
@@ -1762,6 +1828,7 @@ impl Engine {
     }
 
     pub(crate) fn cmd_probe(&self, args: &Value) -> R {
+        let d = self.defaults(args)?;
         let (tree, p) = self.one_expr(args, "expr")?;
         p.reject_normal()?;
         let dim = p.dim();
@@ -1780,6 +1847,7 @@ impl Engine {
         let mut out = self.sample(&p, &tree, &points, average);
         out["points"] = json!(points);
         out["average"] = json!(average);
+        Self::attach_matched_time(&mut out, d.matched_time);
         self.decorate(&mut out, &p);
         Ok(out)
     }

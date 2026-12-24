@@ -568,12 +568,12 @@
               "z"
             ],
             "name": "u",
-            "unit": "a.u."
+            "unit": "m"
           },
           {
             "components": [],
             "name": "phi",
-            "unit": "a.u."
+            "unit": "V"
           },
           {
             "components": [

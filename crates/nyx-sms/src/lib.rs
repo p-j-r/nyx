@@ -666,9 +666,13 @@ impl Physics for Sms {
                 FieldDesc::new("u", "m", &WAFER, "displacement (2D axisymmetric: ur and uz)"),
                 FieldDesc::new("von Mises", "Pa", &[], "equivalent stress"),
             ],
-            "eigenfrequency" | "driven" => vec![
+            "eigenfrequency" => vec![
                 FieldDesc::new("u", "a.u.", &WAFER, "displacement of a mode (normalised)"),
                 FieldDesc::new("phi", "a.u.", &[], "electric potential of a mode (piezoelectric)"),
+            ],
+            "driven" => vec![
+                FieldDesc::new("u", "m", &WAFER, "physical displacement per 1 V port excitation"),
+                FieldDesc::new("phi", "V", &[], "electric potential per 1 V port excitation (piezoelectric)"),
             ],
             "axisymmetric_eigenfrequency" => vec![
                 FieldDesc::new("|u|", "a.u.", &[], "magnitude of the displacement of a mode, scaled to a maximum of 1"),

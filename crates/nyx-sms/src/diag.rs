@@ -356,8 +356,32 @@ pub(crate) fn maybe_warn_fewer_modes(problem: &crate::problem::Problem, result: 
     result.log.push(format!("warning: {msg}"));
 }
 
-/// Populates `physics` / `study` if unset and attaches cross-study diagnostics such as `ignored_residual_stress`
-/// and `fewer_modes_found`.
+/// Emits `"inactive_pml_direction"` warning whenever a Cartesian `pml` condition has `x = y = z = "off"`
+/// (or another coordinate topology has no active stretching direction).
+pub(crate) fn maybe_warn_inactive_pml(problem: &crate::problem::Problem, result: &mut SolveResult) {
+    let mut inactive: Vec<i32> =
+        problem.materials.pml.iter().filter(|(_, p)| !p.is_active()).map(|(&d, _)| d).collect();
+    if inactive.is_empty() {
+        return;
+    }
+    inactive.sort_unstable();
+    let diag = result.diagnostics.get_or_insert_with(SolverDiagnostics::default);
+    if diag.warnings.iter().any(|w| w.code == "inactive_pml_direction") {
+        return;
+    }
+    let msg = format!(
+        "pml condition on domain(s) {inactive:?} has no active absorbing direction (x, y, z are all 'off', so it behaves as an ordinary solid; set e.g. z='minus' or coord='cylindrical'/'spherical')"
+    );
+    diag.warnings.push(DiagnosticWarning {
+        code: "inactive_pml_direction".into(),
+        severity: DiagnosticSeverity::Warning,
+        message: msg.clone(),
+    });
+    result.log.push(format!("warning: {msg}"));
+}
+
+/// Populates `physics` / `study` if unset and attaches cross-study diagnostics such as `ignored_residual_stress`,
+/// `inactive_pml_direction`, and `fewer_modes_found`.
 pub(crate) fn finalize_sms_result(problem: &crate::problem::Problem, result: &mut SolveResult) {
     if result.physics.is_empty() {
         result.physics = "sms".into();
@@ -366,5 +390,6 @@ pub(crate) fn finalize_sms_result(problem: &crate::problem::Problem, result: &mu
         result.study = problem.study.kind().into();
     }
     maybe_warn_ignored_residual_stress(problem, result);
+    maybe_warn_inactive_pml(problem, result);
     maybe_warn_fewer_modes(problem, result);
 }

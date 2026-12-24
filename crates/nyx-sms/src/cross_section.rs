@@ -44,6 +44,7 @@ const PLANE_AXES: [usize; 3] = [0, 2, 1];
 pub struct CrossModes {
     pub m_az: f64,
     pub freqs: Vec<C>,
+    pub omega_sq: Vec<f64>,
     pub vectors: Vec<Vec<C>>,
     pub c6: Vec<M6>,
     pub rho: Vec<f64>,
@@ -367,7 +368,7 @@ pub fn solve_cross_section_mixed(
             &spec.inactive,
         )?,
     };
-    let (mut prestress_vm, mut prestress_mats) = (None, None);
+    let (mut prestress_vm, mut prestress_mats, mut prestress_warnings) = (None, None, Vec::new());
     if spec.prestress {
         let (k_sigma, vm_max) = match kind {
             CrossSection::Waveguide(q) => crate::solid::assemble_waveguide_prestress_mixed(
@@ -380,7 +381,16 @@ pub fn solve_cross_section_mixed(
                 &pml_clamped,
             )?,
             CrossSection::Axisymmetric(m_az) => {
-                crate::axisym::assemble_axisym_prestress_mixed(mixed, &dof_map, spec, m_az, &pml_cells, &pml_clamped)?
+                let ps = crate::axisym::assemble_axisym_prestress_mixed(
+                    mixed,
+                    &dof_map,
+                    spec,
+                    m_az,
+                    &pml_cells,
+                    &pml_clamped,
+                )?;
+                prestress_warnings = ps.warnings;
+                (ps.k_sigma, ps.max_vm)
             }
         };
         let k_el = k.clone();
@@ -570,6 +580,7 @@ pub fn solve_cross_section_mixed(
         has_intrinsic_loss,
         pert,
         prestress_vm,
+        prestress_warnings,
         prestress_mats,
         k_pml_undamped,
         m_pml_full,
@@ -659,6 +670,7 @@ pub struct CrossAssembly {
     pub(crate) has_intrinsic_loss: bool,
     pub(crate) pert: Option<CrossPertInfo>,
     pub(crate) prestress_vm: Option<f64>,
+    pub(crate) prestress_warnings: Vec<(&'static str, String)>,
     pub(crate) prestress_mats: Option<(CCsr, CCsr)>,
     pub(crate) k_pml_undamped: Option<CCsr>,
     pub(crate) m_pml_full: Option<CCsr>,
@@ -779,14 +791,16 @@ pub fn assemble_cross_section(
             &spec.inactive,
         )?,
     };
-    let (mut prestress_vm, mut prestress_mats) = (None, None);
+    let (mut prestress_vm, mut prestress_mats, mut prestress_warnings) = (None, None, Vec::new());
     if spec.prestress {
         let (k_sigma, vm_max) = match kind {
             CrossSection::Waveguide(q) => {
                 crate::solid::assemble_waveguide_prestress_simplex(mesh, spec, q, &pml_cells, &pml_clamped)?
             }
             CrossSection::Axisymmetric(m_az) => {
-                crate::axisym::assemble_axisym_prestress_simplex(mesh, spec, m_az, &pml_cells, &pml_clamped)?
+                let ps = crate::axisym::assemble_axisym_prestress_simplex(mesh, spec, m_az, &pml_cells, &pml_clamped)?;
+                prestress_warnings = ps.warnings;
+                (ps.k_sigma, ps.max_vm)
             }
         };
         let k_el = k.clone();
@@ -981,6 +995,7 @@ pub fn assemble_cross_section(
         has_intrinsic_loss,
         pert,
         prestress_vm,
+        prestress_warnings,
         prestress_mats,
         k_pml_undamped,
         m_pml_full,
@@ -1012,7 +1027,62 @@ pub struct CrossSolve {
     pub residuals: Vec<f64>,
     pub restarts: usize,
     pub window_count: Option<CrossWindowCount>,
+    pub neg_inertia_count: Option<usize>,
     pub piezo_energies: Option<Vec<(f64, f64)>>,
+}
+
+fn compute_neg_inertia_hermitian(k: &CCsr, m: &CCsr) -> Result<usize, String> {
+    let n = k.nrows();
+    if n == 0 {
+        return Ok(0);
+    }
+    let scale_ref = crate::diag::zero_search_shift(k, m).abs().max(1.0);
+    let d = ruiz_symmetric_weighted(&[(k, 1.0), (m, scale_ref)], n, DEFAULT_RUIZ_PASSES);
+    let k_hat = scale_symmetric(k, &d);
+    let m_hat = scale_symmetric(m, &d);
+    let mut fac = ShiftedFactorization::new(&k_hat, Some(&m_hat), Definiteness::General).map_err(|e| e.to_string())?;
+    let (neg, _) = sturm_negative_inertia(&mut fac, 0.0, -1.0, scale_ref).map_err(|e| e.to_string())?;
+    Ok(neg)
+}
+
+fn truncate_cross_modes(items: &mut Vec<(C, f64, usize)>, n_modes: usize, f_shift: f64) {
+    if f_shift <= 0.0 {
+        items.sort_by(|a, b| a.1.total_cmp(&b.1));
+        items.truncate(n_modes);
+    } else {
+        crate::solid::sort_and_truncate_by_shift(items, n_modes, f_shift, |x| x.0.re);
+    }
+}
+
+fn finish_cross_prestress_diag(
+    asm: &CrossAssembly,
+    solved: &CrossSolve,
+    scalars: &mut Vec<(String, Scalar)>,
+    log: &mut Vec<String>,
+    diag: &mut crate::diag::SmsDiag,
+) {
+    for &(code, ref msg) in &asm.prestress_warnings {
+        diag.push_warning(code, nyx_physics::DiagnosticSeverity::Warning, msg);
+        log.push(msg.clone());
+    }
+    if asm.prestress_vm.is_some() {
+        if let Some(&min_w2) = solved.modes.omega_sq.iter().min_by(|a, b| a.total_cmp(b)) {
+            scalars.push(("lowest_omega_sq ((rad/s)^2)".into(), Scalar::Num(min_w2)));
+        }
+        if let Some(ni) = solved.neg_inertia_count {
+            scalars.push(("negative_eigenvalues_inertia".into(), Scalar::Num(ni as f64)));
+        }
+        let neg_modes = solved.modes.omega_sq.iter().filter(|&&w2| w2 <= 0.0).count();
+        let buckled = solved.neg_inertia_count.unwrap_or(0).max(neg_modes);
+        if buckled > 0 {
+            scalars.push(("buckled_modes".into(), Scalar::Num(buckled as f64)));
+            let msg = format!(
+                "prestressed buckling detected: {buckled} unstable/non-positive mode(s) (lowest omega^2 <= 0; reported at f <= 0 Hz)"
+            );
+            diag.push_warning("prestressed_buckling", nyx_physics::DiagnosticSeverity::Warning, &msg);
+            log.push(msg);
+        }
+    }
 }
 
 fn compute_sturm_count_hermitian(
@@ -1054,7 +1124,7 @@ fn solve_cross_section_contour(
     c_use: Option<&CCsr>,
     f_lo: f64,
     f_hi_in: f64,
-) -> Result<(Vec<(C, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize, f64), String> {
+) -> Result<(Vec<(C, f64, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize, f64), String> {
     let mf = &asm.mf;
     let n_sys = k_use.nrows();
     if n_sys == 0 {
@@ -1128,7 +1198,7 @@ fn solve_cross_section_contour(
             freqs.push(f);
             vecs.push(u);
         }
-        let mut items: Vec<(C, usize)> = freqs
+        let mut items: Vec<(C, f64, usize)> = freqs
             .iter()
             .enumerate()
             .filter(|(i, f)| {
@@ -1136,9 +1206,12 @@ fn solve_cross_section_contour(
                     && f.re >= f_lo * (1.0 - 1e-6)
                     && f.re <= f_hi * (1.0 + 1e-6)
             })
-            .map(|(i, f)| (*f, i))
+            .map(|(i, f)| {
+                let w = c(two_pi, 0.0) * *f;
+                (*f, (w * w).re, i)
+            })
             .collect();
-        items.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
+        items.sort_by(|a, b| a.0.re.total_cmp(&b.0.re).then_with(|| a.1.total_cmp(&b.1)));
         if items.len() > asm.n_modes {
             items.truncate(asm.n_modes);
         }
@@ -1178,7 +1251,7 @@ fn solve_cross_section_contour(
         vecs.push(u);
     }
     let rg_res = crate::diag::rigal_gaches_complex_residuals(k_use, mf, &lambdas, &vecs);
-    let mut items: Vec<(C, usize)> = lambdas
+    let mut items: Vec<(C, f64, usize)> = lambdas
         .iter()
         .enumerate()
         .filter(|(i, _)| rg_res.get(*i).is_none_or(|&r| r < 1e-5))
@@ -1188,13 +1261,13 @@ fn solve_cross_section_contour(
                 f = -f;
             }
             if f.re >= f_lo * (1.0 - 1e-6) && f.re <= f_hi * (1.0 + 1e-6) {
-                Some((f, i))
+                Some((f, l.re, i))
             } else {
                 None
             }
         })
         .collect();
-    items.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
+    items.sort_by(|a, b| a.0.re.total_cmp(&b.0.re).then_with(|| a.1.total_cmp(&b.1)));
     if items.len() > asm.n_modes {
         items.truncate(asm.n_modes);
     }
@@ -1261,7 +1334,7 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
                           c_use: Option<&CCsr>,
                           f_shift: f64|
      -> Result<
-        (Vec<(C, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize, Option<f64>),
+        (Vec<(C, f64, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize, Option<f64>),
         String,
     > {
         if use_contour {
@@ -1282,18 +1355,21 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
         let max_f = if matches!(asm.kind, CrossSection::Waveguide(_)) { asm.max_freq_hz } else { None };
         if let Some(cf_c) = c_use {
             let q = crate::solid::solve_qep_normalized(k_use, cf_c, mf, f_shift, n_ask, 1e-10)?;
-            let mut items: Vec<(C, usize)> = q
+            let mut items: Vec<(C, f64, usize)> = q
                 .omegas
                 .iter()
                 .enumerate()
-                .map(|(i, w)| (*w / (2.0 * std::f64::consts::PI), i))
-                .filter(|(f, _)| {
+                .map(|(i, &w)| (w / (2.0 * std::f64::consts::PI), (w * w).re, i))
+                .filter(|(f, _, _)| {
                     (asm.min_freq_hz <= 0.0 || f.re >= asm.min_freq_hz)
                         && max_f.is_none_or(|mx| f.re <= mx * (1.0 + 1e-6))
                 })
                 .collect();
-            crate::solid::sort_and_truncate_by_shift(&mut items, n_modes, f_shift, |x| x.0.re);
-            Ok((items, q.vectors, "shift_invert_qep", q.residuals, q.restarts, q.converged, q.dim, None))
+            truncate_cross_modes(&mut items, n_modes, f_shift);
+            let kept_res: Vec<f64> =
+                items.iter().map(|&(_, _, i)| q.residuals.get(i).copied().unwrap_or(0.0)).collect();
+            let conv = crate::solid::effective_converged(q.converged, &kept_res, n_modes);
+            Ok((items, q.vectors, "shift_invert_qep", q.residuals, q.restarts, conv, q.dim, None))
         } else {
             let pairs = if use_mixed_fp32 {
                 eigs_complex_projected_mixed(k_use, mf, c(sigma, 0.0), n_ask, 1e-9, None)?
@@ -1301,7 +1377,7 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
                 eigs_complex(k_use, mf, c(sigma, 0.0), n_ask, 1e-9, 400)?
             };
             let rg_res = crate::diag::rigal_gaches_complex_residuals(k_use, mf, &pairs.values, &pairs.vectors);
-            let mut items: Vec<(C, usize)> = pairs
+            let mut items: Vec<(C, f64, usize)> = pairs
                 .values
                 .iter()
                 .enumerate()
@@ -1311,30 +1387,35 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
                     if f.re < 0.0 {
                         f = -f;
                     }
+                    if !asm.has_loss && l.re <= 0.0 {
+                        f = c(0.0, (-l.re).sqrt() / (2.0 * std::f64::consts::PI));
+                    }
                     if (asm.min_freq_hz > 0.0 && f.re < asm.min_freq_hz)
                         || max_f.is_some_and(|mx| f.re > mx * (1.0 + 1e-6))
                     {
                         None
                     } else {
-                        Some((f, i))
+                        Some((f, l.re, i))
                     }
                 })
                 .collect();
-            crate::solid::sort_and_truncate_by_shift(&mut items, n_modes, f_shift, |x| x.0.re);
+            truncate_cross_modes(&mut items, n_modes, f_shift);
+            let kept_res: Vec<f64> = items.iter().map(|&(_, _, i)| rg_res.get(i).copied().unwrap_or(0.0)).collect();
+            let conv = crate::solid::effective_converged(pairs.converged, &kept_res, n_modes);
             Ok((
                 items,
                 pairs.vectors.clone(),
                 if use_mixed_fp32 { "mixed_fp32_complex" } else { "shift_invert_complex" },
                 rg_res,
                 pairs.restarts,
-                pairs.converged,
+                conv,
                 pairs.dim,
                 None,
             ))
         }
     };
 
-    type Found = (Vec<(C, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize, Option<f64>);
+    type Found = (Vec<(C, f64, usize)>, Vec<Vec<C>>, &'static str, Vec<f64>, usize, bool, usize, Option<f64>);
     let mut solved_tuple: Found = if use_contour {
         if let Some(ref pert) = asm.pert {
             let kf_full = if let Some(ref kim) = pert.k_im_f {
@@ -1367,7 +1448,8 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
                 let kept = &solved_tuple.0;
                 let raw_vecs = &solved_tuple.1;
                 let raw_res = &solved_tuple.3;
-                let omegas: Vec<f64> = kept.iter().map(|(f, _)| 2.0 * std::f64::consts::PI * f.re.max(0.0)).collect();
+                let omegas: Vec<f64> =
+                    kept.iter().map(|(f, _, _)| 2.0 * std::f64::consts::PI * f.re.max(0.0)).collect();
 
                 let mut pert_freqs: Vec<C> = Vec::with_capacity(kept.len());
                 let mut pert_vecs: Vec<Vec<C>> = Vec::with_capacity(kept.len());
@@ -1386,7 +1468,7 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
                     let r = end - pos;
                     let mut q_basis: Vec<Vec<C>> = Vec::with_capacity(r);
                     let mut mq_basis: Vec<Vec<C>> = Vec::with_capacity(r);
-                    for &(_, vec_idx) in &kept[pos..end] {
+                    for &(_, _, vec_idx) in &kept[pos..end] {
                         let mut v = raw_vecs[vec_idx].clone();
                         for _pass in 0..2 {
                             for (qb, mqb) in q_basis.iter().zip(&mq_basis) {
@@ -1494,7 +1576,7 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
                             }
                             pert_freqs.push(f);
                             pert_vecs.push(rot);
-                            pert_res.push(raw_res.get(kept[pos + a].1).copied().unwrap_or(0.0));
+                            pert_res.push(raw_res.get(kept[pos + a].2).copied().unwrap_or(0.0));
                         }
                     } else {
                         for a in 0..rc {
@@ -1505,7 +1587,7 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
                             }
                             pert_freqs.push(f);
                             pert_vecs.push(q_basis[a].clone());
-                            pert_res.push(raw_res.get(kept[pos + a].1).copied().unwrap_or(0.0));
+                            pert_res.push(raw_res.get(kept[pos + a].2).copied().unwrap_or(0.0));
                         }
                     }
                     pos = end;
@@ -1529,9 +1611,15 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
                     };
                     solved_tuple = run_full_solve(&kf_full, pert.c_visc_f.as_ref(), f_eff)?;
                 } else {
-                    let mut pairs_idx: Vec<(C, usize)> =
-                        pert_freqs.into_iter().enumerate().map(|(i, f)| (f, i)).collect();
-                    pairs_idx.sort_by(|a, b| a.0.re.total_cmp(&b.0.re));
+                    let mut pairs_idx: Vec<(C, f64, usize)> = pert_freqs
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, f)| {
+                            let w = c(2.0 * std::f64::consts::PI, 0.0) * f;
+                            (f, (w * w).re, i)
+                        })
+                        .collect();
+                    pairs_idx.sort_by(|a, b| a.0.re.total_cmp(&b.0.re).then_with(|| a.1.total_cmp(&b.1)));
                     solved_tuple = (
                         pairs_idx,
                         pert_vecs,
@@ -1571,11 +1659,18 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
             }
         }
     }
-    modes.sort_by(|a, b| a.0.re.partial_cmp(&b.0.re).unwrap());
+    let neg_inertia_count =
+        if asm.prestress_vm.is_some() && !asm.has_loss { Some(compute_neg_inertia_hermitian(kf, mf)?) } else { None };
+    if !asm.has_loss {
+        modes.sort_by(|a, b| a.1.total_cmp(&b.1));
+    } else {
+        modes.sort_by(|a, b| a.0.re.total_cmp(&b.0.re).then_with(|| a.1.total_cmp(&b.1)));
+    }
     let mut out_freqs: Vec<C> = vec![];
+    let mut out_omega_sq: Vec<f64> = vec![];
     let mut out_vectors: Vec<Vec<C>> = vec![];
     let mut out_residuals: Vec<f64> = vec![];
-    for &(fz, i) in modes.iter() {
+    for &(fz, w2, i) in modes.iter() {
         let u = if let Some(red) = &asm.red {
             red.expand(&vectors[i])
         } else {
@@ -1586,6 +1681,7 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
             u
         };
         out_freqs.push(if !asm.has_loss { c(fz.re, 0.0) } else { fz });
+        out_omega_sq.push(w2);
         out_vectors.push(u);
         out_residuals.push(raw_res.get(i).copied().unwrap_or(0.0));
     }
@@ -1593,6 +1689,7 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
         modes: CrossModes {
             m_az,
             freqs: out_freqs,
+            omega_sq: out_omega_sq,
             vectors: out_vectors,
             c6: asm.c6.clone(),
             rho: asm.rho.clone(),
@@ -1603,6 +1700,7 @@ pub fn solve_cross_section_modes(asm: &CrossAssembly) -> Result<CrossSolve, Stri
         residuals: out_residuals,
         restarts,
         window_count,
+        neg_inertia_count,
         piezo_energies: None,
     })
 }
@@ -2717,6 +2815,19 @@ pub fn cross_section_fields(
                 Scalar::Num(freq),
             );
         }
+        if asm.prestress_vm.is_some() {
+            if let Some(&w2) = modes.omega_sq.get(j) {
+                nyx_physics::push_mode_scalar(
+                    &mut scalars,
+                    &mut mode_scalars,
+                    j,
+                    "omega_sq",
+                    "(rad/s)^2",
+                    format!("omega_sq{} ((rad/s)^2)", j + 1),
+                    Scalar::Num(w2),
+                );
+            }
+        }
         nyx_physics::push_mode_scalar(
             &mut scalars,
             &mut mode_scalars,
@@ -2853,16 +2964,7 @@ pub fn cross_section_fields(
     let mut log = finish_cross_section_log(asm, solved, unstable_count, any_pml, has_interior, &mut scalars);
     let mut diag = crate::diag::SmsDiag::new(solved.solver_kind);
     push_window_count_scalars_and_diag(&solutions, asm, solved, &mut scalars, &mut log, &mut diag);
-    if asm.prestress_vm.is_some() {
-        let max_re = solved.modes.freqs.iter().map(|f| f.re.abs()).fold(0.0_f64, f64::max).max(1.0);
-        let buckled = solved.modes.freqs.iter().filter(|f| f.re <= 1e-6 * max_re).count();
-        if buckled > 0 {
-            let msg = format!(
-                "prestressed buckling detected: {buckled} mode(s) with non-positive frequency (reported at f <= 0 Hz)"
-            );
-            diag.push_warning("prestressed_buckling", nyx_physics::DiagnosticSeverity::Warning, &msg);
-        }
-    }
+    finish_cross_prestress_diag(asm, solved, &mut scalars, &mut log, &mut diag);
     diag.record_mode_residuals(
         solved.solver_kind,
         solved.residuals.clone(),
@@ -3096,6 +3198,19 @@ fn cross_section_fields_mixed(
                 Scalar::Num(freq),
             );
         }
+        if asm.prestress_vm.is_some() {
+            if let Some(&w2) = modes.omega_sq.get(j) {
+                nyx_physics::push_mode_scalar(
+                    &mut scalars,
+                    &mut mode_scalars,
+                    j,
+                    "omega_sq",
+                    "(rad/s)^2",
+                    format!("omega_sq{} ((rad/s)^2)", j + 1),
+                    Scalar::Num(w2),
+                );
+            }
+        }
         nyx_physics::push_mode_scalar(
             &mut scalars,
             &mut mode_scalars,
@@ -3232,16 +3347,7 @@ fn cross_section_fields_mixed(
     let mut log = finish_cross_section_log(asm, solved, unstable_count, any_pml, has_interior, &mut scalars);
     let mut diag = crate::diag::SmsDiag::new(solved.solver_kind);
     push_window_count_scalars_and_diag(&solutions, asm, solved, &mut scalars, &mut log, &mut diag);
-    if asm.prestress_vm.is_some() {
-        let max_re = solved.modes.freqs.iter().map(|f| f.re.abs()).fold(0.0_f64, f64::max).max(1.0);
-        let buckled = solved.modes.freqs.iter().filter(|f| f.re <= 1e-6 * max_re).count();
-        if buckled > 0 {
-            let msg = format!(
-                "prestressed buckling detected: {buckled} mode(s) with non-positive frequency (reported at f <= 0 Hz)"
-            );
-            diag.push_warning("prestressed_buckling", nyx_physics::DiagnosticSeverity::Warning, &msg);
-        }
-    }
+    finish_cross_prestress_diag(asm, solved, &mut scalars, &mut log, &mut diag);
     diag.record_mode_residuals(
         solved.solver_kind,
         solved.residuals.clone(),
@@ -3769,15 +3875,25 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
         has_intrinsic_loss: false,
         pert: None,
         prestress_vm: inp.prestress_vm,
+        prestress_warnings: Vec::new(),
         prestress_mats: inp.prestress_mats,
         k_pml_undamped: inp.k_pml_undamped,
         m_pml_full: inp.m_pml_full,
         m_all_full,
     };
+    let piezo_omega_sq: Vec<f64> = solved
+        .freqs
+        .iter()
+        .map(|&f| {
+            let w = c(2.0 * std::f64::consts::PI, 0.0) * f;
+            (w * w).re
+        })
+        .collect();
     let csolve = CrossSolve {
         modes: CrossModes {
             m_az,
             freqs: solved.freqs,
+            omega_sq: piezo_omega_sq,
             vectors: full_vectors,
             c6: c6_out,
             rho: rho_out,
@@ -3788,6 +3904,7 @@ fn solve_cross_section_piezo_common(inp: CrossPiezoSolveInput<'_>) -> Result<(Cr
         residuals: solved.residuals,
         restarts: solved.restarts,
         window_count: None,
+        neg_inertia_count: None,
         piezo_energies: None,
     };
     Ok((asm, csolve))

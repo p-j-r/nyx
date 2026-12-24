@@ -819,26 +819,16 @@ pub(crate) fn run_piezo_driven_core(asm: &PiezoDrivenAssembly) -> Result<SweepCo
     })
 }
 
-fn normalize_and_split_mode(x_full: &[C], constraints: &crate::piezo_asm::PiezoConstraints) -> (Vec<C>, Vec<C>, bool) {
+/// Expands a driven solution vector into unscaled physical fields per unit 1 V port excitation (`u` in `m`, `phi` in `V`).
+fn split_driven_fields(x_full: &[C], constraints: &crate::piezo_asm::PiezoConstraints) -> (Vec<C>, Vec<C>, bool) {
     let n1 = constraints.n1;
     let n_mech = constraints.n_mech;
-    let mut big_u = c(0.0, 0.0);
-    for &v in &x_full[..n_mech] {
-        if v.norm_sqr() > big_u.norm_sqr() {
-            big_u = v;
-        }
-    }
-    let big = if big_u.norm() > 0.0 {
-        big_u
-    } else {
-        x_full.iter().copied().fold(c(0.0, 0.0), |m, v| if v.norm_sqr() > m.norm_sqr() { v } else { m })
-    };
-    let scale = if big.norm() > 0.0 { big.conj() / big.norm_sqr() } else { c(1.0, 0.0) };
-    let u_sub: Vec<C> = x_full[..n_mech].iter().map(|&v| v * scale).collect();
-    let u_full = constraints.expand_u_full_nodes(&u_sub, c(0.0, 0.0));
-    let phi_full: Vec<C> = x_full[n_mech..n_mech + n1].iter().map(|&v| v * scale).collect();
-    let max_norm = u_full.iter().chain(&phi_full).map(|z| z.norm()).fold(0.0, f64::max).max(1e-300);
-    let is_complex = u_full.iter().chain(&phi_full).any(|z| z.im.abs() > 1e-12 * max_norm);
+    let u_full = constraints.expand_u_full_nodes(&x_full[..n_mech], c(0.0, 0.0));
+    let phi_full = x_full[n_mech..n_mech + n1].to_vec();
+    let u_max = u_full.iter().map(|z| z.norm()).fold(0.0_f64, f64::max);
+    let p_max = phi_full.iter().map(|z| z.norm()).fold(0.0_f64, f64::max);
+    let is_complex = (u_max > 0.0 && u_full.iter().any(|z| z.im.abs() > 1e-12 * u_max))
+        || (p_max > 0.0 && phi_full.iter().any(|z| z.im.abs() > 1e-12 * p_max));
     (u_full, phi_full, is_complex)
 }
 
@@ -944,22 +934,22 @@ pub fn solve_piezo_driven(mesh: &SimplexMesh, spec: &Problem) -> Result<SolveRes
     let out = run_piezo_driven_core(&asm)?;
 
     let x_full = asm.constraints.red_all.expand_with(&out.rep_x_red, &asm.constraints.terminal_lifts[0]);
-    let (u_norm, p_norm, complex_mode) = normalize_and_split_mode(&x_full, &asm.constraints);
-    let u_full_unscaled = asm.constraints.expand_u_full_nodes(&x_full[..asm.constraints.n_mech], c(0.0, 0.0));
+    let (u_phys, p_phys, complex_mode) = split_driven_fields(&x_full, &asm.constraints);
     let (fields, cells) = if asm.constraints.d == 2 && asm.constraints.n_mech_comp == 3 {
-        push_generalized_2d_fields_simplex(mesh, spec.order, asm.constraints.n1, &u_norm, &p_norm, complex_mode)
+        push_generalized_2d_fields_simplex(mesh, spec.order, asm.constraints.n1, &u_phys, &p_phys, complex_mode)
     } else {
         push_eigen_mode_fields_simplex(
             mesh,
             spec.order,
             asm.constraints.d,
             asm.constraints.n1,
-            &u_norm,
-            &p_norm,
+            &u_phys,
+            &p_phys,
             complex_mode,
+            ("m", "V"),
         )
     };
-    let mut res = finish_driven_result(&asm, out, fields, cell_fields_of(&cells), &u_full_unscaled, t0, spec.order);
+    let mut res = finish_driven_result(&asm, out, fields, cell_fields_of(&cells), &u_phys, t0, spec.order);
     crate::diag::finalize_sms_result(spec, &mut res);
     Ok(res)
 }
@@ -982,23 +972,23 @@ fn push_generalized_2d_fields_simplex(
         let p_r: Vec<f64> = phi_full.iter().map(|z| z.re).collect();
         fields.push(nyx_physics::Field::vector(
             "u",
-            "a.u.",
+            "m",
             &["x", "z", "y"],
             &[u_r[0..n1].to_vec(), u_r[n1..2 * n1].to_vec(), u_r[2 * n1..3 * n1].to_vec()],
         ));
-        fields.push(nyx_physics::Field::scalar("phi", "a.u.", p_r.clone()));
+        fields.push(nyx_physics::Field::scalar("phi", "V", p_r.clone()));
         for (k, name) in names.iter().enumerate() {
-            cells.push_real(*name, "a.u.", femcore::fem::cell_values_at_nodes(mesh, &u_r[k * n1..(k + 1) * n1], order));
+            cells.push_real(*name, "m", femcore::fem::cell_values_at_nodes(mesh, &u_r[k * n1..(k + 1) * n1], order));
         }
-        cells.push_real("phi", "a.u.", femcore::fem::cell_values_at_nodes(mesh, &p_r, order));
+        cells.push_real("phi", "V", femcore::fem::cell_values_at_nodes(mesh, &p_r, order));
     } else {
         let mag: Vec<f64> =
             (0..n1).map(|a| (0..3).map(|k| u_full[k * n1 + a].norm_sqr()).sum::<f64>().sqrt()).collect();
-        fields.push(nyx_physics::Field::scalar("|u|", "a.u.", mag));
+        fields.push(nyx_physics::Field::scalar("|u|", "m", mag));
         for (k, name) in names.iter().enumerate() {
             fields.push(nyx_physics::Field::scalar(
                 format!("Re {name}"),
-                "a.u.",
+                "m",
                 (0..n1).map(|a| u_full[k * n1 + a].re).collect(),
             ));
             let (mut re_c, mut im_c) = (Vec::with_capacity(nc * nloc), Vec::with_capacity(nc * nloc));
@@ -1011,10 +1001,10 @@ fn push_generalized_2d_fields_simplex(
                     im_c.push(z.im);
                 }
             }
-            cells.push_complex(*name, "a.u.", re_c, im_c);
+            cells.push_complex(*name, "m", re_c, im_c);
         }
-        fields.push(nyx_physics::Field::scalar("|phi|", "a.u.", phi_full.iter().map(|z| z.norm()).collect()));
-        fields.push(nyx_physics::Field::scalar("Re phi", "a.u.", phi_full.iter().map(|z| z.re).collect()));
+        fields.push(nyx_physics::Field::scalar("|phi|", "V", phi_full.iter().map(|z| z.norm()).collect()));
+        fields.push(nyx_physics::Field::scalar("Re phi", "V", phi_full.iter().map(|z| z.re).collect()));
         let (mut re_p, mut im_p) = (Vec::with_capacity(nc * nloc), Vec::with_capacity(nc * nloc));
         let mut dofs = Vec::new();
         for cell in 0..nc {
@@ -1025,7 +1015,7 @@ fn push_generalized_2d_fields_simplex(
                 im_p.push(z.im);
             }
         }
-        cells.push_complex("phi", "a.u.", re_p, im_p);
+        cells.push_complex("phi", "V", re_p, im_p);
     }
     (fields, cells)
 }
@@ -1048,41 +1038,37 @@ fn push_generalized_2d_fields_mixed(
         let p_r: Vec<f64> = phi_full.iter().map(|z| z.re).collect();
         fields.push(nyx_physics::Field::vector(
             "u",
-            "a.u.",
+            "m",
             &["x", "z", "y"],
             &[u_r[0..n1].to_vec(), u_r[n1..2 * n1].to_vec(), u_r[2 * n1..3 * n1].to_vec()],
         ));
-        fields.push(nyx_physics::Field::scalar("phi", "a.u.", p_r.clone()));
+        fields.push(nyx_physics::Field::scalar("phi", "V", p_r.clone()));
         for (k, name) in names.iter().enumerate() {
-            cells.push_real(
-                *name,
-                "a.u.",
-                crate::solid::cell_values_mixed(dof_map, stride, &u_r[k * n1..(k + 1) * n1]),
-            );
+            cells.push_real(*name, "m", crate::solid::cell_values_mixed(dof_map, stride, &u_r[k * n1..(k + 1) * n1]));
         }
-        cells.push_real("phi", "a.u.", crate::solid::cell_values_mixed(dof_map, stride, &p_r));
+        cells.push_real("phi", "V", crate::solid::cell_values_mixed(dof_map, stride, &p_r));
     } else {
         let mag: Vec<f64> =
             (0..n1).map(|a| (0..3).map(|k| u_full[k * n1 + a].norm_sqr()).sum::<f64>().sqrt()).collect();
-        fields.push(nyx_physics::Field::scalar("|u|", "a.u.", mag));
+        fields.push(nyx_physics::Field::scalar("|u|", "m", mag));
         for (k, name) in names.iter().enumerate() {
             let re_u: Vec<f64> = (0..n1).map(|a| u_full[k * n1 + a].re).collect();
             let im_u: Vec<f64> = (0..n1).map(|a| u_full[k * n1 + a].im).collect();
-            fields.push(nyx_physics::Field::scalar(format!("Re {name}"), "a.u.", re_u.clone()));
+            fields.push(nyx_physics::Field::scalar(format!("Re {name}"), "m", re_u.clone()));
             cells.push_complex(
                 *name,
-                "a.u.",
+                "m",
                 crate::solid::cell_values_mixed(dof_map, stride, &re_u),
                 crate::solid::cell_values_mixed(dof_map, stride, &im_u),
             );
         }
         let re_p: Vec<f64> = phi_full.iter().map(|z| z.re).collect();
         let im_p: Vec<f64> = phi_full.iter().map(|z| z.im).collect();
-        fields.push(nyx_physics::Field::scalar("|phi|", "a.u.", phi_full.iter().map(|z| z.norm()).collect()));
-        fields.push(nyx_physics::Field::scalar("Re phi", "a.u.", re_p.clone()));
+        fields.push(nyx_physics::Field::scalar("|phi|", "V", phi_full.iter().map(|z| z.norm()).collect()));
+        fields.push(nyx_physics::Field::scalar("Re phi", "V", re_p.clone()));
         cells.push_complex(
             "phi",
-            "a.u.",
+            "V",
             crate::solid::cell_values_mixed(dof_map, stride, &re_p),
             crate::solid::cell_values_mixed(dof_map, stride, &im_p),
         );
@@ -1104,16 +1090,15 @@ pub fn solve_piezo_driven_mixed(
     let out = run_piezo_driven_core(&asm)?;
 
     let x_full = asm.constraints.red_all.expand_with(&out.rep_x_red, &asm.constraints.terminal_lifts[0]);
-    let (u_norm, p_norm, complex_mode) = normalize_and_split_mode(&x_full, &asm.constraints);
-    let u_full_unscaled = asm.constraints.expand_u_full_nodes(&x_full[..asm.constraints.n_mech], c(0.0, 0.0));
+    let (u_phys, p_phys, complex_mode) = split_driven_fields(&x_full, &asm.constraints);
     let (fields, cell_fields) = if asm.constraints.d == 2 && asm.constraints.n_mech_comp == 3 {
         push_generalized_2d_fields_mixed(
             mixed,
             &dof_map,
             spec.order,
             asm.constraints.n1,
-            &u_norm,
-            &p_norm,
+            &u_phys,
+            &p_phys,
             complex_mode,
         )
     } else {
@@ -1123,12 +1108,13 @@ pub fn solve_piezo_driven_mixed(
             spec.order,
             asm.constraints.d,
             asm.constraints.n1,
-            &u_norm,
-            &p_norm,
+            &u_phys,
+            &p_phys,
             complex_mode,
+            ("m", "V"),
         )
     };
-    let mut res = finish_driven_result(&asm, out, fields, cell_fields, &u_full_unscaled, t0, spec.order);
+    let mut res = finish_driven_result(&asm, out, fields, cell_fields, &u_phys, t0, spec.order);
     crate::diag::finalize_sms_result(spec, &mut res);
     Ok(res)
 }

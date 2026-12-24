@@ -684,7 +684,7 @@ impl P<'_> {
                 _ => Node::Var(name),
             });
         }
-        Err(format!("unexpected '{}'", c as char))
+        Err(unexpected_char_error(c as char, None))
     }
 }
 
@@ -696,7 +696,7 @@ fn parse_uncached(text: &str) -> Result<Node, String> {
     let root = p.expr()?;
     p.ws();
     if p.i != p.s.len() {
-        return Err(format!("unexpected '{}' at position {}", p.s[p.i] as char, p.i + 1));
+        return Err(unexpected_char_error(p.s[p.i] as char, Some(p.i + 1)));
     }
     Ok(root)
 }
@@ -1059,6 +1059,21 @@ impl Env {
     }
 }
 
+fn unexpected_char_error(ch: char, pos: Option<usize>) -> String {
+    if ch == '?' {
+        return match pos {
+            Some(p) => {
+                format!("unexpected '?' at position {p} (ternary 'a ? b : c' is not supported; use if(cond, a, b))")
+            }
+            None => "unexpected '?' (ternary 'a ? b : c' is not supported; use if(cond, a, b))".into(),
+        };
+    }
+    match pos {
+        Some(p) => format!("unexpected '{ch}' at position {p}"),
+        None => format!("unexpected '{ch}'"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1117,5 +1132,10 @@ mod tests {
         let expected_deriv = 0.6 / 1.0 + 1.0 / (1.0 - 0.36_f64).sqrt();
         assert!((d.val - (1.0 + 0.6_f64.asin())).abs() < 1e-15);
         assert!((d.deriv - expected_deriv).abs() < 1e-14);
+
+        for bad in ["? + 1", "x > 0 ? 1 : 0"] {
+            let err = env.eval(&Expr::Text(bad.into()), "ternary").unwrap_err().0;
+            assert!(err.contains("ternary") && err.contains("if(cond, a, b)"), "{bad}: {err}");
+        }
     }
 }

@@ -355,3 +355,136 @@ fn prestressed_modal_3d_stiffens_under_tension() {
     let ft = rt.solutions[0].value.unwrap();
     assert!(ft > f0 * 1.10, "3D tension must stiffen fundamental mode (f0={f0:.3}, ft={ft:.3})");
 }
+
+fn axisym_cylinder_ring(r0: f64, thickness: f64, height: f64, nr: usize, nz: usize) -> femcore::mesh::SimplexMesh {
+    let flat = femcore::testkit::rect(thickness, height, nr, nz);
+    let mut pts = flat.points.clone();
+    for i in 0..flat.n_points() {
+        pts[2 * i] += r0;
+    }
+    femcore::mesh::SimplexMesh::new(
+        2,
+        pts,
+        flat.cells.clone(),
+        flat.cell_labels.clone(),
+        flat.facets.clone(),
+        flat.facet_labels.clone(),
+    )
+}
+
+#[test]
+fn axisymmetric_residual_stress_effects_and_warnings() {
+    let mesh = Mesh::from_solver_mesh(&axisym_cylinder_ring(0.098, 0.004, 0.20, 2, 10)).unwrap();
+    let prog = femcore::progress::Progress::new();
+    let make_prob = |prestress: bool, top_fixed: bool, res_tensor: Option<Tensor>| {
+        let mut p =
+            Problem::new(Study::AxisymmetricEigenfrequency { n_modes: 4, f_search: 0.0, azimuthal_order: 8 }, 2)
+                .with_prestress(prestress);
+        for (k, v) in [("E", 70e9), ("nu", 0.33), ("rho", 2700.0)] {
+            p.materials.set(1, k, v);
+        }
+        if let Some(t) = res_tensor {
+            p.materials
+                .aniso
+                .insert(1, femcore::material::Anisotropy { residual_stress: Some(t), ..Default::default() });
+        }
+        let fixed_labels = if top_fixed { vec![2, 3] } else { vec![2] };
+        p.bcs.push(Bc { labels: fixed_labels, kind: BcKind::Fixed { fixed: [true; 3], values: [0.0; 3] } });
+        p
+    };
+
+    let r0 = nyx_sms::run(&mesh, &make_prob(false, true, None), &prog).unwrap();
+    let f0_unstressed = r0.solutions[0].value.unwrap();
+
+    // 1. Axially restrained compressive residual_stress lowers f0 cleanly without relaxation/averaging warnings.
+    let res_ax = Tensor::Diagonal { x: 0.0, y: 0.0, z: -800e6 };
+    let r_rest = nyx_sms::run(&mesh, &make_prob(true, true, Some(res_ax.clone())), &prog).unwrap();
+    let f0_rest = r_rest.solutions[0].value.unwrap();
+    assert!(f0_rest < f0_unstressed * 0.98, "axial compression must lower f0: {f0_rest} vs {f0_unstressed}");
+    let w_rest = &r_rest.diagnostics.as_ref().unwrap().warnings;
+    assert!(
+        !w_rest.iter().any(|w| w.code == "residual_stress_relaxed" || w.code == "residual_stress_axisym_averaged"),
+        "unexpected residual_stress warnings on axisymmetric restrained run: {w_rest:?}"
+    );
+
+    // 2. Frictionless axially-supported free-top cylinder relaxes statically to ~0 and warns "residual_stress_relaxed".
+    let mut p_rel = make_prob(true, false, Some(res_ax));
+    p_rel.bcs = vec![Bc { labels: vec![2], kind: BcKind::Fixed { fixed: [false, false, true], values: [0.0; 3] } }];
+    let r_rel = nyx_sms::run(&mesh, &p_rel, &prog).unwrap();
+    let w_rel = &r_rel.diagnostics.as_ref().unwrap().warnings;
+    assert!(
+        w_rel.iter().any(|w| w.code == "residual_stress_relaxed"),
+        "expected residual_stress_relaxed warning when cylinder relaxes freely, got {w_rel:?}"
+    );
+
+    // 3. Non-axisymmetric residual_stress tensor warns "residual_stress_axisym_averaged".
+    let res_nonax = Tensor::Symmetric { xx: 100e6, yy: -100e6, zz: -400e6, xy: 80e6, yz: 0.0, xz: 0.0 };
+    let r_nonax = nyx_sms::run(&mesh, &make_prob(true, true, Some(res_nonax)), &prog).unwrap();
+    let w_nonax = &r_nonax.diagnostics.as_ref().unwrap().warnings;
+    assert!(
+        w_nonax.iter().any(|w| w.code == "residual_stress_axisym_averaged"),
+        "expected residual_stress_axisym_averaged warning, got {w_nonax:?}"
+    );
+}
+
+#[test]
+fn axisymmetric_prestressed_buckling_monotonic_omega_sq_and_inertia() {
+    let mesh = Mesh::from_solver_mesh(&axisym_cylinder_ring(0.098, 0.004, 0.20, 2, 10)).unwrap();
+    let prog = femcore::progress::Progress::new();
+    let solve_sigma = |sigma_zz: f64| {
+        let mut p =
+            Problem::new(Study::AxisymmetricEigenfrequency { n_modes: 4, f_search: 0.0, azimuthal_order: 8 }, 2)
+                .with_prestress(true);
+        for (k, v) in [("E", 70e9), ("nu", 0.33), ("rho", 2700.0)] {
+            p.materials.set(1, k, v);
+        }
+        p.materials.aniso.insert(
+            1,
+            femcore::material::Anisotropy {
+                residual_stress: Some(Tensor::Diagonal { x: 0.0, y: 0.0, z: sigma_zz }),
+                ..Default::default()
+            },
+        );
+        p.bcs.push(Bc { labels: vec![2, 3], kind: BcKind::Fixed { fixed: [true; 3], values: [0.0; 3] } });
+        nyx_sms::run(&mesh, &p, &prog).unwrap()
+    };
+
+    let r_sub = solve_sigma(-2.2e9);
+    let r_b1 = solve_sigma(-3.5e9);
+    let r_b2 = solve_sigma(-6.0e9);
+
+    let w2_sub = r_sub.scalar("lowest_omega_sq ((rad/s)^2)").expect("lowest_omega_sq sub");
+    let w2_b1 = r_b1.scalar("lowest_omega_sq ((rad/s)^2)").expect("lowest_omega_sq b1");
+    let w2_b2 = r_b2.scalar("lowest_omega_sq ((rad/s)^2)").expect("lowest_omega_sq b2");
+    assert!(w2_sub > 0.0, "expected sub-critical positive omega_sq, got {w2_sub}");
+    assert_eq!(r_sub.scalar("negative_eigenvalues_inertia"), Some(0.0));
+    assert!(w2_b1 < 0.0, "expected buckled negative omega_sq at -3.5 GPa, got {w2_b1}");
+    assert!(w2_b2 < w2_b1, "expected monotonic drop past buckling: w2(-6.0 GPa)={w2_b2} vs w2(-3.5 GPa)={w2_b1}");
+    assert_eq!(r_b2.scalar("omega_sq1 ((rad/s)^2)"), Some(w2_b2));
+    assert!(r_b1.scalar("negative_eigenvalues_inertia").unwrap_or(0.0) >= 1.0);
+    assert!(r_b2.scalar("negative_eigenvalues_inertia").unwrap_or(0.0) >= 1.0);
+    assert!(r_b1.scalar("buckled_modes").unwrap_or(0.0) >= 1.0);
+    assert!(
+        r_b1.diagnostics.as_ref().unwrap().warnings.iter().any(|w| w.code == "prestressed_buckling"),
+        "expected prestressed_buckling warning"
+    );
+}
+
+#[test]
+fn axisymmetric_m8_residuals_within_1e10_do_not_warn_unconverged() {
+    let mesh = Mesh::from_solver_mesh(&axisym_cylinder_ring(0.098, 0.004, 0.20, 2, 10)).unwrap();
+    let prog = femcore::progress::Progress::new();
+    let mut p = Problem::new(Study::AxisymmetricEigenfrequency { n_modes: 4, f_search: 0.0, azimuthal_order: 8 }, 2);
+    for (k, v) in [("E", 70e9), ("nu", 0.33), ("rho", 2700.0)] {
+        p.materials.set(1, k, v);
+    }
+    p.bcs.push(Bc { labels: vec![2, 3], kind: BcKind::Fixed { fixed: [true; 3], values: [0.0; 3] } });
+    let r = nyx_sms::run(&mesh, &p, &prog).unwrap();
+    let dg = r.diagnostics.as_ref().expect("diagnostics");
+    assert!(dg.converged, "expected converged m=8 diagnostics, got {:?}", dg);
+    assert!(
+        !dg.warnings.iter().any(|w| w.message.contains("did not converge")),
+        "unexpected non-convergence warning on m=8: {:?}",
+        dg.warnings
+    );
+}

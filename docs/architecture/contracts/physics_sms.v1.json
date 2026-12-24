@@ -1029,15 +1029,15 @@
           "y",
           "z"
         ],
-        "doc": "displacement of a mode (normalised)",
+        "doc": "physical displacement per 1 V port excitation",
         "name": "u",
-        "unit": "a.u."
+        "unit": "m"
       },
       {
         "components": [],
-        "doc": "electric potential of a mode (piezoelectric)",
+        "doc": "electric potential per 1 V port excitation (piezoelectric)",
         "name": "phi",
-        "unit": "a.u."
+        "unit": "V"
       }
     ],
     "eigenfrequency": [

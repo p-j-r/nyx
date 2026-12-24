@@ -235,3 +235,32 @@ fn low_reflecting_boundary_gives_the_analytic_damped_bar_modes() {
     let q2 = r.scalar("Q2").unwrap();
     assert!((q2 / qn(2.0) - 1.0).abs() < 0.06, "Q2 = {q2} vs {}", qn(2.0));
 }
+
+#[test]
+fn inactive_cartesian_pml_direction_emits_diagnostic_warning() {
+    let mesh = common::rect(1.0, 0.2, 8, 2);
+    let mut s = Problem::new(Study::Eigenfrequency { n_modes: 2, f_search: 0.0 }, 1);
+    for (k, v) in [("E", 100e9), ("nu", 0.25), ("rho", 2500.0)] {
+        s.materials.set(1, k, v);
+    }
+    s.materials.pml.insert(
+        1,
+        femcore::props::Pml {
+            x: femcore::props::PmlDir::Off,
+            y: femcore::props::PmlDir::Off,
+            z: femcore::props::PmlDir::Off,
+            strength: 1.0,
+            order: 2.0,
+            re: 1.0,
+            ..Default::default()
+        },
+    );
+    s.bcs = vec![Bc { labels: vec![1], kind: BcKind::Fixed { fixed: [true; 3], values: [0.0; 3] } }];
+    let r = common::solve(&mesh, &s);
+    let dg = r.diagnostics.as_ref().expect("diagnostics");
+    assert!(
+        dg.warnings.iter().any(|w| w.code == "inactive_pml_direction"),
+        "expected inactive_pml_direction warning, got {:?}",
+        dg.warnings
+    );
+}
