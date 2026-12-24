@@ -1194,8 +1194,8 @@ fn mesh_3d_physical_interior(
     Ok((g, report, use_structured))
 }
 
-/// Whether the BCC lattice mesher (`mesher3d`) reproduces a prismatic stack exactly: every layer that holds meshed cells fills the same
-/// rectangular footprint with a single region. Anything else (a step, a notch, an inclusion, a hole, two regions side by side) has a
+/// Whether the BCC lattice mesher (`mesher3d`) reproduces a prismatic stack cleanly: every layer that holds meshed cells fills the same
+/// rectangular footprint without empty gaps or holes. Anything with a step, notch, cavity, or non-rectangular outer footprint has a
 /// concave crease or a feature edge off the lattice lines, which isosurface stuffing chamfers: wall facets tilt off their plane and the
 /// drawn area is lost (C3). Such stacks are meshed by the conformal prism mesher instead, which keeps every drawn face exact.
 fn stack_fits_lattice_exactly(
@@ -1231,7 +1231,7 @@ fn stack_fits_lattice_exactly(
         if regs.iter().all(|r| r.is_none()) {
             continue;
         }
-        if regs.iter().any(|r| *r != regs[0]) {
+        if regs.iter().any(|r| r.is_none()) {
             return false;
         }
     }
