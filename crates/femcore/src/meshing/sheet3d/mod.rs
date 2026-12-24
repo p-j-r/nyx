@@ -621,12 +621,13 @@ fn extrude_overlay_2d_inner(
 
     // Canonical Dompierre vertex ordering synchronized across 2D horizontal periodic boundary twins
     // (transitive orbit BFS across all 1D/2D/oblique pairs) and ordered monotonically by quantized
-    // 2D coordinates `(qx, qy)` so vertical side-wall quad diagonals agree vertex-for-vertex across
-    // all paired source/dest boundaries, corner orbits, and opposite axis-aligned walls.
+    // 2D coordinates `(qx, qy)` when periodic pairs exist so vertical side-wall quad diagonals
+    // agree vertex-for-vertex across all paired source/dest boundaries and corner orbits.
     let (dompierre_rank, periodic_wall_oes): (Vec<usize>, BTreeSet<u32>) = {
         let mut rank: Vec<usize> = (0..n2).collect();
         let mut per_oes: BTreeSet<u32> = BTreeSet::new();
-        if n2 > 0 {
+        let pairs = ev.periodic_pairs();
+        if !pairs.is_empty() && n2 > 0 {
             let (mut blo, mut bhi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
             for v in 0..n2 as u32 {
                 let p = pt2(v);
@@ -650,8 +651,7 @@ fn extrude_overlay_2d_inner(
                 (qcoord(p[0], blo[0]), qcoord(p[1], blo[1]))
             };
             let mut orbit_root: Vec<u32> = (0..n2 as u32).collect();
-            let pairs = ev.periodic_pairs();
-            if !pairs.is_empty() {
+            {
                 let mut face_to_oes: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
                 for (&(oe, _), &fi) in &lat_at {
                     face_to_oes.entry(fi as u32).or_default().push(oe);
