@@ -620,26 +620,13 @@ fn extrude_overlay_2d_inner(
         .collect();
 
     // Canonical Dompierre vertex ordering synchronized across 2D horizontal periodic boundary twins
-    // (transitive orbit BFS across all 1D/2D/oblique pairs) so vertical side-wall quad diagonals
-    // agree vertex-for-vertex across all paired source/dest boundaries and corner orbits.
+    // (transitive orbit BFS across all 1D/2D/oblique pairs) and ordered monotonically by quantized
+    // 2D coordinates `(qx, qy)` so vertical side-wall quad diagonals agree vertex-for-vertex across
+    // all paired source/dest boundaries, corner orbits, and opposite axis-aligned walls.
     let (dompierre_rank, periodic_wall_oes): (Vec<usize>, BTreeSet<u32>) = {
         let mut rank: Vec<usize> = (0..n2).collect();
         let mut per_oes: BTreeSet<u32> = BTreeSet::new();
-        let pairs = ev.periodic_pairs();
-        if !pairs.is_empty() && n2 > 0 {
-            let mut face_to_oes: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-            for (&(oe, _), &fi) in &lat_at {
-                face_to_oes.entry(fi as u32).or_default().push(oe);
-            }
-            for (fi, f) in cx.faces.iter().enumerate() {
-                if let FaceGeom::Lateral { edge, .. } = f.geom {
-                    face_to_oes.entry(fi as u32).or_default().push(edge);
-                }
-            }
-            let mut oe_verts: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-            for &(a, b, oe) in &bnd_edges2 {
-                oe_verts.entry(oe).or_default().extend([a, b]);
-            }
+        if n2 > 0 {
             let (mut blo, mut bhi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
             for v in 0..n2 as u32 {
                 let p = pt2(v);
@@ -649,130 +636,160 @@ fn extrude_overlay_2d_inner(
                 bhi[1] = bhi[1].max(p[1]);
             }
             let xy_ext = (bhi[0] - blo[0]).max(bhi[1] - blo[1]).max(1e-300);
-            let tol2 = 1e-6 * xy_ext;
-            let cell2 = (4.0 * tol2).max(f64::MIN_POSITIVE);
-            let clamp_coord = |v: f64| -> i64 {
-                let q = (v / cell2).floor();
+            let qcell = (1e-9 * xy_ext).max(f64::MIN_POSITIVE);
+            let qcoord = |val: f64, lo: f64| -> i64 {
+                let q = ((val - lo) / qcell).round();
                 if q.is_finite() {
-                    q.clamp(-1e12, 1e12) as i64
+                    q.clamp(-1e15, 1e15) as i64
                 } else {
                     0
                 }
             };
-            let gkey = |p: V2| -> (i64, i64) { (clamp_coord(p[0]), clamp_coord(p[1])) };
-            let mut adj: BTreeMap<u32, Vec<(u32, [f64; 2])>> = BTreeMap::new();
-            for pp in pairs {
-                if pp.a.kind != geom::select::EntityKind::Faces
-                    || pp.b.kind != geom::select::EntityKind::Faces
-                    || (pp.translation[0].abs() <= tol2 && pp.translation[1].abs() <= tol2)
-                {
-                    continue;
+            let coord_key = |v: u32| -> (i64, i64) {
+                let p = pt2(v);
+                (qcoord(p[0], blo[0]), qcoord(p[1], blo[1]))
+            };
+            let mut orbit_root: Vec<u32> = (0..n2 as u32).collect();
+            let pairs = ev.periodic_pairs();
+            if !pairs.is_empty() {
+                let mut face_to_oes: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+                for (&(oe, _), &fi) in &lat_at {
+                    face_to_oes.entry(fi as u32).or_default().push(oe);
                 }
-                let mut src_v = BTreeSet::new();
-                for &fi in &pp.a.ids {
-                    if let Some(oes) = face_to_oes.get(&fi) {
-                        for &oe in oes {
-                            per_oes.insert(oe);
-                            if let Some(vs) = oe_verts.get(&oe) {
-                                src_v.extend(vs.iter().copied());
+                for (fi, f) in cx.faces.iter().enumerate() {
+                    if let FaceGeom::Lateral { edge, .. } = f.geom {
+                        face_to_oes.entry(fi as u32).or_default().push(edge);
+                    }
+                }
+                let mut oe_verts: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+                for &(a, b, oe) in &bnd_edges2 {
+                    oe_verts.entry(oe).or_default().extend([a, b]);
+                }
+                let tol2 = 1e-6 * xy_ext;
+                let cell2 = (4.0 * tol2).max(f64::MIN_POSITIVE);
+                let clamp_coord = |v: f64| -> i64 {
+                    let q = (v / cell2).floor();
+                    if q.is_finite() {
+                        q.clamp(-1e12, 1e12) as i64
+                    } else {
+                        0
+                    }
+                };
+                let gkey = |p: V2| -> (i64, i64) { (clamp_coord(p[0]), clamp_coord(p[1])) };
+                let mut adj: BTreeMap<u32, Vec<(u32, [f64; 2])>> = BTreeMap::new();
+                for pp in pairs {
+                    if pp.a.kind != geom::select::EntityKind::Faces
+                        || pp.b.kind != geom::select::EntityKind::Faces
+                        || (pp.translation[0].abs() <= tol2 && pp.translation[1].abs() <= tol2)
+                    {
+                        continue;
+                    }
+                    let mut src_v = BTreeSet::new();
+                    for &fi in &pp.a.ids {
+                        if let Some(oes) = face_to_oes.get(&fi) {
+                            for &oe in oes {
+                                per_oes.insert(oe);
+                                if let Some(vs) = oe_verts.get(&oe) {
+                                    src_v.extend(vs.iter().copied());
+                                }
                             }
                         }
                     }
-                }
-                let mut dst_v = BTreeSet::new();
-                for &fi in &pp.b.ids {
-                    if let Some(oes) = face_to_oes.get(&fi) {
-                        for &oe in oes {
-                            per_oes.insert(oe);
-                            if let Some(vs) = oe_verts.get(&oe) {
-                                dst_v.extend(vs.iter().copied());
+                    let mut dst_v = BTreeSet::new();
+                    for &fi in &pp.b.ids {
+                        if let Some(oes) = face_to_oes.get(&fi) {
+                            for &oe in oes {
+                                per_oes.insert(oe);
+                                if let Some(vs) = oe_verts.get(&oe) {
+                                    dst_v.extend(vs.iter().copied());
+                                }
                             }
                         }
                     }
-                }
-                if src_v.is_empty() || dst_v.is_empty() {
-                    continue;
-                }
-                let mut grid: BTreeMap<(i64, i64), Vec<u32>> = BTreeMap::new();
-                for &sv in &src_v {
-                    grid.entry(gkey(pt2(sv))).or_default().push(sv);
-                }
-                let sh = [pp.translation[0], pp.translation[1]];
-                for &dv in &dst_v {
-                    let pd = pt2(dv);
-                    let target = [pd[0] - sh[0], pd[1] - sh[1]];
-                    let kt = gkey(target);
-                    let mut best: Option<(f64, u32)> = None;
-                    for dx in -1..=1 {
-                        for dy in -1..=1 {
-                            if let Some(bucket) = grid.get(&(kt.0 + dx, kt.1 + dy)) {
-                                for &sv in bucket {
-                                    let ps = pt2(sv);
-                                    if (ps[0] - target[0]).abs() <= tol2
-                                        && (ps[1] - target[1]).abs() <= tol2
-                                    {
-                                        let d = dist2(ps, target);
-                                        if best
-                                            .is_none_or(|(bd, bv)| d < bd || (d == bd && sv < bv))
+                    if src_v.is_empty() || dst_v.is_empty() {
+                        continue;
+                    }
+                    let mut grid: BTreeMap<(i64, i64), Vec<u32>> = BTreeMap::new();
+                    for &sv in &src_v {
+                        grid.entry(gkey(pt2(sv))).or_default().push(sv);
+                    }
+                    let sh = [pp.translation[0], pp.translation[1]];
+                    for &dv in &dst_v {
+                        let pd = pt2(dv);
+                        let target = [pd[0] - sh[0], pd[1] - sh[1]];
+                        let kt = gkey(target);
+                        let mut best: Option<(f64, u32)> = None;
+                        for dx in -1..=1 {
+                            for dy in -1..=1 {
+                                if let Some(bucket) = grid.get(&(kt.0 + dx, kt.1 + dy)) {
+                                    for &sv in bucket {
+                                        let ps = pt2(sv);
+                                        if (ps[0] - target[0]).abs() <= tol2
+                                            && (ps[1] - target[1]).abs() <= tol2
                                         {
-                                            best = Some((d, sv));
+                                            let d = dist2(ps, target);
+                                            if best.is_none_or(|(bd, bv)| {
+                                                d < bd || (d == bd && sv < bv)
+                                            }) {
+                                                best = Some((d, sv));
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    }
-                    if let Some((_, sv)) = best {
-                        if sv != dv {
-                            adj.entry(sv).or_default().push((dv, sh));
-                            adj.entry(dv).or_default().push((sv, [-sh[0], -sh[1]]));
-                        }
-                    }
-                }
-            }
-            for list in adj.values_mut() {
-                list.sort_by_key(|&(nb, _)| nb);
-                list.dedup_by_key(|x| x.0);
-            }
-            let mut visited = vec![false; n2];
-            let mut orbit_root: Vec<u32> = (0..n2 as u32).collect();
-            for root in 0..n2 {
-                let r = root as u32;
-                if visited[root] || !adj.contains_key(&r) {
-                    continue;
-                }
-                visited[root] = true;
-                let mut comp = vec![r];
-                let mut q = VecDeque::from([(r, [0.0f64; 2])]);
-                while let Some((cur, sh_cur)) = q.pop_front() {
-                    if let Some(nbs) = adj.get(&cur) {
-                        for &(nb, step) in nbs {
-                            if !visited[nb as usize] {
-                                let sh_nb = [sh_cur[0] + step[0], sh_cur[1] + step[1]];
-                                let pr = pt2(r);
-                                let exp = [pr[0] + sh_nb[0], pr[1] + sh_nb[1]];
-                                if dist2(exp, pt2(nb)) <= 1e-4 * xy_ext {
-                                    visited[nb as usize] = true;
-                                    comp.push(nb);
-                                    q.push_back((nb, sh_nb));
-                                }
+                        if let Some((_, sv)) = best {
+                            if sv != dv {
+                                adj.entry(sv).or_default().push((dv, sh));
+                                adj.entry(dv).or_default().push((sv, [-sh[0], -sh[1]]));
                             }
                         }
                     }
                 }
-                if comp.len() >= 2 {
-                    comp.sort_unstable();
-                    let can = comp[0];
-                    for v in comp {
-                        orbit_root[v as usize] = can;
+                for list in adj.values_mut() {
+                    list.sort_by_key(|&(nb, _)| nb);
+                    list.dedup_by_key(|x| x.0);
+                }
+                let mut visited = vec![false; n2];
+                for root in 0..n2 {
+                    let r = root as u32;
+                    if visited[root] || !adj.contains_key(&r) {
+                        continue;
+                    }
+                    visited[root] = true;
+                    let mut comp = vec![r];
+                    let mut q = VecDeque::from([(r, [0.0f64; 2])]);
+                    while let Some((cur, sh_cur)) = q.pop_front() {
+                        if let Some(nbs) = adj.get(&cur) {
+                            for &(nb, step) in nbs {
+                                if !visited[nb as usize] {
+                                    let sh_nb = [sh_cur[0] + step[0], sh_cur[1] + step[1]];
+                                    let pr = pt2(r);
+                                    let exp = [pr[0] + sh_nb[0], pr[1] + sh_nb[1]];
+                                    if dist2(exp, pt2(nb)) <= 1e-4 * xy_ext {
+                                        visited[nb as usize] = true;
+                                        comp.push(nb);
+                                        q.push_back((nb, sh_nb));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if comp.len() >= 2 {
+                        comp.sort_by_key(|&v| (coord_key(v), v));
+                        let can = comp[0];
+                        for v in comp {
+                            orbit_root[v as usize] = can;
+                        }
                     }
                 }
             }
-            let mut order: Vec<(u32, u32)> = (0..n2 as u32)
-                .map(|v| (orbit_root[v as usize], v))
-                .collect();
-            order.sort_unstable();
-            for (r, &(_, v)) in order.iter().enumerate() {
+            let mut order: Vec<u32> = (0..n2 as u32).collect();
+            order.sort_by_key(|&v| {
+                let r = orbit_root[v as usize];
+                (coord_key(r), r, coord_key(v), v)
+            });
+            for (r, &v) in order.iter().enumerate() {
                 rank[v as usize] = r;
             }
         }

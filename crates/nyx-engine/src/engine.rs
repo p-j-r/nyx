@@ -802,11 +802,12 @@ impl Engine {
 
     /// The hash of the geometry, the mesh settings and the sizing: what a mesh depends on.
     pub fn mesh_key(&self) -> String {
+        let geom = crate::meshing::effective_geometry_for_mesh(&self.project, &self.project.mesh);
         let v = if self.project.plc_assets.is_empty() {
-            json!({ "geometry": self.project.geometry, "mesh": self.project.mesh, "sizing": self.sizing() })
+            json!({ "geometry": geom.as_ref(), "mesh": self.project.mesh, "sizing": self.sizing() })
         } else {
             json!({
-                "geometry": self.project.geometry,
+                "geometry": geom.as_ref(),
                 "plc_assets": self.project.plc_assets,
                 "mesh": self.project.mesh,
                 "sizing": self.sizing()

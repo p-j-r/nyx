@@ -156,13 +156,15 @@ fn mesh_cache() -> &'static Mutex<BTreeMap<String, Weak<MeshedModel>>> {
 
 /// The key of a per-physics mesh: the hash of the canonical geometry, mesh settings and sizing (what a mesh depends on).
 pub(crate) fn physics_mesh_key(project: &Project, physics: &str, sizing: Option<&Sizing>) -> String {
+    let settings = project.mesh_for(physics);
+    let geom = crate::meshing::effective_geometry_for_mesh(project, settings);
     let v = if project.plc_assets.is_empty() {
-        serde_json::json!({ "geometry": project.geometry, "mesh": project.mesh_for(physics), "sizing": sizing })
+        serde_json::json!({ "geometry": geom.as_ref(), "mesh": settings, "sizing": sizing })
     } else {
         serde_json::json!({
-            "geometry": project.geometry,
+            "geometry": geom.as_ref(),
             "plc_assets": project.plc_assets,
-            "mesh": project.mesh_for(physics),
+            "mesh": settings,
             "sizing": sizing
         })
     };

@@ -850,6 +850,206 @@ pub trait Mesher: Send + Sync {
     }
 }
 
+/// Synthesizes effective `Op::Periodic` features on a cloned [`FeatureList`] for any congruent
+/// physics `"periodic"` boundary conditions (`bc.on` -> `bc.params["dest"]`) not already declared
+/// as CAD `Op::Periodic` features, so 2D and 3D meshers synchronize periodic boundary vertices and
+/// surface triangulations automatically without requiring a redundant `add_periodic` call.
+pub(crate) fn effective_geometry_for_mesh<'a>(
+    project: &'a crate::project::Project,
+    settings: &MeshSettings,
+) -> std::borrow::Cow<'a, FeatureList> {
+    use std::borrow::Cow;
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for spec in &project.physics {
+        for bc in &spec.bcs {
+            if bc.kind != "periodic" {
+                continue;
+            }
+            let src = bc.on.trim();
+            let Some(dst) = bc.params.get("dest").and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if src.is_empty() || dst.is_empty() || src == dst {
+                continue;
+            }
+            if settings.sweep.is_some() && (is_sweep_cap_name(src) || is_sweep_cap_name(dst)) {
+                continue;
+            }
+            if settings.sweep.is_none() && (src == "ymin" || src == "ymax" || dst == "ymin" || dst == "ymax") {
+                continue;
+            }
+            let key = (src.to_string(), dst.to_string());
+            if !pairs.contains(&key) {
+                pairs.push(key);
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return Cow::Borrowed(&project.geometry);
+    }
+
+    let Ok(ev) = femcore::meshing::geomdrive::evaluate_with_assets(&project.geometry, &project.plc_assets) else {
+        return Cow::Borrowed(&project.geometry);
+    };
+    let Ok(labels) = ev.label_map() else {
+        return Cow::Borrowed(&project.geometry);
+    };
+    let cx = ev.complex();
+    let expected_kind = if cx.dim == 3 { EntityKind::Faces } else { EntityKind::Edges };
+    let diag = ev.bounds().diagonal().max(1e-30);
+
+    let resolve_side = |s: &str| -> Option<(Selector, geom::select::EntitySet)> {
+        let named = resolve_named_boundary_labels(&labels, cx.dim, s);
+        if !named.is_empty() {
+            let sel = named.into_iter().map(Selector::Id).reduce(|a, b| Selector::Union(Box::new(a), Box::new(b)))?;
+            let r = ev.resolve(&sel).ok()?;
+            if r.set.kind == expected_kind && !r.set.ids.is_empty() {
+                return Some((sel, r.set));
+            }
+        }
+        let sel = Selector::parse(s).ok()?;
+        let r = ev.resolve(&sel).ok()?;
+        (r.set.kind == expected_kind && !r.set.ids.is_empty()).then_some((sel, r.set))
+    };
+
+    let sets_congruent = |a: &geom::select::EntitySet, b: &geom::select::EntitySet, t: [f64; 3]| -> bool {
+        let tol = 8.0 * cx.tol;
+        if (t[0] * t[0] + t[1] * t[1] + t[2] * t[2]) <= tol * tol {
+            return false;
+        }
+        let measure = |s: &geom::select::EntitySet| s.ids.iter().map(|&e| cx.facet_measure(e)).sum::<f64>();
+        let (la, lb) = (measure(a), measure(b));
+        if !(la > 0.0 && lb > 0.0) || (la - lb).abs() > 1e-9 * la.max(lb) {
+            return false;
+        }
+        let on = |set: &geom::select::EntitySet, p: [f64; 3]| {
+            set.ids.iter().any(|&e| {
+                let q = cx.facet_project(e, p);
+                ((q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2) + (q[2] - p[2]).powi(2)).sqrt() <= tol
+            })
+        };
+        for (src, dst, sign) in [(a, b, 1.0_f64), (b, a, -1.0_f64)] {
+            for &e in &src.ids {
+                for p in cx.facet_samples(e) {
+                    let shifted = [p[0] + sign * t[0], p[1] + sign * t[1], p[2] + sign * t[2]];
+                    if !on(dst, shifted) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    };
+
+    let infer_translation = |a: &geom::select::EntitySet, b: &geom::select::EntitySet| -> Option<[f64; 3]> {
+        let snap = |mut t: [f64; 3]| -> [f64; 3] {
+            if ev.list.dim == 2 {
+                t[1] = 0.0;
+            }
+            for x in &mut t {
+                if x.abs() <= 1e-13 * diag {
+                    *x = 0.0;
+                }
+            }
+            t
+        };
+        let bbox_of = |s: &geom::select::EntitySet| -> Option<([f64; 3], [f64; 3])> {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for &e in &s.ids {
+                let bb = cx.facet_bbox(e);
+                if bb.is_empty() {
+                    continue;
+                }
+                for k in 0..3 {
+                    lo[k] = lo[k].min(bb.lo[k]);
+                    hi[k] = hi[k].max(bb.hi[k]);
+                }
+            }
+            (lo[0] <= hi[0]).then_some((lo, hi))
+        };
+        if let (Some((loa, hia)), Some((lob, hib))) = (bbox_of(a), bbox_of(b)) {
+            let t_bb = snap([
+                0.5 * ((lob[0] - loa[0]) + (hib[0] - hia[0])),
+                0.5 * ((lob[1] - loa[1]) + (hib[1] - hia[1])),
+                0.5 * ((lob[2] - loa[2]) + (hib[2] - hia[2])),
+            ]);
+            if t_bb.iter().all(|x| x.is_finite()) && sets_congruent(a, b, t_bb) {
+                return Some(t_bb);
+            }
+        }
+        let sample_centroid = |s: &geom::select::EntitySet| -> Option<[f64; 3]> {
+            let mut sum = [0.0_f64; 3];
+            let mut w_tot = 0.0_f64;
+            for &e in &s.ids {
+                let samples = cx.facet_samples(e);
+                if samples.is_empty() {
+                    continue;
+                }
+                let w = cx.facet_measure(e).max(1e-30) / (samples.len() as f64);
+                for p in samples {
+                    sum[0] += w * p[0];
+                    sum[1] += w * p[1];
+                    sum[2] += w * p[2];
+                    w_tot += w;
+                }
+            }
+            (w_tot > 0.0).then_some([sum[0] / w_tot, sum[1] / w_tot, sum[2] / w_tot])
+        };
+        if let (Some(ca), Some(cb)) = (sample_centroid(a), sample_centroid(b)) {
+            let t_cen = snap([cb[0] - ca[0], cb[1] - ca[1], cb[2] - ca[2]]);
+            if t_cen.iter().all(|x| x.is_finite()) && sets_congruent(a, b, t_cen) {
+                return Some(t_cen);
+            }
+        }
+        None
+    };
+
+    let mut covered: Vec<(Vec<u32>, Vec<u32>)> =
+        ev.periodic_pairs().iter().map(|pp| (pp.a.ids.clone(), pp.b.ids.clone())).collect();
+    let is_subset = |sub: &[u32], sup: &[u32]| sub.iter().all(|id| sup.binary_search(id).is_ok());
+
+    let mut model = geom::model::Model::from_list(project.geometry.clone());
+    let mut added = 0usize;
+    let mut seq = 0usize;
+    for (src_str, dst_str) in pairs {
+        let (Some((sel_a, set_a)), Some((sel_b, set_b))) = (resolve_side(&src_str), resolve_side(&dst_str)) else {
+            continue;
+        };
+        if set_a.ids == set_b.ids
+            || set_a.ids.iter().any(|id| set_b.ids.binary_search(id).is_ok())
+            || covered.iter().any(|(ca, cb)| {
+                (is_subset(&set_a.ids, ca) && is_subset(&set_b.ids, cb))
+                    || (is_subset(&set_a.ids, cb) && is_subset(&set_b.ids, ca))
+            })
+        {
+            continue;
+        }
+        let Some(t) = infer_translation(&set_a, &set_b) else {
+            continue;
+        };
+        let name = loop {
+            let cand = format!("_auto_periodic_{seq}");
+            seq += 1;
+            if model.list.feature_by_name(&cand).is_none() {
+                break cand;
+            }
+        };
+        model.periodic(&name, sel_a, sel_b, (t[0], t[1], t[2]));
+        covered.push((set_a.ids, set_b.ids));
+        added += 1;
+    }
+
+    if added == 0 {
+        return Cow::Borrowed(&project.geometry);
+    }
+    if femcore::meshing::geomdrive::evaluate_with_assets(&model.list, &project.plc_assets).is_err() {
+        return Cow::Borrowed(&project.geometry);
+    }
+    Cow::Owned(model.list)
+}
+
 /// Meshes `project` using its content-addressed `plc_assets` when populated.
 pub(crate) fn mesh_project(
     mesher: &dyn Mesher,
@@ -857,10 +1057,11 @@ pub(crate) fn mesh_project(
     settings: &MeshSettings,
     sizing: Option<&Sizing>,
 ) -> Result<MeshedModel, Error> {
+    let geom = effective_geometry_for_mesh(project, settings);
     if project.plc_assets.is_empty() {
-        mesher.mesh(&project.geometry, settings, sizing)
+        mesher.mesh(geom.as_ref(), settings, sizing)
     } else {
-        mesher.mesh_with_assets(&project.geometry, &project.plc_assets, settings, sizing)
+        mesher.mesh_with_assets(geom.as_ref(), &project.plc_assets, settings, sizing)
     }
 }
 

@@ -623,7 +623,29 @@ impl Surfaces<'_> {
         }
     }
     fn region(&self, p: [f64; 3]) -> i32 {
-        self.dom.region_at(p).map_or(-1, |r| r as i32)
+        if let Some(r) = self.dom.region_at(p) {
+            return r as i32;
+        }
+        // A point landing bit-exactly on a shared plane between two touching primitives can have
+        // `sdf3 == 0` in both and return `None` from strict-interior `classify`. Probe a tiny
+        // skew-symmetric pair `p +- eps * d`: on an internal interface both probes lie in solid
+        // regions, whereas in exterior void or on the outer solid boundary at least one is `None`.
+        let eps = 1e-11 * self.hmin;
+        let d = [
+            0.3292927799690708 * eps,
+            0.5488212999484513 * eps,
+            0.7683498199278318 * eps,
+        ];
+        if let Some(r_plus) = self.dom.region_at([p[0] + d[0], p[1] + d[1], p[2] + d[2]]) {
+            if self
+                .dom
+                .region_at([p[0] - d[0], p[1] - d[1], p[2] - d[2]])
+                .is_some()
+            {
+                return r_plus as i32;
+            }
+        }
+        -1
     }
     fn class(&self, s: usize, p: [f64; 3]) -> i8 {
         self.sign(s, self.region(p))
