@@ -445,3 +445,17 @@ fn wave4_packaging_and_ferroelectric_materials_evaluate_and_missing_notes_surfac
     let err_eval = broken.call("evaluate_material", &json!({ "name": "broken_custom" })).unwrap_err().to_string();
     assert!(err_eval.contains("broken_custom.toml") && err_eval.contains("expected unit"), "{err_eval}");
 }
+
+#[test]
+fn set_material_names_the_property_it_cannot_read() {
+    let mut e = Engine::new();
+    e.call("project_new", &json!({ "title": "t", "dim": 2 })).unwrap();
+    e.call("add_rect", &json!({ "name": "r", "min": [0, 0], "max": [1, 1] })).unwrap();
+    e.call("add_physics", &json!({ "physics": "sms", "study": "static" })).unwrap();
+    let c = vec![vec![1.0; 6]; 6];
+    let err = e
+        .call("set_material", &json!({ "physics": "sms", "region": "r", "material": { "rho": 2330.0, "C": c } }))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("'C'") && err.contains("add_material"), "{err}");
+}
