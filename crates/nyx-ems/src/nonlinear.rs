@@ -5019,7 +5019,12 @@ pub struct EoVpiReport {
     pub v_pi_push_pull_v: Option<f64>,
     pub eo_overlap_gamma: f64,
     pub confinement_eo_domains: f64,
+    /// Optional gap-normalized textbook EO overlap $\Gamma_{\text{gap}}$ when `gap_m` is provided.
     pub eo_gap_overlap_gamma: Option<f64>,
+    /// Indexing convention used by `mode` / `mode_solution` inputs (`1_based` for `mode`, `0_based` for `mode_solution`).
+    pub mode_index_convention: &'static str,
+    /// Definition distinguishing peak-normalized `eo_overlap_gamma` from textbook `eo_gap_overlap_gamma`.
+    pub eo_overlap_gamma_definition: &'static str,
 }
 
 /// Extracts per-domain [`EoVpiDomainMaterial`] definitions from an assembled optical [`Problem`].
@@ -5376,6 +5381,9 @@ pub fn compute_eo_vpi(
         eo_overlap_gamma,
         confinement_eo_domains,
         eo_gap_overlap_gamma,
+        mode_index_convention: "1_based (pass mode_solution for 0-based)",
+        eo_overlap_gamma_definition:
+            "peak_normalized_int_d_eps_e2_over_max_d_eps_int_eps_e2 (pass gap_m for textbook eo_gap_overlap_gamma)",
     })
 }
 

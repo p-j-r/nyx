@@ -3764,7 +3764,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             MaterialAssign::PropsTensor(map) => {
                 if let Some(d) = build_inline_dielec(None, &|k| map.get(k).copied()) {
                     if let Some(dd) =
-                        crate::qnm::DomainDispersion::from_dielectric(&d, [0.0; 3], temp_k, None, prefer_free)
+                        crate::qnm::DomainDispersion::from_dielectric(&d, assign.euler_deg(), temp_k, None, prefer_free)
                     {
                         for &l in &labels {
                             domain_dispersions.insert(l, dd.clone());

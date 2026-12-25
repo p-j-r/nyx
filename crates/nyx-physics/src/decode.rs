@@ -639,6 +639,33 @@ pub fn materials_by_label_checked(
             }
         }
     };
+    let check_inline_eo_si = |region: &str, name: &str, v: f64| -> Result<(), Error> {
+        if spec.physics == "ems"
+            && matches!(
+                name,
+                "r11"
+                    | "r_11"
+                    | "r13"
+                    | "r_13"
+                    | "r22"
+                    | "r_22"
+                    | "r33"
+                    | "r_33"
+                    | "r41"
+                    | "r_41"
+                    | "r42"
+                    | "r_42"
+                    | "r51"
+                    | "r_51"
+            )
+            && v.abs() > 1.0e-6
+        {
+            return Err(Error::invalid(format!(
+                "region '{region}': electro-optic coefficient '{name}' = {v} exceeds 1e-6 m/V; inline electro-optic coefficients must be in SI units (m/V, e.g. 30.9e-12 for 30.9 pm/V), not pm/V"
+            )));
+        }
+        Ok(())
+    };
     let apply_tensor_map = |m: &mut Materials,
                             region: &str,
                             labels: &[i32],
@@ -653,6 +680,22 @@ pub fn materials_by_label_checked(
             )));
         }
         for (name, v) in map {
+            if name == "euler_deg" {
+                let PropValue::Diag(angles) = v else {
+                    return Err(Error::invalid(format!(
+                        "region '{region}': 'euler_deg' must be [alpha, beta, gamma] in degrees"
+                    )));
+                };
+                if angles.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::invalid(format!(
+                        "region '{region}': 'euler_deg' must contain 3 finite numbers"
+                    )));
+                }
+                for &l in labels {
+                    m.aniso.entry(l).or_default().euler_deg = *angles;
+                }
+                continue;
+            }
             let Some(prop_kind) = find_prop_kind(name) else {
                 return Err(Error::invalid(format!("region '{region}': unknown property '{name}'")));
             };
@@ -676,6 +719,7 @@ pub fn materials_by_label_checked(
                     if is_gyro_key(name) {
                         apply_gyro_vec(m, labels, name, [0.0, 0.0, *s]);
                     } else if is_eo_pe_key(name) {
+                        check_inline_eo_si(region, name, *s)?;
                         apply_eo_pe_scalar(m, labels, name, *s);
                     } else if is_nl_key(name) {
                         apply_nl_scalar(m, labels, name, *s)?;
@@ -981,6 +1025,7 @@ pub fn materials_by_label_checked(
                     if is_gyro_key(name) {
                         apply_gyro_vec(&mut m, &labels, name, [0.0, 0.0, *v]);
                     } else if is_eo_pe_key(name) {
+                        check_inline_eo_si(region, name, *v)?;
                         apply_eo_pe_scalar(&mut m, &labels, name, *v);
                     } else if is_nl_key(name) {
                         apply_nl_scalar(&mut m, &labels, name, *v)?;
@@ -2784,5 +2829,102 @@ reference_temperature = "293.15 K"
             ),
         );
         assert!(materials_by_label(&spec_conflict, &ctx, &ems_props).is_err());
+    }
+
+    #[test]
+    fn inline_euler_deg_roundtrips_decodes_and_rejects_pm_per_v_eo_units() {
+        use crate::{BcDesc, Dims, FieldDesc, FieldLink, Mesh, ParamDesc, Physics, Sizing, SolveResult, StudyDesc};
+
+        struct MockEms;
+        impl Physics for MockEms {
+            fn id(&self) -> &'static str {
+                "ems"
+            }
+            fn name(&self) -> &'static str {
+                "EM"
+            }
+            fn studies(&self) -> Vec<StudyDesc> {
+                vec![StudyDesc {
+                    kind: "modes".into(),
+                    name: "Modes".into(),
+                    doc: "".into(),
+                    dims: Dims::Two,
+                    params: vec![
+                        ParamDesc::number("freq", "Frequency", "Hz", 1.93e14, ""),
+                        ParamDesc::number("n_target", "Target n", "", 2.1, ""),
+                        ParamDesc::integer("n_modes", "Modes", 1, 1, ""),
+                    ],
+                }]
+            }
+            fn bc_kinds(&self) -> Vec<BcDesc> {
+                vec![]
+            }
+            fn properties(&self) -> Vec<PropDesc> {
+                vec![
+                    PropDesc::new("eps_r", "Permittivity", "", PropKind::Tensor, &[], Some(1.0)),
+                    PropDesc::new("mu_r", "Permeability", "", PropKind::Tensor, &[], Some(1.0)),
+                ]
+            }
+            fn params(&self) -> Vec<ParamDesc> {
+                vec![]
+            }
+            fn fields(&self, _: &str) -> Vec<FieldDesc> {
+                vec![]
+            }
+            fn exports(&self) -> Vec<FieldLink> {
+                vec![]
+            }
+            fn imports(&self) -> Vec<FieldLink> {
+                vec![]
+            }
+            fn validate(&self, _: &ProblemSpec, _: &Mesh) -> Result<(), Error> {
+                Ok(())
+            }
+            fn sizing(&self, s: &ProblemSpec, _: Option<&Arc<femcore::material::Library>>) -> Sizing {
+                Sizing { order: s.order, headroom: 1.0, wavelengths: Default::default() }
+            }
+            fn solve(&self, _: &Mesh, _: &ProblemSpec, _: &mut Ctx) -> Result<SolveResult, Error> {
+                unreachable!()
+            }
+        }
+
+        let ems_props = MockEms.properties();
+        let raw: Value = serde_json::json!({
+            "format": 1,
+            "physics": "ems",
+            "order": 1,
+            "study": { "kind": "modes", "params": { "freq": 1.93e14, "n_target": 2.1, "n_modes": 1 } },
+            "materials": {
+                "sub": {
+                    "eps_r": [4.84, 4.84, 4.41],
+                    "r33": 30.9e-12,
+                    "euler_deg": [90.0, 90.0, 90.0]
+                },
+                "vac": { "eps_r": 1.0 }
+            },
+            "bcs": [],
+            "params": {}
+        });
+        let spec: ProblemSpec = serde_json::from_value(raw).expect("deserialize inline euler_deg");
+        assert_eq!(spec.materials["sub"].euler_deg(), [90.0, 90.0, 90.0]);
+        let roundtrip: ProblemSpec =
+            serde_json::from_value(serde_json::to_value(&spec).unwrap()).expect("roundtrip inline euler_deg");
+        assert_eq!(roundtrip.materials["sub"].euler_deg(), [90.0, 90.0, 90.0]);
+        crate::validate::validate_spec(&MockEms, &roundtrip).expect("validate SI r33 + euler_deg");
+
+        let mut ctx = Ctx::new(&DummyResolver);
+        ctx.frequency = Some(1.93e14);
+        let decoded = materials_by_label(&roundtrip, &ctx, &ems_props).expect("decode inline euler_deg");
+        assert_eq!(decoded.aniso[&1].euler_deg, [90.0, 90.0, 90.0]);
+        assert!((decoded.aniso[&1].electro_optic.unwrap()[2][2] - 30.9e-12).abs() < 1e-24);
+
+        let mut bad_unit_spec = roundtrip.clone();
+        bad_unit_spec
+            .materials
+            .insert("sub".into(), MaterialAssign::Props([("eps_r".into(), 4.84), ("r33".into(), 30.9)].into()));
+        let err_val = crate::validate::validate_spec(&MockEms, &bad_unit_spec).unwrap_err().to_string();
+        assert!(err_val.contains("m/V") && err_val.contains("30.9"), "{err_val}");
+        let err_dec = materials_by_label(&bad_unit_spec, &ctx, &ems_props).unwrap_err().to_string();
+        assert!(err_dec.contains("m/V") && err_dec.contains("30.9"), "{err_dec}");
     }
 }

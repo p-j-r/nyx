@@ -389,3 +389,95 @@ fn krylov_schur_cancels_at_restart_boundary_and_logs_progress() {
     let err = krylov_schur(&a, None, None, &opts).unwrap_err();
     assert_eq!(err, EpsError::Cancelled);
 }
+
+/// A diagonal complex operator with the given eigenvalues.
+fn diagonal(theta: &[C64]) -> Csr<C64> {
+    let n = theta.len();
+    let t: Vec<_> = theta.iter().enumerate().map(|(i, &v)| (i, i, v)).collect();
+    Csr::from_triplets(n, n, &t).unwrap()
+}
+
+#[test]
+fn block_basis_of_default_size_widens_on_a_clustered_spectrum() {
+    // Two isolated eigenvalues in front of a dense band, like guided modes in front of a PML continuum.
+    let n = 3000;
+    let theta: Vec<C64> = (0..n)
+        .map(|i| match i {
+            0 => C64::new(18.0, 0.0),
+            1 => C64::new(1.8, 0.0),
+            _ => C64::new(1.52 - 1.5 * i as f64 / n as f64, 2e-3 * (i % 7) as f64),
+        })
+        .collect();
+    let a = diagonal(&theta);
+    let opts = EpsOptions {
+        tol: 1e-10,
+        block_size: 8,
+        max_it: Some(200),
+        ..EpsOptions::general(8)
+    };
+    let fixed = EpsOptions {
+        ncv: Some(32),
+        ..opts.clone()
+    };
+    let auto = krylov_schur(&a, None, None, &opts).unwrap();
+    let narrow = krylov_schur(&a, None, None, &fixed).unwrap();
+    assert_eq!(auto.reason, EpsReason::Converged);
+    check_pairs(&a, None, &auto.values, &auto.vectors, opts.tol, 10.0, false);
+    assert_eq!(narrow.ncv, 32, "a size the caller chose is kept");
+    assert!(auto.ncv > 32);
+    assert_eq!(
+        (auto.values.len(), auto.nconv),
+        (8, 8),
+        "as many modes as asked for"
+    );
+    assert!(
+        2 * auto.iterations < narrow.iterations,
+        "{} restarts with a widened basis, {} without",
+        auto.iterations,
+        narrow.iterations
+    );
+
+    // An easy spectrum converges before the basis is widened.
+    let easy: Vec<C64> = (0..n)
+        .map(|i| C64::new(0.6_f64.powi(i.min(60)), 0.0))
+        .collect();
+    let res = krylov_schur(&diagonal(&easy), None, None, &opts).unwrap();
+    assert_eq!((res.reason, res.ncv), (EpsReason::Converged, 32));
+}
+
+#[test]
+fn asking_for_more_modes_than_the_null_space_allows_stops_early() {
+    // Three eigenvalues nearer to the shift than the 1500-fold eigenvalue 0; six are wanted. The copies of zero are spread by
+    // 1e-12, as rounding in a factorisation spreads them.
+    let sigma = C64::new(-3.6, 0.0);
+    let near = [-3.3, -1.7, -1.2];
+    let theta: Vec<C64> = (0..2000)
+        .map(|i| {
+            let lam = match i {
+                0..=2 => near[i],
+                3..=1502 => 1e-12 * ((i * 7919) % 1500) as f64 / 1500.0,
+                _ => 1.0 + i as f64,
+            };
+            C64::ONE / (C64::new(lam, 0.0) - sigma)
+        })
+        .collect();
+    let opts = EpsOptions {
+        tol: 1e-10,
+        block_size: 6,
+        max_it: Some(200),
+        original_shift: Some(sigma),
+        ..EpsOptions::general(6)
+    };
+    let res = krylov_schur(&diagonal(&theta), None, None, &opts).unwrap();
+    assert_eq!(res.reason, EpsReason::DivergedIts);
+    assert!((3..6).contains(&res.nconv), "{} converged", res.nconv);
+    assert!(res.iterations < 30, "{} restarts", res.iterations);
+    assert_eq!(
+        res.values.len(),
+        res.nconv,
+        "null vectors are not returned as modes"
+    );
+    for (th, want) in res.values.iter().zip(near) {
+        assert!(((sigma + C64::ONE / *th).re - want).abs() < 1e-9);
+    }
+}

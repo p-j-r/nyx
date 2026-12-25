@@ -1148,7 +1148,25 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
             }
             "temperature" => BcKind::Temperature(p.number("value")?),
             "flux" => BcKind::Flux(p.number("value")?),
-            "convection" => BcKind::Convection { h: p.number("h")?, text: p.number("t_ext")? },
+            "convection" => {
+                let text = if p.has("t_ext") && p.has("t_ambient") {
+                    let a = p.number("t_ext")?;
+                    let b = p.number("t_ambient")?;
+                    if (a - b).abs() > 1e-12 * a.abs().max(b.abs()).max(1.0) {
+                        return Err(Error::invalid(format!(
+                            "convection condition specifies both 't_ext' ({a}) and 't_ambient' ({b}) with different values"
+                        )));
+                    }
+                    a
+                } else if p.has("t_ext") {
+                    p.number("t_ext")?
+                } else if p.has("t_ambient") {
+                    p.number("t_ambient")?
+                } else {
+                    p.number("t_ext")?
+                };
+                BcKind::Convection { h: p.number("h")?, text }
+            }
             "radiation" => {
                 let emissivity = p.number("emissivity")?;
                 let t_ambient = p.number("t_ambient")?;
@@ -1514,4 +1532,36 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
         temperature_cell_nodes: None,
         compute_cell_fields: ctx.compute_cell_fields,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nyx_physics::{BcSpec, Ctx, LabelResolver, MaterialAssign, ProblemSpec};
+
+    struct Dummy;
+    impl LabelResolver for Dummy {
+        fn domains(&self, _name: &str) -> Result<Vec<i32>, Error> {
+            Ok(vec![1])
+        }
+        fn boundaries(&self, _name: &str) -> Result<Vec<i32>, Error> {
+            Ok(vec![2])
+        }
+    }
+
+    #[test]
+    fn convection_bc_accepts_t_ambient_alias() {
+        let mut spec = ProblemSpec::new("dfs", 2, "heat_stationary");
+        spec.materials.insert("dom".into(), MaterialAssign::Props([("k".into(), 10.0)].into()));
+        spec.bcs.push(BcSpec {
+            on: "outer".into(),
+            kind: "convection".into(),
+            params: serde_json::json!({ "h": 25.0, "t_ambient": 310.0 }),
+        });
+        let prob = decode(&spec, &Ctx::new(&Dummy)).expect("decode convection with t_ambient");
+        assert!(prob.bcs.iter().any(|bc| matches!(
+            bc.kind,
+            BcKind::Convection { h, text } if (h - 25.0).abs() < 1e-12 && (text - 310.0).abs() < 1e-12
+        )));
+    }
 }

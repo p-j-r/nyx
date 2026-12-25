@@ -66,7 +66,7 @@ source = { cite = "APPROXIMATE congruent LiNbO3 Pockels photoelastic constants a
 [electro_optic]
 wavelength = "633 nm"
 unit = "pm/V"
-source = { cite = "APPROXIMATE congruent LiNbO3 linear electro-optic Pockels tensor at 633 nm (Weis & Gaylord 1985 Table 4)" }
+source = { cite = "APPROXIMATE congruent LiNbO3 linear electro-optic Pockels tensor at 633 nm (Weis & Gaylord 1985 Table 4); NOTE on wavelength dispersion: 1550 nm Pockels coefficients are typically ~5-10% lower (e.g. clamped r33 ~ 26-28 pm/V, free ~ 28-30 pm/V) — override via {\"material\": \"lithium_niobate\", \"r33\": 27e-12} (SI m/V) when modeling 1550 nm dispersion explicitly" }
 
 [electro_optic.clamped]
 r13 = 8.6
