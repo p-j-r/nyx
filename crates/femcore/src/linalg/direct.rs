@@ -313,8 +313,21 @@ impl Threads {
         }
     }
 
-    /// Parallelism for `faer::intranode_lblt` (`HermLblt`/`SymLblt`): Step 2.0 measured `1T` to be
-    /// `5x-41x` faster than `4T-8T` across `5k..60k` 2D/3D meshes, so `Threads::Global` stays `Par::Seq`.
+    /// Parallelism for `faer::intranode_lblt` (`HermLblt`/`SymLblt`).
+    ///
+    /// Step 2.0 measured `1T` to be `5x-41x` faster than `4T-8T` across `5k..60k` 2D/3D meshes.
+    /// Phase 0.3b Windows (Ryzen 9 9900X, 3x alternating A/B `Seq` vs `Rayon(4)`) confirmed the
+    /// stop rule across all tested `factor_nnz` thresholds `{2M, 4M, 8M, 20M}`:
+    /// - 3D 60k `HermLblt`/`SymLblt` (`fnnz=3.85M`): `52.3 vs 349.9 ms` (`6.7x` slower) / `220.9 vs 516.7 ms` (`2.3x` slower)
+    /// - `chan2012_optics` proj (`C64` `HermLblt`, `n=6,560`, `fnnz=1,872,706`): `33.6 vs 53.2 ms` (`1.58x` slower)
+    /// - `metal_sphere` (`f64` `HermLblt`, `n=8,884`, `fnnz=2,754,840`): `27.0 vs 49.9 ms` (`1.85x` slower)
+    /// - `dielectric_block` (`f64` `HermLblt`, `n=42,608`, `fnnz=24,989,496`): `382.3 vs 384.7 ms` (flat/`1.01x` slower)
+    /// - `chan2012_optics` shifted (`C64` `HermLblt`, `n=31,700`, `fnnz=17,775,200`): `611.2 vs 423.6 ms` (`1.44x` faster)
+    /// - `elastic_box` `5 GHz` (`f64` `HermLblt`, `n=71,041`, `fnnz=130,378,295`): `4045.5 vs 2842.8 ms` (`1.42x` faster)
+    ///
+    /// Because every `factor_nnz` threshold in `{2M, 4M, 8M, 20M}` triggers on `dielectric_block`
+    /// (flat/slightly slower) and smaller cases regress badly, `Threads::Global` stays `Par::Seq`
+    /// (revisit with a byte-weighted or higher threshold only once tested on macOS/Linux and large `SymLblt`).
     pub(crate) fn par_for_factor_lblt(self) -> Par {
         match self {
             Threads::Global => Par::Seq,
@@ -2588,6 +2601,9 @@ pub struct ShiftedFactorization<T: FaerScalar> {
     lower: Option<Assembled<T>>,
     /// Copies of the inputs kept only while `full` is not built (positive definite case).
     src: Option<(Csr<T>, Option<Csr<T>>)>,
+    /// Lowest real shift where Cholesky failed (`A - sigma B` not positive definite); higher real
+    /// shifts skip `try_cholesky` and go straight to `do_lu` until matrices are replaced.
+    cholesky_failed_sigma: Option<f64>,
     /// Last requested shift `sigma` for `A - sigma B` (used by deterministic iterative refinement and diagnostics).
     sigma: T,
     /// Actual shift factored (`sigma + delta` when shift perturbation recovery was used).
@@ -2674,6 +2690,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             tmap,
             lower,
             src,
+            cholesky_failed_sigma: None,
             sigma: T::ZERO,
             factor_sigma: T::ZERO,
             perturbed_active: false,
@@ -2820,6 +2837,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             }
         }
         self.full = Some(full);
+        self.cholesky_failed_sigma = None;
         self.have = Used::None;
         self.active = ActiveFactor::None;
         self.perturbed_active = false;
@@ -2840,6 +2858,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             let f = assemble(a, b.as_ref(), false)?;
             self.tmap = Some(build_transpose_map(&f, self.n));
             self.full = Some(f);
+            self.src = None;
         }
         Ok(())
     }
@@ -2929,7 +2948,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             ),
             FillOrdering::Auto => {
                 let a = amd_sym().map_err(|_| SolverError::OutOfMemory)?;
-                if (avg_nnz_per_row < 35 && n < 20_000) || a.len_val() < 20 * n.max(1) {
+                if avg_nnz_per_row > 10 || n < 20_000 || a.len_val() < 20 * n.max(1) {
                     (a, FillOrdering::Amd)
                 } else {
                     let b = nd_sym(&make_nd_perm()).map_err(|_| SolverError::OutOfMemory)?;
@@ -3826,10 +3845,20 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             return Err(SolverError::OutOfMemory);
         }
         let mut done = false;
-        if self.definiteness == Definiteness::PositiveDefinite {
+        let skip_cholesky = sigma.im() == 0.0
+            && self
+                .cholesky_failed_sigma
+                .is_some_and(|failed| sigma.re() >= failed);
+        if self.definiteness == Definiteness::PositiveDefinite && !skip_cholesky {
             if self.try_cholesky(sigma)? {
                 done = true;
             } else {
+                if sigma.im() == 0.0 {
+                    self.cholesky_failed_sigma = Some(
+                        self.cholesky_failed_sigma
+                            .map_or(sigma.re(), |prev| prev.min(sigma.re())),
+                    );
+                }
                 self.stats.cholesky_fallbacks += 1;
             }
         }

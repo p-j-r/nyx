@@ -113,8 +113,8 @@ fn blocked_by_null_space(active: &[C64], sigma: C64, tol: f64) -> bool {
 
 /// Basis size for a block iteration that is slow to converge.
 ///
-/// The default size leaves room for only three or four block steps between restarts, whatever the block size: with
-/// `nev = b = 8` it is 32 columns, a Krylov polynomial of degree 4. That is enough for well-separated eigenvalues and cheap,
+/// The default size leaves room for five block steps between restarts: with
+/// `nev = b = 8` it is 48 columns, a Krylov polynomial of degree 6. That is enough for well-separated eigenvalues and cheap,
 /// but clustered ones (guided modes next to a PML continuum) then need hundreds of restarts or never converge.
 fn widened_ncv(nev: usize, b: usize, n: usize) -> usize {
     (nev + WIDENED_BLOCK_STEPS * b).min(n.saturating_sub(b))
@@ -184,7 +184,7 @@ impl<T: Scalar + FaerScalar> KrylovSchurSession<T> {
                 Vec::new(),
             ));
         }
-        let default_ncv = (2 * new_nev).max(new_nev + 15).max(new_nev + 3 * self.b);
+        let default_ncv = (2 * new_nev).max(new_nev + 15).max(new_nev + 5 * self.b);
         let max_allowed = self.n.saturating_sub(self.b);
         let desired_ncv = new_ncv
             .unwrap_or(default_ncv)
@@ -310,7 +310,7 @@ impl<T: Scalar + FaerScalar> KrylovSchurSession<T> {
         if start.is_some_and(|s| s.is_empty() || s.len() % n != 0) {
             return Err(EpsError::InvalidArgument("start vector has wrong length"));
         }
-        let default_ncv = (2 * nev).max(nev + 15).max(nev + 3 * b);
+        let default_ncv = (2 * nev).max(nev + 15).max(nev + 5 * b);
         let ncv = opts.ncv.unwrap_or(default_ncv).min(n.saturating_sub(b));
         if ncv < nev + 1 || ncv < b + 1 {
             return Err(EpsError::InvalidArgument(

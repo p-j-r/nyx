@@ -442,7 +442,7 @@ fn block_basis_of_default_size_widens_on_a_clustered_spectrum() {
         .map(|i| C64::new(0.6_f64.powi(i.min(60)), 0.0))
         .collect();
     let res = krylov_schur(&diagonal(&easy), None, None, &opts).unwrap();
-    assert_eq!((res.reason, res.ncv), (EpsReason::Converged, 32));
+    assert_eq!((res.reason, res.ncv), (EpsReason::Converged, 48));
 }
 
 #[test]

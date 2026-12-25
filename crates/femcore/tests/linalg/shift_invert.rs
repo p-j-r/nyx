@@ -483,3 +483,155 @@ fn twenty_four_modes_with_a_basis_of_sixty() {
         );
     }
 }
+
+#[test]
+fn eigs_sym_positive_shift_below_lambda1_uses_cholesky() {
+    use femcore::linalg::driver::{eigs_sym, EigOpts};
+    let n = 300;
+    let a = laplacian_1d(n);
+    let b = mass_1d(n, 1.0);
+    let exact = fe_spectrum(n);
+    let sigma = 0.5 * exact[0];
+    assert!(sigma > 0.0 && sigma < exact[0]);
+
+    let opts = EigOpts {
+        tol: 1e-12,
+        ..EigOpts::default()
+    };
+    let p = eigs_sym(&a, &b, sigma, 4, &opts, None).unwrap();
+    assert!(p.converged);
+    for i in 0..4 {
+        assert!(
+            (p.values[i] - exact[i]).abs() < 1e-9,
+            "eigs_sym mode {i}: {} vs {}",
+            p.values[i],
+            exact[i]
+        );
+    }
+
+    let mut s = ShiftInvertHarness::new(
+        &a,
+        Some(&b),
+        Symmetry::Hermitian,
+        Definiteness::PositiveDefinite,
+    )
+    .unwrap();
+    s.opts.tol = 1e-12;
+    let r = s.solve_near(sigma, 4).unwrap();
+    assert!(r.converged);
+    assert_eq!(r.factor_stats.used, Used::Cholesky);
+    assert_eq!(r.factor_stats.cholesky_fallbacks, 0);
+    for i in 0..4 {
+        assert!(
+            (r.values[i].re - exact[i]).abs() < 1e-10,
+            "harness mode {i}: {} vs {}",
+            r.values[i].re,
+            exact[i]
+        );
+    }
+}
+
+#[test]
+fn eigs_sym_interior_shift_falls_back_cleanly() {
+    use femcore::linalg::driver::{eigs_sym, EigOpts};
+    let n = 300;
+    let a = laplacian_1d(n);
+    let b = mass_1d(n, 1.0);
+    let exact = fe_spectrum(n);
+    let sigma = 1.7;
+    assert!(sigma > exact[0]);
+
+    let opts = EigOpts {
+        tol: 1e-12,
+        ..EigOpts::default()
+    };
+    let p = eigs_sym(&a, &b, sigma, 5, &opts, None).unwrap();
+    assert!(p.converged);
+    let mut got = p.values;
+    let mut want = nearest(&exact, sigma, 5);
+    got.sort_by(f64::total_cmp);
+    want.sort_by(f64::total_cmp);
+    for (g, w) in got.iter().zip(&want) {
+        assert!((g - w).abs() < 1e-9, "{g} vs {w}");
+    }
+}
+
+#[test]
+fn eigs_sym_indefinite_uses_general_without_cholesky_attempts() {
+    use femcore::linalg::driver::{eigs_sym_indefinite, EigOpts};
+    let n = 300;
+    let a = laplacian_1d(n);
+    let b = mass_1d(n, 1.0);
+    let exact = fe_spectrum(n);
+    let opts = EigOpts {
+        tol: 1e-12,
+        ..EigOpts::default()
+    };
+    for sigma in [-0.001, 1.7] {
+        let p = eigs_sym_indefinite(&a, &b, sigma, 4, &opts, None).unwrap();
+        assert!(
+            p.converged,
+            "σ={sigma}: restarts={} matvecs={} dim={} values={:?} residuals={:?}",
+            p.restarts, p.matvecs, p.dim, p.values, p.residuals
+        );
+        let mut got = p.values;
+        let mut want = nearest(&exact, sigma, 4);
+        got.sort_by(f64::total_cmp);
+        want.sort_by(f64::total_cmp);
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g - w).abs() < 1e-9, "σ={sigma}: {g} vs {w}");
+        }
+
+        let mut s =
+            ShiftInvertHarness::new(&a, Some(&b), Symmetry::Hermitian, Definiteness::General)
+                .unwrap();
+        s.opts.tol = 1e-12;
+        let r = s.solve_near(sigma, 4).unwrap();
+        assert!(r.converged);
+        assert_eq!(r.factor_stats.used, Used::Lu, "σ={sigma}");
+        assert_eq!(r.factor_stats.cholesky_fallbacks, 0, "σ={sigma}");
+    }
+}
+
+#[test]
+fn cholesky_failure_sigma_skips_higher_shifts_but_allows_lower_pd_shift() {
+    let n = 200;
+    let a = laplacian_1d(n);
+    let b = mass_1d(n, 1.0);
+    let exact = fe_spectrum(n);
+    let s_indef = 1.0;
+    let s_higher = 1.5;
+    let s_pd = 0.5 * exact[0];
+    assert!(s_pd > 0.0 && s_pd < exact[0] && s_indef > exact[0] && s_higher >= s_indef);
+
+    let mut f = ShiftedFactorization::new(&a, Some(&b), Definiteness::PositiveDefinite).unwrap();
+    f.set_shift(s_indef).unwrap();
+    assert_eq!(f.stats().used, Used::Lu);
+    assert_eq!(f.stats().cholesky_fallbacks, 1);
+
+    f.set_shift(s_higher).unwrap();
+    assert_eq!(f.stats().used, Used::Lu);
+    assert_eq!(
+        f.stats().cholesky_fallbacks,
+        1,
+        "shift >= failed sigma must skip try_cholesky"
+    );
+
+    f.set_shift(s_indef).unwrap();
+    assert_eq!(f.stats().used, Used::Lu);
+    assert_eq!(
+        f.stats().cholesky_fallbacks,
+        1,
+        "shift == failed sigma must skip try_cholesky"
+    );
+
+    f.set_shift(s_pd).unwrap();
+    assert_eq!(f.stats().used, Used::Cholesky);
+    assert_eq!(f.stats().cholesky_fallbacks, 1);
+
+    // Replacing matrices resets the remembered failed shift.
+    f.replace_matrices(&a, Some(&b)).unwrap();
+    f.set_shift(s_higher).unwrap();
+    assert_eq!(f.stats().used, Used::Lu);
+    assert_eq!(f.stats().cholesky_fallbacks, 2);
+}

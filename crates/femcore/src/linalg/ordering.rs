@@ -1,13 +1,16 @@
-//! Fill-reducing ordering by **graph nested dissection** (port item S2), for the sparse Cholesky of
-//! [`crate::linalg::direct::ShiftedFactorization`].
+//! Fill-reducing ordering by **level-set BFS graph nested dissection** (port item S2), for the
+//! sparse Cholesky and symmetric indefinite paths of [`crate::linalg::direct::ShiftedFactorization`].
 //!
 //! Recursive bisection with a level-set separator: BFS from a pseudo-peripheral node, the level where the
 //! cumulative node count reaches half is the separator, both sides are ordered recursively, the separator
-//! is numbered last; subgraphs below `leaf` nodes are numbered in BFS order. This is the simplest member of the
+//! is numbered last; subgraphs below `leaf` nodes are kept in leaf order. This is the simplest member of the
 //! family (no multilevel refinement as in METIS). Measured against faer's AMD (`examples/ordering_study.rs`,
-//! `docs/LEARNINGS.md`): on 3-D grids 30 % fewer factor non-zeros and a 2.6× faster numeric factorisation
-//! (sequential); on 2-D grids *more* non-zeros than AMD, which is why
-//! [`FillOrdering::Auto`] compares the two symbolic factorisations and keeps the smaller one.
+//! `docs/LEARNINGS.md`): on sparse 7-point 3D grid scalar Laplacians this BFS nested dissection reduces
+//! fill relative to AMD (30 % fewer factor non-zeros and a 2.6× faster sequential numeric factorisation);
+//! on 2D grids it produces *more* non-zeros than AMD, and on real 3D finite-element element matrices
+//! (`avg_nnz_per_row > 10`) faer's AMD produces `3–7×` fewer factor non-zeros than this simple level-set
+//! BFS nested dissection. Accordingly, [`FillOrdering::Auto`] uses AMD directly on general/FE matrices
+//! and only compares against BFS nested dissection on large sparse grid-like graphs.
 
 use std::collections::VecDeque;
 
@@ -17,7 +20,9 @@ pub enum FillOrdering {
     /// faer's approximate minimum degree.
     Amd,
     NestedDissection,
-    /// Run both symbolic analyses once and keep the one with fewer factor non-zeros (default).
+    /// Use faer's AMD directly on general/FE matrices (`avg_nnz_per_row > 10`), small `n` (`< 20_000`),
+    /// or small fill (`nnz(L) < 20 n`); only compare against BFS nested dissection on large sparse
+    /// grid-like graphs (`avg_nnz_per_row <= 10`) (default).
     #[default]
     Auto,
 }
@@ -95,7 +100,7 @@ fn dissect(
             vec![tree.len() - 1]
         };
     if nodes.len() <= leaf {
-        // BFS order inside a leaf keeps neighbours close
+        // Leaf nodes inherit the parent BFS level order (or input order when unsplit)
         return leaf_node(nodes, out, tree);
     }
     sc.next_id += 1;
