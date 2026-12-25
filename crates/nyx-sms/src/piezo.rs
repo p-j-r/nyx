@@ -1433,7 +1433,9 @@ pub(crate) fn push_eigen_mode_fields_simplex(
     u_full: &[C],
     phi_full: &[C],
     complex_mode: bool,
+    field_units: (&str, &str),
 ) -> (Vec<Field>, CellFields) {
+    let (u_unit, phi_unit) = field_units;
     let names = component_names(d);
     let mut cells = CellFields::new(mesh, order);
     let nloc = mesh.nloc(order);
@@ -1444,23 +1446,23 @@ pub(crate) fn push_eigen_mode_fields_simplex(
         let u_r: Vec<f64> = u_full.iter().map(|z| z.re).collect();
         let p_r: Vec<f64> = phi_full.iter().map(|z| z.re).collect();
         let u_comps: Vec<Vec<f64>> = (0..d).map(|k| u_r[k * n1..(k + 1) * n1].to_vec()).collect();
-        fields.push(Field::vector("u", "a.u.", names, &u_comps));
-        fields.push(Field::scalar("phi", "a.u.", p_r.clone()));
+        fields.push(Field::vector("u", u_unit, names, &u_comps));
+        fields.push(Field::scalar("phi", phi_unit, p_r.clone()));
         for (k, ax) in names.iter().enumerate() {
             cells.push_real(
                 format!("u{ax}"),
-                "a.u.",
+                u_unit,
                 femcore::fem::cell_values_at_nodes(mesh, &u_r[k * n1..(k + 1) * n1], order),
             );
         }
-        cells.push_real("phi", "a.u.", femcore::fem::cell_values_at_nodes(mesh, &p_r, order));
+        cells.push_real("phi", phi_unit, femcore::fem::cell_values_at_nodes(mesh, &p_r, order));
     } else {
         let mag: Vec<f64> =
             (0..n1).map(|a| (0..d).map(|k| u_full[k * n1 + a].norm_sqr()).sum::<f64>().sqrt()).collect();
-        fields.push(Field::scalar("|u|", "a.u.", mag));
+        fields.push(Field::scalar("|u|", u_unit, mag));
         for (comp, ax) in names.iter().enumerate() {
             let v: Vec<f64> = (0..n1).map(|a| u_full[comp * n1 + a].re).collect();
-            fields.push(Field::scalar(format!("Re u{ax}"), "a.u.", v));
+            fields.push(Field::scalar(format!("Re u{ax}"), u_unit, v));
             let (mut re_c, mut im_c) = (Vec::with_capacity(nc * nloc), Vec::with_capacity(nc * nloc));
             let mut dofs = Vec::new();
             for cell in 0..nc {
@@ -1471,12 +1473,12 @@ pub(crate) fn push_eigen_mode_fields_simplex(
                     im_c.push(z.im);
                 }
             }
-            cells.push_complex(format!("u{ax}"), "a.u.", re_c, im_c);
+            cells.push_complex(format!("u{ax}"), u_unit, re_c, im_c);
         }
         let phi_mag: Vec<f64> = phi_full.iter().map(|z| z.norm()).collect();
         let phi_re: Vec<f64> = phi_full.iter().map(|z| z.re).collect();
-        fields.push(Field::scalar("|phi|", "a.u.", phi_mag));
-        fields.push(Field::scalar("Re phi", "a.u.", phi_re));
+        fields.push(Field::scalar("|phi|", phi_unit, phi_mag));
+        fields.push(Field::scalar("Re phi", phi_unit, phi_re));
         let (mut re_p, mut im_p) = (Vec::with_capacity(nc * nloc), Vec::with_capacity(nc * nloc));
         let mut dofs = Vec::new();
         for cell in 0..nc {
@@ -1487,7 +1489,7 @@ pub(crate) fn push_eigen_mode_fields_simplex(
                 im_p.push(z.im);
             }
         }
-        cells.push_complex("phi", "a.u.", re_p, im_p);
+        cells.push_complex("phi", phi_unit, re_p, im_p);
     }
 
     // Also compute real-part strain `S` (`m/m`) and electric field `E = -grad(Re phi)` (`V/m`) for cross-physics export
@@ -1582,7 +1584,9 @@ pub(crate) fn push_eigen_mode_fields_mixed(
     u_full: &[C],
     phi_full: &[C],
     complex_mode: bool,
+    field_units: (&str, &str),
 ) -> (Vec<Field>, Vec<CellField>) {
+    let (u_unit, phi_unit) = field_units;
     let names = component_names(d);
     let space = dof_map.space;
     let nc = mixed.n_cells();
@@ -1594,33 +1598,33 @@ pub(crate) fn push_eigen_mode_fields_mixed(
         let u_r: Vec<f64> = u_full.iter().map(|z| z.re).collect();
         let p_r: Vec<f64> = phi_full.iter().map(|z| z.re).collect();
         let u_comps: Vec<Vec<f64>> = (0..d).map(|k| u_r[k * n1..(k + 1) * n1].to_vec()).collect();
-        fields.push(Field::vector("u", "a.u.", names, &u_comps));
-        fields.push(Field::scalar("phi", "a.u.", p_r.clone()));
+        fields.push(Field::vector("u", u_unit, names, &u_comps));
+        fields.push(Field::scalar("phi", phi_unit, p_r.clone()));
         for (comp, ax) in names.iter().enumerate() {
-            cells.push_real(format!("u{ax}"), "a.u.", crate::solid::cell_values_mixed(dof_map, stride, &u_comps[comp]));
+            cells.push_real(format!("u{ax}"), u_unit, crate::solid::cell_values_mixed(dof_map, stride, &u_comps[comp]));
         }
-        cells.push_real("phi", "a.u.", crate::solid::cell_values_mixed(dof_map, stride, &p_r));
+        cells.push_real("phi", phi_unit, crate::solid::cell_values_mixed(dof_map, stride, &p_r));
     } else {
         let mag: Vec<f64> =
             (0..n1).map(|a| (0..d).map(|k| u_full[k * n1 + a].norm_sqr()).sum::<f64>().sqrt()).collect();
-        fields.push(Field::scalar("|u|", "a.u.", mag));
+        fields.push(Field::scalar("|u|", u_unit, mag));
         for (comp, ax) in names.iter().enumerate() {
             let re_u: Vec<f64> = u_full[comp * n1..(comp + 1) * n1].iter().map(|z| z.re).collect();
             let im_u: Vec<f64> = u_full[comp * n1..(comp + 1) * n1].iter().map(|z| z.im).collect();
-            fields.push(Field::scalar(format!("Re u{ax}"), "a.u.", re_u.clone()));
+            fields.push(Field::scalar(format!("Re u{ax}"), u_unit, re_u.clone()));
             let re_c = crate::solid::cell_values_mixed(dof_map, stride, &re_u);
             let im_c = crate::solid::cell_values_mixed(dof_map, stride, &im_u);
-            cells.push_complex(format!("u{ax}"), "a.u.", re_c, im_c);
+            cells.push_complex(format!("u{ax}"), u_unit, re_c, im_c);
         }
 
         let re_p: Vec<f64> = phi_full.iter().map(|z| z.re).collect();
         let im_p: Vec<f64> = phi_full.iter().map(|z| z.im).collect();
         let phi_mag: Vec<f64> = re_p.iter().zip(&im_p).map(|(&r, &i)| r.hypot(i)).collect();
-        fields.push(Field::scalar("|phi|", "a.u.", phi_mag));
-        fields.push(Field::scalar("Re phi", "a.u.", re_p.clone()));
+        fields.push(Field::scalar("|phi|", phi_unit, phi_mag));
+        fields.push(Field::scalar("Re phi", phi_unit, re_p.clone()));
         let re_pc = crate::solid::cell_values_mixed(dof_map, stride, &re_p);
         let im_pc = crate::solid::cell_values_mixed(dof_map, stride, &im_p);
-        cells.push_complex("phi", "a.u.", re_pc, im_pc);
+        cells.push_complex("phi", phi_unit, re_pc, im_pc);
     }
 
     let u_re: Vec<f64> = u_full.iter().map(|z| z.re).collect();
@@ -2397,7 +2401,7 @@ pub fn solve_piezo(mesh: &Discretisation, spec: &Problem) -> Result<SolveResult,
                 cell_energies_simplex(mesh, &asm.mats, order, spec.plane, spec.thickness, u, p, &asm.resolved_pml, n1)
             };
             let fields_fn = |u: &[C], p: &[C], complex_mode: bool| {
-                let (f, c) = push_eigen_mode_fields_simplex(mesh, order, d, n1, u, p, complex_mode);
+                let (f, c) = push_eigen_mode_fields_simplex(mesh, order, d, n1, u, p, complex_mode, ("a.u.", "a.u."));
                 (f, cell_fields_of(&c))
             };
             build_eigen_result(order, d, &asm, &solved, Some(&m1_l2), t0, &energy_fn, &fields_fn)
@@ -2506,7 +2510,7 @@ pub fn solve_piezo_mixed(_raw_mesh: &Mesh, mixed: &MixedDiscretisation, spec: &P
                 cell_energies_mixed(mixed, &dof_map, &asm.mats, spec.plane, spec.thickness, u, p, &asm.resolved_pml)
             };
             let fields_fn = |u: &[C], p: &[C], complex_mode: bool| {
-                push_eigen_mode_fields_mixed(mixed, &dof_map, order, d, n1, u, p, complex_mode)
+                push_eigen_mode_fields_mixed(mixed, &dof_map, order, d, n1, u, p, complex_mode, ("a.u.", "a.u."))
             };
             build_eigen_result(order, d, &asm, &solved, Some(&m1_l2), t0, &energy_fn, &fields_fn)
         }

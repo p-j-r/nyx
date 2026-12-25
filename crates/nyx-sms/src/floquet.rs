@@ -14,8 +14,8 @@ use femcore::mesh::mixed::{FacetType, MixedDiscretisation, QUAD_EDGES, TRI_EDGES
 use femcore::periodic::{congruence, match_vertices, nodal_relations, phase_factor, Reduction};
 use femcore::props::Periodic;
 use nyx_physics::{
-    cell_fields_of, DiagnosticSeverity, DiagnosticWarning, Discretisation, Mesh, Scalar, Solution, SolveResult,
-    SolverDiagnostics,
+    cell_fields_of, CellField, DiagnosticSeverity, DiagnosticWarning, Discretisation, Field, Mesh, Scalar, Solution,
+    SolveResult, SolverDiagnostics,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
@@ -260,12 +260,123 @@ pub(crate) fn mixed_nodal_relations(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn solve_floquet_damped_reduced<F>(
+    kc: &CCsr,
+    mc: &CCsr,
+    pm: &CCsr,
+    red: &Reduction,
+    cfull: Option<&Csr>,
+    n_periodic: usize,
+    order: usize,
+    d: usize,
+    n: usize,
+    nred: usize,
+    n_modes: usize,
+    f_search: f64,
+    unconstrained_zero_phase: bool,
+    prestress_vm: Option<f64>,
+    m1_l2: Option<&Csr>,
+    prestress_mats: Option<(&Csr, &Csr)>,
+    t0: Instant,
+    fields_fn: F,
+) -> Result<SolveResult, String>
+where
+    F: Fn(&[C]) -> (Vec<Field>, Vec<CellField>),
+{
+    let prefix = format!(
+        "{n_periodic} Floquet-periodic pair(s): {n} dofs, {nred} after constraints; damped complex eigenproblem"
+    );
+    let mut out = if let Some(c_mat) = cfull {
+        let cc = congruence(pm, &to_complex(c_mat));
+        let q = crate::solid::solve_qep_normalized(kc, &cc, mc, f_search, n_modes, 1e-10)?;
+        let freqs: Vec<C> = q.omegas.iter().map(|w| *w / (2.0 * std::f64::consts::PI)).collect();
+        let vecs: Vec<Vec<C>> = q.vectors.iter().map(|v| red.expand(v)).collect();
+        let converged = crate::solid::effective_converged(q.converged, &q.residuals, n_modes);
+        crate::solid::build_damped_eigen_result(
+            order,
+            d,
+            n,
+            &[],
+            &freqs,
+            &vecs,
+            &q.residuals,
+            "shift_invert_qep",
+            converged,
+            q.dim,
+            q.restarts,
+            Some(&prefix),
+            prestress_vm,
+            m1_l2,
+            prestress_mats,
+            t0,
+            fields_fn,
+        )
+    } else {
+        let sigma = if f_search > 0.0 {
+            (2.0 * std::f64::consts::PI * f_search).powi(2)
+        } else {
+            crate::diag::zero_search_shift(kc, mc)
+        };
+        let use_dense = crate::diag::use_small_dense_gep(nred, n_modes);
+        let pairs = if use_dense {
+            crate::diag::dense_gep_complex(kc, mc, c(sigma, 0.0), n_modes, f_search <= 0.0)?
+        } else {
+            eigs_complex(kc, mc, c(sigma, 0.0), n_modes, 1e-9, 500)?
+        };
+        let rg_res = crate::diag::rigal_gaches_complex_residuals(kc, mc, &pairs.values, &pairs.vectors);
+        let mut freqs = Vec::new();
+        let mut vecs = Vec::new();
+        let mut res = Vec::new();
+        for (i, &l) in pairs.values.iter().enumerate() {
+            let r = rg_res.get(i).copied().unwrap_or(0.0);
+            if r >= 1e-6 {
+                continue;
+            }
+            let mut f = l.sqrt() / (2.0 * std::f64::consts::PI);
+            if f.re < 0.0 {
+                f = -f;
+            }
+            freqs.push(f);
+            vecs.push(red.expand(&pairs.vectors[i]));
+            res.push(r);
+        }
+        if freqs.is_empty() {
+            return Err("no eigenfrequencies converged near the shift".into());
+        }
+        let converged = crate::solid::effective_converged(pairs.converged, &res, n_modes);
+        crate::solid::build_damped_eigen_result(
+            order,
+            d,
+            n,
+            &[],
+            &freqs,
+            &vecs,
+            &res,
+            if use_dense { "dense_gevd_complex" } else { "shift_invert_complex" },
+            converged,
+            pairs.dim,
+            pairs.restarts,
+            Some(&prefix),
+            prestress_vm,
+            m1_l2,
+            prestress_mats,
+            t0,
+            fields_fn,
+        )
+    };
+    attach_floquet_warnings(&mut out, unconstrained_zero_phase, n_modes, kc, mc);
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_floquet_with_loss(
     mesh: &Discretisation,
     spec: &Problem,
     st: &Setup,
     k: &Csr,
     m: &Csr,
+    rho_cells: &[f64],
+    lrb_labels: &[i32],
     n_modes: usize,
     f_search: f64,
     prestress_vm: Option<f64>,
@@ -277,7 +388,7 @@ pub(crate) fn solve_floquet_with_loss(
     let eta6_raw = crate::solid::problem_cell_viscosity(spec, &mesh.cell_labels)?;
     let has_visc = crate::solid::has_any_viscosity(&eta6_raw);
     let has_sloss = crate::solid::has_any_loss(&eta_s);
-    if !has_visc && !has_sloss {
+    if !has_visc && !has_sloss && lrb_labels.is_empty() {
         let asm = assemble_floquet(mesh, spec, st, k, m, n_modes, f_search)?;
         let solved = solve_floquet_modes(&asm)?;
         let mut r = floquet_fields_ex(mesh, &asm, &solved, m1_l2, prestress_mats)?;
@@ -286,6 +397,11 @@ pub(crate) fn solve_floquet_with_loss(
             r.scalars.push(("max prestress von Mises (Pa)".into(), Scalar::Num(vm)));
         }
         return Ok(r);
+    }
+    if !lrb_labels.is_empty() && f_search <= 0.0 {
+        return Err(
+            "low-reflecting boundaries need a search frequency (the problem is quadratic in the frequency)".into()
+        );
     }
     check_simplex_straight(mesh)?;
     let (d, n1) = (st.d, st.n1);
@@ -305,86 +421,33 @@ pub(crate) fn solve_floquet_with_loss(
         crate::solid::structural_loss_k_complex_simplex(mesh, &st.c6, &eta_s, order, spec.plane, spec.thickness, k);
     let kc = congruence(&pm, &k_complex);
     let mc = congruence(&pm, &to_complex(m));
-    let prefix = format!(
-        "{} Floquet-periodic pair(s): {n} dofs, {nred} after constraints; damped complex eigenproblem",
-        spec.periodic.len()
-    );
+    let mut cfull = if lrb_labels.is_empty() {
+        None
+    } else {
+        Some(crate::lrb::damping_matrix(mesh, &st.c6, rho_cells, lrb_labels, order, d))
+    };
     if has_visc {
         let eta6: Vec<_> = eta6_raw.iter().map(|e| femcore::section::plane_stiffness(e, d)).collect();
         let c_visc = crate::solid::assemble_solid(mesh, &eta6, order, spec.plane, spec.thickness);
-        let cc = congruence(&pm, &to_complex(&c_visc));
-        let q = crate::solid::solve_qep_normalized(&kc, &cc, &mc, f_search, n_modes, 1e-10)?;
-        let freqs: Vec<C> = q.omegas.iter().map(|w| *w / (2.0 * std::f64::consts::PI)).collect();
-        let vecs: Vec<Vec<C>> = q.vectors.iter().map(|v| red.expand(v)).collect();
-        let mut out = crate::solid::build_damped_eigen_result(
-            order,
-            d,
-            n,
-            &[],
-            &freqs,
-            &vecs,
-            &q.residuals,
-            "shift_invert_qep",
-            q.converged,
-            q.dim,
-            q.restarts,
-            Some(&prefix),
-            prestress_vm,
-            m1_l2,
-            prestress_mats,
-            t0,
-            |u| {
-                let (flds, cells) = crate::solid::complex_mode_fields(mesh, order, u);
-                (flds, cell_fields_of(&cells))
-            },
-        );
-        attach_floquet_warnings(&mut out, unconstrained_zero_phase, n_modes, &kc, &mc);
-        return Ok(out);
+        cfull = Some(match cfull {
+            Some(c) if c.nnz() > 0 => c.add_scaled(&c_visc, 1.0),
+            _ => c_visc,
+        });
     }
-    let sigma = if f_search > 0.0 {
-        (2.0 * std::f64::consts::PI * f_search).powi(2)
-    } else {
-        crate::diag::zero_search_shift(&kc, &mc)
-    };
-    let use_dense = crate::diag::use_small_dense_gep(nred, n_modes);
-    let pairs = if use_dense {
-        crate::diag::dense_gep_complex(&kc, &mc, c(sigma, 0.0), n_modes, f_search <= 0.0)?
-    } else {
-        eigs_complex(&kc, &mc, c(sigma, 0.0), n_modes, 1e-9, 500)?
-    };
-    let rg_res = crate::diag::rigal_gaches_complex_residuals(&kc, &mc, &pairs.values, &pairs.vectors);
-    let mut freqs = Vec::new();
-    let mut vecs = Vec::new();
-    let mut res = Vec::new();
-    for (i, &l) in pairs.values.iter().enumerate() {
-        let r = rg_res.get(i).copied().unwrap_or(0.0);
-        if r >= 1e-6 {
-            continue;
-        }
-        let mut f = l.sqrt() / (2.0 * std::f64::consts::PI);
-        if f.re < 0.0 {
-            f = -f;
-        }
-        freqs.push(f);
-        vecs.push(red.expand(&pairs.vectors[i]));
-        res.push(r);
-    }
-    if freqs.is_empty() {
-        return Err("no eigenfrequencies converged near the shift".into());
-    }
-    let mut out = crate::solid::build_damped_eigen_result(
+    solve_floquet_damped_reduced(
+        &kc,
+        &mc,
+        &pm,
+        &red,
+        cfull.as_ref(),
+        spec.periodic.len(),
         order,
         d,
         n,
-        &[],
-        &freqs,
-        &vecs,
-        &res,
-        if use_dense { "dense_gevd_complex" } else { "shift_invert_complex" },
-        pairs.converged,
-        pairs.dim,
-        pairs.restarts,
-        Some(&prefix),
+        nred,
+        n_modes,
+        f_search,
+        unconstrained_zero_phase,
         prestress_vm,
         m1_l2,
         prestress_mats,
@@ -393,9 +456,7 @@ pub(crate) fn solve_floquet_with_loss(
             let (flds, cells) = crate::solid::complex_mode_fields(mesh, order, u);
             (flds, cell_fields_of(&cells))
         },
-    );
-    attach_floquet_warnings(&mut out, unconstrained_zero_phase, n_modes, &kc, &mc);
-    Ok(out)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -407,6 +468,8 @@ pub(crate) fn solve_floquet_mixed_with_loss(
     st: &Setup,
     k: &Csr,
     m: &Csr,
+    rho_cells: &[f64],
+    lrb_labels: &[i32],
     n_modes: usize,
     f_search: f64,
     prestress_vm: Option<f64>,
@@ -418,7 +481,7 @@ pub(crate) fn solve_floquet_mixed_with_loss(
     let eta6_raw = crate::solid::problem_cell_viscosity(spec, &mixed.cell_labels)?;
     let has_visc = crate::solid::has_any_viscosity(&eta6_raw);
     let has_sloss = crate::solid::has_any_loss(&eta_s);
-    if !has_visc && !has_sloss {
+    if !has_visc && !has_sloss && lrb_labels.is_empty() {
         let mut r = solve_floquet_mixed_ex(
             raw_mesh,
             mixed,
@@ -437,6 +500,11 @@ pub(crate) fn solve_floquet_mixed_with_loss(
             r.scalars.push(("max prestress von Mises (Pa)".into(), Scalar::Num(vm)));
         }
         return Ok(r);
+    }
+    if !lrb_labels.is_empty() && f_search <= 0.0 {
+        return Err(
+            "low-reflecting boundaries need a search frequency (the problem is quadratic in the frequency)".into()
+        );
     }
     let d = mixed.dim;
     let n1 = dof_map.n_dofs;
@@ -462,10 +530,11 @@ pub(crate) fn solve_floquet_mixed_with_loss(
     );
     let kc = congruence(&pm, &k_complex);
     let mc = congruence(&pm, &to_complex(m));
-    let prefix = format!(
-        "{} Floquet-periodic pair(s): {n} dofs, {nred} after constraints; damped complex eigenproblem",
-        spec.periodic.len()
-    );
+    let mut cfull = if lrb_labels.is_empty() {
+        None
+    } else {
+        Some(crate::lrb::damping_matrix_mixed(mixed, dof_map, &st.c6, rho_cells, lrb_labels, d, spec.thickness))
+    };
     if has_visc {
         let eta6: Vec<_> = eta6_raw.iter().map(|e| femcore::section::plane_stiffness(e, d)).collect();
         let c_visc = crate::solid::assemble_solid_mixed_inactive(
@@ -476,84 +545,31 @@ pub(crate) fn solve_floquet_mixed_with_loss(
             spec.thickness,
             &spec.inactive,
         );
-        let cc = congruence(&pm, &to_complex(&c_visc));
-        let q = crate::solid::solve_qep_normalized(&kc, &cc, &mc, f_search, n_modes, 1e-10)?;
-        let freqs: Vec<C> = q.omegas.iter().map(|w| *w / (2.0 * std::f64::consts::PI)).collect();
-        let vecs: Vec<Vec<C>> = q.vectors.iter().map(|v| red.expand(v)).collect();
-        let mut out = crate::solid::build_damped_eigen_result(
-            spec.order,
-            d,
-            n,
-            &[],
-            &freqs,
-            &vecs,
-            &q.residuals,
-            "shift_invert_qep",
-            q.converged,
-            q.dim,
-            q.restarts,
-            Some(&prefix),
-            prestress_vm,
-            m1_l2,
-            prestress_mats,
-            t0,
-            |u| crate::solid::complex_mode_fields_mixed(mixed, dof_map, spec.order, u),
-        );
-        attach_floquet_warnings(&mut out, unconstrained_zero_phase, n_modes, &kc, &mc);
-        return Ok(out);
+        cfull = Some(match cfull {
+            Some(c) if c.nnz() > 0 => c.add_scaled(&c_visc, 1.0),
+            _ => c_visc,
+        });
     }
-    let sigma = if f_search > 0.0 {
-        (2.0 * std::f64::consts::PI * f_search).powi(2)
-    } else {
-        crate::diag::zero_search_shift(&kc, &mc)
-    };
-    let use_dense = crate::diag::use_small_dense_gep(nred, n_modes);
-    let pairs = if use_dense {
-        crate::diag::dense_gep_complex(&kc, &mc, c(sigma, 0.0), n_modes, f_search <= 0.0)?
-    } else {
-        eigs_complex(&kc, &mc, c(sigma, 0.0), n_modes, 1e-9, 500)?
-    };
-    let rg_res = crate::diag::rigal_gaches_complex_residuals(&kc, &mc, &pairs.values, &pairs.vectors);
-    let mut freqs = Vec::new();
-    let mut vecs = Vec::new();
-    let mut res = Vec::new();
-    for (i, &l) in pairs.values.iter().enumerate() {
-        let r = rg_res.get(i).copied().unwrap_or(0.0);
-        if r >= 1e-6 {
-            continue;
-        }
-        let mut f = l.sqrt() / (2.0 * std::f64::consts::PI);
-        if f.re < 0.0 {
-            f = -f;
-        }
-        freqs.push(f);
-        vecs.push(red.expand(&pairs.vectors[i]));
-        res.push(r);
-    }
-    if freqs.is_empty() {
-        return Err("no eigenfrequencies converged near the shift".into());
-    }
-    let mut out = crate::solid::build_damped_eigen_result(
+    solve_floquet_damped_reduced(
+        &kc,
+        &mc,
+        &pm,
+        &red,
+        cfull.as_ref(),
+        spec.periodic.len(),
         spec.order,
         d,
         n,
-        &[],
-        &freqs,
-        &vecs,
-        &res,
-        if use_dense { "dense_gevd_complex" } else { "shift_invert_complex" },
-        pairs.converged,
-        pairs.dim,
-        pairs.restarts,
-        Some(&prefix),
+        nred,
+        n_modes,
+        f_search,
+        unconstrained_zero_phase,
         prestress_vm,
         m1_l2,
         prestress_mats,
         t0,
         |u| crate::solid::complex_mode_fields_mixed(mixed, dof_map, spec.order, u),
-    );
-    attach_floquet_warnings(&mut out, unconstrained_zero_phase, n_modes, &kc, &mc);
-    Ok(out)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -835,6 +851,7 @@ pub fn solve_floquet_modes(asm: &FloquetAssembly) -> Result<FloquetSolve, String
             return Err("no eigenfrequencies converged near the shift".into());
         }
         let residuals: Vec<f64> = modes.iter().map(|&(_, i)| rg_res.get(i).copied().unwrap_or(0.0)).collect();
+        let converged = crate::solid::effective_converged(pairs.converged, &residuals, asm.n_modes);
         let vectors: Vec<Vec<C>> = pairs.vectors.iter().map(|v| v.iter().map(|&x| c(x, 0.0)).collect()).collect();
         return Ok(FloquetSolve {
             modes,
@@ -842,7 +859,7 @@ pub fn solve_floquet_modes(asm: &FloquetAssembly) -> Result<FloquetSolve, String
             residuals,
             restarts: pairs.restarts,
             dim: pairs.dim,
-            converged: pairs.converged,
+            converged,
             solver_kind,
         });
     }
@@ -873,13 +890,14 @@ pub fn solve_floquet_modes(asm: &FloquetAssembly) -> Result<FloquetSolve, String
         return Err("no eigenfrequencies converged near the shift".into());
     }
     let residuals: Vec<f64> = modes.iter().map(|&(_, i)| rg_res.get(i).copied().unwrap_or(0.0)).collect();
+    let converged = crate::solid::effective_converged(pairs.converged, &residuals, asm.n_modes);
     Ok(FloquetSolve {
         modes,
         vectors: pairs.vectors.clone(),
         residuals,
         restarts: pairs.restarts,
         dim: pairs.dim,
-        converged: pairs.converged,
+        converged,
         solver_kind,
     })
 }

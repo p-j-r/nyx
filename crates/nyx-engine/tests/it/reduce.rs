@@ -2135,3 +2135,108 @@ fn stashed_slots_reduce_across_overwritten_solves() {
     let mean_v = call(&mut e, "probe", json!({ "expr": "`low_eps:V`", "points": [[0.5e-3, 0.5e-3]] }));
     close(num(&mean_v["values"][0]), 0.5, 1e-9);
 }
+
+#[test]
+fn axisymmetric_integrate_defaults_revolution_true_with_explicit_override() {
+    let (r_a, r_b, h_cyl) = (1.0e-3_f64, 2.0e-3_f64, 1.0e-3_f64);
+    let mut e = Engine::new();
+    call(&mut e, "project_new", json!({ "title": "Axisym Default Rev", "dim": 2, "h": 2.5e-4, "ephemeral": true }));
+    call(&mut e, "add_rect", json!({ "name": "ring", "min": [r_a, 0.0], "max": [r_b, h_cyl] }));
+    call(&mut e, "add_overlay", json!({ "regions": [{ "name": "metal", "input": "ring" }] }));
+    call(&mut e, "add_physics", json!({ "physics": "sms", "study": "axisymmetric_static", "order": 2 }));
+    call(
+        &mut e,
+        "set_material",
+        json!({ "physics": "sms", "region": "metal", "material": { "E": 200e9, "nu": 0.3, "rho": 7800.0 } }),
+    );
+    call(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "sms", "on": "outer & plane(z = 0)", "kind": "fixed", "params": { "uz": 0.0 } }),
+    );
+    call(&mut e, "solve_run", json!({}));
+
+    let pi = std::f64::consts::PI;
+    let vol_exact = pi * (r_b * r_b - r_a * r_a) * h_cyl;
+    let area_exact = (r_b - r_a) * h_cyl;
+
+    let def = call(&mut e, "integrate", json!({ "expr": "1", "physics": "sms" }));
+    assert_eq!(def["revolution"], json!(true));
+    assert!(def["note"].is_null());
+    close(num(&def["value"]), vol_exact, 1e-12);
+    close(num(&def["measure"]), vol_exact, 1e-12);
+
+    let batch_def = call(&mut e, "integrate", json!({ "expr": "1", "physics": "sms", "by_region": true }));
+    assert_eq!(batch_def["revolution"], json!(true));
+    close(num(&batch_def["value"]), vol_exact, 1e-12);
+
+    let over = call(&mut e, "integrate", json!({ "expr": "1", "physics": "sms", "revolution": false }));
+    assert_eq!(over["revolution"], json!(false));
+    assert!(over["note"].as_str().is_some_and(|s| s.contains("revolution: true")));
+    close(num(&over["value"]), area_exact, 1e-12);
+}
+
+#[test]
+fn transient_probe_and_integrate_resolve_nearest_time_and_ternary_hint() {
+    let mut e = Engine::new();
+    call(&mut e, "project_new", json!({ "title": "Transient Time", "dim": 2, "h": 2.5e-6, "ephemeral": true }));
+    call(&mut e, "add_rect", json!({ "name": "slab", "min": [0.0, 0.0], "max": [10.0e-6, 4.0e-6] }));
+    call(&mut e, "add_overlay", json!({ "regions": [{ "name": "si", "input": "slab" }] }));
+    call(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "dfs",
+            "study": "heat_transient",
+            "order": 1,
+            "study_params": { "t_end": 4.0, "n_out": 4, "t0": "300.0" }
+        }),
+    );
+    call(
+        &mut e,
+        "set_material",
+        json!({ "physics": "dfs", "region": "si", "material": { "k": 100.0, "rho": 1000.0, "Cp": 1000.0, "Q": 1.0e6 } }),
+    );
+    call(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "dfs", "on": "outer & plane(x = 0)", "kind": "flux", "params": { "value": 0.0 } }),
+    );
+    call(&mut e, "solve_run", json!({}));
+
+    let area = 10.0e-6 * 4.0e-6;
+    let pr = call(&mut e, "probe", json!({ "expr": "T", "points": [[5.0e-6, 2.0e-6]], "time": 2.15 }));
+    assert_eq!(pr["solution"], json!(2));
+    close(num(&pr["time_s"]), 2.0, 1e-12);
+    close(num(&pr["values"][0]), 302.0, 1e-5);
+
+    let ig = call(&mut e, "integrate", json!({ "expr": "T", "time": 2.85 }));
+    assert_eq!(ig["solution"], json!(3));
+    close(num(&ig["time_s"]), 3.0, 1e-12);
+    close(num(&ig["value"]), area * 303.0, 1e-12);
+
+    let igb = call(&mut e, "integrate", json!({ "expr": "T", "time": 1.2, "by_region": true }));
+    assert_eq!(igb["solution"], json!(1));
+    close(num(&igb["time_s"]), 1.0, 1e-12);
+    close(num(&igb["value"]), area * 301.0, 1e-12);
+
+    assert!(err(&mut e, "probe", json!({ "expr": "T", "points": [[5.0e-6, 2.0e-6]], "time": 1.0, "solution": 0 }))
+        .contains("not both"));
+    assert!(err(&mut e, "integrate", json!({ "expr": "T", "time": 1.0, "solutions": "all" })).contains("not both"));
+
+    let tern_i = err(&mut e, "integrate", json!({ "expr": "x > 0 ? 1 : 0" }));
+    assert!(tern_i.contains("where(cond, a, b)"), "unexpected integrate ternary error: {tern_i}");
+    let tern_p = err(&mut e, "probe", json!({ "expr": "x > 0 ? T : 0", "points": [[5.0e-6, 2.0e-6]] }));
+    assert!(tern_p.contains("where(cond, a, b)"), "unexpected probe ternary error: {tern_p}");
+
+    // Non-transient studies reject `time=`.
+    call(&mut e, "set_study", json!({ "physics": "dfs", "kind": "heat_stationary", "params": {}, "order": 1 }));
+    call(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "dfs", "on": "outer & plane(x = 0)", "kind": "temperature", "params": { "value": 300.0 } }),
+    );
+    call(&mut e, "solve_run", json!({}));
+    assert!(err(&mut e, "probe", json!({ "expr": "T", "points": [[5.0e-6, 2.0e-6]], "time": 1.0 }))
+        .contains("transient or FDTD"));
+}

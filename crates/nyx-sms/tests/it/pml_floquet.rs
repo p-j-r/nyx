@@ -244,3 +244,76 @@ fn inactive_domain_without_rho_succeeds_in_solve_solid_pml() {
     let err = solve_solid(&mesh, &bad).unwrap_err();
     assert_eq!(err, "domain 2 has no value for 'rho'");
 }
+
+#[test]
+fn floquet_with_low_reflecting_runs_qep_and_requires_search_freq_simplex_and_mixed() {
+    use femcore::mesh::cells::{CellMesh, CellType};
+    use femcore::progress::Progress;
+    use nyx_physics::{Mesh, Scalar};
+
+    let mut base = Problem::new(Study::Eigenfrequency { n_modes: 3, f_search: 0.0 }, 2);
+    for (k, v) in [("E", 169e9), ("nu", 0.22), ("rho", 2329.0)] {
+        base.materials.set(1, k, v);
+    }
+    base.bcs.push(Bc { labels: vec![2], kind: BcKind::Fixed { fixed: [true, true, false], values: [0.0; 3] } });
+    base.bcs.push(Bc { labels: vec![3], kind: BcKind::LowReflecting });
+    base.periodic = vec![Periodic { source: vec![1], dest: vec![4], phase: 0.35 }];
+
+    let mesh = common::rect(1.0e-3, 0.3e-3, 8, 3);
+    let err = common::try_solve(&mesh, &base).unwrap_err();
+    assert!(
+        err.contains("low-reflecting boundaries need a search frequency"),
+        "unexpected simplex Floquet+LRB error: {err}"
+    );
+
+    let mut with_shift = base.clone();
+    with_shift.study = Study::Eigenfrequency { n_modes: 3, f_search: 1.0e6 };
+    let r = common::solve(&mesh, &with_shift);
+    assert!(
+        r.solutions.iter().any(|s| s.eigenvalue.is_some_and(|[re, im]| re > 0.0 && im.abs() > 0.0)),
+        "expected damped complex eigenfrequencies for simplex Floquet+LRB, got {:?}",
+        r.solutions.iter().map(|s| s.eigenvalue).collect::<Vec<_>>()
+    );
+    assert!(
+        r.scalars.iter().any(|(n, s)| n.starts_with('Q') && matches!(s, Scalar::Num(q) if q.is_finite() && *q > 0.0)),
+        "expected positive finite Q scalar for simplex Floquet+LRB, got {:?}",
+        r.scalars
+    );
+
+    // Conforming 2D Quad strip [0, 1e-3] x [0, 0.3e-3]: 1=xmin, 4=xmax periodic, 2=ymin fixed, 3=ymax LRB.
+    let (nx, nz, lx, lz) = (8usize, 3usize, 1.0e-3, 0.3e-3);
+    let mut cm = CellMesh::<2>::new();
+    let vid = |i: usize, j: usize| (j * (nx + 1) + i) as u32;
+    for j in 0..=nz {
+        let z = lz * (j as f64) / (nz as f64);
+        for i in 0..=nx {
+            cm.points.push([lx * (i as f64) / (nx as f64), z]);
+        }
+    }
+    for j in 0..nz {
+        for i in 0..nx {
+            cm.push_cell(CellType::Quad, &[vid(i, j), vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1)], 1);
+        }
+    }
+    for j in 0..nz {
+        cm.push_facet(&[vid(0, j), vid(0, j + 1)], 1);
+        cm.push_facet(&[vid(nx, j), vid(nx, j + 1)], 4);
+    }
+    for i in 0..nx {
+        cm.push_facet(&[vid(i, 0), vid(i + 1, 0)], 2);
+        cm.push_facet(&[vid(i, nz), vid(i + 1, nz)], 3);
+    }
+    let mixed_mesh = Mesh::D2(cm);
+
+    let err_m = nyx_sms::run(&mixed_mesh, &base, &Progress::new()).unwrap_err().to_string();
+    assert!(
+        err_m.contains("low-reflecting boundaries need a search frequency"),
+        "unexpected mixed Floquet+LRB error: {err_m}"
+    );
+    let rm = nyx_sms::run(&mixed_mesh, &with_shift, &Progress::new()).unwrap();
+    assert!(
+        rm.solutions.iter().any(|s| s.eigenvalue.is_some_and(|[re, im]| re > 0.0 && im.abs() > 0.0)),
+        "expected damped complex eigenfrequencies for mixed Floquet+LRB, got {:?}",
+        rm.solutions.iter().map(|s| s.eigenvalue).collect::<Vec<_>>()
+    );
+}

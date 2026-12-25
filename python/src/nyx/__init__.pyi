@@ -365,7 +365,7 @@ class Session:
     def add_condition(self, *, kind: Any, on: Any, physics: Any, params: Any = ...) -> Any:
         """Add a boundary or domain condition
 
-        `on` is a selector over the geometry (`outer & plane(x = 0)`), a boundary name or a region name. Note: `dim=2` models lie in the `(x, z)` cross-section plane (`x` lateral, `z` normal, `plane(x = ...)` / `plane(z = ...)`, `in_box([x0, 0, z0], [x1, 0, z1])`, and 3-component loads/displacements use `[x, y, z]`).
+        `on` is a selector over the geometry (`outer & plane(x = 0)`), a boundary name or a region name. Note: `dim=2` models lie in the `(x, z)` cross-section plane (`x` lateral, `z` normal, `plane(x = ...)` / `plane(z = ...)`, `in_box([x0, 0, z0], [x1, 0, z1])`, and 3-component loads/displacements use `[x, y, z]`). Formula parameters use `where(cond, a, b)` (C-style ternary `a ? b : c` is not supported).
 
         kind: condition kind (see describe_physics)
 
@@ -1126,10 +1126,10 @@ class Session:
 
         wavelength: metres: where the material values of a formula (eps_r of a dispersive model) are read; default the wavelength of the study. The fields stay those of the solve"""
         ...
-    def integrate(self, *, expr: Any, boundary: Any = ..., by_region: Any = ..., physics: Any = ..., region: Any = ..., revolution: Any = ..., side: Any = ..., solution: Any = ..., solutions: Any = ..., wavelength: Any = ...) -> Any:
+    def integrate(self, *, expr: Any, boundary: Any = ..., by_region: Any = ..., physics: Any = ..., region: Any = ..., revolution: Any = ..., side: Any = ..., solution: Any = ..., solutions: Any = ..., time: Any = ..., wavelength: Any = ...) -> Any:
         """Integrate an expression over a region
 
-        The integral of an expression of fields over a region (a region name, comma list or `name*`; default the whole mesh), with the finite-element quadrature rule (degree 4 on 3D and low-degree 2D formulas; automatically promoted to degree 6 or degree 8 on 2D triangles and up to degree 9 on 1D boundary edges for higher-degree expressions or `revolution: true`). A real expression answers a number, a complex one [re, im]. `measure` is the area or volume of the region. `revolution: true` weights by 2 pi r for a body of revolution (a 2D r-z mesh). BATCH REDUCTIONS: pass `solutions` (`"all"` or a list of 0-based indices), `by_region: true`, or a batch `expr` list `["abs2(Ex)", "abs2(Ey)"]` / named map `{"energy": "...", "ex2": "..."}` to evaluate every `(solution, region, expr)` combination in a single bit-exact quadrature pass. Answers `stale` and `age_s` of what it read. FORMULAS (every `expr` of the reductions takes one): a text such as `abs(Ex)^2 * eps_r` or `where(x > 0, T, 0)`, parsed once and evaluated at each point in Rust. Numbers (`2j` is imaginary), `pi`, `e`, `mu_0`, `eps_0`, `c_0`, `+ - * / ^`, comparisons, `and or not`; functions `abs abs2 re im conj sqrt exp sin cos arg log log10 tan sinh cosh tanh atan step min max atan2` and `where(cond, a, b)` (only the branch that applies is evaluated, so `where(x != 0, 1/x, 0)` is safe). Names: the coordinates `x y z`; the fields of the result (`Ex`, `T`; in backticks when the name is not an identifier, `` `|E|` ``; `` `ems:Ex` `` or `` `ems:1:Ex` `` in backticks for another physics or solution); material values by their descriptor name (`eps_r`, `rho`; `eps` means `eps_r`; `material("rho")` to be explicit); `region("Si")` is 1 inside the region and 0 outside. A name like `E` stands for the vector (Ex, Ey, Ez) when the solution has those components: `dot(a, b)`, `inner(a, b)` (conjugates a), `cross`, `norm(v)`, `norm2(v)`, `E.x`. Orders, comparisons, `log` and `tan` read real values: wrap a complex one in `abs`, `re` or `im`. A material value is the one the solver saw in each cell. A tensor property (`eps_r`, `k`, `alpha`) has its entries as `eps_r_xx`, `eps_r_yy`, `eps_r_zz`, `eps_r_xy`, `eps_r_xz`, `eps_r_yz` in wafer axes with the crystal orientation applied (an isotropic material is the scalar times the identity); the plain `eps_r` is refused on a mesh where some material is a tensor. BOUNDARY INTEGRALS: with `boundary` (an outer boundary such as "window.top", an interface "oxide|silicon", or an interior 3D sheet) the sum is over the facets of the boundary instead of the cells: a line integral on a 2D mesh, a surface integral on a 3D one, with `revolution` weighting by 2 pi r. The formula may use `nx`, `ny`, `nz`, the unit normal in wafer axes, so the flux of a vector F is `dot(F, [nx, ny, nz])`. At an interface or interior sheet give `side` (a region name, or "+z"/"-z" for a sheet inside one region); the normal points out of it. On an outer boundary no `side` is needed. `wavelength` (m) reads the material values at that wavelength, not the study's; the fields stay those of the solve.
+        The integral of an expression of fields over a region (a region name, comma list or `name*`; default the whole mesh), with the finite-element quadrature rule (degree 4 on 3D and low-degree 2D formulas; automatically promoted to degree 6 or degree 8 on 2D triangles and up to degree 9 on 1D boundary edges for higher-degree expressions or `revolution: true`). A real expression answers a number, a complex one [re, im]. `measure` is the area or volume of the region. `revolution: true` weights by 2 pi r for a body of revolution (a 2D r-z mesh; defaults to `true` for axisymmetric studies and `false` otherwise). BATCH REDUCTIONS: pass `solutions` (`"all"` or a list of 0-based indices), `by_region: true`, or a batch `expr` list `["abs2(Ex)", "abs2(Ey)"]` / named map `{"energy": "...", "ex2": "..."}` to evaluate every `(solution, region, expr)` combination in a single bit-exact quadrature pass. Answers `stale` and `age_s` of what it read. FORMULAS (every `expr` of the reductions takes one): a text such as `abs(Ex)^2 * eps_r` or `where(x > 0, T, 0)`, parsed once and evaluated at each point in Rust. Numbers (`2j` is imaginary), `pi`, `e`, `mu_0`, `eps_0`, `c_0`, `+ - * / ^`, comparisons, `and or not`; functions `abs abs2 re im conj sqrt exp sin cos arg log log10 tan sinh cosh tanh atan step min max atan2` and `where(cond, a, b)` (only the branch that applies is evaluated, so `where(x != 0, 1/x, 0)` is safe; C-style ternary `a ? b : c` is not supported). Names: the coordinates `x y z`; the fields of the result (`Ex`, `T`; in backticks when the name is not an identifier, `` `|E|` ``; `` `ems:Ex` `` or `` `ems:1:Ex` `` in backticks for another physics or solution); material values by their descriptor name (`eps_r`, `rho`; `eps` means `eps_r`; `material("rho")` to be explicit); `region("Si")` is 1 inside the region and 0 outside. A name like `E` stands for the vector (Ex, Ey, Ez) when the solution has those components: `dot(a, b)`, `inner(a, b)` (conjugates a), `cross`, `norm(v)`, `norm2(v)`, `E.x`. Orders, comparisons, `log` and `tan` read real values: wrap a complex one in `abs`, `re` or `im`. A material value is the one the solver saw in each cell. A tensor property (`eps_r`, `k`, `alpha`) has its entries as `eps_r_xx`, `eps_r_yy`, `eps_r_zz`, `eps_r_xy`, `eps_r_xz`, `eps_r_yz` in wafer axes with the crystal orientation applied (an isotropic material is the scalar times the identity); the plain `eps_r` is refused on a mesh where some material is a tensor. BOUNDARY INTEGRALS: with `boundary` (an outer boundary such as "window.top", an interface "oxide|silicon", or an interior 3D sheet) the sum is over the facets of the boundary instead of the cells: a line integral on a 2D mesh, a surface integral on a 3D one, with `revolution` weighting by 2 pi r. The formula may use `nx`, `ny`, `nz`, the unit normal in wafer axes, so the flux of a vector F is `dot(F, [nx, ny, nz])`. At an interface or interior sheet give `side` (a region name, or "+z"/"-z" for a sheet inside one region); the normal points out of it. On an outer boundary no `side` is needed. `wavelength` (m) reads the material values at that wavelength, not the study's; the fields stay those of the solve.
 
         boundary: integrate over the facets of this boundary (an outer boundary name, an interface "a|b", or a 3D sheet) instead of over cells: a line integral on a 2D mesh, a surface integral on 3D. The formula may use nx, ny, nz, the unit normal. Not with region or by_region
 
@@ -1141,13 +1141,15 @@ class Session:
 
         region: region name(s); default all
 
-        revolution: weight by 2 pi r, default false
+        revolution: weight by 2 pi r (default true for axisymmetric studies, false otherwise)
 
         side: with boundary: the region (or "+z"/"-z" for a sheet inside one region) an interface is read in; the normal points out of it. Not needed on an outer boundary
 
-        solution: 0-based solution index, default 0 (mutually exclusive with solutions)
+        solution: 0-based solution index, default 0 (mutually exclusive with solutions and time)
 
         solutions: "all" or a list of 0-based solution indices to integrate in a single pass
+
+        time: for transient or FDTD results, pick the stored time step nearest to this time in seconds (mutually exclusive with solution and solutions)
 
         wavelength: metres: where the material values of a formula (eps_r of a dispersive model) are read; default the wavelength of the study. The fields stay those of the solve"""
         ...
@@ -1174,10 +1176,10 @@ class Session:
 
         wavelength: metres: where the material values of a formula (eps_r of a dispersive model) are read; default the wavelength of the study. The fields stay those of the solve"""
         ...
-    def probe(self, *, expr: Any, points: Any, average: Any = ..., physics: Any = ..., solution: Any = ..., wavelength: Any = ...) -> Any:
+    def probe(self, *, expr: Any, points: Any, average: Any = ..., physics: Any = ..., solution: Any = ..., time: Any = ..., wavelength: Any = ...) -> Any:
         """Value of an expression at points
 
-        The value of an expression at points, interpolated in the cell that holds each point (or averaged over all cells whose domain contains the point within tolerance when `average: true`). Points are in mesh axes: [x, z] on a 2D mesh, [x, y, z] on a 3D one. A point outside the mesh answers `inside: false` and a null value.
+        The value of an expression at points, interpolated in the cell that holds each point (or averaged over all cells whose domain contains the point within tolerance when `average: true`). Points are in mesh axes: [x, z] on a 2D mesh, [x, y, z] on a 3D one. A point outside the mesh answers `inside: false` and a null value. On transient or FDTD results, pass `time` (seconds) to select the nearest stored time step (returning `solution` and `time_s`). Conditional formulas use `where(cond, a, b)` rather than C-style ternary `a ? b : c`.
 
         average: when true, locate all cells containing each point within tolerance and average the evaluated value across them; default false (first containing cell)
 
@@ -1187,7 +1189,9 @@ class Session:
 
         points: a list of points, each a list of coordinates
 
-        solution: default 0
+        solution: default 0 (mutually exclusive with time)
+
+        time: for transient or FDTD results, pick the stored time step nearest to this time in seconds (mutually exclusive with solution)
 
         wavelength: metres: where the material values of a formula (eps_r of a dispersive model) are read; default the wavelength of the study. The fields stay those of the solve"""
         ...

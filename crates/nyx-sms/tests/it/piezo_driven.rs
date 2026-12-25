@@ -575,3 +575,58 @@ fn piezo_driven_aaa_sweep_matches_uniform_hdm_across_101_points() {
         d_aaa.hdm_solves
     );
 }
+
+#[test]
+fn piezo_driven_fields_have_physical_m_and_v_units() {
+    let (lx, ly, d) = (0.4e-6, 0.4e-6, 2.0e-6);
+    let simplex = block(lx, ly, d, 1, 1, 8);
+    let mesh = Mesh::from_solver_mesh(&simplex).unwrap();
+    let mats = build_aln_materials(2.0e-4, 1.0e-3, [0.0, 0.0, 0.0]);
+    let mut prob = Problem::new(
+        Study::Driven {
+            f_min: 2.5e9,
+            f_max: 2.6e9,
+            n_points: 2,
+            freqs_hz: None,
+            prom_tol: None,
+            max_hdm_solves: 2,
+            strict_prom_tol: false,
+            seed_freqs_hz: vec![],
+            solver: "direct".into(),
+            blr_tol: 0.0,
+            sweep_mode: "uniform".into(),
+            aaa_tol: 1e-3,
+        },
+        1,
+    );
+    prob.materials = mats;
+    prob.bcs = vec![
+        Bc { labels: vec![1, 6], kind: BcKind::Fixed { fixed: [true, false, false], values: [0.0; 3] } },
+        Bc { labels: vec![2, 5], kind: BcKind::Fixed { fixed: [false, true, false], values: [0.0; 3] } },
+        Bc { labels: vec![3], kind: BcKind::Ground },
+        Bc { labels: vec![4], kind: BcKind::Terminal { name: "top".into(), z0_ohm: 50.0 } },
+    ];
+    let res = nyx_sms::run(&mesh, &prob, &femcore::progress::Progress::new()).unwrap();
+    let sol = &res.solutions[0];
+    let u_mag = sol.fields.iter().find(|f| f.name == "|u|").expect("|u| field");
+    let phi_mag = sol.fields.iter().find(|f| f.name == "|phi|").expect("|phi| field");
+    assert_eq!(u_mag.unit, "m", "driven |u| must use physical meters");
+    assert_eq!(phi_mag.unit, "V", "driven |phi| must use physical Volts");
+    let u_max = u_mag.values.iter().copied().fold(0.0_f64, f64::max);
+    let phi_max = phi_mag.values.iter().copied().fold(0.0_f64, f64::max);
+    assert!(u_max > 0.0 && u_max < 1e-6, "driven max |u| should be unscaled physical meters, got {u_max:e}");
+    assert!((phi_max - 1.0).abs() < 1e-3, "1V terminal driven max |phi| should be ~1 V, got {phi_max:e}");
+    for cf in &sol.cell_fields {
+        if cf.name == "phi" {
+            assert_eq!(cf.unit, "V");
+        } else {
+            assert_eq!(cf.unit, "m");
+        }
+    }
+
+    let eig_fields = Sms.fields("eigenfrequency");
+    assert!(eig_fields.iter().all(|f| f.unit == "a.u."));
+    let drv_fields = Sms.fields("driven");
+    assert_eq!(drv_fields.iter().find(|f| f.name == "u").unwrap().unit, "m");
+    assert_eq!(drv_fields.iter().find(|f| f.name == "phi").unwrap().unit, "V");
+}

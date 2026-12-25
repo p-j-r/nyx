@@ -1586,6 +1586,7 @@ fn solve_damped_eigenfrequency_simplex(
             vecs.push(q.vectors[i].clone());
             residuals.push(q.residuals[i]);
         }
+        let q_converged = effective_converged(q.converged, &residuals, n_modes);
         let note = format!("quadratic damped eigenproblem of size {}{}", 2 * free.len(), intrinsic_note.unwrap_or(""));
         return Ok(build_damped_eigen_result_ex(
             spec.order,
@@ -1596,7 +1597,7 @@ fn solve_damped_eigenfrequency_simplex(
             &vecs,
             &residuals,
             "shift_invert_qep",
-            q.converged,
+            q_converged,
             q.dim,
             q.restarts,
             Some(&note),
@@ -1650,6 +1651,7 @@ fn solve_damped_eigenfrequency_simplex(
         vecs.push(v);
         res.push(r);
     }
+    let converged = effective_converged(pairs.converged, &res, n_modes);
     Ok(build_damped_eigen_result_ex(
         spec.order,
         d,
@@ -1659,7 +1661,7 @@ fn solve_damped_eigenfrequency_simplex(
         &vecs,
         &res,
         if use_mixed_fp32 { "mixed_fp32_complex" } else { "shift_invert_complex" },
-        pairs.converged,
+        converged,
         pairs.dim,
         pairs.restarts,
         intrinsic_note.map(|s| s.trim()),
@@ -1778,6 +1780,7 @@ fn solve_damped_eigenfrequency_mixed(
             vecs.push(q.vectors[i].clone());
             residuals.push(q.residuals[i]);
         }
+        let q_converged = effective_converged(q.converged, &residuals, n_modes);
         let note = format!("quadratic damped eigenproblem of size {}{}", 2 * free.len(), intrinsic_note.unwrap_or(""));
         return Ok(build_damped_eigen_result_ex(
             spec.order,
@@ -1788,7 +1791,7 @@ fn solve_damped_eigenfrequency_mixed(
             &vecs,
             &residuals,
             "shift_invert_qep",
-            q.converged,
+            q_converged,
             q.dim,
             q.restarts,
             Some(&note),
@@ -1840,6 +1843,7 @@ fn solve_damped_eigenfrequency_mixed(
         res.push(r);
     }
     let _ = raw_mesh;
+    let converged = effective_converged(pairs.converged, &res, n_modes);
     Ok(build_damped_eigen_result_ex(
         spec.order,
         d,
@@ -1849,7 +1853,7 @@ fn solve_damped_eigenfrequency_mixed(
         &vecs,
         &res,
         if use_mixed_fp32 { "mixed_fp32_complex" } else { "shift_invert_complex" },
-        pairs.converged,
+        converged,
         pairs.dim,
         pairs.restarts,
         intrinsic_note.map(|s| s.trim()),
@@ -1888,6 +1892,19 @@ fn accum_waveguide_geo_stiff_qp(
             k1_e[a * nloc + b] += (row0 * gb_x + row1 * gb_z + row2 * gb_y) * w_eff;
         }
     }
+}
+
+/// Collects all domain boundary labels configured with a `low_reflecting` BC.
+pub(crate) fn collect_lrb_labels(spec: &Problem) -> Vec<i32> {
+    spec.bcs.iter().filter(|b| matches!(b.kind, BcKind::LowReflecting)).flat_map(|b| b.labels.iter().copied()).collect()
+}
+
+/// Treats eigenmodes as converged when at least `wanted` kept modes satisfy Rigal-Gaches `<= 1e-10`.
+pub(crate) fn effective_converged(raw_converged: bool, residuals: &[f64], wanted: usize) -> bool {
+    raw_converged
+        || (residuals.len() >= wanted
+            && !residuals.is_empty()
+            && residuals.iter().all(|&r| r.is_finite() && r <= 1e-10))
 }
 
 /// Clones `spec` into an unstressed static problem with PML materials and BCs stripped for prestress equilibrium.
@@ -7603,6 +7620,7 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
             let m1 = assemble_mass_mixed(mixed, &dof_map, &rho_t);
             let blocks: Vec<&Csr> = (0..d).map(|_| &m1).collect();
             let m = Csr::block_diag(&blocks);
+            let lrb_labels = collect_lrb_labels(spec);
             if !spec.periodic.is_empty() {
                 return crate::floquet::solve_floquet_mixed_with_loss(
                     raw_mesh,
@@ -7612,6 +7630,8 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     &st,
                     &k,
                     &m,
+                    &rho,
+                    &lrb_labels,
                     *n_modes,
                     *f_search,
                     prestress_vm,
@@ -7620,12 +7640,6 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     t0,
                 );
             }
-            let lrb_labels: Vec<i32> = spec
-                .bcs
-                .iter()
-                .filter(|b| matches!(b.kind, BcKind::LowReflecting))
-                .flat_map(|b| b.labels.iter().copied())
-                .collect();
             let eta_s = problem_cell_loss_factors(spec, &mixed.cell_labels);
             let eta6_raw = problem_cell_viscosity(spec, &mixed.cell_labels)?;
             let has_sloss = has_any_loss(&eta_s);
@@ -7792,6 +7806,17 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
                     format!("f{} (Hz)", j + 1),
                     Scalar::Num(freq),
                 );
+                if prestress_vm.is_some() {
+                    nyx_physics::push_mode_scalar(
+                        &mut scalars,
+                        &mut mode_scalars,
+                        j,
+                        "omega_sq",
+                        "(rad/s)^2",
+                        format!("omega_sq{} ((rad/s)^2)", j + 1),
+                        Scalar::Num(pairs.values[i]),
+                    );
+                }
                 push_directional_shares_real(&m1_l2, d, n1, &u, &mut scalars, &mut mode_scalars, j);
                 if let Some((k_el, k_sigma)) = pm_ref {
                     let e_el = quad_energy_real(k_el, &u);
@@ -7828,6 +7853,9 @@ fn solve_variant_mixed_with_source<const D: usize, S: SourceField<D>>(
             let mut diag = crate::diag::SmsDiag::from_eig_pairs(solver_kind, &pairs);
             if let Some(vm_max) = prestress_vm {
                 scalars.push(("max prestress von Mises (Pa)".into(), Scalar::Num(vm_max)));
+                if let Some(min_w2) = order_idx.iter().map(|&i| pairs.values[i]).min_by(|a, b| a.total_cmp(b)) {
+                    scalars.push(("lowest_omega_sq ((rad/s)^2)".into(), Scalar::Num(min_w2)));
+                }
                 let max_abs = pairs.values.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
                 let tol = if st.fixed.is_empty() { -1e-6 * max_abs } else { 0.0 };
                 let buckled = order_idx.iter().filter(|&&i| pairs.values[i] <= tol).count();
@@ -8023,6 +8051,7 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
             let m1 = assemble_mass(mesh, order, &rho_t);
             let blocks: Vec<&Csr> = (0..d).map(|_| &m1).collect();
             let m = Csr::block_diag(&blocks);
+            let lrb_labels = collect_lrb_labels(spec);
             if !spec.periodic.is_empty() {
                 return crate::floquet::solve_floquet_with_loss(
                     mesh,
@@ -8030,6 +8059,8 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     &st,
                     &k,
                     &m,
+                    &rho,
+                    &lrb_labels,
                     *n_modes,
                     *f_search,
                     prestress_vm,
@@ -8038,12 +8069,6 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     t0,
                 );
             }
-            let lrb_labels: Vec<i32> = spec
-                .bcs
-                .iter()
-                .filter(|b| matches!(b.kind, BcKind::LowReflecting))
-                .flat_map(|b| b.labels.iter().copied())
-                .collect();
             let eta_s = problem_cell_loss_factors(spec, &mesh.cell_labels);
             let eta6_raw = problem_cell_viscosity(spec, &mesh.cell_labels)?;
             let has_sloss = has_any_loss(&eta_s);
@@ -8184,6 +8209,17 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
                     format!("f{} (Hz)", j + 1),
                     Scalar::Num(freq),
                 );
+                if prestress_vm.is_some() {
+                    nyx_physics::push_mode_scalar(
+                        &mut scalars,
+                        &mut mode_scalars,
+                        j,
+                        "omega_sq",
+                        "(rad/s)^2",
+                        format!("omega_sq{} ((rad/s)^2)", j + 1),
+                        Scalar::Num(pairs.values[i]),
+                    );
+                }
                 push_directional_shares_real(&m1_l2, d, n1, &u, &mut scalars, &mut mode_scalars, j);
                 if let Some((k_el, k_sigma)) = pm_ref {
                     let e_el = quad_energy_real(k_el, &u);
@@ -8220,6 +8256,9 @@ fn solve_variant_with_source<const D: usize, S: SourceField<D>>(
             let mut diag = crate::diag::SmsDiag::from_eig_pairs(solver_kind, &pairs);
             if let Some(vm_max) = prestress_vm {
                 scalars.push(("max prestress von Mises (Pa)".into(), Scalar::Num(vm_max)));
+                if let Some(min_w2) = order_idx.iter().map(|&i| pairs.values[i]).min_by(|a, b| a.total_cmp(b)) {
+                    scalars.push(("lowest_omega_sq ((rad/s)^2)".into(), Scalar::Num(min_w2)));
+                }
                 let max_abs = pairs.values.iter().map(|v| v.abs()).fold(0.0_f64, f64::max).max(1.0);
                 let tol = if st.fixed.is_empty() { -1e-6 * max_abs } else { 0.0 };
                 let buckled = order_idx.iter().filter(|&&i| pairs.values[i] <= tol).count();

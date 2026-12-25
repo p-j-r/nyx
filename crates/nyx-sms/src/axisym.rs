@@ -1770,6 +1770,71 @@ struct AxisymStaticState {
     t_field: Vec<f64>,
     tref: f64,
     sigma_res: Vec<M3>,
+    sigma_res_raw: Vec<M3>,
+}
+
+pub(crate) struct AxisymPrestress {
+    pub k_sigma: CCsr,
+    pub max_vm: f64,
+    pub warnings: Vec<(&'static str, String)>,
+}
+
+#[derive(Default)]
+struct AxisymPrestressCheck {
+    vol: f64,
+    res_sq: f64,
+    non_axisym_sq: f64,
+    eff_sq: f64,
+}
+
+impl AxisymPrestressCheck {
+    #[inline]
+    fn push_qp(&mut self, w_vol_r: f64, raw: Option<&M3>, avg: &M3, eff4: &[f64; 4]) {
+        let w = 2.0 * std::f64::consts::PI * w_vol_r;
+        self.vol += w;
+        if let Some(raw_m) = raw {
+            let mut s_raw = 0.0;
+            let mut s_diff = 0.0;
+            for i in 0..3 {
+                for j in 0..3 {
+                    let d = raw_m[i][j] - avg[i][j];
+                    s_raw += raw_m[i][j] * raw_m[i][j];
+                    s_diff += d * d;
+                }
+            }
+            self.res_sq += w * s_raw;
+            self.non_axisym_sq += w * s_diff;
+        }
+        let eff_frob2 = eff4[0] * eff4[0] + eff4[1] * eff4[1] + eff4[2] * eff4[2] + 2.0 * eff4[3] * eff4[3];
+        self.eff_sq += w * eff_frob2;
+    }
+
+    fn warnings(&self) -> Vec<(&'static str, String)> {
+        if self.vol <= 0.0 || self.res_sq <= 0.0 {
+            return Vec::new();
+        }
+        let res_rms = (self.res_sq / self.vol).sqrt();
+        let non_axisym_rms = (self.non_axisym_sq / self.vol).sqrt();
+        let eff_rms = (self.eff_sq / self.vol).sqrt();
+        let mut out = Vec::new();
+        if non_axisym_rms > 1e-6 * res_rms {
+            out.push((
+                "residual_stress_axisym_averaged",
+                format!(
+                    "prescribed residual_stress is non-axisymmetric (RMS deviation {non_axisym_rms:.3e} Pa vs {res_rms:.3e} Pa) and was azimuthally averaged about the z-axis (removing non-axisymmetric shear r-theta / z-theta components)"
+                ),
+            ));
+        }
+        if eff_rms < 0.1 * res_rms {
+            out.push((
+                "residual_stress_relaxed",
+                format!(
+                    "prescribed residual_stress relaxed statically to RMS {eff_rms:.3e} Pa (< 10% of prescribed {res_rms:.3e} Pa); constrain boundary displacements or add resisting supports to retain internal stress"
+                ),
+            ));
+        }
+        out
+    }
 }
 
 fn axisym_static_assemble_solve_simplex(
@@ -1814,14 +1879,17 @@ fn axisym_static_assemble_solve_simplex(
     }
 
     let c6 = axisym_cell_c6(spec, &mesh.cell_labels)?;
-    let sigma_res: Vec<M3> = if include_residual_stress {
-        spec.materials
+    let (sigma_res, sigma_res_raw): (Vec<M3>, Vec<M3>) = if include_residual_stress {
+        let raw: Vec<M3> = spec
+            .materials
             .cell_tensor_skipping(mesh, TensorKind::ResidualStress, Some(0.0), &spec.inactive)?
             .iter()
-            .map(|s| average_tensor_about_axis(&femcore::section::plane_tensor(s, 2), 1, 16))
-            .collect()
+            .map(|s| femcore::section::plane_tensor(s, 2))
+            .collect();
+        let avg: Vec<M3> = raw.iter().map(|s| average_tensor_about_axis(s, 1, 16)).collect();
+        (avg, raw)
     } else {
-        vec![[[0.0; 3]; 3]; mesh.n_cells()]
+        (vec![[[0.0; 3]; 3]; mesh.n_cells()], Vec::new())
     };
     let alpha_opt: Option<Vec<M3>> = if spec.thermal.is_some() {
         Some(
@@ -1872,7 +1940,7 @@ fn axisym_static_assemble_solve_simplex(
     };
     if !need_solve {
         return Ok((
-            AxisymStaticState { u0: vec![0.0; 2 * n1], c6, alpha: alpha_opt, t_field, tref, sigma_res },
+            AxisymStaticState { u0: vec![0.0; 2 * n1], c6, alpha: alpha_opt, t_field, tref, sigma_res, sigma_res_raw },
             crate::diag::SmsDiag::new("none"),
         ));
     }
@@ -1949,7 +2017,7 @@ fn axisym_static_assemble_solve_simplex(
     add_axisym_load_simplex(mesh, &spec.bcs, order, &mut f)?;
     let k = coo.to_csr();
     let (u0, diag) = solve_axisym_linear_system(&k, &f, &fixed, &vals)?;
-    Ok((AxisymStaticState { u0, c6, alpha: alpha_opt, t_field, tref, sigma_res }, diag))
+    Ok((AxisymStaticState { u0, c6, alpha: alpha_opt, t_field, tref, sigma_res, sigma_res_raw }, diag))
 }
 
 fn axisym_static_assemble_solve_mixed(
@@ -1995,13 +2063,16 @@ fn axisym_static_assemble_solve_mixed(
     }
 
     let c6 = axisym_cell_c6(spec, &mixed.cell_labels)?;
-    let sigma_res: Vec<M3> = if include_residual_stress {
-        crate::solid::mixed_cell_tensor(&spec.materials, mixed, TensorKind::ResidualStress, Some(0.0))?
-            .iter()
-            .map(|s| average_tensor_about_axis(&femcore::section::plane_tensor(s, 2), 1, 16))
-            .collect()
+    let (sigma_res, sigma_res_raw): (Vec<M3>, Vec<M3>) = if include_residual_stress {
+        let raw: Vec<M3> =
+            crate::solid::mixed_cell_tensor(&spec.materials, mixed, TensorKind::ResidualStress, Some(0.0))?
+                .iter()
+                .map(|s| femcore::section::plane_tensor(s, 2))
+                .collect();
+        let avg: Vec<M3> = raw.iter().map(|s| average_tensor_about_axis(s, 1, 16)).collect();
+        (avg, raw)
     } else {
-        vec![[[0.0; 3]; 3]; mixed.n_cells()]
+        (vec![[[0.0; 3]; 3]; mixed.n_cells()], Vec::new())
     };
     let alpha_opt: Option<Vec<M3>> = if spec.thermal.is_some() {
         Some(
@@ -2051,7 +2122,7 @@ fn axisym_static_assemble_solve_mixed(
     };
     if !need_solve {
         return Ok((
-            AxisymStaticState { u0: vec![0.0; 2 * n1], c6, alpha: alpha_opt, t_field, tref, sigma_res },
+            AxisymStaticState { u0: vec![0.0; 2 * n1], c6, alpha: alpha_opt, t_field, tref, sigma_res, sigma_res_raw },
             crate::diag::SmsDiag::new("none"),
         ));
     }
@@ -2139,7 +2210,7 @@ fn axisym_static_assemble_solve_mixed(
     add_axisym_load_mixed(mixed, dof_map, &spec.bcs, &mut f)?;
     let k = coo.to_csr();
     let (u0, diag) = solve_axisym_linear_system(&k, &f, &fixed, &vals)?;
-    Ok((AxisymStaticState { u0, c6, alpha: alpha_opt, t_field, tref, sigma_res }, diag))
+    Ok((AxisymStaticState { u0, c6, alpha: alpha_opt, t_field, tref, sigma_res, sigma_res_raw }, diag))
 }
 
 fn finish_axisym_static_result(
@@ -2434,7 +2505,7 @@ pub(crate) fn assemble_axisym_prestress_simplex(
     m_az: f64,
     pml_cells: &[bool],
     pml_clamped: &[usize],
-) -> Result<(CCsr, f64), String> {
+) -> Result<AxisymPrestress, String> {
     let (st, _) = axisym_static_assemble_solve_simplex(mesh, spec, true, pml_clamped)?;
     let order = spec.order;
     let n1 = mesh.n_dofs(order);
@@ -2449,6 +2520,7 @@ pub(crate) fn assemble_axisym_prestress_simplex(
     let mut grad = vec![0.0; nloc * 2];
     let mut ke = vec![c(0.0, 0.0); nd * nd];
     let mut max_vm = 0.0_f64;
+    let mut check = AxisymPrestressCheck::default();
 
     for ci in 0..mesh.n_cells() {
         if spec.inactive.contains(&mesh.cell_labels[ci]) || pml_cells.get(ci).copied().unwrap_or(false) {
@@ -2472,7 +2544,9 @@ pub(crate) fn assemble_axisym_prestress_simplex(
             }
             let (sig4, vm) = eval_axisym_cauchy_at_qp(&st, ci, &dofs, &re.n[q], &grad, r, n1);
             max_vm = max_vm.max(vm);
-            axisym_accum_k_sigma_qp(&re.n[q], &grad, nloc, r, re.w[q] * geo.vol[ci], m_az, &sig4, &mut ke);
+            let w_vol = re.w[q] * geo.vol[ci];
+            check.push_qp(w_vol * r, st.sigma_res_raw.get(ci), &st.sigma_res[ci], &sig4);
+            axisym_accum_k_sigma_qp(&re.n[q], &grad, nloc, r, w_vol, m_az, &sig4, &mut ke);
         }
         full.clear();
         for k in 0..3 {
@@ -2480,7 +2554,7 @@ pub(crate) fn assemble_axisym_prestress_simplex(
         }
         coo.push_block(&full, &full, &ke);
     }
-    Ok((coo.to_csr(), max_vm))
+    Ok(AxisymPrestress { k_sigma: coo.to_csr(), max_vm, warnings: check.warnings() })
 }
 
 /// Computes axisymmetric static prestress state and assembles `K_sigma` (`3*n1 x 3*n1`) on [`MixedDiscretisation`] (`H3-5`).
@@ -2491,7 +2565,7 @@ pub(crate) fn assemble_axisym_prestress_mixed(
     m_az: f64,
     pml_cells: &[bool],
     pml_clamped: &[usize],
-) -> Result<(CCsr, f64), String> {
+) -> Result<AxisymPrestress, String> {
     let (st, _) = axisym_static_assemble_solve_mixed(mixed, dof_map, spec, true, pml_clamped)?;
     let space = dof_map.space;
     let order = space.order();
@@ -2504,6 +2578,7 @@ pub(crate) fn assemble_axisym_prestress_mixed(
     let mut grad = Vec::new();
     let mut ke = Vec::new();
     let mut max_vm = 0.0_f64;
+    let mut check = AxisymPrestressCheck::default();
 
     for ci in 0..mixed.n_cells() {
         if spec.inactive.contains(&mixed.cell_labels[ci]) || pml_cells.get(ci).copied().unwrap_or(false) {
@@ -2539,7 +2614,9 @@ pub(crate) fn assemble_axisym_prestress_mixed(
             }
             let (sig4, vm) = eval_axisym_cauchy_at_qp(&st, ci, cdofs, &vals, &grad, jg.x[0], n1);
             max_vm = max_vm.max(vm);
-            axisym_accum_k_sigma_qp(&vals, &grad, nloc, jg.x[0], wq * jg.det.abs(), m_az, &sig4, &mut ke);
+            let w_vol = wq * jg.det.abs();
+            check.push_qp(w_vol * jg.x[0], st.sigma_res_raw.get(ci), &st.sigma_res[ci], &sig4);
+            axisym_accum_k_sigma_qp(&vals, &grad, nloc, jg.x[0], w_vol, m_az, &sig4, &mut ke);
         }
         full.clear();
         for k in 0..3 {
@@ -2547,7 +2624,7 @@ pub(crate) fn assemble_axisym_prestress_mixed(
         }
         coo.push_block(&full, &full, &ke);
     }
-    Ok((coo.to_csr(), max_vm))
+    Ok(AxisymPrestress { k_sigma: coo.to_csr(), max_vm, warnings: check.warnings() })
 }
 
 #[allow(dead_code)]

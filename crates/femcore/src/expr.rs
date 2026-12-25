@@ -210,7 +210,7 @@ impl<'a> P<'a> {
                 _ => Err(format!("unknown name '{name}' (use x, y, z, pi, e)")),
             };
         }
-        Err(format!("unexpected '{}'", c as char))
+        Err(unexpected_char_error(c as char, None))
     }
 }
 
@@ -226,11 +226,7 @@ impl Expr {
         let root = p.expr()?;
         p.ws();
         if p.i != p.s.len() {
-            return Err(format!(
-                "unexpected '{}' at position {}",
-                p.s[p.i] as char,
-                p.i + 1
-            ));
+            return Err(unexpected_char_error(p.s[p.i] as char, Some(p.i + 1)));
         }
         Ok(Expr {
             root,
@@ -328,6 +324,21 @@ pub fn eval_at(text: &str, coords: &[f64], dim: usize) -> Result<Vec<f64>, Strin
         .collect()
 }
 
+fn unexpected_char_error(ch: char, pos: Option<usize>) -> String {
+    if ch == '?' {
+        return match pos {
+            Some(p) => format!(
+                "unexpected '?' at position {p} (ternary 'a ? b : c' is not supported; use step(...) here or where(cond, a, b) in reduction/condition formulas)"
+            ),
+            None => "unexpected '?' (ternary 'a ? b : c' is not supported; use step(...) here or where(cond, a, b) in reduction/condition formulas)".into(),
+        };
+    }
+    match pos {
+        Some(p) => format!("unexpected '{ch}' at position {p}"),
+        None => format!("unexpected '{ch}'"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +385,13 @@ mod tests {
             err.contains("1 +"),
             "expected contextual parse error, got: {err}"
         );
+        // Ternary syntax gives a clear hint about step(...) / where(...).
+        for bad in ["? + 1", "x ? 1 : 0"] {
+            let err = Expr::parse(bad).unwrap_err();
+            assert!(
+                err.contains("ternary") && err.contains("where(") && err.contains("step("),
+                "{bad}: {err}"
+            );
+        }
     }
 }
