@@ -1301,14 +1301,6 @@ fn par_solve_min_n_complex() -> usize {
     })
 }
 
-fn definiteness(spd: bool) -> Definiteness {
-    if spd {
-        Definiteness::PositiveDefinite
-    } else {
-        Definiteness::General
-    }
-}
-
 fn real_pairs(p: Pairs<f64>) -> EigPairs {
     EigPairs {
         values: p.values.iter().map(|z| z.re).collect(),
@@ -1322,8 +1314,8 @@ fn real_pairs(p: Pairs<f64>) -> EigPairs {
     }
 }
 
-/// Real symmetric pencil `A x = lambda M x` with `M` positive definite, eigenvalues nearest `sigma`; a shift at or below zero is taken to
-/// leave `A - sigma M` positive definite (Cholesky), otherwise LU is used. `project` removes a known null space from every operator result.
+/// Real symmetric pencil `A x = lambda M x` with `M` positive definite, eigenvalues nearest `sigma`;
+/// tries Cholesky first and falls back to `LBL^H`/LU if `A - sigma M` is indefinite. `project` removes a known null space from every operator result.
 pub fn eigs_sym(
     a: &RCsr,
     m: &RCsr,
@@ -1338,7 +1330,7 @@ pub fn eigs_sym(
         sigma,
         nev,
         Symmetry::Hermitian,
-        definiteness(sigma <= 0.0),
+        Definiteness::PositiveDefinite,
         &opts_of(opts.tol, opts.block),
         project,
     )?;

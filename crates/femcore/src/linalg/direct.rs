@@ -2588,6 +2588,9 @@ pub struct ShiftedFactorization<T: FaerScalar> {
     lower: Option<Assembled<T>>,
     /// Copies of the inputs kept only while `full` is not built (positive definite case).
     src: Option<(Csr<T>, Option<Csr<T>>)>,
+    /// Lowest real shift where Cholesky failed (`A - sigma B` not positive definite); higher real
+    /// shifts skip `try_cholesky` and go straight to `do_lu` until matrices are replaced.
+    cholesky_failed_sigma: Option<f64>,
     /// Last requested shift `sigma` for `A - sigma B` (used by deterministic iterative refinement and diagnostics).
     sigma: T,
     /// Actual shift factored (`sigma + delta` when shift perturbation recovery was used).
@@ -2674,6 +2677,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             tmap,
             lower,
             src,
+            cholesky_failed_sigma: None,
             sigma: T::ZERO,
             factor_sigma: T::ZERO,
             perturbed_active: false,
@@ -2820,6 +2824,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             }
         }
         self.full = Some(full);
+        self.cholesky_failed_sigma = None;
         self.have = Used::None;
         self.active = ActiveFactor::None;
         self.perturbed_active = false;
@@ -2840,6 +2845,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             let f = assemble(a, b.as_ref(), false)?;
             self.tmap = Some(build_transpose_map(&f, self.n));
             self.full = Some(f);
+            self.src = None;
         }
         Ok(())
     }
@@ -3826,10 +3832,20 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             return Err(SolverError::OutOfMemory);
         }
         let mut done = false;
-        if self.definiteness == Definiteness::PositiveDefinite {
+        let skip_cholesky = sigma.im() == 0.0
+            && self
+                .cholesky_failed_sigma
+                .is_some_and(|failed| sigma.re() >= failed);
+        if self.definiteness == Definiteness::PositiveDefinite && !skip_cholesky {
             if self.try_cholesky(sigma)? {
                 done = true;
             } else {
+                if sigma.im() == 0.0 {
+                    self.cholesky_failed_sigma = Some(
+                        self.cholesky_failed_sigma
+                            .map_or(sigma.re(), |prev| prev.min(sigma.re())),
+                    );
+                }
                 self.stats.cholesky_fallbacks += 1;
             }
         }
