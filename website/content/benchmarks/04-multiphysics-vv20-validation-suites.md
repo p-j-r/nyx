@@ -7,7 +7,7 @@ description = "Cross-domain ASME V&V 20 validation across photonics, superconduc
 
 [extra]
 kicker = "BENCHMARK 04 · MULTIPHYSICS V&V 20 REGISTRY"
-suite_tag = "6 Suites · 29 Versioned Targets · Automated v0.3 CI"
+suite_tag = "6 Suites · 34 Versioned Targets · Automated v0.3 CI"
 baseline = "benchmarks/validation/*.json + v0.2+ live CI"
 tags = "Photonics · cQED · MEMS/Piezo · NAFEMS Thermal · Target Registry"
 math = true
@@ -26,7 +26,7 @@ Here $k$ is the coverage factor (typically $k = 2.0$ for ~95% coverage). When `n
 
 ## 2. Six Versioned Validation Suites
 
-- **`photonics_benchmarks.json` (`validation_photonics`):** Checks `500×220 nm` silicon-on-insulator wire dispersion against Lumerical/MPB, Bragg stacks, 3D subwavelength-grating Floquet–Bloch modes, and leaky grating couplers.
+- **`photonics_benchmarks.json` (`validation_photonics`):** Checks `500×220 nm` silicon-on-insulator wire dispersion against Lumerical/MPB, Bragg stacks, 3D subwavelength-grating Floquet–Bloch modes, leaky grating couplers, and the optical and mechanical band gaps of the optomechanical nanobeam cell of Chan et al. (2012).
 - **`cqed_palace_q3d_squadds.json` (`validation_cqed_cross_code`):** Checks spherical and coaxial capacitance, closed-cavity TE101 frequency and $Q\_0$, `3D` pocket FEM vs. `planar_bem` capacitance brackets, and Q3D Eq. (17) charging energy $E\_C$.
 - **`cqed_park2026.json` (`validation_cqed_experiment`):** Compares thin-film Mattis–Bardeen kinetic-inductance CPW resonators against published cryogenic measurements.
 - **`cqed_scqubits_tls.json` (`validation_cqed_tls_scqubits`):** Cross-checks Craig–Bampton circuit quantisation against frozen `scqubits` Transmon and Fluxonium spectra alongside oxide Two-Level System (`TLS`) surface participation limits.
