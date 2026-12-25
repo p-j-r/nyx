@@ -367,7 +367,7 @@ impl App {
             "sol" => {
                 if let (Some(i), Ok(n)) = (self.current, arg.parse::<usize>()) {
                     let rv = &mut self.results[i];
-                    rv.sol = n.min(rv.sols.len() - 1);
+                    rv.set_sol(n);
                 }
             }
             "save" => {
