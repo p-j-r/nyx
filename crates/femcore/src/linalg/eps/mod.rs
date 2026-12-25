@@ -68,7 +68,8 @@ pub struct EpsOptions {
     /// Number of eigenpairs wanted.
     pub nev: usize,
     /// Maximum dimension of the Krylov basis; default `max(2·nev, nev + 15)` (SLEPc), raised to
-    /// leave room for the block size, and capped by the problem size.
+    /// leave room for the block size, and capped by the problem size. A block iteration of
+    /// [`Kind::General`] that has not converged after a few restarts widens a default-size basis.
     pub ncv: Option<usize>,
     /// Relative residual tolerance `‖Ax − λx‖ ≤ tol·|λ|` for the estimated residual (SLEPc
     /// default `1e-8`).

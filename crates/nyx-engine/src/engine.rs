@@ -2183,7 +2183,7 @@ impl Engine {
                         None,
                     );
                     self.store_results(results, keep, id, &solved_on, &models, None);
-                    return Err(e);
+                    return Err(self.enrich_missing_material_error(e));
                 }
                 self.learn(&project, &results, cells, dim, &worker);
                 let run_res = self.record_with_staged_h5(
@@ -2446,7 +2446,7 @@ impl Engine {
                     let mesh = self.model.as_ref().and_then(|(_, m)| m.try_mixed_mesh().ok());
                     let _ = self.record(&project, RunOutcome::Failed(&e), seconds, &log, mesh);
                 }
-                Err(e)
+                Err(self.enrich_missing_material_error(e))
             }
             (_, Err(e)) => Err(e),
             _ => Err(Error::invalid("a job returned something its kind does not produce")),

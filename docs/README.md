@@ -21,6 +21,7 @@ Documentation for `nyx` is split into **User Documentation** (for scientists and
 |---|---|---|
 | [`knowledge/`](knowledge/index.md) | authoritative OKF knowledge cards and crate layering DAG (checked by `layering.rs`) | current |
 | [`architecture/`](architecture/README.md) | C4 model and versioned interface contracts (`contracts/`) | current |
+| [`architecture/PLAN_HIGH_ORDER_3D.md`](architecture/PLAN_HIGH_ORDER_3D.md) | phased plan for element orders 3 to 8 and faster 3D solves | proposed, not built |
 | [`vvuq/`](vvuq) | formal verification budget reports (specs & proofs live in [`../formal/`](../formal)) | current |
 | [`ux/tokens.json`](ux/tokens.json) | colour tokens; a test compares the app and website tokens with it | current |
 | [`ports/`](ports) | provenance and BSD-2-Clause licence texts of ported solver and mesher code | legal, keep |

@@ -187,7 +187,7 @@ pub(crate) fn populate_optomechanics_options_from_specs(
     dfs_pair: Option<(&MeshedModel, &SolveResult)>,
     explicit_mat_keys: &BTreeSet<String>,
     opts: &mut OptomechanicsOptions,
-) {
+) -> Result<(), Error> {
     if opts.opt_domain_names.is_empty() {
         opts.opt_domain_names = opt_model.domain_name_map();
     }
@@ -251,7 +251,30 @@ pub(crate) fn populate_optomechanics_options_from_specs(
         ctx.temperature = Some(t_opt_ref_k);
         ctx.wavelength = wl;
         let props = registry.get(&opt_spec.physics).map(|p| p.properties()).unwrap_or_default();
-        if let Ok(mats) = nyx_physics::decode::materials_by_label(opt_spec, &ctx, &props) {
+        let all_opt_overridden = opt_model
+            .labels()
+            .domains
+            .iter()
+            .filter(|d| !opt_pml_domains.contains(&d.id))
+            .all(|d| explicit_mat_keys.contains(&d.name));
+        let mats = match nyx_physics::decode::materials_by_label(opt_spec, &ctx, &props) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                if !opt_spec.materials.is_empty() && !all_opt_overridden {
+                    let at = match (opts.optical_freq_hz, wl) {
+                        (Some(f), Some(w)) => format!(" at {f:.4e} Hz (lambda = {:.4} um)", w * 1e6),
+                        (Some(f), None) => format!(" at {f:.4e} Hz"),
+                        (None, Some(w)) => format!(" at lambda = {:.4} um", w * 1e6),
+                        (None, None) => String::new(),
+                    };
+                    return Err(Error::invalid(format!(
+                        "optomechanics: failed to evaluate optical materials{at}: {e}"
+                    )));
+                }
+                None
+            }
+        };
+        if let Some(mats) = mats {
             for d in &opt_model.labels().domains {
                 if explicit_mat_keys.contains(&d.name) {
                     continue;
@@ -414,7 +437,24 @@ pub(crate) fn populate_optomechanics_options_from_specs(
         ctx.library = library.cloned();
         ctx.temperature = if spatial_temp { None } else { Some(t_ref_k) };
         let props = registry.get(&mech_spec.physics).map(|p| p.properties()).unwrap_or_default();
-        if let Ok(mats) = nyx_physics::decode::materials_by_label(mech_decode_spec, &ctx, &props) {
+        let all_mech_overridden = mech_model
+            .labels()
+            .domains
+            .iter()
+            .filter(|d| !pml_domains.contains(&d.id))
+            .all(|d| explicit_mat_keys.contains(&d.name));
+        let mech_mats = match nyx_physics::decode::materials_by_label(mech_decode_spec, &ctx, &props) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                if !mech_decode_spec.materials.is_empty() && !all_mech_overridden {
+                    return Err(Error::invalid(format!(
+                        "optomechanics: failed to evaluate mechanical materials at T = {t_ref_k:.2} K: {e}"
+                    )));
+                }
+                None
+            }
+        };
+        if let Some(mats) = mech_mats {
             for d in &mech_model.labels().domains {
                 if explicit_mat_keys.contains(&d.name) {
                     continue;
@@ -540,6 +580,7 @@ pub(crate) fn populate_optomechanics_options_from_specs(
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(feature = "ems")]
@@ -1121,6 +1162,7 @@ impl Engine {
                     | "thermoelastic_q"
                     | "tls_participation"
                     | "farfield"
+                    | "overlap_beam"
             ) {
                 enriched_params = self.populate_post_params(analysis, physics, &model, &result, params);
                 if analysis == "cavity_metrics" {
@@ -2090,7 +2132,7 @@ impl Engine {
         stokes_slot: Option<&StashedSlot>,
         extra_models: &[&Arc<MeshedModel>],
         opts: &mut OptomechanicsOptions,
-    ) {
+    ) -> Result<(), Error> {
         let (opt_phys, opt_model, opt_result, opt_spec_saved) = opt;
         let (mech_phys, mech_model, mech_result, mech_spec_saved) = mech;
         let mut fill_opt_labels = |m: &Arc<MeshedModel>| {
@@ -2159,7 +2201,25 @@ impl Engine {
             ctx.library = lib.clone();
             ctx.wavelength = wl;
             let props = self.registry.get(opt_phys).map(|p| p.properties()).unwrap_or_default();
-            if let Ok(mats) = nyx_physics::decode::materials_by_label(opt_spec, &ctx, &props) {
+            let all_opt_overridden = opt_model.labels().domains.iter().all(|d| explicit_mat_keys.contains(&d.name));
+            let mats = match nyx_physics::decode::materials_by_label(opt_spec, &ctx, &props) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    if !opt_spec.materials.is_empty() && !all_opt_overridden {
+                        let at = match (opts.optical_freq_hz, wl) {
+                            (Some(f), Some(w)) => format!(" at {f:.4e} Hz (lambda = {:.4} um)", w * 1e6),
+                            (Some(f), None) => format!(" at {f:.4e} Hz"),
+                            (None, Some(w)) => format!(" at lambda = {:.4} um", w * 1e6),
+                            (None, None) => String::new(),
+                        };
+                        return Err(Error::invalid(format!(
+                            "optomechanics: failed to evaluate optical materials{at}: {e}"
+                        )));
+                    }
+                    None
+                }
+            };
+            if let Some(mats) = mats {
                 for d in &opt_model.labels().domains {
                     if explicit_mat_keys.contains(&d.name) {
                         continue;
@@ -2232,7 +2292,7 @@ impl Engine {
             dfs_pair,
             &explicit_mat_keys,
             opts,
-        );
+        )
     }
 
     fn solve_backward_stokes_readonly(
@@ -2456,7 +2516,7 @@ impl Engine {
                 stokes_slot.as_ref(),
                 &extra_models,
                 &mut opts,
-            );
+            )?;
             let opt_refs: Vec<(&nyx_physics::Mesh, &SolveResult)> =
                 opt_entries.iter().map(|(_, m, r, _)| (m.mesh().as_ref(), r.as_ref())).collect();
             let mech_refs: Vec<(&nyx_physics::Mesh, &SolveResult)> =
@@ -2492,7 +2552,7 @@ impl Engine {
             stokes_slot.as_ref(),
             &[],
             &mut opts,
-        );
+        )?;
         let (opt_phys, opt_model, opt_result, opt_spec_saved) = opt_entry;
         let (mech_phys, mech_model, mech_result, _) = mech_entry;
 
@@ -2962,6 +3022,25 @@ impl Engine {
                     obj.insert("symmetry".into(), json!(sym));
                 }
             }
+            let surface_unset =
+                obj.get("surface").is_none_or(Value::is_null) && obj.get("box").is_none_or(Value::is_null);
+            if surface_unset && nyx_physics::FieldFrame::of(result).is_none_or(|f| f.outside.is_empty()) {
+                if let Some(spec) = spec_opt {
+                    let mut rad_labels: Vec<i32> = Vec::new();
+                    for bc in &spec.bcs {
+                        if bc.kind == "radiation" {
+                            if let Ok(bs) = LabelResolver::boundaries(model, &bc.on) {
+                                rad_labels.extend(bs);
+                            }
+                        }
+                    }
+                    rad_labels.sort_unstable();
+                    rad_labels.dedup();
+                    if !rad_labels.is_empty() {
+                        obj.insert("surface".into(), json!({ "kind": "labels", "labels": rad_labels }));
+                    }
+                }
+            }
             let power_unset = !obj.contains_key("use_port_power") && !obj.contains_key("input_power_w");
             if power_unset && nyx_physics::DrivenPortData::of(result).is_some() {
                 obj.insert("use_port_power".into(), json!(true));
@@ -3001,6 +3080,11 @@ impl Engine {
         {
             if let Some(lam) = inferred_lam.filter(|w| w.is_finite() && *w > 0.0) {
                 obj.insert("wavelength_m".into(), json!(lam));
+            }
+        }
+        if analysis == "overlap_beam" && !obj.contains_key("freq_hz") && !obj.contains_key("f_hz") {
+            if let Some(lam) = inferred_lam.filter(|w| w.is_finite() && *w > 0.0) {
+                obj.insert("freq_hz".into(), json!(C0 / lam));
             }
         }
         if matches!(analysis, "wall_loss" | "cavity_metrics") {

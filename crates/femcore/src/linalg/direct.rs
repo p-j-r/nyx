@@ -275,6 +275,13 @@ fn try_vec_fill<T: Copy>(len: usize, val: T) -> Result<Vec<T>, SolverError> {
     Ok(v)
 }
 
+fn try_vec_with_capacity<T>(cap: usize) -> Result<Vec<T>, SolverError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(cap)
+        .map_err(|_| SolverError::OutOfMemory)?;
+    Ok(v)
+}
+
 impl Threads {
     pub(crate) fn par(self) -> Par {
         match self {
@@ -560,8 +567,8 @@ pub(crate) fn assemble<T: Scalar>(
     // Entries (col, row, a-value, b-value), gathered from CSR; the identity contributes the
     // diagonal when there is no B.
     let keep = |r: usize, c: usize| !lower || r >= c;
-    let mut count = vec![0usize; n + 1];
-    let mut tmp: Vec<(u32, u32, T, T)> = Vec::with_capacity(a.nnz() + b.map_or(n, |b| b.nnz()));
+    let mut count = try_vec_fill(n + 1, 0usize)?;
+    let mut tmp: Vec<(u32, u32, T, T)> = try_vec_with_capacity(a.nnz() + b.map_or(n, |b| b.nnz()))?;
     for r in 0..n {
         let (cols, vals) = a.row(r);
         for (&c, &v) in cols.iter().zip(vals) {
@@ -588,9 +595,14 @@ pub(crate) fn assemble<T: Scalar>(
         }
     }
     tmp.sort_by_key(|&(c, r, _, _)| (c, r));
-    let (mut col_ptr, mut row_idx) = (vec![0u32; n + 1], Vec::with_capacity(tmp.len()));
-    let (mut av, mut bv): (Vec<T>, Vec<T>) =
-        (Vec::with_capacity(tmp.len()), Vec::with_capacity(tmp.len()));
+    let (mut col_ptr, mut row_idx) = (
+        try_vec_fill(n + 1, 0u32)?,
+        try_vec_with_capacity(tmp.len())?,
+    );
+    let (mut av, mut bv): (Vec<T>, Vec<T>) = (
+        try_vec_with_capacity(tmp.len())?,
+        try_vec_with_capacity(tmp.len())?,
+    );
     let mut last: Option<(u32, u32)> = None;
     for &(c, r, x, y) in &tmp {
         if let (true, Some(a_last), Some(b_last)) =
@@ -640,8 +652,9 @@ pub(crate) fn assemble_lower_sorted<T: Scalar>(
         return Err(SolverError::TooLarge);
     }
     let cap = a.nnz() / 2 + n;
-    let (mut col_ptr, mut row_idx) = (vec![0u32; n + 1], Vec::with_capacity(cap));
-    let (mut av, mut bv): (Vec<T>, Vec<T>) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
+    let (mut col_ptr, mut row_idx) = (try_vec_fill(n + 1, 0u32)?, try_vec_with_capacity(cap)?);
+    let (mut av, mut bv): (Vec<T>, Vec<T>) =
+        (try_vec_with_capacity(cap)?, try_vec_with_capacity(cap)?);
     for c in 0..n {
         let (ac, avs) = a.row(c);
         let mut i = ac.partition_point(|&x| (x as usize) < c);
@@ -785,12 +798,12 @@ fn build_transpose_map<T: Scalar>(asm: &Assembled<T>, n: usize) -> TransposeMap 
     }
 }
 
-fn extract_lower<T: Scalar>(full: &Assembled<T>, n: usize) -> Assembled<T> {
+fn extract_lower<T: Scalar>(full: &Assembled<T>, n: usize) -> Result<Assembled<T>, SolverError> {
     let cap = full.row_idx.len() / 2 + n;
-    let mut col_ptr = vec![0u32; n + 1];
-    let mut row_idx = Vec::with_capacity(cap);
-    let mut a = Vec::with_capacity(cap);
-    let mut b = Vec::with_capacity(cap);
+    let mut col_ptr = try_vec_fill(n + 1, 0u32)?;
+    let mut row_idx = try_vec_with_capacity(cap)?;
+    let mut a = try_vec_with_capacity(cap)?;
+    let mut b = try_vec_with_capacity(cap)?;
     for c in 0..n {
         let start = full.col_ptr[c] as usize;
         let end = full.col_ptr[c + 1] as usize;
@@ -804,12 +817,12 @@ fn extract_lower<T: Scalar>(full: &Assembled<T>, n: usize) -> Assembled<T> {
         }
         col_ptr[c + 1] = row_idx.len() as u32;
     }
-    Assembled {
+    Ok(Assembled {
         col_ptr,
         row_idx,
         a,
         b,
-    }
+    })
 }
 
 /// Error-free product `a * b = p + e` using exact FMA (`f64::mul_add`).
@@ -1609,9 +1622,9 @@ fn build_sym_lblt_plan<T: Scalar>(
     lower: &Assembled<T>,
     sym: &SymbolicCholesky<u32>,
     n: usize,
-) -> SymLbltPlan {
+) -> Result<SymLbltPlan, SolverError> {
     let inv_opt = sym.perm().map(|p| p.arrays().1);
-    let mut entries: Vec<(usize, usize, usize)> = Vec::with_capacity(lower.row_idx.len());
+    let mut entries: Vec<(usize, usize, usize)> = try_vec_with_capacity(lower.row_idx.len())?;
     for c in 0..n {
         let start = lower.col_ptr[c] as usize;
         let end = lower.col_ptr[c + 1] as usize;
@@ -1673,12 +1686,12 @@ fn build_sym_lblt_plan<T: Scalar>(
         SymbolicCholeskyRaw::Simplicial(_) => Vec::new(),
     };
 
-    SymLbltPlan {
+    Ok(SymLbltPlan {
         perm_col_ptr,
         perm_row_idx,
         src_idx,
         descendants,
-    }
+    })
 }
 
 #[inline]
@@ -2801,7 +2814,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             ));
         }
         if self.definiteness == Definiteness::PositiveDefinite || self.lower.is_some() {
-            self.lower = Some(extract_lower(&full, self.n));
+            self.lower = Some(extract_lower(&full, self.n)?);
             if self.definiteness == Definiteness::PositiveDefinite {
                 self.src = Some((a.clone(), b.cloned()));
             }
@@ -2836,7 +2849,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             let full = self.full.as_ref().ok_or(SolverError::InvalidArgument(
                 "full pattern missing before extracting lower",
             ))?;
-            self.lower = Some(extract_lower(full, self.n));
+            self.lower = Some(extract_lower(full, self.n)?);
         }
         Ok(())
     }
@@ -3069,7 +3082,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         let lower = self.lower.as_ref().ok_or(SolverError::InvalidArgument(
             "lower pattern missing for Cholesky",
         ))?;
-        let mut vals = Vec::with_capacity(lower.row_idx.len());
+        let mut vals = try_vec_with_capacity(lower.row_idx.len())?;
         Self::shifted_values(lower, sigma, &mut vals);
         let sym = self.sym_llt.as_deref().ok_or(SolverError::InvalidArgument(
             "symbolic Cholesky factor missing",
@@ -3154,7 +3167,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             let lower = self.lower.as_ref().ok_or(SolverError::InvalidArgument(
                 "lower pattern missing for LBL^H",
             ))?;
-            let mut lvals = Vec::with_capacity(lower.row_idx.len());
+            let mut lvals = try_vec_with_capacity(lower.row_idx.len())?;
             Self::shifted_values(lower, sigma, &mut lvals);
 
             self.lblt_subdiag.resize(n, T::ZERO);
@@ -3272,7 +3285,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             let sym = self.sym_llt.as_deref().ok_or(SolverError::InvalidArgument(
                 "symbolic Cholesky factor missing for LBL^T plan",
             ))?;
-            let plan = build_sym_lblt_plan(lower, sym, n);
+            let plan = build_sym_lblt_plan(lower, sym, n)?;
             self.sym_lblt_plan = Some(plan);
             self.stats.analyse_secs += t0.elapsed().as_secs_f64();
         }
@@ -3285,7 +3298,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             let lower = self.lower.as_ref().ok_or(SolverError::InvalidArgument(
                 "lower pattern missing for LBL^T",
             ))?;
-            let mut lvals = Vec::with_capacity(lower.row_idx.len());
+            let mut lvals = try_vec_with_capacity(lower.row_idx.len())?;
             Self::shifted_values(lower, sigma, &mut lvals);
 
             self.lblt_subdiag.resize(n, T::ZERO);
@@ -3714,7 +3727,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         let full = self.full.as_ref().ok_or(SolverError::InvalidArgument(
             "full matrix pattern missing for LU",
         ))?;
-        let mut vals = Vec::with_capacity(full.row_idx.len());
+        let mut vals = try_vec_with_capacity(full.row_idx.len())?;
         Self::shifted_values(full, sigma, &mut vals);
 
         let tmap = self
@@ -3838,7 +3851,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         let csr = assembled_to_csr(full, n, sigma)?;
         let mut scale = self.diagnostics.matrix_scale;
         if scale == 0.0 {
-            let mut vals = Vec::with_capacity(full.row_idx.len());
+            let mut vals = try_vec_with_capacity(full.row_idx.len())?;
             Self::shifted_values(full, sigma, &mut vals);
             scale = csc_one_norm(n, &full.col_ptr, &vals);
             self.diagnostics.matrix_scale = scale;
@@ -3913,7 +3926,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             let b_scale = b_one_norm_full(full, n);
             let mut scale = self.diagnostics.matrix_scale;
             if scale == 0.0 {
-                let mut vals = Vec::with_capacity(full.row_idx.len());
+                let mut vals = try_vec_with_capacity(full.row_idx.len())?;
                 Self::shifted_values(full, sigma, &mut vals);
                 scale = csc_one_norm(n, &full.col_ptr, &vals);
                 self.diagnostics.matrix_scale = scale;

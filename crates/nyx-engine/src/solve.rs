@@ -1228,7 +1228,7 @@ fn solve_coupled_multi_models_opts(
                     }
                 }
                 let empty_keys = BTreeSet::new();
-                crate::analyse::populate_optomechanics_options_from_specs(
+                if let Err(e) = crate::analyse::populate_optomechanics_options_from_specs(
                     registry,
                     Some(library),
                     em.as_ref(),
@@ -1240,7 +1240,11 @@ fn solve_coupled_multi_models_opts(
                     Some((heat_model.as_ref(), &temp_res)),
                     &empty_keys,
                     &mut opts,
-                );
+                ) {
+                    *captured_err.borrow_mut() = Some(e);
+                    gu.fill(f64::NAN);
+                    return;
+                }
                 let b_params = BrillouinHeatingParams {
                     pump_power_w: b_cfg.pump_power_w,
                     stokes_power_w: b_cfg.stokes_power_w,

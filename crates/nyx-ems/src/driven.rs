@@ -1691,6 +1691,7 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     let mut ext_pec_verts = BTreeSet::new();
     let mut cond_verts = BTreeSet::new();
     let mut cond_dsu_edges: Vec<(usize, usize)> = Vec::new();
+    let mut default_pec_facets = 0usize;
     for f in 0..mesh.n_facets() {
         let label = mesh.facet_labels[f];
         if exterior[f]
@@ -1705,6 +1706,9 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
                     && !wp_labels.contains(&label)
                     && !problem.radiation.contains(&label)))
         {
+            if !sym_pec[f] && !problem.pec.contains(&label) {
+                default_pec_facets += 1;
+            }
             let fv = mesh.facet(f);
             for d in ned.boundary_dofs(mesh, [fv[0], fv[1], fv[2]]) {
                 fixed_set.insert(d);
@@ -1741,6 +1745,15 @@ pub fn assemble_emw_driven(mesh: &Discretisation, problem: &Problem) -> Result<D
     }
 
     let mut init_warnings: Vec<DiagnosticWarning> = Vec::new();
+    if default_pec_facets > 0 {
+        init_warnings.push(DiagnosticWarning {
+            code: "unassigned_outer_faces_pec".into(),
+            severity: DiagnosticSeverity::Info,
+            message: format!(
+                "{default_pec_facets} unassigned exterior facet(s) defaulted to PEC; assign radiation, pml, pmc, or port boundaries explicitly if open boundaries are intended"
+            ),
+        });
+    }
     collect_sheet2d_fref_warnings(&problem.sheet_2d, freqs_hz.as_ref(), f_min, f_max, &mut init_warnings);
     init_warnings.extend(crate::ibc::check_surface_impedance_asymmetric_3d(
         mesh,
@@ -5124,6 +5137,7 @@ pub fn assemble_emw_driven_mixed(
         }
         let _ = f;
     };
+    let mut default_pec_facets = 0usize;
     for f in 0..mesh.n_facets() {
         let label = mesh.facet_labels[f];
         if mesh.exterior_facets[f]
@@ -5138,6 +5152,9 @@ pub fn assemble_emw_driven_mixed(
                     && !wp_labels.contains(&label)
                     && !problem.radiation.contains(&label)))
         {
+            if !sym_pec[f] && !problem.pec.contains(&label) {
+                default_pec_facets += 1;
+            }
             for d in ned.facet_dofs(mesh, f) {
                 fixed_set.insert(d);
             }
@@ -5166,6 +5183,15 @@ pub fn assemble_emw_driven_mixed(
     }
 
     let mut init_warnings: Vec<DiagnosticWarning> = Vec::new();
+    if default_pec_facets > 0 {
+        init_warnings.push(DiagnosticWarning {
+            code: "unassigned_outer_faces_pec".into(),
+            severity: DiagnosticSeverity::Info,
+            message: format!(
+                "{default_pec_facets} unassigned exterior facet(s) defaulted to PEC; assign radiation, pml, pmc, or port boundaries explicitly if open boundaries are intended"
+            ),
+        });
+    }
     collect_sheet2d_fref_warnings(&problem.sheet_2d, freqs_hz.as_ref(), f_min, f_max, &mut init_warnings);
     init_warnings.extend(crate::ibc::check_surface_impedance_asymmetric_3d_mixed(
         mesh,
@@ -5919,6 +5945,37 @@ mod tests {
         assert!(
             !warns_thin.iter().any(|w| w.code == "surface_impedance_two_sided_asymmetric"),
             "unexpected asymmetric warning for thin_limit: {warns_thin:?}"
+        );
+    }
+
+    #[test]
+    fn unassigned_outer_faces_defaulting_to_pec_emit_info_diagnostic() {
+        let mesh = femcore::testkit::block_split_z(0.02286, 0.025, 0.01016, 0.00508, 0.007, 2);
+        let mut p_default = base_driven_problem("direct", None);
+        p_default.order = 1;
+        let res_unassigned = solve_driven(&mesh, &p_default).unwrap();
+        let warns = &res_unassigned.diagnostics.as_ref().unwrap().warnings;
+        assert!(
+            warns.iter().any(|w| w.code == "unassigned_outer_faces_pec" && w.severity == DiagnosticSeverity::Info),
+            "expected unassigned_outer_faces_pec diagnostic, got {warns:?}"
+        );
+
+        let ext = mesh.exterior_facets();
+        let mut other_labels: Vec<i32> = ext
+            .iter()
+            .enumerate()
+            .filter_map(|(f, &is_ext)| is_ext.then_some(mesh.facet_labels[f]))
+            .filter(|l| *l != 2 && *l != 5)
+            .collect();
+        other_labels.sort_unstable();
+        other_labels.dedup();
+        let mut p_explicit = p_default;
+        p_explicit.pec = other_labels;
+        let res_explicit = solve_driven(&mesh, &p_explicit).unwrap();
+        let warns_explicit = &res_explicit.diagnostics.as_ref().unwrap().warnings;
+        assert!(
+            !warns_explicit.iter().any(|w| w.code == "unassigned_outer_faces_pec"),
+            "did not expect unassigned_outer_faces_pec when all outer faces have explicit PEC: {warns_explicit:?}"
         );
     }
 }
