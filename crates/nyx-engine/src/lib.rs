@@ -294,7 +294,10 @@ mod calibrate_cli_tests {
 pub mod facade {
     /// The mesh as the plots read it (vertices, edges, P2 dofs), the surface that is drawn and the nodal fields drawn on it.
     pub use femcore::fem_mixed::LagrangeSpace;
-    pub use femcore::fields::{mixed_lagrange_space_for_stride, node_average, node_average_mixed, Display};
+    pub use femcore::fields::{
+        mixed_lagrange_space_for_stride, node_average, node_average_mixed, node_average_mixed_split, Display,
+        SplitDisplay,
+    };
     /// Evaluation of a feature list (what the geometry editor previews).
     pub use femcore::material;
     pub use femcore::mesh::cells::CellType;
