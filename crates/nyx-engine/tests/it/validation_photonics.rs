@@ -5,6 +5,7 @@
 //! - 500x300 nm & 500x220 nm SOI strip waveguides (Chrostowski / Lumerical / MPB `n_eff` and dispersive `n_g`)
 //! - Exact 1D dielectric Bragg stack Bloch band edges `(f_lo, f_hi)`
 //! - 3D subwavelength grating (SWG) waveguide `bloch` (`n_B, n_g`) & leaky radiation loss `alpha`
+//! - Optomechanical nanobeam unit cell of Chan et al. (2012): optical gap at X and mechanical gap over Gamma-X
 
 #[allow(unused_imports)]
 use crate::common;
@@ -32,7 +33,24 @@ use std::f64::consts::PI;
 struct PhotonicsDataset {
     si_on_sapphire_450x230: SosSection,
     soi_wires_1550nm: SoiSection,
+    chan2012_mirror_cell: ChanSection,
     bragg_and_swg_bloch: BraggSwgSection,
+}
+
+#[derive(Deserialize)]
+struct ChanSection {
+    period_m: f64,
+    thickness_m: f64,
+    width_m: f64,
+    hole_along_m: f64,
+    hole_across_m: f64,
+    n_si: f64,
+    c11_pa: f64,
+    c12_pa: f64,
+    c44_pa: f64,
+    rho_kg_m3: f64,
+    optical_targets: Vec<ValidationTarget>,
+    mechanical_targets: Vec<ValidationTarget>,
 }
 
 #[derive(Deserialize)]
@@ -511,4 +529,138 @@ fn bragg_band_edges_swg_3d_bloch_and_leaky_radiation_alpha_vv20() {
         alpha_rad1,
         u_num_two_grid(alpha_rad1, alpha_rad2, 1.5, 2.0),
     );
+}
+
+/// The mirror cell in plan (x across the beam, z along it), cut at the symmetry plane `x = 0`, and swept from mid-plane to the top.
+fn chan_cell(c: &ChanSection, h_si: f64, with_air: bool) -> Engine {
+    let (half_a, half_w, half_t, air) = (0.5 * c.period_m, 0.5 * c.width_m, 0.5 * c.thickness_m, 1.0e-6);
+    let mut e = Engine::new();
+    cmd(&mut e, "project_new", json!({ "title": "Chan 2012 mirror cell", "dim": 2 }));
+    cmd(
+        &mut e,
+        "add_ellipse",
+        json!({ "name": "hole", "center": [0.0, 0.0], "radii": [0.5 * c.hole_across_m, 0.5 * c.hole_along_m] }),
+    );
+    cmd(&mut e, "add_rect", json!({ "name": "strip", "min": [0.0, -half_a], "max": [half_w, half_a] }));
+    cmd(&mut e, "add_difference", json!({ "name": "beam", "a": "strip", "b": ["hole"] }));
+    let mut regions = vec![json!({ "name": "si", "input": "beam" })];
+    let mut layers = vec![json!({ "thickness": half_t, "n": (half_t / h_si).round().max(2.0) as usize })];
+    if with_air {
+        cmd(&mut e, "add_rect", json!({ "name": "cell", "min": [0.0, -half_a], "max": [air, half_a] }));
+        regions.insert(0, json!({ "name": "air", "input": "cell" }));
+        layers.push(json!({ "thickness": 0.2e-6, "n": 3, "fill": "air" }));
+        layers.push(json!({ "thickness": air - half_t - 0.2e-6, "n": 5, "fill": "air" }));
+    }
+    cmd(&mut e, "add_overlay", json!({ "regions": regions }));
+    if with_air {
+        cmd(&mut e, "add_size", json!({ "sel": "region(si)", "h": h_si }));
+    }
+    cmd(
+        &mut e,
+        "add_periodic",
+        json!({ "sel_a": side(-half_a), "sel_b": side(half_a), "translation": [0.0, 0.0, c.period_m] }),
+    );
+    let h = if with_air { 2.5 * h_si } else { h_si };
+    cmd(&mut e, "set_mesh", json!({ "h": h, "sweep": layers, "sweep_axis": "Z", "curved": with_air }));
+    e
+}
+
+fn side(z: f64) -> String {
+    format!("outer & plane(z = {z:e})")
+}
+
+/// Solves and returns the frequencies of the modes, ascending.
+fn frequencies(e: &mut Engine, physics: &str) -> Vec<f64> {
+    cmd(e, "solve_run", json!({}));
+    let info = cmd(e, "result_info", json!({ "physics": physics }));
+    let mut f: Vec<f64> = info[0]["solutions"]
+        .as_array()
+        .expect("solutions")
+        .iter()
+        .map(|s| s["eigenvalue"][0].as_f64().expect("a frequency"))
+        .collect();
+    f.sort_by(f64::total_cmp);
+    f
+}
+
+/// The two quasi-TE modes (even about both symmetry planes) around the optical gap at the zone boundary X.
+fn chan_optical_gap(c: &ChanSection, h_si: f64) -> [f64; 2] {
+    let half_a = 0.5 * c.period_m;
+    let mut e = chan_cell(c, h_si, true);
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({ "physics": "ems", "study": "cavity", "order": 2, "study_params": { "f_search": 1.8e14, "n_modes": 4 } }),
+    );
+    for (region, eps) in [("air", 1.0), ("si", c.n_si * c.n_si)] {
+        cmd(&mut e, "set_material", json!({ "physics": "ems", "region": region, "material": { "eps_r": eps } }));
+    }
+    cmd(&mut e, "add_condition", json!({ "physics": "ems", "on": "zmin", "kind": "pmc", "params": {} }));
+    cmd(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "ems", "on": side(half_a), "kind": "periodic", "params": { "dest": side(-half_a), "phase": PI } }),
+    );
+    let f = frequencies(&mut e, "ems");
+    [f[0], f[1]]
+}
+
+/// Lower and upper edge of the gap between the first and second mechanical band (even about both symmetry planes), and the second band at
+/// Gamma, the breathing mode.
+fn chan_mechanical_gap(c: &ChanSection, h_si: f64) -> [f64; 3] {
+    let half_a = 0.5 * c.period_m;
+    let mut e = chan_cell(c, h_si, false);
+    let toml = format!(
+        "format = 2\nname = \"beam_si\"\nkind = \"semiconductor\"\npoint_group = \"m-3m\"\ndensity = \"{} kg/m^3\"\nsource = \"Chan 2012\"\n\
+         [elastic]\nclass = \"cubic\"\nunit = \"Pa\"\nc11 = {}\nc12 = {}\nc44 = {}\nsource = \"Chan 2012\"\n",
+        c.rho_kg_m3, c.c11_pa, c.c12_pa, c.c44_pa
+    );
+    cmd(&mut e, "add_material", json!({ "name": "beam_si", "toml": toml }));
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({ "physics": "sms", "study": "eigenfrequency", "order": 2, "study_params": { "n_modes": 3, "f_search": 2.0e9 } }),
+    );
+    cmd(&mut e, "set_material", json!({ "physics": "sms", "region": "si", "material": "beam_si" }));
+    for plane in ["outer & plane(x = 0)", "zmin"] {
+        cmd(
+            &mut e,
+            "add_condition",
+            json!({ "physics": "sms", "on": plane, "kind": "symmetry", "params": { "parity": "even" } }),
+        );
+    }
+    cmd(&mut e, "set_param", json!({ "name": "phase", "value": 0.0 }));
+    cmd(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "sms", "on": side(half_a), "kind": "periodic", "params": { "dest": side(-half_a), "phase": "phase" } }),
+    );
+    let (mut lower, mut upper, mut breathing) = (0.0_f64, f64::INFINITY, 0.0);
+    for i in 0..9 {
+        cmd(&mut e, "set_param", json!({ "name": "phase", "value": PI * f64::from(i) / 8.0 }));
+        let f = frequencies(&mut e, "sms");
+        (lower, upper) = (lower.max(f[0]), upper.min(f[1]));
+        if i == 0 {
+            breathing = f[1];
+        }
+    }
+    [lower, upper, breathing]
+}
+
+#[test]
+fn chan2012_nanobeam_cell_optical_and_mechanical_gaps_vv20() {
+    let data: PhotonicsDataset = load_validation_json("photonics_benchmarks.json");
+    let c = &data.chan2012_mirror_cell;
+    let (coarse, fine) = (80e-9, 55e-9);
+    let ratio = coarse / fine;
+    let (o1, o2) = (chan_optical_gap(c, coarse), chan_optical_gap(c, fine));
+    assert_eq!(c.optical_targets.len(), o2.len());
+    for (t, (a, b)) in c.optical_targets.iter().zip(o1.iter().zip(&o2)) {
+        verify_asme_vv20(t, *b, u_num_two_grid(*a, *b, ratio, 2.0));
+    }
+    let (m1, m2) = (chan_mechanical_gap(c, coarse), chan_mechanical_gap(c, fine));
+    assert_eq!(c.mechanical_targets.len(), m2.len());
+    for (t, (a, b)) in c.mechanical_targets.iter().zip(m1.iter().zip(&m2)) {
+        verify_asme_vv20(t, *b, u_num_two_grid(*a, *b, ratio, 2.0));
+    }
 }
