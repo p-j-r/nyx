@@ -1068,6 +1068,7 @@ pub(super) fn build_overlay_mesh_2d_with_sizing(
             &mut edge_h,
             max_dev,
             ov_extent,
+            false,
         );
         let mut children_of: Vec<Vec<(usize, [f64; 2])>> = vec![Vec::new(); nedge];
         for (dst_e, opt) in sync.periodic_copy.iter().enumerate() {

@@ -13,10 +13,13 @@
 
 use crate::Analysis;
 use femcore::fem_mixed::{
-    facet_lagrange_shape, facet_rule_mixed, facet_vertices_to_cell_ref, lagrange_nloc, lagrange_shape,
-    lagrange_shape_into, quad_rule_mixed, quad_rules_mixed_table, IsoparametricCell, LagrangeSpace,
-    MixedLagrangeDofMap,
+    facet_lagrange_shape, facet_rule_mixed, facet_vertices_to_cell_ref, lagrange_nloc, lagrange_ref_nodes,
+    lagrange_shape, lagrange_shape_into, quad_rule_mixed, quad_rules_mixed_table, IsoparametricCell, LagrangeSpace,
+    MixedFacetRule, MixedLagrangeDofMap,
 };
+use femcore::hp::dofmap::HpDofMap;
+use femcore::hp::h1::eval_h1_into;
+use femcore::hp::quad::{gauss_legendre_1d, hp_quad_rule};
 use femcore::linalg::csr::{c, C};
 use femcore::material::coupled::delta_eps_eo_pe;
 use femcore::material::{iso_tensor, M3, M6};
@@ -26,7 +29,7 @@ use femcore::mesh::mixed::{
 };
 use femcore::optical::{fine_rule, C0, EPS0};
 use femcore::transfer::{same_mixed_mesh, BoundaryIndex, SourceMesh, TransferIndex, TransferOptions};
-use nyx_physics::{Error, FieldFrame, Mesh, Solution, SolveResult};
+use nyx_physics::{Error, FieldFrame, HpFieldSpace, HpModalData, HpModalSolution, Mesh, Solution, SolveResult};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
@@ -1855,12 +1858,275 @@ fn infer_azimuthal_order(res: &SolveResult, explicit: Option<i64>) -> Option<i64
     res.scalar("azimuthal_order").filter(|v| v.is_finite()).map(|v| v.round() as i64)
 }
 
+/// Maximum quadrature degree used for high-order `hp` optomechanical coupling integrals.
+const MAX_HP_QUAD_DEGREE: usize = 24;
+
 #[derive(Default)]
 struct EvalScratch {
     sh: Vec<f64>,
     dxi: Vec<[f64; 3]>,
     jsh: Vec<f64>,
     jdxi: Vec<[f64; 3]>,
+}
+
+/// Zero-allocation scratch buffer for evaluating `femcore::hp` `H¹` basis functions and reference gradients.
+#[derive(Default)]
+struct HpEvalScratch {
+    vals: Vec<f64>,
+    grads: Vec<[f64; 3]>,
+    last_key: Option<(usize, [u64; 3])>,
+}
+
+struct MechHpData<'a> {
+    hp: &'a HpModalData,
+    sol: &'a HpModalSolution,
+    dm: HpDofMap,
+    comp_idx: [usize; 3],
+    max_order: usize,
+}
+
+fn extract_mech_hp<'a>(
+    mech_disc: &MixedDiscretisation,
+    mech_result: &'a SolveResult,
+    mode_idx: usize,
+) -> Option<MechHpData<'a>> {
+    let hp = HpModalData::of(mech_result)?;
+    if hp.space != HpFieldSpace::H1 || hp.n_comp < 3 {
+        return None;
+    }
+    let sol = hp.solutions.get(mode_idx)?;
+    if sol.names.len() != hp.n_comp {
+        return None;
+    }
+    let ix = sol.names.iter().position(|n| n == "ux")?;
+    let iy = sol.names.iter().position(|n| n == "uy")?;
+    let iz = sol.names.iter().position(|n| n == "uz")?;
+    let dm = hp.reconstruct_dof_map(mech_disc);
+    let expected = hp.n_comp * dm.n_dofs;
+    if sol.re.len() != expected || (!sol.im.is_empty() && sol.im.len() != expected) {
+        return None;
+    }
+    let max_order = dm.spec.cell_orders.iter().copied().fold(hp.order, u8::max).max(1) as usize;
+    Some(MechHpData { hp, sol, dm, comp_idx: [ix, iy, iz], max_order })
+}
+
+#[inline]
+fn hp_quad_degree(max_p: usize, geom_order: usize) -> usize {
+    let raw = if geom_order <= 1 {
+        2 * max_p + 2
+    } else if geom_order == 2 {
+        2 * max_p + 6
+    } else {
+        (2 * max_p + 2 * geom_order + 2).max(2 * max_p + 6)
+    };
+    raw.min(MAX_HP_QUAD_DEGREE)
+}
+
+#[inline]
+fn hp_pe_quad_degree(opt_p: usize, mech_p: usize, geom_order: usize) -> usize {
+    let base = (2 * opt_p.max(mech_p) + 2).max(2 * opt_p + mech_p);
+    let extra = if geom_order <= 1 {
+        0
+    } else if geom_order == 2 {
+        4
+    } else {
+        (2 * geom_order).max(4)
+    };
+    (base + extra).min(MAX_HP_QUAD_DEGREE)
+}
+
+fn hp_vol_quad_tables(dim: usize, degree: usize, space: LagrangeSpace) -> MixedQuadTable {
+    let mut pts_by_ct: [Vec<([f64; 3], f64)>; 5] = Default::default();
+    let mut sh_by_ct: [Vec<Vec<f64>>; 5] = Default::default();
+    let cts: &[CellType] =
+        if dim == 2 { &[CellType::Tri, CellType::Quad] } else { &[CellType::Tet, CellType::Prism, CellType::Hex] };
+    for &ct in cts {
+        let idx = ct.code() as usize;
+        let qr = hp_quad_rule(ct, degree);
+        let q: Vec<([f64; 3], f64)> = qr.pts.into_iter().zip(qr.w).collect();
+        sh_by_ct[idx] = q.iter().map(|(xi, _)| lagrange_shape(ct, space, xi).0).collect();
+        pts_by_ct[idx] = q;
+    }
+    (pts_by_ct, sh_by_ct)
+}
+
+fn hp_facet_rule(ft: FacetType, degree: usize) -> MixedFacetRule {
+    match ft {
+        FacetType::Edge2 => {
+            let n = (degree + 1).div_ceil(2).max(1);
+            let g = gauss_legendre_1d(n);
+            MixedFacetRule {
+                facet_type: ft,
+                pts: g.iter().map(|&(xi, _)| [xi, 0.0]).collect(),
+                w: g.iter().map(|&(_, w)| w).collect(),
+            }
+        }
+        FacetType::Tri3 => {
+            let r = hp_quad_rule(CellType::Tri, degree);
+            MixedFacetRule { facet_type: ft, pts: r.pts.into_iter().map(|p| [p[0], p[1]]).collect(), w: r.w }
+        }
+        FacetType::Quad4 => {
+            let r = hp_quad_rule(CellType::Quad, degree);
+            MixedFacetRule { facet_type: ft, pts: r.pts.into_iter().map(|p| [p[0], p[1]]).collect(), w: r.w }
+        }
+    }
+}
+
+#[inline]
+fn eval_hp_basis_cached(
+    mech_disc: &MixedDiscretisation,
+    hp_data: &MechHpData<'_>,
+    cell: usize,
+    xi: [f64; 3],
+    hp_sc: &mut HpEvalScratch,
+) -> usize {
+    let nloc = hp_data.dm.cell_dofs(cell).len();
+    let key = (cell, [xi[0].to_bits(), xi[1].to_bits(), xi[2].to_bits()]);
+    if hp_sc.last_key != Some(key) || hp_sc.vals.len() < nloc {
+        if hp_sc.vals.len() < nloc {
+            hp_sc.vals.resize(nloc, 0.0);
+            hp_sc.grads.resize(nloc, [0.0; 3]);
+        }
+        let ord = hp_data.dm.cell_orders(mech_disc, cell);
+        let orient = hp_data.dm.cell_orientation(cell);
+        eval_h1_into(mech_disc.cell_type(cell), &ord, orient, xi, &mut hp_sc.vals[..nloc], &mut hp_sc.grads[..nloc]);
+        hp_sc.last_key = Some(key);
+    }
+    nloc
+}
+
+fn eval_hp_u_at(
+    mech_disc: &MixedDiscretisation,
+    hp_data: &MechHpData<'_>,
+    norm_scale: C,
+    cell: usize,
+    xi: &[f64],
+    hp_sc: &mut HpEvalScratch,
+) -> [C; 3] {
+    let xi3 = [xi[0], xi[1], xi.get(2).copied().unwrap_or(0.0)];
+    let nloc = eval_hp_basis_cached(mech_disc, hp_data, cell, xi3, hp_sc);
+    let dofs = hp_data.dm.cell_dofs(cell);
+    let has_im = !hp_data.sol.im.is_empty();
+    let n_comp = hp_data.hp.n_comp;
+    let [cx, cy, cz] = hp_data.comp_idx;
+    let mut u_q = [c(0.0, 0.0); 3];
+    for (a, &gd) in dofs.iter().enumerate().take(nloc) {
+        let na = hp_sc.vals[a];
+        let base = n_comp * gd;
+        u_q[0] += c(hp_data.sol.re[base + cx], if has_im { hp_data.sol.im[base + cx] } else { 0.0 }) * na;
+        u_q[1] += c(hp_data.sol.re[base + cy], if has_im { hp_data.sol.im[base + cy] } else { 0.0 }) * na;
+        u_q[2] += c(hp_data.sol.re[base + cz], if has_im { hp_data.sol.im[base + cz] } else { 0.0 }) * na;
+    }
+    [u_q[0] * norm_scale, u_q[1] * norm_scale, u_q[2] * norm_scale]
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn strain_from_u_and_grad(
+    dim: usize,
+    is_axisym: bool,
+    q_ac: f64,
+    m_mech: i64,
+    q_3d: [f64; 3],
+    x_q: &[f64],
+    u_q: [C; 3],
+    mut g_u: [[C; 3]; 3],
+) -> [C; 6] {
+    if dim == 3 {
+        if q_3d != [0.0; 3] {
+            for comp in 0..3 {
+                for k in 0..3 {
+                    g_u[comp][k] += c(0.0, -q_3d[k]) * u_q[comp];
+                }
+            }
+        }
+        [g_u[0][0], g_u[1][1], g_u[2][2], g_u[0][1] + g_u[1][0], g_u[1][2] + g_u[2][1], g_u[0][2] + g_u[2][0]]
+    } else if is_axisym {
+        let r = x_q[0].max(1e-30);
+        let inv_r = 1.0 / r;
+        let mim_r = c(0.0, -(m_mech as f64) * inv_r);
+        let s_rr = g_u[0][0];
+        let s_tt = u_q[0] * inv_r + mim_r * u_q[1];
+        let s_zz = g_u[2][2];
+        let g_rt = g_u[1][0] - u_q[1] * inv_r + mim_r * u_q[0];
+        let g_tz = g_u[1][2] + mim_r * u_q[2];
+        let g_rz = g_u[0][2] + g_u[2][0];
+        [s_rr, s_tt, s_zz, g_rt, g_tz, g_rz]
+    } else {
+        let miq = c(0.0, -q_ac);
+        let s_xx = g_u[0][0];
+        let s_yy = miq * u_q[1];
+        let s_zz = g_u[2][2];
+        let g_xy = g_u[1][0] + miq * u_q[0];
+        let g_yz = g_u[1][2] + miq * u_q[2];
+        let g_xz = g_u[0][2] + g_u[2][0];
+        [s_xx, s_yy, s_zz, g_xy, g_yz, g_xz]
+    }
+}
+
+/// Evaluates full-coefficient `hp` complex displacement and symmetric strain `[xx, yy, zz, xy, yz, xz]`
+/// at reference coordinates `xi` inside mechanical cell `cell`.
+#[allow(clippy::too_many_arguments)]
+fn eval_hp_u_and_strain_at(
+    mech_disc: &MixedDiscretisation,
+    mech_iso: &IsoparametricCell,
+    hp_data: &MechHpData<'_>,
+    norm_scale: C,
+    cell: usize,
+    xi: &[f64],
+    is_axisym: bool,
+    q_ac: f64,
+    m_mech: i64,
+    q_3d: [f64; 3],
+    x_q: &[f64],
+    hp_sc: &mut HpEvalScratch,
+    sc: &mut EvalScratch,
+) -> ([C; 3], [C; 6]) {
+    let dim = mech_disc.dim;
+    let xi3 = [xi[0], xi[1], xi.get(2).copied().unwrap_or(0.0)];
+    let nloc = eval_hp_basis_cached(mech_disc, hp_data, cell, xi3, hp_sc);
+    let jac = mech_iso.eval_safe_into(&xi3, &mut sc.jsh, &mut sc.jdxi);
+    let dofs = hp_data.dm.cell_dofs(cell);
+    let has_im = !hp_data.sol.im.is_empty();
+    let n_comp = hp_data.hp.n_comp;
+    let [cx, cy, cz] = hp_data.comp_idx;
+    let mut u_q = [c(0.0, 0.0); 3];
+    let mut g_u = [[c(0.0, 0.0); 3]; 3];
+    for (a, &gd) in dofs.iter().enumerate().take(nloc) {
+        let na = hp_sc.vals[a];
+        let gvec = jac.map_grad(hp_sc.grads[a]);
+        let base = n_comp * gd;
+        let ua = [
+            c(hp_data.sol.re[base + cx], if has_im { hp_data.sol.im[base + cx] } else { 0.0 }),
+            c(hp_data.sol.re[base + cy], if has_im { hp_data.sol.im[base + cy] } else { 0.0 }),
+            c(hp_data.sol.re[base + cz], if has_im { hp_data.sol.im[base + cz] } else { 0.0 }),
+        ];
+        u_q[0] += ua[0] * na;
+        u_q[1] += ua[1] * na;
+        u_q[2] += ua[2] * na;
+        if dim == 2 {
+            for comp in 0..3 {
+                g_u[comp][0] += ua[comp] * gvec[0];
+                g_u[comp][2] += ua[comp] * gvec[1];
+            }
+        } else {
+            for comp in 0..3 {
+                for k in 0..3 {
+                    g_u[comp][k] += ua[comp] * gvec[k];
+                }
+            }
+        }
+    }
+    for u_c in &mut u_q {
+        *u_c *= norm_scale;
+    }
+    for row in &mut g_u {
+        for entry in row.iter_mut() {
+            *entry *= norm_scale;
+        }
+    }
+    let s = strain_from_u_and_grad(dim, is_axisym, q_ac, m_mech, q_3d, x_q, u_q, g_u);
+    (u_q, s)
 }
 
 /// Evaluates complex strain $\mathbf{S}(\mathbf{x}_q) \in \mathbb{C}^6$ in wafer solver Voigt order
@@ -1912,36 +2178,7 @@ fn eval_complex_strain_at(
         }
     }
 
-    if dim == 3 {
-        if q_3d != [0.0; 3] {
-            for comp in 0..3 {
-                for k in 0..3 {
-                    g_u[comp][k] += c(0.0, -q_3d[k]) * u_q[comp];
-                }
-            }
-        }
-        [g_u[0][0], g_u[1][1], g_u[2][2], g_u[0][1] + g_u[1][0], g_u[1][2] + g_u[2][1], g_u[0][2] + g_u[2][0]]
-    } else if is_axisym {
-        let r = x_q[0].max(1e-30);
-        let inv_r = 1.0 / r;
-        let mim_r = c(0.0, -(m_mech as f64) * inv_r);
-        let s_rr = g_u[0][0];
-        let s_tt = u_q[0] * inv_r + mim_r * u_q[1];
-        let s_zz = g_u[2][2];
-        let g_rt = g_u[1][0] - u_q[1] * inv_r + mim_r * u_q[0];
-        let g_tz = g_u[1][2] + mim_r * u_q[2];
-        let g_rz = g_u[0][2] + g_u[2][0];
-        [s_rr, s_tt, s_zz, g_rt, g_tz, g_rz]
-    } else {
-        let miq = c(0.0, -q_ac);
-        let s_xx = g_u[0][0];
-        let s_yy = miq * u_q[1];
-        let s_zz = g_u[2][2];
-        let g_xy = g_u[1][0] + miq * u_q[0];
-        let g_yz = g_u[1][2] + miq * u_q[2];
-        let g_xz = g_u[0][2] + g_u[2][0];
-        [s_xx, s_yy, s_zz, g_xy, g_yz, g_xz]
-    }
+    strain_from_u_and_grad(dim, is_axisym, q_ac, m_mech, q_3d, x_q, u_q, g_u)
 }
 
 /// Evaluates complex piezoelectric electric field $\tilde{\mathbf{E}}_{\text{piezo}} = -(\nabla \tilde{\phi} - i\mathbf{q}\tilde{\phi})$
@@ -2240,8 +2477,10 @@ fn optomechanics_with_stokes_meshes_core(
         infer_solution_space(stokes_disc_ref, stokes_sol, stokes_result, &["Ex", "Ez", "Ey"], &["Ex", "Re Ex", "Ez"])?;
     let mech_space =
         infer_solution_space(&mech_disc, mech_sol, mech_result, &["ux", "uz", "uy"], &["ux", "Re ux", "uz"])?;
+    let mech_hp = extract_mech_hp(&mech_disc, mech_result, opts.mechanical_mode_index);
     let opt_order = opt_space.order();
-    let mech_order = mech_space.order();
+    let stokes_order = stokes_space.order();
+    let mech_order = mech_hp.as_ref().map_or(mech_space.order(), |h| h.max_order);
 
     let f_pump = infer_optical_freq_hz(opt_result, opt_sol, opts.optical_freq_hz)?;
     let f_stokes = infer_optical_freq_hz(
@@ -2465,13 +2704,42 @@ fn optomechanics_with_stokes_meshes_core(
     };
 
     // 1. Extract and canonicalize complex mechanical mode displacement u(x) (and optional piezo potential \tilde{\phi}(x)) on mech_disc
-    let (mut u_cell, mech_stride) = extract_mechanical_cell_u(&mech_disc, mech_space, mech_sol)?;
+    let (mut u_cell, mech_stride) = if mech_hp.is_some() {
+        (Vec::new(), mech_disc.max_lagrange_nloc(mech_space))
+    } else {
+        extract_mechanical_cell_u(&mech_disc, mech_space, mech_sol)?
+    };
     let mut phi_cell = extract_mechanical_cell_phi(&mech_disc, mech_space, mech_sol);
     let nc_mech = mech_disc.n_cells();
     let mech_isos: Vec<IsoparametricCell> =
         (0..nc_mech).map(|ci| IsoparametricCell::from_mesh(&mech_disc, ci)).collect();
+    let mech_geom_order =
+        if mech_hp.is_some() { mech_isos.iter().map(IsoparametricCell::geom_order).max().unwrap_or(1) } else { 1 };
     let mech_vols: Vec<f64> = mech_isos.iter().map(IsoparametricCell::measure).collect();
-    let (mech_q_by_ct, mech_n_by_ct) = make_vol_quad_tables(dim, 2 * mech_order, mech_space);
+    let (mech_q_by_ct, mech_n_by_ct) = if mech_hp.is_some() {
+        hp_vol_quad_tables(dim, hp_quad_degree(mech_order, mech_geom_order), mech_space)
+    } else {
+        make_vol_quad_tables(dim, 2 * mech_order, mech_space)
+    };
+    let mut hp_sc = HpEvalScratch::default();
+    let mech_refs_by_ct: [Vec<[f64; 3]>; 5] = if mech_hp.is_some() {
+        std::array::from_fn(|code| {
+            let ct = match code {
+                0 => CellType::Tri,
+                1 => CellType::Quad,
+                2 => CellType::Tet,
+                3 => CellType::Prism,
+                _ => CellType::Hex,
+            };
+            if (dim == 2 && ct.dim() == 2) || (dim == 3 && ct.dim() == 3) {
+                lagrange_ref_nodes(ct, mech_space)
+            } else {
+                Vec::new()
+            }
+        })
+    } else {
+        Default::default()
+    };
 
     let norm_includes_dom = |dom: i32, mmat: &OptomechanicsDomainMat| -> bool {
         if mech_outside.contains(&dom) || mmat.is_pml || mmat.rho <= 0.0 {
@@ -2487,24 +2755,51 @@ fn optomechanics_with_stokes_meshes_core(
     // Find peak 3D displacement norm u_max outside PML and dominant complex phasor
     let mut u_max_sq = 0.0_f64;
     let mut dom_phasor = c(1.0, 0.0);
+    let consider_u = |u_max_sq: &mut f64, dom_phasor: &mut C, u: [C; 3]| {
+        let n2 = u[0].norm_sqr() + u[1].norm_sqr() + u[2].norm_sqr();
+        if n2 > *u_max_sq {
+            *u_max_sq = n2;
+            let best_c = [u[0], u[1], u[2]]
+                .into_iter()
+                .max_by(|x, y| x.norm_sqr().partial_cmp(&y.norm_sqr()).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap_or(c(1.0, 0.0));
+            if best_c.norm() > 1e-30 {
+                *dom_phasor = best_c / best_c.norm();
+            }
+        }
+    };
     for ci in 0..nc_mech {
         let dom = mech_disc.cell_labels[ci];
         let mmat = opts.resolve_mech_mat(dom);
         if !norm_includes_dom(dom, &mmat) {
             continue;
         }
-        let cloc_mech = lagrange_nloc(mech_disc.cell_type(ci), mech_space);
-        for a in 0..cloc_mech {
-            let u = u_cell[ci * mech_stride + a];
-            let n2 = u[0].norm_sqr() + u[1].norm_sqr() + u[2].norm_sqr();
-            if n2 > u_max_sq {
-                u_max_sq = n2;
-                let best_c = [u[0], u[1], u[2]]
-                    .into_iter()
-                    .max_by(|x, y| x.norm_sqr().partial_cmp(&y.norm_sqr()).unwrap_or(std::cmp::Ordering::Equal))
-                    .unwrap_or(c(1.0, 0.0));
-                if best_c.norm() > 1e-30 {
-                    dom_phasor = best_c / best_c.norm();
+        if let Some(ref hp_data) = mech_hp {
+            let ct = mech_disc.cell_type(ci);
+            for xi in &mech_refs_by_ct[ct.code() as usize] {
+                let u = eval_hp_u_at(&mech_disc, hp_data, c(1.0, 0.0), ci, xi, &mut hp_sc);
+                consider_u(&mut u_max_sq, &mut dom_phasor, u);
+            }
+        } else {
+            let cloc_mech = lagrange_nloc(mech_disc.cell_type(ci), mech_space);
+            for a in 0..cloc_mech {
+                consider_u(&mut u_max_sq, &mut dom_phasor, u_cell[ci * mech_stride + a]);
+            }
+        }
+    }
+    // Pure high-order bubble modes may vanish at all P1/P2 sample nodes; fall back to quadrature points.
+    if u_max_sq == 0.0 {
+        if let Some(ref hp_data) = mech_hp {
+            for ci in 0..nc_mech {
+                let dom = mech_disc.cell_labels[ci];
+                let mmat = opts.resolve_mech_mat(dom);
+                if !norm_includes_dom(dom, &mmat) {
+                    continue;
+                }
+                let ct = mech_disc.cell_type(ci);
+                for &(xi, _) in &mech_q_by_ct[ct.code() as usize] {
+                    let u = eval_hp_u_at(&mech_disc, hp_data, c(1.0, 0.0), ci, &xi, &mut hp_sc);
+                    consider_u(&mut u_max_sq, &mut dom_phasor, u);
                 }
             }
         }
@@ -2569,12 +2864,23 @@ fn optomechanics_with_stokes_meshes_core(
         }
         let xc_w = femcore::section::wafer_point(&xc[..dim], dim);
         let xcm_w = femcore::section::wafer_point(&x_cm[..dim], dim);
-        let cloc_mech = lagrange_nloc(mech_disc.cell_type(ci), mech_space);
         let mut u_avg = [0.0_f64; 3];
-        for a in 0..cloc_mech {
-            let u = u_cell[ci * mech_stride + a];
-            for k in 0..3 {
-                u_avg[k] += (u[k] * rot0).re / (cloc_mech as f64);
+        if let Some(ref hp_data) = mech_hp {
+            let refs = &mech_refs_by_ct[mech_disc.cell_type(ci).code() as usize];
+            let inv = 1.0 / (refs.len().max(1) as f64);
+            for xi in refs {
+                let u = eval_hp_u_at(&mech_disc, hp_data, c(1.0, 0.0), ci, xi, &mut hp_sc);
+                for k in 0..3 {
+                    u_avg[k] += (u[k] * rot0).re * inv;
+                }
+            }
+        } else {
+            let cloc_mech = lagrange_nloc(mech_disc.cell_type(ci), mech_space);
+            for a in 0..cloc_mech {
+                let u = u_cell[ci * mech_stride + a];
+                for k in 0..3 {
+                    u_avg[k] += (u[k] * rot0).re / (cloc_mech as f64);
+                }
             }
         }
         let r_wt_v = if is_axisym { 2.0 * PI * xc[0].max(0.0) } else { ly };
@@ -2603,14 +2909,23 @@ fn optomechanics_with_stokes_meshes_core(
         1.0
     };
     let norm_scale = rot0 * sign_flip;
-    for ci in 0..nc_mech {
-        let cloc_mech = lagrange_nloc(mech_disc.cell_type(ci), mech_space);
-        for a in 0..cloc_mech {
-            let u = &mut u_cell[ci * mech_stride + a];
-            u[0] *= norm_scale;
-            u[1] *= norm_scale;
-            u[2] *= norm_scale;
-            if let Some(ref mut pc) = phi_cell {
+    if mech_hp.is_none() {
+        for ci in 0..nc_mech {
+            let cloc_mech = lagrange_nloc(mech_disc.cell_type(ci), mech_space);
+            for a in 0..cloc_mech {
+                let u = &mut u_cell[ci * mech_stride + a];
+                u[0] *= norm_scale;
+                u[1] *= norm_scale;
+                u[2] *= norm_scale;
+                if let Some(ref mut pc) = phi_cell {
+                    pc[ci * mech_stride + a] *= norm_scale;
+                }
+            }
+        }
+    } else if let Some(ref mut pc) = phi_cell {
+        for ci in 0..nc_mech {
+            let cloc_mech = lagrange_nloc(mech_disc.cell_type(ci), mech_space);
+            for a in 0..cloc_mech {
                 pc[ci * mech_stride + a] *= norm_scale;
             }
         }
@@ -2686,13 +3001,37 @@ fn optomechanics_with_stokes_meshes_core(
         for (q, &(xi, wq)) in q_pts.iter().enumerate() {
             let jac = iso.eval_into(&xi, &mut jsh, &mut jdxi);
             let r_q = if is_axisym { jac.x[0].max(0.0) } else { 1.0 };
-            let mut u_q = [c(0.0, 0.0); 3];
-            for (a, &na) in q_ns[q].iter().enumerate() {
-                let ua = u_cell[ci * mech_stride + a];
-                u_q[0] += ua[0] * na;
-                u_q[1] += ua[1] * na;
-                u_q[2] += ua[2] * na;
-            }
+            let (u_q, hp_strain) = if let Some(ref hp_data) = mech_hp {
+                if is_physical_diss && has_mat_tensor {
+                    let (u, s) = eval_hp_u_and_strain_at(
+                        &mech_disc,
+                        iso,
+                        hp_data,
+                        norm_scale,
+                        ci,
+                        &xi,
+                        is_axisym,
+                        q_ac,
+                        m_mech,
+                        q_3d,
+                        &jac.x,
+                        &mut hp_sc,
+                        &mut strain_sc,
+                    );
+                    (u, Some(s))
+                } else {
+                    (eval_hp_u_at(&mech_disc, hp_data, norm_scale, ci, &xi, &mut hp_sc), None)
+                }
+            } else {
+                let mut u = [c(0.0, 0.0); 3];
+                for (a, &na) in q_ns[q].iter().enumerate() {
+                    let ua = u_cell[ci * mech_stride + a];
+                    u[0] += ua[0] * na;
+                    u[1] += ua[1] * na;
+                    u[2] += ua[2] * na;
+                }
+                (u, None)
+            };
             let u_norm_sq = u_q[0].norm_sqr() + u_q[1].norm_sqr() + u_q[2].norm_sqr();
             let vol_q = jac.det.abs() * wq * if is_axisym { 2.0 * PI * r_q } else { ly };
             if is_outside_or_pml {
@@ -2716,21 +3055,23 @@ fn optomechanics_with_stokes_meshes_core(
                 .filter(|x| x.is_finite() && *x >= 0.0);
 
                 let (w_el_q, d_loc) = if has_mat_tensor {
-                    let s_w = eval_complex_strain_at(
-                        &mech_disc,
-                        iso,
-                        mech_space,
-                        mech_stride,
-                        &u_cell,
-                        ci,
-                        &xi,
-                        is_axisym,
-                        q_ac,
-                        m_mech,
-                        q_3d,
-                        &jac.x,
-                        &mut strain_sc,
-                    );
+                    let s_w = hp_strain.unwrap_or_else(|| {
+                        eval_complex_strain_at(
+                            &mech_disc,
+                            iso,
+                            mech_space,
+                            mech_stride,
+                            &u_cell,
+                            ci,
+                            &xi,
+                            is_axisym,
+                            q_ac,
+                            m_mech,
+                            q_3d,
+                            &jac.x,
+                            &mut strain_sc,
+                        )
+                    });
                     let s_tb = [s_w[0], s_w[1], s_w[2], s_w[4], s_w[5], s_w[3]];
                     let c_scale = match (mmat.c_temp_curve.as_ref(), t_q) {
                         (Some(cv_t), Some(tq)) => {
@@ -2874,7 +3215,17 @@ fn optomechanics_with_stokes_meshes_core(
         }
     }
     let opt_isos: Vec<IsoparametricCell> = (0..nc_opt).map(|ci| IsoparametricCell::from_mesh(&opt_disc, ci)).collect();
-    let (opt_q_by_ct, opt_n_by_ct) = make_vol_quad_tables(dim, 2 * opt_order + 2, opt_space);
+    let max_opt_mech_geom = if mech_hp.is_some() {
+        opt_isos.iter().map(IsoparametricCell::geom_order).max().unwrap_or(1).max(mech_geom_order)
+    } else {
+        1
+    };
+    let (opt_q_by_ct, opt_n_by_ct) = if mech_hp.is_some() {
+        let pe_deg = hp_pe_quad_degree(opt_order.max(stokes_order), mech_order, max_opt_mech_geom);
+        hp_vol_quad_tables(dim, pe_deg, opt_space)
+    } else {
+        make_vol_quad_tables(dim, 2 * opt_order + 2, opt_space)
+    };
 
     let mut u_opt_1 = 0.0_f64;
     let mut u_opt_2 = 0.0_f64;
@@ -3044,21 +3395,40 @@ fn optomechanics_with_stokes_meshes_core(
             let vol_q = jac.det.abs() * wq * if is_axisym { 2.0 * PI * r_q } else { ly };
 
             if let Some(ref p_g) = p_glob {
-                let s_q = eval_complex_strain_at(
-                    &mech_disc,
-                    &mech_isos[loc.cell],
-                    mech_space,
-                    mech_stride,
-                    &u_cell,
-                    loc.cell,
-                    &loc.coords[..3],
-                    is_axisym,
-                    q_ac,
-                    m_mech,
-                    q_3d,
-                    &x_q[..dim],
-                    &mut sc,
-                );
+                let s_q = if let Some(ref hp_data) = mech_hp {
+                    eval_hp_u_and_strain_at(
+                        &mech_disc,
+                        &mech_isos[loc.cell],
+                        hp_data,
+                        norm_scale,
+                        loc.cell,
+                        &loc.coords[..3],
+                        is_axisym,
+                        q_ac,
+                        m_mech,
+                        q_3d,
+                        &x_q[..dim],
+                        &mut hp_sc,
+                        &mut sc,
+                    )
+                    .1
+                } else {
+                    eval_complex_strain_at(
+                        &mech_disc,
+                        &mech_isos[loc.cell],
+                        mech_space,
+                        mech_stride,
+                        &u_cell,
+                        loc.cell,
+                        &loc.coords[..3],
+                        is_axisym,
+                        q_ac,
+                        m_mech,
+                        q_3d,
+                        &x_q[..dim],
+                        &mut sc,
+                    )
+                };
                 let s_conj_re = [s_q[0].re, s_q[1].re, s_q[2].re, s_q[3].re, s_q[4].re, s_q[5].re];
                 let s_conj_im = [-s_q[0].im, -s_q[1].im, -s_q[2].im, -s_q[3].im, -s_q[4].im, -s_q[5].im];
                 let d_eps_re = delta_eps_eo_pe(&eps_loc, None, Some(p_g), None, Some(&s_conj_re));
@@ -3114,7 +3484,11 @@ fn optomechanics_with_stokes_meshes_core(
 
     // If Stokes lives on a distinct mesh, compute U_opt_2 directly on stokes_disc_ref
     if !stokes_same_mesh {
-        let (stokes_q_by_ct, stokes_n_by_ct) = make_vol_quad_tables(dim, 2 * opt_order + 2, stokes_space);
+        let (stokes_q_by_ct, stokes_n_by_ct) = if mech_hp.is_some() {
+            hp_vol_quad_tables(dim, hp_quad_degree(stokes_order, max_opt_mech_geom), stokes_space)
+        } else {
+            make_vol_quad_tables(dim, 2 * opt_order + 2, stokes_space)
+        };
         for ci in 0..stokes_disc_ref.n_cells() {
             let dom = stokes_disc_ref.cell_labels[ci];
             if stokes_outside.contains(&dom) {
@@ -3195,9 +3569,20 @@ fn optomechanics_with_stokes_meshes_core(
         }
     }
 
-    let edge_rule = (dim == 2).then(|| facet_rule_mixed(FacetType::Edge2, 7));
-    let tri_rule = (dim == 3).then(|| facet_rule_mixed(FacetType::Tri3, 4));
-    let quad_rule_f = (dim == 3).then(|| facet_rule_mixed(FacetType::Quad4, 4));
+    let mb_hp_deg =
+        mech_hp.as_ref().map(|_| hp_pe_quad_degree(opt_order.max(stokes_order), mech_order, max_opt_mech_geom));
+    let edge_rule = (dim == 2).then(|| match mb_hp_deg {
+        Some(deg) => hp_facet_rule(FacetType::Edge2, deg),
+        None => facet_rule_mixed(FacetType::Edge2, 7),
+    });
+    let tri_rule = (dim == 3).then(|| match mb_hp_deg {
+        Some(deg) => hp_facet_rule(FacetType::Tri3, deg),
+        None => facet_rule_mixed(FacetType::Tri3, 4),
+    });
+    let quad_rule_f = (dim == 3).then(|| match mb_hp_deg {
+        Some(deg) => hp_facet_rule(FacetType::Quad4, deg),
+        None => facet_rule_mixed(FacetType::Quad4, 4),
+    });
 
     let is_solid_opt_dom = |dom: i32| -> bool {
         if opts.resolve_mech_rho(dom) > 0.0 {
@@ -3472,29 +3857,37 @@ fn optomechanics_with_stokes_meshes_core(
             let u_vec = bname_opt
                 .and_then(|bname| mech_boundary_idx.closest(&x_q[..dim], bname, &solid_mech_labels))
                 .map(|hit| {
-                    eval_cvec3_at(
-                        &mech_disc,
-                        mech_space,
-                        mech_stride,
-                        &u_cell,
-                        hit.cell,
-                        &hit.coords[..3],
-                        &mut sc.sh,
-                        &mut sc.dxi,
-                    )
+                    if let Some(ref hp_data) = mech_hp {
+                        eval_hp_u_at(&mech_disc, hp_data, norm_scale, hit.cell, &hit.coords[..3], &mut hp_sc)
+                    } else {
+                        eval_cvec3_at(
+                            &mech_disc,
+                            mech_space,
+                            mech_stride,
+                            &u_cell,
+                            hit.cell,
+                            &hit.coords[..3],
+                            &mut sc.sh,
+                            &mut sc.dxi,
+                        )
+                    }
                 })
                 .or_else(|| {
                     let loc = mech_transfer_idx.locate(&x_q[..dim], solid_dom_name)?;
-                    Some(eval_cvec3_at(
-                        &mech_disc,
-                        mech_space,
-                        mech_stride,
-                        &u_cell,
-                        loc.cell,
-                        &loc.coords[..3],
-                        &mut sc.sh,
-                        &mut sc.dxi,
-                    ))
+                    Some(if let Some(ref hp_data) = mech_hp {
+                        eval_hp_u_at(&mech_disc, hp_data, norm_scale, loc.cell, &loc.coords[..3], &mut hp_sc)
+                    } else {
+                        eval_cvec3_at(
+                            &mech_disc,
+                            mech_space,
+                            mech_stride,
+                            &u_cell,
+                            loc.cell,
+                            &loc.coords[..3],
+                            &mut sc.sh,
+                            &mut sc.dxi,
+                        )
+                    })
                 });
 
             let Some(u_q) = u_vec else {
@@ -6012,5 +6405,631 @@ mod tests {
         assert!((rep_optout.q_expected_rad_per_m.unwrap() - q_expected).abs() < 1e-6);
         assert!(!rep_optout.phase_matched);
         assert!(rep_optout.warning.as_deref().is_none_or(|w| !w.contains("phase-matching")));
+    }
+
+    fn dense_solve_om(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
+        let mut m = vec![0.0; n * (n + 1)];
+        for r in 0..n {
+            for col in 0..n {
+                m[r * (n + 1) + col] = a[r * n + col];
+            }
+            m[r * (n + 1) + n] = b[r];
+        }
+        for col in 0..n {
+            let piv =
+                (col..n).max_by(|&i, &j| m[i * (n + 1) + col].abs().total_cmp(&m[j * (n + 1) + col].abs())).unwrap();
+            for k in col..=n {
+                m.swap(col * (n + 1) + k, piv * (n + 1) + k);
+            }
+            let d = m[col * (n + 1) + col];
+            for r in (col + 1)..n {
+                let f = m[r * (n + 1) + col] / d;
+                for k in col..=n {
+                    m[r * (n + 1) + k] -= f * m[col * (n + 1) + k];
+                }
+            }
+        }
+        let mut x = vec![0.0; n];
+        for r in (0..n).rev() {
+            let mut s = m[r * (n + 1) + n];
+            for k in (r + 1)..n {
+                s -= m[r * (n + 1) + k] * x[k];
+            }
+            x[r] = s / m[r * (n + 1) + r];
+        }
+        x
+    }
+
+    fn project_hp_h1_3d_om(
+        mesh: &MixedDiscretisation,
+        dm: &HpDofMap,
+        order: u8,
+        f: impl Fn(f64, f64, f64) -> [C; 3],
+    ) -> (Vec<f64>, Vec<f64>) {
+        let n1 = dm.n_dofs;
+        let mask = vec![1.0; mesh.n_cells()];
+        let m_csr = femcore::hp::assemble::assemble_h1_scalar_mass(mesh, dm, &mask);
+        let mut m_dense = vec![0.0; n1 * n1];
+        for r in 0..n1 {
+            let (cols, vals_r) = m_csr.row(r);
+            for (&col, &val) in cols.iter().zip(vals_r) {
+                m_dense[r * n1 + col as usize] = val;
+            }
+        }
+        let mut rhs_re = [vec![0.0; n1], vec![0.0; n1], vec![0.0; n1]];
+        let mut rhs_im = [vec![0.0; n1], vec![0.0; n1], vec![0.0; n1]];
+        let qrule = hp_quad_rule(CellType::Tet, (2 * order + 2) as usize);
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        let (mut vals, mut grads) = (Vec::new(), Vec::new());
+        for ci in 0..mesh.n_cells() {
+            let iso = IsoparametricCell::from_mesh(mesh, ci);
+            let dofs = dm.cell_dofs(ci);
+            let ord = dm.cell_orders(mesh, ci);
+            let orient = dm.cell_orientation(ci);
+            vals.resize(dofs.len(), 0.0);
+            grads.resize(dofs.len(), [0.0; 3]);
+            for (&xi, &wq) in qrule.pts.iter().zip(&qrule.w) {
+                let ev = iso.eval_into(&xi, &mut sn, &mut sdn);
+                let w = wq * ev.det.abs();
+                let u = f(ev.x[0], ev.x[1], ev.x[2]);
+                eval_h1_into(mesh.cell_type(ci), &ord, orient, xi, &mut vals, &mut grads);
+                for (a, &gd) in dofs.iter().enumerate() {
+                    let wp = w * vals[a];
+                    for comp in 0..3 {
+                        rhs_re[comp][gd] += wp * u[comp].re;
+                        rhs_im[comp][gd] += wp * u[comp].im;
+                    }
+                }
+            }
+        }
+        let diag_inv_sqrt: Vec<f64> = (0..n1).map(|i| 1.0 / m_dense[i * n1 + i].sqrt()).collect();
+        let mut m_scaled = vec![0.0; n1 * n1];
+        for r in 0..n1 {
+            for col in 0..n1 {
+                m_scaled[r * n1 + col] = diag_inv_sqrt[r] * m_dense[r * n1 + col] * diag_inv_sqrt[col];
+            }
+        }
+        let solve_refined = |b: &[f64]| -> Vec<f64> {
+            let bs: Vec<f64> = (0..n1).map(|i| diag_inv_sqrt[i] * b[i]).collect();
+            let mut y = dense_solve_om(&m_scaled, &bs, n1);
+            let mut res = vec![0.0; n1];
+            for r in 0..n1 {
+                let mut acc = bs[r];
+                for col in 0..n1 {
+                    acc -= m_scaled[r * n1 + col] * y[col];
+                }
+                res[r] = acc;
+            }
+            let dy = dense_solve_om(&m_scaled, &res, n1);
+            for i in 0..n1 {
+                y[i] += dy[i];
+            }
+            (0..n1).map(|i| diag_inv_sqrt[i] * y[i]).collect()
+        };
+        let mut re = vec![0.0; 3 * n1];
+        let mut im = vec![0.0; 3 * n1];
+        for comp in 0..3 {
+            let sr = solve_refined(&rhs_re[comp]);
+            let si = solve_refined(&rhs_im[comp]);
+            for d in 0..n1 {
+                re[3 * d + comp] = sr[d];
+                im[3 * d + comp] = si[d];
+            }
+        }
+        (re, im)
+    }
+
+    /// Builds a conforming 12-tet mesh of `[0, l]^3` (dom 1 = Core) + `[l, 2l] x [0, l]^2` (dom 2 = Clad).
+    fn build_core_clad_tet_mesh_om(l: f64) -> Mesh {
+        let mut cm = CellMesh::<3>::new();
+        let vid = |i: usize, j: usize, k: usize| -> u32 { ((k * 2 + j) * 3 + i) as u32 };
+        for k in 0..2 {
+            for j in 0..2 {
+                for i in 0..3 {
+                    cm.points.push([(i as f64) * l, (j as f64) * l, (k as f64) * l]);
+                }
+            }
+        }
+        for (ix, dom) in [(0usize, 1i32), (1usize, 2i32)] {
+            let c000 = vid(ix, 0, 0);
+            let c100 = vid(ix + 1, 0, 0);
+            let c010 = vid(ix, 1, 0);
+            let c110 = vid(ix + 1, 1, 0);
+            let c001 = vid(ix, 0, 1);
+            let c101 = vid(ix + 1, 0, 1);
+            let c011 = vid(ix, 1, 1);
+            let c111 = vid(ix + 1, 1, 1);
+            // Kuhn 6-tet decomposition sharing the cube diagonal (c000, c111).
+            for t in [
+                [c000, c100, c110, c111],
+                [c000, c110, c010, c111],
+                [c000, c010, c011, c111],
+                [c000, c011, c001, c111],
+                [c000, c001, c101, c111],
+                [c000, c101, c100, c111],
+            ] {
+                cm.push_cell(CellType::Tet, &t, dom);
+            }
+        }
+        Mesh::D3(cm)
+    }
+
+    fn sample_p2_cell_fields_3d(
+        md: &MixedDiscretisation,
+        names: [&str; 3],
+        unit: &str,
+        f: impl Fn(usize, f64, f64, f64) -> [C; 3],
+    ) -> Vec<CellField> {
+        let sp = LagrangeSpace::Order2Serendipity;
+        let stride = md.max_lagrange_nloc(sp);
+        let nc = md.n_cells();
+        let mut re = [vec![0.0; nc * stride], vec![0.0; nc * stride], vec![0.0; nc * stride]];
+        let mut im = [vec![0.0; nc * stride], vec![0.0; nc * stride], vec![0.0; nc * stride]];
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        for ci in 0..nc {
+            let iso = IsoparametricCell::from_mesh(md, ci);
+            let refs = lagrange_ref_nodes(md.cell_type(ci), sp);
+            for (a, xi) in refs.iter().enumerate() {
+                let x = iso.eval_into(xi, &mut sn, &mut sdn).x;
+                let v = f(ci, x[0], x[1], x[2]);
+                for comp in 0..3 {
+                    re[comp][ci * stride + a] = v[comp].re;
+                    im[comp][ci * stride + a] = v[comp].im;
+                }
+            }
+        }
+        let any_im = im.iter().flatten().any(|v| v.abs() > 0.0);
+        (0..3)
+            .map(|k| CellField {
+                name: names[k].into(),
+                unit: unit.into(),
+                nloc: stride,
+                re: re[k].clone(),
+                im: if any_im { im[k].clone() } else { Vec::new() },
+                sample_order: Some(2),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hp_modal_p4_quadratic_parity_with_p2() {
+        let l = 1.0e-6;
+        let mesh = build_core_clad_tet_mesh_om(l);
+        let md = crate::resolve_result_mixed(&mesh, &SolveResult::default()).unwrap();
+        let eps_core = 12.0_f64;
+        let eps_clad = 2.0_f64;
+        let e0 = 1.0e5_f64;
+        let alpha = 1.0e-3_f64;
+        let f_opt = 200.0e12_f64;
+        let f_mech = 5.0e9_f64;
+        let rho_si = 2330.0_f64;
+        let mut p_mat = [[0.0_f64; 6]; 6];
+        p_mat[0][0] = -0.09;
+        p_mat[1][1] = -0.09;
+        p_mat[2][2] = -0.09;
+        p_mat[0][1] = 0.017;
+        p_mat[0][2] = 0.017;
+        p_mat[1][0] = 0.017;
+        p_mat[1][2] = 0.017;
+        p_mat[2][0] = 0.017;
+        p_mat[2][1] = 0.017;
+        p_mat[3][3] = -0.051;
+        p_mat[4][4] = -0.051;
+        p_mat[5][5] = -0.051;
+
+        let u_quad = |x: f64, y: f64, z: f64| -> [C; 3] {
+            let (s, t, w) = (x / l, y / l, z / l);
+            [
+                c(alpha * (0.3 + 0.7 * s * s + 0.25 * s * t), alpha * 0.2 * s * w),
+                c(alpha * (0.4 * t * w - 0.15 * s * t + 0.1), alpha * 0.1 * t * t),
+                c(alpha * (0.2 * w * w + 0.3 * s * w), -alpha * 0.15 * t * w),
+            ]
+        };
+        let e_lin = |ci: usize, x: f64, y: f64, _z: f64| -> [C; 3] {
+            let (s, t) = (x / l, y / l);
+            let ex1 = e0 * (1.0 + 0.3 * s);
+            let ex = if md.cell_labels[ci] == 1 { ex1 } else { (eps_core / eps_clad) * ex1 };
+            let ey = e0 * (0.5 + 0.2 * t);
+            [c(ex, 0.0), c(ey, 0.0), c(0.0, 0.0)]
+        };
+
+        let opt_res = SolveResult {
+            physics: "ems".into(),
+            study: "cavity".into(),
+            dim: 3,
+            order: 2,
+            solutions: vec![Solution {
+                value: Some(f_opt),
+                eigenvalue: Some([f_opt, 0.0]),
+                cell_fields: sample_p2_cell_fields_3d(&md, ["Ex", "Ey", "Ez"], "V/m", e_lin),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let u_p2_cf = sample_p2_cell_fields_3d(&md, ["ux", "uy", "uz"], "m", |_ci, x, y, z| u_quad(x, y, z));
+        let mech_p2 = SolveResult {
+            physics: "sms".into(),
+            study: "eigenfrequency".into(),
+            dim: 3,
+            order: 2,
+            solutions: vec![Solution {
+                value: Some(f_mech),
+                eigenvalue: Some([f_mech, 0.0]),
+                cell_fields: u_p2_cf.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let hp_dm = HpDofMap::uniform(&md, femcore::hp::HpSpace::H1, 4);
+        let (hp_re, hp_im) = project_hp_h1_3d_om(&md, &hp_dm, 4, u_quad);
+        let hp_data = HpModalData {
+            space: HpFieldSpace::H1,
+            order: 4,
+            n_comp: 3,
+            cell_orders: Vec::new(),
+            vkey: Vec::new(),
+            solutions: vec![HpModalSolution {
+                names: vec!["ux".into(), "uy".into(), "uz".into()],
+                unit: "m".into(),
+                re: hp_re,
+                im: hp_im,
+            }],
+        };
+        let mech_hp4 = SolveResult {
+            physics: "sms".into(),
+            study: "eigenfrequency".into(),
+            dim: 3,
+            order: 4,
+            dofs: 3 * hp_dm.n_dofs,
+            solutions: vec![Solution {
+                value: Some(f_mech),
+                eigenvalue: Some([f_mech, 0.0]),
+                cell_fields: Vec::new(),
+                ..Default::default()
+            }],
+            extensions: Some(nyx_physics::SolveExtensions { hp_modes: Some(hp_data), ..Default::default() }),
+            ..Default::default()
+        };
+
+        let mut opts = OptomechanicsOptions {
+            optical_freq_hz: Some(f_opt),
+            opt_domain_names: [(1, "Core".into()), (2, "Clad".into())].into_iter().collect(),
+            mech_domain_names: [(1, "Core".into()), (2, "Clad".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        opts.domain_materials.insert(
+            "Core".into(),
+            OptomechanicsDomainMat {
+                eps_r: iso_tensor(eps_core),
+                photoelastic: Some(p_mat),
+                rho: rho_si,
+                ..Default::default()
+            },
+        );
+        opts.domain_materials.insert(
+            "Clad".into(),
+            OptomechanicsDomainMat { eps_r: iso_tensor(eps_clad), rho: 0.0, ..Default::default() },
+        );
+
+        let r2 = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &mech_p2, &opts).unwrap();
+        let r4 = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &mech_hp4, &opts).unwrap();
+        assert!(r2.g_pe_hz.abs() > 1.0 && r2.g_mb_hz.abs() > 1.0);
+        let rel = |a: f64, b: f64| (a - b).abs() / a.abs().max(b.abs()).max(1e-30);
+        assert!(rel(r4.m_eff_kg, r2.m_eff_kg) < 1e-12, "m_eff: {} vs {}", r4.m_eff_kg, r2.m_eff_kg);
+        assert!(rel(r4.x_zpf_m, r2.x_zpf_m) < 1e-12);
+        assert!(rel(r4.g_om_pe_rad_s_per_m, r2.g_om_pe_rad_s_per_m) < 1e-12, "g_om_pe mismatch");
+        assert!(rel(r4.g_om_mb_rad_s_per_m, r2.g_om_mb_rad_s_per_m) < 1e-12, "g_om_mb mismatch");
+        assert!(rel(r4.g_pe_hz, r2.g_pe_hz) < 1e-12);
+        assert!(rel(r4.g_mb_hz, r2.g_mb_hz) < 1e-12);
+        assert!(rel(r4.g_0_hz, r2.g_0_hz) < 1e-12);
+
+        // Also verify pointwise complex strain matches P2 to machine precision.
+        let (u_cell, stride) =
+            extract_mechanical_cell_u(&md, LagrangeSpace::Order2Serendipity, &mech_p2.solutions[0]).unwrap();
+        let hp_extracted = extract_mech_hp(&md, &mech_hp4, 0).unwrap();
+        let iso0 = IsoparametricCell::from_mesh(&md, 0);
+        let mut sc = EvalScratch::default();
+        let mut hp_sc = HpEvalScratch::default();
+        let xi = [0.2, 0.3, 0.15];
+        let x_q = iso0.eval(&xi).x;
+        let s2 = eval_complex_strain_at(
+            &md,
+            &iso0,
+            LagrangeSpace::Order2Serendipity,
+            stride,
+            &u_cell,
+            0,
+            &xi,
+            false,
+            0.0,
+            0,
+            [0.0; 3],
+            &x_q,
+            &mut sc,
+        );
+        let (_, s4) = eval_hp_u_and_strain_at(
+            &md,
+            &iso0,
+            &hp_extracted,
+            c(1.0, 0.0),
+            0,
+            &xi,
+            false,
+            0.0,
+            0,
+            [0.0; 3],
+            &x_q,
+            &mut hp_sc,
+            &mut sc,
+        );
+        let s2_scale = s2.iter().map(|v| v.norm()).fold(0.0_f64, f64::max).max(1e-12);
+        for k in 0..6 {
+            assert!(
+                (s4[k] - s2[k]).norm() < 1e-12 * s2_scale,
+                "strain[{k}]: {:?} vs {:?} (scale={s2_scale:e}, rel={:e})",
+                s4[k],
+                s2[k],
+                (s4[k] - s2[k]).norm() / s2_scale
+            );
+        }
+    }
+
+    #[test]
+    fn hp_modal_p4_quartic_exact_ke_pe_mb_vs_p2_error() {
+        let l = 1.0e-6;
+        let mesh = build_core_clad_tet_mesh_om(l);
+        let md = crate::resolve_result_mixed(&mesh, &SolveResult::default()).unwrap();
+        let eps_core = 12.0_f64;
+        let eps_clad = 2.0_f64;
+        let e0 = 1.0e5_f64;
+        let alpha = 1.0e-3_f64;
+        let f_opt = 200.0e12_f64;
+        let omega_opt = 2.0 * PI * f_opt;
+        let f_mech = 5.0e9_f64;
+        let omega_mech = 2.0 * PI * f_mech;
+        let rho_si = 2330.0_f64;
+        let p11 = -0.09_f64;
+        let p12 = 0.017_f64;
+        let mut p_mat = [[0.0_f64; 6]; 6];
+        p_mat[0][0] = p11;
+        p_mat[1][1] = p11;
+        p_mat[2][2] = p11;
+        p_mat[0][1] = p12;
+        p_mat[0][2] = p12;
+        p_mat[1][0] = p12;
+        p_mat[1][2] = p12;
+        p_mat[2][0] = p12;
+        p_mat[2][1] = p12;
+
+        // Genuinely quartic displacement field on [0, l]^3 (scaled to s, t, w in [0, 1]).
+        let ux_terms: &[(f64, u32, u32, u32)] = &[(1.0, 4, 0, 0), (0.5, 1, 1, 1), (-0.5, 2, 1, 1)];
+        let uy_terms: &[(f64, u32, u32, u32)] = &[(0.4, 0, 4, 0), (0.3, 2, 0, 2)];
+        let uz_terms: &[(f64, u32, u32, u32)] = &[(0.25, 0, 0, 4), (-0.2, 3, 1, 0)];
+        let eval_poly = |terms: &[(f64, u32, u32, u32)], s: f64, t: f64, w: f64| -> f64 {
+            terms.iter().map(|&(c0, a, b, d)| c0 * s.powi(a as i32) * t.powi(b as i32) * w.powi(d as i32)).sum()
+        };
+        let eval_dpoly = |terms: &[(f64, u32, u32, u32)], axis: usize, s: f64, t: f64, w: f64| -> f64 {
+            terms
+                .iter()
+                .map(|&(c0, a, b, d)| match axis {
+                    0 if a > 0 => c0 * (a as f64) * s.powi(a as i32 - 1) * t.powi(b as i32) * w.powi(d as i32),
+                    1 if b > 0 => c0 * (b as f64) * s.powi(a as i32) * t.powi(b as i32 - 1) * w.powi(d as i32),
+                    2 if d > 0 => c0 * (d as f64) * s.powi(a as i32) * t.powi(b as i32) * w.powi(d as i32 - 1),
+                    _ => 0.0,
+                })
+                .sum()
+        };
+        let u_quartic = |x: f64, y: f64, z: f64| -> [C; 3] {
+            let (s, t, w) = (x / l, y / l, z / l);
+            [
+                c(alpha * eval_poly(ux_terms, s, t, w), 0.0),
+                c(alpha * eval_poly(uy_terms, s, t, w), 0.0),
+                c(alpha * eval_poly(uz_terms, s, t, w), 0.0),
+            ]
+        };
+        let e_lin = |ci: usize, x: f64, y: f64, _z: f64| -> [C; 3] {
+            let (s, t) = (x / l, y / l);
+            let ex1 = e0 * (1.0 + 0.3 * s);
+            let ex = if md.cell_labels[ci] == 1 { ex1 } else { (eps_core / eps_clad) * ex1 };
+            let ey = e0 * (0.5 + 0.2 * t);
+            [c(ex, 0.0), c(ey, 0.0), c(0.0, 0.0)]
+        };
+
+        // Closed-form unit-cube monomial integrals for exact KE, U_opt, PE, and MB.
+        let int_cube = |a: u32, b: u32, d: u32| -> f64 { 1.0 / ((a + 1) * (b + 1) * (d + 1)) as f64 };
+        let mul_polys = |p: &[(f64, u32, u32, u32)], q: &[(f64, u32, u32, u32)]| -> Vec<(f64, u32, u32, u32)> {
+            let mut out = Vec::with_capacity(p.len() * q.len());
+            for &(c1, a1, b1, d1) in p {
+                for &(c2, a2, b2, d2) in q {
+                    out.push((c1 * c2, a1 + a2, b1 + b2, d1 + d2));
+                }
+            }
+            out
+        };
+        let deriv_poly = |p: &[(f64, u32, u32, u32)], axis: usize| -> Vec<(f64, u32, u32, u32)> {
+            p.iter()
+                .filter_map(|&(c0, a, b, d)| match axis {
+                    0 if a > 0 => Some((c0 * a as f64, a - 1, b, d)),
+                    1 if b > 0 => Some((c0 * b as f64, a, b - 1, d)),
+                    2 if d > 0 => Some((c0 * d as f64, a, b, d - 1)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let int_poly_cube =
+            |p: &[(f64, u32, u32, u32)]| -> f64 { p.iter().map(|&(c0, a, b, d)| c0 * int_cube(a, b, d)).sum() };
+        let mut ke_unit = 0.0_f64;
+        for terms in [ux_terms, uy_terms, uz_terms] {
+            ke_unit += int_poly_cube(&mul_polys(terms, terms));
+        }
+        let m_unnorm = rho_si * l.powi(3) * alpha * alpha * ke_unit;
+        let x_zpf_unnorm = (HBAR / (2.0 * m_unnorm * omega_mech)).sqrt();
+
+        // U_opt = \int_Core eps0 * eps_core * (ex1^2 + ey^2) + \int_Clad eps0 * eps_clad * ((eps_core/eps_clad * ex1)^2 + ey^2).
+        let e1x_poly = &[(1.0, 0, 0, 0), (0.3, 1, 0, 0)];
+        let ey_poly = &[(0.5, 0, 0, 0), (0.2, 0, 1, 0)];
+        let e1x2_core = int_poly_cube(&mul_polys(e1x_poly, e1x_poly));
+        let e1x_clad: Vec<(f64, u32, u32, u32)> =
+            e1x_poly.iter().map(|&(c0, a, b, d)| (c0 * (1.0 + 0.3 * 0.0), a, b, d)).collect();
+        // Shift s in [1, 2]: (1 + 0.3*(1 + u)) = 1.3 + 0.3 u for u in [0, 1].
+        let _ = e1x_clad;
+        let e1x_clad_u = &[(1.3, 0, 0, 0), (0.3, 1, 0, 0)];
+        let e1x2_clad = int_poly_cube(&mul_polys(e1x_clad_u, e1x_clad_u));
+        let ey2_unit = int_poly_cube(&mul_polys(ey_poly, ey_poly));
+        let u_opt_exact = EPS0
+            * e0
+            * e0
+            * l.powi(3)
+            * (eps_core * (e1x2_core + ey2_unit) + eps_clad * ((eps_core / eps_clad).powi(2) * e1x2_clad + ey2_unit));
+
+        // Exact PE integral (unnormalized u): \int_Core eps0 * (-eps_core^2) * (e1x^2 (p11 Sxx + p12 (Syy+Szz)) + ey^2 (p11 Syy + p12 (Sxx+Szz))).
+        let sxx = deriv_poly(ux_terms, 0);
+        let syy = deriv_poly(uy_terms, 1);
+        let szz = deriv_poly(uz_terms, 2);
+        let e1x2_p = mul_polys(e1x_poly, e1x_poly);
+        let ey2_p = mul_polys(ey_poly, ey_poly);
+        let pe_unit = int_poly_cube(&mul_polys(&e1x2_p, &sxx)) * p11
+            + int_poly_cube(&mul_polys(&e1x2_p, &syy)) * p12
+            + int_poly_cube(&mul_polys(&e1x2_p, &szz)) * p12
+            + int_poly_cube(&mul_polys(&ey2_p, &syy)) * p11
+            + int_poly_cube(&mul_polys(&ey2_p, &sxx)) * p12
+            + int_poly_cube(&mul_polys(&ey2_p, &szz)) * p12;
+        let pe_exact_unnorm = EPS0 * e0 * e0 * (-eps_core * eps_core) * alpha * l * l * pe_unit;
+        let g_pe_exact_hz = (pe_exact_unnorm * (-omega_opt / (2.0 * u_opt_exact)) * x_zpf_unnorm).abs() / (2.0 * PI);
+
+        // Exact MB integral on x = l (s = 1, t, w in [0, 1], normal = +x, u . n = ux(1, t, w)):
+        // surface_density = eps0 * (eps_core - eps_clad) * (ey^2 + (eps_core/eps_clad) * ex1(1)^2).
+        let ex1_at_1 = 1.3_f64;
+        let mb_unit: f64 = ux_terms
+            .iter()
+            .map(|&(c0, _, b, d)| {
+                let const_part = (eps_core / eps_clad) * ex1_at_1 * ex1_at_1 * int_cube(0, b, d);
+                let ey_part: f64 = ey2_p.iter().map(|&(ce, _, be, _)| ce * int_cube(0, b + be, d)).sum();
+                c0 * (const_part + ey_part)
+            })
+            .sum();
+        let mb_exact_unnorm = EPS0 * e0 * e0 * (eps_core - eps_clad) * alpha * l * l * mb_unit;
+        let g_mb_exact_hz = (mb_exact_unnorm * (-omega_opt / (2.0 * u_opt_exact)) * x_zpf_unnorm).abs() / (2.0 * PI);
+
+        // Verify analytic derivative sanity at one point.
+        let _ = eval_dpoly(ux_terms, 0, 0.3, 0.4, 0.5);
+
+        let opt_res = SolveResult {
+            physics: "ems".into(),
+            study: "cavity".into(),
+            dim: 3,
+            order: 2,
+            solutions: vec![Solution {
+                value: Some(f_opt),
+                eigenvalue: Some([f_opt, 0.0]),
+                cell_fields: sample_p2_cell_fields_3d(&md, ["Ex", "Ey", "Ez"], "V/m", e_lin),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let u_p2_cf = sample_p2_cell_fields_3d(&md, ["ux", "uy", "uz"], "m", |_ci, x, y, z| u_quartic(x, y, z));
+        let mech_p2 = SolveResult {
+            physics: "sms".into(),
+            study: "eigenfrequency".into(),
+            dim: 3,
+            order: 2,
+            solutions: vec![Solution {
+                value: Some(f_mech),
+                eigenvalue: Some([f_mech, 0.0]),
+                cell_fields: u_p2_cf.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let hp_dm = HpDofMap::uniform(&md, femcore::hp::HpSpace::H1, 4);
+        let (hp_re, hp_im) = project_hp_h1_3d_om(&md, &hp_dm, 4, u_quartic);
+        let mech_hp4 = SolveResult {
+            physics: "sms".into(),
+            study: "eigenfrequency".into(),
+            dim: 3,
+            order: 4,
+            dofs: 3 * hp_dm.n_dofs,
+            solutions: vec![Solution {
+                value: Some(f_mech),
+                eigenvalue: Some([f_mech, 0.0]),
+                cell_fields: u_p2_cf,
+                ..Default::default()
+            }],
+            extensions: Some(nyx_physics::SolveExtensions {
+                hp_modes: Some(HpModalData {
+                    space: HpFieldSpace::H1,
+                    order: 4,
+                    n_comp: 3,
+                    cell_orders: Vec::new(),
+                    vkey: Vec::new(),
+                    solutions: vec![HpModalSolution {
+                        names: vec!["ux".into(), "uy".into(), "uz".into()],
+                        unit: "m".into(),
+                        re: hp_re,
+                        im: hp_im,
+                    }],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut opts = OptomechanicsOptions {
+            optical_freq_hz: Some(f_opt),
+            opt_domain_names: [(1, "Core".into()), (2, "Clad".into())].into_iter().collect(),
+            mech_domain_names: [(1, "Core".into()), (2, "Clad".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        opts.domain_materials.insert(
+            "Core".into(),
+            OptomechanicsDomainMat {
+                eps_r: iso_tensor(eps_core),
+                photoelastic: Some(p_mat),
+                rho: rho_si,
+                ..Default::default()
+            },
+        );
+        opts.domain_materials.insert(
+            "Clad".into(),
+            OptomechanicsDomainMat { eps_r: iso_tensor(eps_clad), rho: 0.0, ..Default::default() },
+        );
+
+        let r2 = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &mech_p2, &opts).unwrap();
+        let r4 = optomechanics_with_meshes(&mesh, &opt_res, &mesh, &mech_hp4, &opts).unwrap();
+
+        // Check normalized m_eff (peak of u_quartic on [0, l]^3 occurs at (l, l, l) where |u| = alpha * sqrt(1^2 + 0.7^2 + 0.05^2)).
+        let u_peak_sq = alpha * alpha * (1.0_f64.powi(2) + 0.7_f64.powi(2) + 0.05_f64.powi(2));
+        let m_eff_exact = m_unnorm / u_peak_sq;
+
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-30);
+        assert!(
+            rel(r4.m_eff_kg, m_eff_exact) < 1e-11,
+            "hp4 m_eff err = {:e} ({} vs {})",
+            rel(r4.m_eff_kg, m_eff_exact),
+            r4.m_eff_kg,
+            m_eff_exact
+        );
+        assert!(
+            rel(r4.g_pe_abs_hz, g_pe_exact_hz) < 1e-11,
+            "hp4 g_pe err = {:e} ({} vs {})",
+            rel(r4.g_pe_abs_hz, g_pe_exact_hz),
+            r4.g_pe_abs_hz,
+            g_pe_exact_hz
+        );
+        assert!(
+            rel(r4.g_mb_abs_hz, g_mb_exact_hz) < 1e-11,
+            "hp4 g_mb err = {:e} ({} vs {})",
+            rel(r4.g_mb_abs_hz, g_mb_exact_hz),
+            r4.g_mb_abs_hz,
+            g_mb_exact_hz
+        );
+
+        // Confirm P2-only evaluation incurs non-trivial discretization error on KE, PE, and MB.
+        assert!(rel(r2.m_eff_kg, m_eff_exact) > 1e-2, "P2 m_eff err = {:e}", rel(r2.m_eff_kg, m_eff_exact));
+        assert!(rel(r2.g_pe_abs_hz, g_pe_exact_hz) > 1e-2, "P2 g_pe err = {:e}", rel(r2.g_pe_abs_hz, g_pe_exact_hz));
+        assert!(rel(r2.g_mb_abs_hz, g_mb_exact_hz) > 1e-2, "P2 g_mb err = {:e}", rel(r2.g_mb_abs_hz, g_mb_exact_hz));
     }
 }

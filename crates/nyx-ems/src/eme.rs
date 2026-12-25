@@ -7246,7 +7246,7 @@ pub fn eme_fields(_mesh: &Mesh, asm: &EmeAssembly, cascade: &EmeCascade) -> Resu
         solutions: vec![sol],
         scalars,
         mode_scalars: Vec::new(),
-        extensions: Some(SolveExtensions { eme: Some(cascade.data.clone()), eme_basis, dgtd: None }),
+        extensions: Some(SolveExtensions { eme: Some(cascade.data.clone()), eme_basis, dgtd: None, hp_modes: None }),
         log,
         seconds: t0.elapsed().as_secs_f64(),
         dofs: asm.slice_modes_total_dofs(),

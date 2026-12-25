@@ -430,6 +430,16 @@ impl NyxReader {
             qp_edge_pairs.extend_from_slice(chunks);
         }
 
+        let mut ho_geom_json = None;
+        if let Ok(ds_ho) = self.file.dataset("mesh/ho_geom_json") {
+            self.check_dataset_budget_tracked(&ds_ho, 1, total_bytes, "mesh/ho_geom_json")?;
+            let bytes = ds_ho.read_u8()?;
+            let text = String::from_utf8(bytes).map_err(|x| anyhow!("mesh/ho_geom_json is not valid UTF-8: {x}"))?;
+            if !text.is_empty() {
+                ho_geom_json = Some(text);
+            }
+        }
+
         let space_dimension = attr_i64(&mattrs, "space_dimension").unwrap_or(points_shape[1] as i64);
         let element_family = attr_str(&mattrs, "element_family").unwrap_or_else(|_| "Lagrange".to_string());
         let element_degree = attr_i64(&mattrs, "element_degree").unwrap_or_else(|_| {
@@ -465,6 +475,7 @@ impl NyxReader {
             edge_node_pairs,
             edge_node_points,
             qp_edge_pairs,
+            ho_geom_json,
             ..Default::default()
         })
     }
@@ -1607,6 +1618,10 @@ fn read_v4_mesh_group(
         }
         let (edge_node_pairs, edge_node_points, qp_edge_pairs, quad_face_node_keys, quad_face_node_points) =
             read_optional_curved_edges(m, budget, total_read_bytes)?;
+        let ho_geom_json = read_v4_optional_bytes(m, "ho_geom_json", budget, total_read_bytes)?
+            .map(|bytes| String::from_utf8(bytes).map_err(|x| anyhow!("HDF5 ho_geom_json: {x}")))
+            .transpose()?
+            .filter(|s| !s.is_empty());
         let mesh = MeshData {
             cell_topology: "Mixed".into(),
             element_family: "Lagrange".into(),
@@ -1628,6 +1643,7 @@ fn read_v4_mesh_group(
             facet_offsets,
             quad_face_node_keys,
             quad_face_node_points,
+            ho_geom_json,
         };
         return Ok((mesh, dim, n_pts, n_c));
     }
@@ -1654,6 +1670,10 @@ fn read_v4_mesh_group(
 
     let (edge_node_pairs, edge_node_points, qp_edge_pairs, quad_face_node_keys, quad_face_node_points) =
         read_optional_curved_edges(m, budget, total_read_bytes)?;
+    let ho_geom_json = read_v4_optional_bytes(m, "ho_geom_json", budget, total_read_bytes)?
+        .map(|bytes| String::from_utf8(bytes).map_err(|x| anyhow!("HDF5 ho_geom_json: {x}")))
+        .transpose()?
+        .filter(|s| !s.is_empty());
     let cells_shape = shape_2d(&c_shape, "cells")?;
     let facets_shape = shape_2d(&f_shape, "facets")?;
     let n_c = cells_shape[0];
@@ -1675,6 +1695,7 @@ fn read_v4_mesh_group(
         qp_edge_pairs,
         quad_face_node_keys,
         quad_face_node_points,
+        ho_geom_json,
         ..Default::default()
     };
     Ok((mesh, dim, n_pts, n_c))

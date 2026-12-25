@@ -3,9 +3,11 @@
 //! Interior extremum search, polynomial degree estimation, and quadrature warnings.
 
 use super::dag::Region;
-use super::{Face, Kind, Prep, BLOCK};
+use super::eval::HpEvalScratch;
+use super::{Face, HpModalPart, Kind, Prep, BLOCK};
 use femcore::fem_mixed::{
-    eval_facet_jacobian_verts, facet_vertices_to_cell_ref, lagrange_nloc, lagrange_shape_into, IsoparametricCell,
+    eval_facet_jacobian_verts, facet_vertices_to_cell_ref, lagrange_nloc, lagrange_ref_nodes, lagrange_shape_into,
+    IsoparametricCell,
 };
 use femcore::fieldexpr::{Fun, Op, Tree};
 use femcore::linalg::csr::C;
@@ -43,6 +45,10 @@ pub(super) fn expr_poly_degree(tree: &Tree, prep: &Prep) -> Option<usize> {
             Some(Kind::Const(_) | Kind::Normal(_)) => Some(0),
             Some(Kind::Coord(_)) => Some(1),
             Some(Kind::Cell(_) | Kind::Dof(_) | Kind::EmeBasis(_)) => Some(prep.order),
+            Some(Kind::HpModal { order, part, .. }) => match part {
+                HpModalPart::Norm => None,
+                HpModalPart::Comp(_) | HpModalPart::ReComp(_) | HpModalPart::ImComp(_) => Some(*order),
+            },
             Some(Kind::Transferred { order, .. }) => Some(*order),
             None => None,
         },
@@ -297,11 +303,14 @@ impl Prep {
             cands: Vec<(f64, usize)>,
         }
 
+        let has_hp = self.has_hp_modal();
         let block = |b: usize| -> BlockOut {
             let mut best: Option<(f64, usize, usize)> = None;
             let mut cands: Vec<(f64, usize)> = Vec::new();
             let mut loc = vec![C::new(0.0, 0.0); self.leaves.len() * nloc];
             let mut at = vec![C::new(0.0, 0.0); self.leaves.len()];
+            let mut hp_sc = HpEvalScratch::default();
+            let mut refs_cache: [Vec<[f64; 3]>; 5] = [vec![], vec![], vec![], vec![], vec![]];
             for (c, &in_reg) in
                 region.mask.iter().enumerate().take(((b + 1) * BLOCK).min(self.mesh.n_cells())).skip(b * BLOCK)
             {
@@ -309,11 +318,25 @@ impl Prep {
                     continue;
                 }
                 self.gather(c, &mut loc);
-                let cloc = lagrange_nloc(self.mesh.cell_type(c), self.space);
+                let ct = self.mesh.cell_type(c);
+                let cloc = lagrange_nloc(ct, self.space);
                 let mut cell_best: Option<f64> = None;
+                let refs = if has_hp {
+                    let entry = &mut refs_cache[ct.code() as usize];
+                    if entry.is_empty() {
+                        *entry = lagrange_ref_nodes(ct, self.space);
+                    }
+                    entry.as_slice()
+                } else {
+                    &[]
+                };
                 for a in 0..cloc {
                     for (i, x) in at.iter_mut().enumerate() {
-                        *x = loc[i * nloc + a];
+                        *x = if has_hp && matches!(self.leaves[i].kind, Kind::HpModal { .. }) {
+                            self.eval_hp_leaf(&self.leaves[i], c, refs[a], &mut hp_sc)
+                        } else {
+                            loc[i * nloc + a]
+                        };
                     }
                     let v = tree.eval(&at).re;
                     if v.is_nan() {
@@ -366,6 +389,7 @@ impl Prep {
             let mut work = vec![C::new(0.0, 0.0); self.leaves.len()];
             let mut sh = Vec::with_capacity(27);
             let mut dxi = Vec::with_capacity(27);
+            let mut hp_sc = HpEvalScratch::default();
 
             for (_, c) in all_cands {
                 let ct = self.mesh.cell_type(c);
@@ -377,7 +401,11 @@ impl Prep {
                 let space = self.space;
                 let mut eval_xi = |xi: &[f64; 3]| -> Option<f64> {
                     lagrange_shape_into(ct, space, xi, &mut sh, &mut dxi);
-                    let v = self.at_point(tree, &loc, &sh, None, &mut work).re;
+                    let v = if has_hp {
+                        self.at_point_hp(tree, c, *xi, &loc, &sh, None, None, &mut hp_sc, &mut work).re
+                    } else {
+                        self.at_point(tree, &loc, &sh, None, &mut work).re
+                    };
                     v.is_finite().then_some(v)
                 };
 
@@ -500,6 +528,7 @@ impl Prep {
             cands: Vec<(f64, usize)>,
         }
 
+        let has_hp = self.has_hp_modal();
         let nb = faces.len().div_ceil(BLOCK);
         let block = |b: usize| -> BlockOut {
             let mut best: Option<BoundaryExtremum> = None;
@@ -507,6 +536,7 @@ impl Prep {
             let mut loc = vec![C::new(0.0, 0.0); self.leaves.len() * nloc];
             let mut work = Vec::with_capacity(self.leaves.len());
             let (mut sh, mut dxi) = (Vec::with_capacity(27), Vec::with_capacity(27));
+            let mut hp_sc = HpEvalScratch::default();
             let start = b * BLOCK;
             let end = ((b + 1) * BLOCK).min(faces.len());
             for (offset, face) in faces[start..end].iter().enumerate() {
@@ -524,7 +554,11 @@ impl Prep {
                         continue;
                     };
                     lagrange_shape_into(ct, self.space, &cell_xi, &mut sh, &mut dxi);
-                    let v = self.at_point(tree, &loc, &sh, Some(&normal), &mut work).re;
+                    let v = if has_hp {
+                        self.at_point_hp(tree, c, cell_xi, &loc, &sh, Some(&normal), None, &mut hp_sc, &mut work).re
+                    } else {
+                        self.at_point(tree, &loc, &sh, Some(&normal), &mut work).re
+                    };
                     if v.is_nan() {
                         return BlockOut {
                             best: Some(BoundaryExtremum {
@@ -582,6 +616,7 @@ impl Prep {
             let mut work = Vec::with_capacity(self.leaves.len());
             let mut sh = Vec::with_capacity(27);
             let mut dxi = Vec::with_capacity(27);
+            let mut hp_sc = HpEvalScratch::default();
 
             for (_, f_idx) in all_cands {
                 let face = &faces[f_idx];
@@ -596,7 +631,11 @@ impl Prep {
                     let normal = self.orient_normal(n_hat, &x_q, &center);
                     let cell_xi = facet_vertices_to_cell_ref(&self.mesh, c, fv, uv)?;
                     lagrange_shape_into(ct, self.space, &cell_xi, &mut sh, &mut dxi);
-                    let v = self.at_point(tree, &loc, &sh, Some(&normal), &mut work).re;
+                    let v = if has_hp {
+                        self.at_point_hp(tree, c, cell_xi, &loc, &sh, Some(&normal), None, &mut hp_sc, &mut work).re
+                    } else {
+                        self.at_point(tree, &loc, &sh, Some(&normal), &mut work).re
+                    };
                     v.is_finite().then_some((v, x_q))
                 };
 

@@ -165,6 +165,9 @@ pub struct MeshData {
     /// Curved quad-face center coordinates paired 1:1 with `quad_face_node_keys`.
     #[serde(default)]
     pub quad_face_node_points: Vec<[f64; 3]>,
+    /// Optional JSON-encoded arbitrary-order (`p > 2`) curved geometry, omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ho_geom_json: Option<String>,
 }
 
 impl MeshData {
@@ -412,6 +415,7 @@ pub struct MeshView<'a> {
     pub facet_offsets: &'a [u32],
     pub quad_face_node_keys: &'a [[u32; 4]],
     pub quad_face_node_points: &'a [[f64; 3]],
+    pub ho_geom_json: Option<&'a str>,
 }
 
 impl MeshView<'_> {
@@ -538,6 +542,7 @@ impl MeshData {
             facet_offsets: &self.facet_offsets,
             quad_face_node_keys: &self.quad_face_node_keys,
             quad_face_node_points: &self.quad_face_node_points,
+            ho_geom_json: self.ho_geom_json.as_deref(),
         }
     }
 }

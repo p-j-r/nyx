@@ -1387,10 +1387,11 @@ fn run_streaming_qmc_job(
             }
         };
 
-        let est = history.estimate(
+        let est = history.estimate_for_order(
             &crate::estimate::chain_key_for_project(&sample_eng.project, &chain),
             model.mesh().dim() as u8,
             model.mesh().n_cells() as u64,
+            crate::estimate::chain_order_for_project(&sample_eng.project, &chain),
         );
         if let Some(est) = &est {
             crate::estimate::admit_with_ceiling(est, force, &memory_probe, &progress, wait_timeout, memory_ceiling)?;
@@ -1435,6 +1436,7 @@ fn run_streaming_qmc_job(
                         peak_working_set,
                         peak_commit: done.run.peak_commit.unwrap_or(0),
                         seconds: done.results.iter().map(|(_, r)| r.seconds).sum(),
+                        order: crate::estimate::chain_order_for_project(&sample_eng.project, &chain),
                     });
                 }
             }

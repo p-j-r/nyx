@@ -2179,6 +2179,7 @@ pub fn sweep_model_3d_axis_with_curved(
             &mut edge_h_opt,
             md,
             ov_ext,
+            false,
         )
         .chains;
         let mut edge_h = vec![h_global; nedge];

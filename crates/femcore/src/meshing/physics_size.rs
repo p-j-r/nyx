@@ -13,7 +13,8 @@
 //! Domains listed in `inactive` do not carry elastic waves and are left out of the elastic size. Domains with a perfectly matched layer
 //! may be coarser by `pml_relax`: the wave is damped there and the layer is not where the answer is read.
 //!
-//! The points per wavelength are starting values (12 for order 1, 6 for order 2), meant to give a mode index within about 1e-3; the tests
+//! The points per wavelength are starting values (`12 / order`, so 12 for order 1, 6 for order 2, 4 for order 3, 3 for order 4, 2 for
+//! order 6, 1.5 for order 8), meant to give a mode index within about 1e-3; the tests
 //! of this module measure them on a closed form. They are not a guarantee for geometry that varies faster than the wave (`Size` rules
 //! and curvature stay with `meshing::geometry_floor`; combine the two by intersecting their metrics).
 
@@ -28,7 +29,7 @@ const C0: f64 = 299_792_458.0;
 /// How finely the waves are resolved.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PhysicsSizing {
-    /// Points per shortest wavelength; `None` takes 12 for order 1 and 6 for order 2.
+    /// Points per shortest wavelength; `None` takes `12 / order` (12 for order 1, 6 for order 2, 4 for order 3, 3 for order 4, 2 for order 6, 1.5 for order 8).
     pub points_per_wavelength: Option<f64>,
     /// Factor on the size inside perfectly matched layers (1 keeps it).
     pub pml_relax: f64,
@@ -48,10 +49,10 @@ impl Default for PhysicsSizing {
 }
 
 impl PhysicsSizing {
-    /// Points per wavelength for an element order.
+    /// Points per wavelength for an element order (`12.0 / order.max(1)` when unset).
     pub fn ppw(&self, order: usize) -> f64 {
         self.points_per_wavelength
-            .unwrap_or(if order >= 2 { 6.0 } else { 12.0 })
+            .unwrap_or(12.0 / (order.max(1) as f64))
     }
 }
 
@@ -672,5 +673,44 @@ mod tests {
         // Check piezo backward-wave M-PML helper is callable cleanly
         let chk = piezo_backward_wave_mpml_ratio(&aln_c, &e_sol, &eps_abs, rho, [0.0, 0.0, 1.0]);
         assert!(chk.min_projection.is_finite());
+    }
+
+    #[test]
+    fn order_aware_ppw_scales_as_twelve_over_p_and_respects_override() {
+        let sz = PhysicsSizing::default();
+        assert_eq!(sz.ppw(0), 12.0);
+        assert_eq!(sz.ppw(1), 12.0);
+        assert_eq!(sz.ppw(2), 6.0);
+        assert_eq!(sz.ppw(3), 4.0);
+        assert_eq!(sz.ppw(4), 3.0);
+        assert_eq!(sz.ppw(6), 2.0);
+        assert_eq!(sz.ppw(8), 1.5);
+
+        let custom = PhysicsSizing {
+            points_per_wavelength: Some(5.0),
+            ..Default::default()
+        };
+        for p in [1, 2, 3, 4, 6, 8] {
+            assert_eq!(custom.ppw(p), 5.0);
+        }
+
+        let make_sizing = |order: u8| {
+            let mut wavelengths = std::collections::BTreeMap::new();
+            wavelengths.insert("core".to_string(), 1.2e-6);
+            Sizing {
+                order,
+                headroom: 1.0,
+                wavelengths,
+            }
+        };
+        let resolve = |name: &str| (name == "core").then_some(1);
+        let h2 = cell_sizes_for(&make_sizing(2), &resolve, &[1], &|_| false, &sz).unwrap()[0];
+        let h4 = cell_sizes_for(&make_sizing(4), &resolve, &[1], &|_| false, &sz).unwrap()[0];
+        let h6 = cell_sizes_for(&make_sizing(6), &resolve, &[1], &|_| false, &sz).unwrap()[0];
+        let h8 = cell_sizes_for(&make_sizing(8), &resolve, &[1], &|_| false, &sz).unwrap()[0];
+        assert!((h2 - 2.0e-7).abs() < 1e-18, "h2={h2}");
+        assert!((h4 - 4.0e-7).abs() < 1e-18, "h4={h4}");
+        assert!((h6 - 6.0e-7).abs() < 1e-18, "h6={h6}");
+        assert!((h8 - 8.0e-7).abs() < 1e-18, "h8={h8}");
     }
 }

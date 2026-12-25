@@ -28,6 +28,7 @@ pub mod eme_basis;
 pub mod error;
 pub mod extensions;
 pub mod frame;
+pub mod hp_modal;
 pub mod lumped;
 pub mod physics;
 pub mod prepared;
@@ -65,6 +66,7 @@ pub use femcore::mesh::mixed::{FacetType, MixedDiscretisation};
 /// The mesh a physics is given: the one native cell mesh, 2D or 3D (restructure phase 4, ADR 32 and 41; it was `SimplexMesh`).
 pub use femcore::mesh::Mesh;
 pub use frame::{FieldFrame, FRAME_KEY};
+pub use hp_modal::{HpFieldSpace, HpModalData, HpModalSolution};
 pub use lumped::{
     branch_divergence_column, calibrate_airbridge_pi_network, compute_pad_weights, s_to_y_1port, s_to_y_2port,
     verify_branch_stamp_passive, y_to_s_1port, y_to_s_2port, AirbridgeCalibrationParams, BranchModel, LumpedBranch,

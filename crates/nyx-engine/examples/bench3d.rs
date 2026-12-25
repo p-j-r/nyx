@@ -5,7 +5,7 @@
 //! Emits a single structured JSON object to stdout (progress lines, if `NYX_PROFILE=1`, go to stderr):
 //!
 //!   cargo build --release -p nyx-engine --example bench3d
-//!   target/release/examples/bench3d [--case <name>] [--order <1|2>] [--pretty]
+//!   target/release/examples/bench3d [--case <name>] [--order <1..=8>] [--h <m>] [--curved|--no-curved] [--phase <rad>] [--pretty]
 
 use nyx_engine::Engine;
 use serde::{Deserialize, Serialize};
@@ -130,19 +130,25 @@ struct ChanSection {
 struct Cli {
     case: String,
     order: u8,
+    h_override: Option<f64>,
+    curved_override: Option<bool>,
+    phase_override: Option<f64>,
     pretty: bool,
 }
 
 fn parse_cli(args: &[String]) -> Result<Cli, String> {
     let mut case = "all".to_string();
     let mut order: u8 = 2;
+    let mut h_override: Option<f64> = None;
+    let mut curved_override: Option<bool> = None;
+    let mut phase_override: Option<f64> = None;
     let mut pretty = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Usage: bench3d [--case <name>] [--order <1|2>] [--pretty]\n\n\
+                    "Usage: bench3d [--case <name>] [--order <1..=8>] [--h <m>] [--curved|--no-curved] [--phase <rad>] [--pretty]\n\n\
                      Cases: all, {}\n\
                      Default: --case all --order 2",
                     ALL_CASES.join(", ")
@@ -166,18 +172,54 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 let val = &s["--order=".len()..];
                 order = val.parse::<u8>().map_err(|_| format!("invalid --order value: {val}"))?;
             }
+            "--h" => {
+                let next = args.get(i + 1).ok_or("--h requires a value")?;
+                let val = next.parse::<f64>().map_err(|_| format!("invalid --h value: {next}"))?;
+                if !val.is_finite() || val <= 0.0 {
+                    return Err(format!("invalid --h value: {next} (must be finite and > 0)"));
+                }
+                h_override = Some(val);
+                i += 1;
+            }
+            s if s.starts_with("--h=") => {
+                let raw = &s["--h=".len()..];
+                let val = raw.parse::<f64>().map_err(|_| format!("invalid --h value: {raw}"))?;
+                if !val.is_finite() || val <= 0.0 {
+                    return Err(format!("invalid --h value: {raw} (must be finite and > 0)"));
+                }
+                h_override = Some(val);
+            }
+            "--curved" => curved_override = Some(true),
+            "--no-curved" => curved_override = Some(false),
+            "--phase" => {
+                let next = args.get(i + 1).ok_or("--phase requires a value")?;
+                let val = next.parse::<f64>().map_err(|_| format!("invalid --phase value: {next}"))?;
+                if !val.is_finite() {
+                    return Err(format!("invalid --phase value: {next} (must be finite)"));
+                }
+                phase_override = Some(val);
+                i += 1;
+            }
+            s if s.starts_with("--phase=") => {
+                let raw = &s["--phase=".len()..];
+                let val = raw.parse::<f64>().map_err(|_| format!("invalid --phase value: {raw}"))?;
+                if !val.is_finite() {
+                    return Err(format!("invalid --phase value: {raw} (must be finite)"));
+                }
+                phase_override = Some(val);
+            }
             "--pretty" => pretty = true,
             other => return Err(format!("unknown argument: {other}")),
         }
         i += 1;
     }
-    if order != 1 && order != 2 {
-        return Err(format!("unsupported --order {order} (expected 1 or 2)"));
+    if !(1..=8).contains(&order) {
+        return Err(format!("unsupported --order {order} (expected 1..=8)"));
     }
     if case != "all" && !ALL_CASES.contains(&case.as_str()) {
         return Err(format!("unknown --case '{case}' (expected all or one of: {})", ALL_CASES.join(", ")));
     }
-    Ok(Cli { case, order, pretty })
+    Ok(Cli { case, order, h_override, curved_override, phase_override, pretty })
 }
 
 fn cmd(e: &mut Engine, name: &str, args: Value) -> Value {
@@ -316,12 +358,23 @@ fn mesh_and_solve(e: &mut Engine, physics: &str) -> Result<SolveSummary, String>
     Ok(SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log: combined_log })
 }
 
-fn run_elastic_box(case_name: &str, order: u8, f_search: f64) -> Result<BenchResult, String> {
+fn run_elastic_box(
+    case_name: &str,
+    order: u8,
+    f_search: f64,
+    h_override: Option<f64>,
+    curved_override: Option<bool>,
+) -> Result<BenchResult, String> {
+    let h = h_override.unwrap_or(BOX_H);
     let mut e = Engine::new();
     cmd(&mut e, "project_new", json!({ "title": case_name, "dim": 3 }));
     cmd(&mut e, "add_box", json!({ "name": "box", "min": [0.0, 0.0, 0.0], "max": [BOX_LX, BOX_LY, BOX_LZ] }));
     cmd(&mut e, "add_overlay", json!({ "regions": [{ "name": "solid", "input": "box" }] }));
-    cmd(&mut e, "set_mesh", json!({ "h": BOX_H }));
+    let mesh_args = match curved_override {
+        Some(curved) => json!({ "h": h, "curved": curved }),
+        None => json!({ "h": h }),
+    };
+    cmd(&mut e, "set_mesh", mesh_args);
     cmd(
         &mut e,
         "add_physics",
@@ -378,7 +431,7 @@ fn run_elastic_box(case_name: &str, order: u8, f_search: f64) -> Result<BenchRes
             "E_pa": BOX_E_PA,
             "nu": BOX_NU,
             "rho_kg_m3": BOX_RHO,
-            "h_m": BOX_H,
+            "h_m": h,
             "f_search_hz": f_search,
             "n_modes_requested": 13,
             "n_modes_compared": n_compare,
@@ -393,7 +446,7 @@ fn run_elastic_box(case_name: &str, order: u8, f_search: f64) -> Result<BenchRes
 }
 
 /// Exact mirror-cell geometry setup reused from `crates/nyx-engine/tests/it/validation_photonics.rs`.
-fn chan_cell(c: &ChanSection, h_si: f64, with_air: bool) -> Engine {
+fn chan_cell(c: &ChanSection, h_si: f64, with_air: bool, curved_override: Option<bool>) -> Engine {
     let (half_a, half_w, half_t, air) = (0.5 * c.period_m, 0.5 * c.width_m, 0.5 * c.thickness_m, 1.0e-6);
     let mut e = Engine::new();
     cmd(&mut e, "project_new", json!({ "title": "Chan 2012 mirror cell", "dim": 2 }));
@@ -405,7 +458,7 @@ fn chan_cell(c: &ChanSection, h_si: f64, with_air: bool) -> Engine {
     cmd(&mut e, "add_rect", json!({ "name": "strip", "min": [0.0, -half_a], "max": [half_w, half_a] }));
     cmd(&mut e, "add_difference", json!({ "name": "beam", "a": "strip", "b": ["hole"] }));
     let mut regions = vec![json!({ "name": "si", "input": "beam" })];
-    let mut layers = vec![json!({ "thickness": half_t, "n": (half_t / h_si).round().max(2.0) as usize })];
+    let mut layers = vec![json!({ "thickness": half_t, "n": (half_t / h_si).round().max(1.0) as usize })];
     if with_air {
         cmd(&mut e, "add_rect", json!({ "name": "cell", "min": [0.0, -half_a], "max": [air, half_a] }));
         regions.insert(0, json!({ "name": "air", "input": "cell" }));
@@ -422,14 +475,22 @@ fn chan_cell(c: &ChanSection, h_si: f64, with_air: bool) -> Engine {
         json!({ "sel_a": side(-half_a), "sel_b": side(half_a), "translation": [0.0, 0.0, c.period_m] }),
     );
     let h = if with_air { 2.5 * h_si } else { h_si };
-    cmd(&mut e, "set_mesh", json!({ "h": h, "sweep": layers, "sweep_axis": "Z", "curved": with_air }));
+    let curved = curved_override.unwrap_or(with_air);
+    cmd(&mut e, "set_mesh", json!({ "h": h, "sweep": layers, "sweep_axis": "Z", "curved": curved }));
     e
 }
 
-fn run_chan2012_mechanics(order: u8) -> Result<BenchResult, String> {
+fn run_chan2012_mechanics(
+    order: u8,
+    h_override: Option<f64>,
+    curved_override: Option<bool>,
+    phase_override: Option<f64>,
+) -> Result<BenchResult, String> {
     let c = load_chan_section()?;
     let half_a = 0.5 * c.period_m;
-    let mut e = chan_cell(&c, CHAN_H_SI, false);
+    let h_si = h_override.unwrap_or(CHAN_H_SI);
+    let phase = phase_override.unwrap_or(0.0);
+    let mut e = chan_cell(&c, h_si, false, curved_override);
     let toml = format!(
         "format = 2\nname = \"beam_si\"\nkind = \"semiconductor\"\npoint_group = \"m-3m\"\ndensity = \"{} kg/m^3\"\nsource = \"Chan 2012\"\n\
          [elastic]\nclass = \"cubic\"\nunit = \"Pa\"\nc11 = {}\nc12 = {}\nc44 = {}\nsource = \"Chan 2012\"\n",
@@ -449,7 +510,7 @@ fn run_chan2012_mechanics(order: u8) -> Result<BenchResult, String> {
             json!({ "physics": "sms", "on": plane, "kind": "symmetry", "params": { "parity": "even" } }),
         );
     }
-    cmd(&mut e, "set_param", json!({ "name": "phase", "value": 0.0 }));
+    cmd(&mut e, "set_param", json!({ "name": "phase", "value": phase }));
     cmd(
         &mut e,
         "add_condition",
@@ -473,8 +534,8 @@ fn run_chan2012_mechanics(order: u8) -> Result<BenchResult, String> {
         reference,
         reference_kind: "ngsolve_sec2_3_gamma_breathing_and_next_hz".to_string(),
         reference_extra: Some(json!({
-            "h_si_m": CHAN_H_SI,
-            "phase_rad": 0.0,
+            "h_si_m": h_si,
+            "phase_rad": phase,
             "compared_mode_indices": [1, 2],
             "paper_breathing_target_hz": paper_breathing,
         })),
@@ -487,10 +548,15 @@ fn run_chan2012_mechanics(order: u8) -> Result<BenchResult, String> {
     })
 }
 
-fn run_chan2012_optics(order: u8) -> Result<BenchResult, String> {
+fn run_chan2012_optics(
+    order: u8,
+    h_override: Option<f64>,
+    curved_override: Option<bool>,
+) -> Result<BenchResult, String> {
     let c = load_chan_section()?;
     let half_a = 0.5 * c.period_m;
-    let mut e = chan_cell(&c, CHAN_H_SI, true);
+    let h_si = h_override.unwrap_or(CHAN_H_SI);
+    let mut e = chan_cell(&c, h_si, true, curved_override);
     cmd(
         &mut e,
         "add_physics",
@@ -522,7 +588,7 @@ fn run_chan2012_optics(order: u8) -> Result<BenchResult, String> {
         reference,
         reference_kind: "photonics_benchmarks_json_optical_gap_edges_X_hz".to_string(),
         reference_extra: Some(json!({
-            "h_si_m": CHAN_H_SI,
+            "h_si_m": h_si,
             "phase_rad": PI,
             "compared_mode_indices": [0, 1],
         })),
@@ -535,15 +601,17 @@ fn run_chan2012_optics(order: u8) -> Result<BenchResult, String> {
     })
 }
 
-fn run_metal_sphere(order: u8) -> Result<BenchResult, String> {
+fn run_metal_sphere(order: u8, h_override: Option<f64>, curved_override: Option<bool>) -> Result<BenchResult, String> {
     let f_tm11 = C0 * SPHERE_TM11_X / (2.0 * PI * SPHERE_R);
     let f_search = 0.9 * f_tm11;
+    let h = h_override.unwrap_or(SPHERE_H);
+    let curved = curved_override.unwrap_or(true);
 
     let mut e = Engine::new();
     cmd(&mut e, "project_new", json!({ "title": "PEC spherical cavity", "dim": 3 }));
     cmd(&mut e, "add_sphere", json!({ "name": "cavity", "center": [0.0, 0.0, 0.0], "r": SPHERE_R }));
     cmd(&mut e, "add_overlay", json!({ "regions": [{ "name": "air", "input": "cavity" }] }));
-    cmd(&mut e, "set_mesh", json!({ "h": SPHERE_H, "curved": true }));
+    cmd(&mut e, "set_mesh", json!({ "h": h, "curved": curved }));
     cmd(
         &mut e,
         "add_physics",
@@ -577,8 +645,8 @@ fn run_metal_sphere(order: u8) -> Result<BenchResult, String> {
         reference_kind: "analytical_pec_sphere_tm11_triplet_hz".to_string(),
         reference_extra: Some(json!({
             "radius_m": SPHERE_R,
-            "h_m": SPHERE_H,
-            "curved_requested": true,
+            "h_m": h,
+            "curved_requested": curved,
             "tm11_k0_r": SPHERE_TM11_X,
             "f_search_hz": f_search,
         })),
@@ -591,9 +659,14 @@ fn run_metal_sphere(order: u8) -> Result<BenchResult, String> {
     })
 }
 
-fn run_dielectric_block(order: u8) -> Result<BenchResult, String> {
+fn run_dielectric_block(
+    order: u8,
+    h_override: Option<f64>,
+    curved_override: Option<bool>,
+) -> Result<BenchResult, String> {
     let f_ref = C0 * BLOCK_K0_REF / (2.0 * PI);
     let f_search = 0.9 * f_ref;
+    let h = h_override.unwrap_or(BLOCK_H);
 
     let mut e = Engine::new();
     cmd(&mut e, "project_new", json!({ "title": "Dielectric block in PEC cavity", "dim": 3 }));
@@ -626,7 +699,11 @@ fn run_dielectric_block(order: u8) -> Result<BenchResult, String> {
         }),
     );
     // Uniform h = 0.25 hits the +/-0.5 block planes exactly on the lattice grid (volumes 7.0 and 1.0, zero warnings).
-    cmd(&mut e, "set_mesh", json!({ "h": BLOCK_H }));
+    let mesh_args = match curved_override {
+        Some(curved) => json!({ "h": h, "curved": curved }),
+        None => json!({ "h": h }),
+    };
+    cmd(&mut e, "set_mesh", mesh_args);
     cmd(
         &mut e,
         "add_physics",
@@ -668,7 +745,7 @@ fn run_dielectric_block(order: u8) -> Result<BenchResult, String> {
             "outer_half_m": BLOCK_OUTER_HALF,
             "inner_half_m": BLOCK_INNER_HALF,
             "eps_r_block": BLOCK_EPS_R,
-            "h_m": BLOCK_H,
+            "h_m": h,
             "k0_reference_extrapolated": BLOCK_K0_REF,
             "plan_sec2_5_k0_range": [1.4896, 1.4898],
             "reference_is_extrapolated": true,
@@ -684,14 +761,16 @@ fn run_dielectric_block(order: u8) -> Result<BenchResult, String> {
     })
 }
 
-fn run_case(name: &str, order: u8) -> Result<BenchResult, String> {
+fn run_case(name: &str, cli: &Cli) -> Result<BenchResult, String> {
     match name {
-        "elastic_box_shift0" => run_elastic_box(name, order, 0.0),
-        "elastic_box_shift3ghz" => run_elastic_box(name, order, 3.0e9),
-        "chan2012_mechanics" => run_chan2012_mechanics(order),
-        "chan2012_optics" => run_chan2012_optics(order),
-        "metal_sphere" => run_metal_sphere(order),
-        "dielectric_block" => run_dielectric_block(order),
+        "elastic_box_shift0" => run_elastic_box(name, cli.order, 0.0, cli.h_override, cli.curved_override),
+        "elastic_box_shift3ghz" => run_elastic_box(name, cli.order, 3.0e9, cli.h_override, cli.curved_override),
+        "chan2012_mechanics" => {
+            run_chan2012_mechanics(cli.order, cli.h_override, cli.curved_override, cli.phase_override)
+        }
+        "chan2012_optics" => run_chan2012_optics(cli.order, cli.h_override, cli.curved_override),
+        "metal_sphere" => run_metal_sphere(cli.order, cli.h_override, cli.curved_override),
+        "dielectric_block" => run_dielectric_block(cli.order, cli.h_override, cli.curved_override),
         other => Err(format!("unknown case: {other}")),
     }
 }
@@ -714,7 +793,7 @@ fn main() {
 
     let mut results = Vec::with_capacity(selected.len());
     for name in selected {
-        match run_case(name, cli.order) {
+        match run_case(name, &cli) {
             Ok(r) => results.push(r),
             Err(err) => {
                 eprintln!("bench3d: case '{name}' failed: {err}");
