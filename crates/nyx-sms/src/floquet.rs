@@ -9,7 +9,7 @@ use crate::solid::Setup;
 use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
 use femcore::linalg::csr::RCsr as Csr;
 use femcore::linalg::csr::{c, CCsr, C};
-use femcore::linalg::driver::{eigs_complex, eigs_sym, eigs_sym_indefinite, EigOpts};
+use femcore::linalg::driver::{eigs_complex, eigs_complex_hermitian, eigs_sym, eigs_sym_indefinite, EigOpts};
 use femcore::mesh::mixed::{FacetType, MixedDiscretisation, QUAD_EDGES, TRI_EDGES};
 use femcore::periodic::{congruence, match_vertices, nodal_relations, phase_factor, Reduction};
 use femcore::props::Periodic;
@@ -324,9 +324,7 @@ where
             eigs_complex(kc, mc, c(sigma, 0.0), n_modes, 1e-9, 500)?
         };
         let rg_res = crate::diag::rigal_gaches_complex_residuals(kc, mc, &pairs.values, &pairs.vectors);
-        let mut freqs = Vec::new();
-        let mut vecs = Vec::new();
-        let mut res = Vec::new();
+        let mut items = Vec::new();
         for (i, &l) in pairs.values.iter().enumerate() {
             let r = rg_res.get(i).copied().unwrap_or(0.0);
             if r >= 1e-6 {
@@ -336,12 +334,19 @@ where
             if f.re < 0.0 {
                 f = -f;
             }
-            freqs.push(f);
-            vecs.push(red.expand(&pairs.vectors[i]));
-            res.push(r);
+            items.push((f, red.expand(&pairs.vectors[i]), r));
         }
-        if freqs.is_empty() {
+        crate::solid::sort_and_truncate_by_shift(&mut items, n_modes, f_search, |x| x.0.re);
+        if items.is_empty() {
             return Err("no eigenfrequencies converged near the shift".into());
+        }
+        let mut freqs = Vec::with_capacity(items.len());
+        let mut vecs = Vec::with_capacity(items.len());
+        let mut res = Vec::with_capacity(items.len());
+        for (f, u, r) in items {
+            freqs.push(f);
+            vecs.push(u);
+            res.push(r);
         }
         let converged = crate::solid::effective_converged(pairs.converged, &res, n_modes);
         crate::solid::build_damped_eigen_result(
@@ -816,7 +821,7 @@ pub fn solve_floquet_modes(asm: &FloquetAssembly) -> Result<FloquetSolve, String
                 .filter(|(i, _)| rg_res.get(*i).is_none_or(|r| *r < 1e-6))
                 .map(|(i, l)| (l.re.max(0.0).sqrt() / (2.0 * std::f64::consts::PI), i))
                 .collect();
-            modes.sort_by(|a, b| a.0.total_cmp(&b.0));
+            crate::solid::sort_and_truncate_by_shift(&mut modes, asm.n_modes, asm.f_search, |x| x.0);
             if modes.is_empty() {
                 return Err("no eigenfrequencies converged near the shift".into());
             }
@@ -846,7 +851,7 @@ pub fn solve_floquet_modes(asm: &FloquetAssembly) -> Result<FloquetSolve, String
             .filter(|(i, _)| rg_res.get(*i).is_none_or(|r| *r < 1e-6))
             .map(|(i, &l)| (l.max(0.0).sqrt() / (2.0 * std::f64::consts::PI), i))
             .collect();
-        modes.sort_by(|a, b| a.0.total_cmp(&b.0));
+        crate::solid::sort_and_truncate_by_shift(&mut modes, asm.n_modes, asm.f_search, |x| x.0);
         if modes.is_empty() {
             return Err("no eigenfrequencies converged near the shift".into());
         }
@@ -875,7 +880,7 @@ pub fn solve_floquet_modes(asm: &FloquetAssembly) -> Result<FloquetSolve, String
             "dense_gevd_complex",
         )
     } else {
-        (eigs_complex(&asm.kc, &asm.mc, c(sigma, 0.0), asm.n_modes, 1e-9, 500)?, "shift_invert_hermitian")
+        (eigs_complex_hermitian(&asm.kc, &asm.mc, sigma, asm.n_modes, 1e-10, 500)?, "shift_invert_hermitian")
     };
     let rg_res = crate::diag::rigal_gaches_complex_residuals(&asm.kc, &asm.mc, &pairs.values, &pairs.vectors);
     let mut modes: Vec<(f64, usize)> = pairs
@@ -885,7 +890,7 @@ pub fn solve_floquet_modes(asm: &FloquetAssembly) -> Result<FloquetSolve, String
         .filter(|(i, _)| rg_res.get(*i).is_none_or(|r| *r < 1e-6))
         .map(|(i, l)| (l.re.max(0.0).sqrt() / (2.0 * std::f64::consts::PI), i))
         .collect();
-    modes.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    crate::solid::sort_and_truncate_by_shift(&mut modes, asm.n_modes, asm.f_search, |x| x.0);
     if modes.is_empty() {
         return Err("no eigenfrequencies converged near the shift".into());
     }
