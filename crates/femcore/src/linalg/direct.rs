@@ -1074,6 +1074,17 @@ struct ProbeCheck {
     initial_rel_err: f64,
 }
 
+#[derive(Clone, Copy)]
+enum ProbeMode {
+    /// Forward-residual probe (`||r|| / ||b||`) for direct linear solves (`try_herm_lblt`,
+    /// `try_sym_lblt`) that have a pivoted `COLAMD LU` fallback.
+    Forward { allow_ir_rescue: bool },
+    /// Normwise backward-error probe (`||r|| / (scale * ||x|| + ||b||)`) for `hermitian_inertia`
+    /// (no `COLAMD LU` fallback), accepting well-factored ill-conditioned thin shells while still
+    /// rejecting singular or unstable factors.
+    InertiaBackward { scale: f64 },
+}
+
 fn order_to_perm(order: &[usize]) -> (Vec<u32>, Vec<u32>) {
     let n = order.len();
     let fwd: Vec<u32> = order.iter().map(|&o| o as u32).collect();
@@ -2980,16 +2991,27 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
         Ok(())
     }
 
-    /// Probes the symmetric indefinite factor on a deterministic vector. Single-shot residuals
-    /// `<= 1e-9` are accepted immediately; when `allow_ir_rescue` is enabled (complex-symmetric
-    /// `SymLblt`, `FR-33`), up to 2 cheap iterative refinement steps rescue `initial_rel_err <= 1e-4`
-    /// when post-IR residual reaches `<= 1e-12`. Real/Hermitian `intranode_lblt` (`allow_ir_rescue = false`)
-    /// requires single-shot `<= 1e-9` so saddle-point / nullspace pencils with cross-supernode growth
-    /// fall back to pivoted COLAMD LU cleanly.
+    /// Probes the symmetric indefinite factor on a deterministic vector.
+    /// [`ProbeMode::Forward`] preserves `||r|| / ||b|| <= 1e-9` (or `<= 1e-11` / `<= 1e-12` with IR)
+    /// for linear solves that can fall back to pivoted COLAMD LU; [`ProbeMode::InertiaBackward`]
+    /// checks normwise backward error `||r|| / (scale * ||x|| + ||b||)` for [`Self::hermitian_inertia`].
     fn verify_probe_residual(
         &self,
         full_vals: &[T],
         allow_ir_rescue: bool,
+        solve_one: impl Fn(&mut [T]),
+    ) -> ProbeCheck {
+        self.verify_probe_residual_with_mode(
+            full_vals,
+            ProbeMode::Forward { allow_ir_rescue },
+            solve_one,
+        )
+    }
+
+    fn verify_probe_residual_with_mode(
+        &self,
+        full_vals: &[T],
+        mode: ProbeMode,
         solve_one: impl Fn(&mut [T]),
     ) -> ProbeCheck {
         let n = self.n;
@@ -3023,28 +3045,65 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             &x,
             &mut r,
         );
-        let initial_rel_err = vecops::norm2(&r) / p_norm;
+        let r_norm = vecops::norm2(&r);
+        let initial_rel_err = r_norm / p_norm;
         if !initial_rel_err.is_finite() {
             return ProbeCheck {
                 ok: false,
                 initial_rel_err: f64::INFINITY,
             };
         }
-        let single_shot_tol = if allow_ir_rescue { 1e-11 } else { 1e-9 };
-        if initial_rel_err <= single_shot_tol {
-            return ProbeCheck {
-                ok: true,
-                initial_rel_err,
-            };
+        let bw_accepted = |r_n: f64, x_vec: &[T], scale: f64, bw_tol: f64| -> (bool, bool, bool) {
+            let x_norm = vecops::norm2(x_vec);
+            let bw_err = r_n / (scale * x_norm + p_norm).max(1e-300);
+            let rel_err = r_n / p_norm;
+            let cond_lb = (scale * x_norm) / p_norm;
+            let finite = bw_err.is_finite() && rel_err.is_finite();
+            let ok = finite
+                && bw_err <= bw_tol
+                && rel_err <= 1e-2
+                && !(rel_err > 1e-4 && cond_lb > 1e13);
+            (ok, finite && bw_err <= 1e-4, finite)
+        };
+        match mode {
+            ProbeMode::Forward { allow_ir_rescue } => {
+                let single_shot_tol = if allow_ir_rescue { 1e-11 } else { 1e-9 };
+                if initial_rel_err <= single_shot_tol {
+                    return ProbeCheck {
+                        ok: true,
+                        initial_rel_err,
+                    };
+                }
+                if !allow_ir_rescue || initial_rel_err > 1e-4 {
+                    return ProbeCheck {
+                        ok: false,
+                        initial_rel_err,
+                    };
+                }
+            }
+            ProbeMode::InertiaBackward { scale } => {
+                let (ok, allow_ir, finite) = bw_accepted(r_norm, &x, scale, 1e-11);
+                if !finite {
+                    return ProbeCheck {
+                        ok: false,
+                        initial_rel_err: f64::INFINITY,
+                    };
+                }
+                if ok && initial_rel_err <= 1e-4 {
+                    return ProbeCheck {
+                        ok: true,
+                        initial_rel_err,
+                    };
+                }
+                if !allow_ir {
+                    return ProbeCheck {
+                        ok: false,
+                        initial_rel_err,
+                    };
+                }
+            }
         }
-        if !allow_ir_rescue || initial_rel_err > 1e-4 {
-            return ProbeCheck {
-                ok: false,
-                initial_rel_err,
-            };
-        }
-        // Up to 2 steps of cheap iterative refinement before falling back to COLAMD LU.
-        let mut rel_err = initial_rel_err;
+        // Up to 2 steps of cheap iterative refinement before falling back / rejecting.
         let mut dx = vec![T::ZERO; n];
         for _ in 0..2 {
             dx.copy_from_slice(&r);
@@ -3067,14 +3126,19 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                 &x,
                 &mut r,
             );
-            rel_err = vecops::norm2(&r) / p_norm;
+            let r_norm = vecops::norm2(&r);
+            let rel_err = r_norm / p_norm;
             if !rel_err.is_finite() {
                 return ProbeCheck {
                     ok: false,
                     initial_rel_err,
                 };
             }
-            if rel_err <= 1e-12 {
+            let ok = match mode {
+                ProbeMode::Forward { .. } => rel_err <= 1e-12,
+                ProbeMode::InertiaBackward { scale } => bw_accepted(r_norm, &x, scale, 1e-12).0,
+            };
+            if ok {
                 return ProbeCheck {
                     ok: true,
                     initial_rel_err,
@@ -3082,7 +3146,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             }
         }
         ProbeCheck {
-            ok: rel_err <= 1e-12,
+            ok: false,
             initial_rel_err,
         }
     }
@@ -3162,14 +3226,14 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
     /// Supernodal/simplicial Hermitian `LBL^H` (`faer::intranode_lblt`) for real-symmetric or
     /// complex-Hermitian indefinite matrices, guarded by finiteness + IR-verified probe residual `<= 1e-8`.
     fn try_herm_lblt(&mut self, sigma: T, full_vals: &[T]) -> Result<bool, SolverError> {
-        self.try_herm_lblt_with_ir(sigma, full_vals, false)
+        self.try_herm_lblt_with_mode(sigma, full_vals, false)
     }
 
-    fn try_herm_lblt_with_ir(
+    fn try_herm_lblt_with_mode(
         &mut self,
         sigma: T,
         full_vals: &[T],
-        allow_ir_rescue: bool,
+        inertia_only: bool,
     ) -> Result<bool, SolverError> {
         let n = self.n;
         if n == 0 {
@@ -3240,9 +3304,22 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             {
                 return Ok(false);
             }
+            if inertia_only {
+                let ref_scale = max_d.max(max_e).max(scale).max(1e-300);
+                if self.diagnostics.max_pivot_abs > 1e6 * ref_scale {
+                    return Ok(false);
+                }
+            }
 
             let solve_par = self.threads.solve.par();
-            let probe = self.verify_probe_residual(full_vals, allow_ir_rescue, |x| {
+            let probe_mode = if inertia_only {
+                ProbeMode::InertiaBackward { scale }
+            } else {
+                ProbeMode::Forward {
+                    allow_ir_rescue: false,
+                }
+            };
+            let probe = self.verify_probe_residual_with_mode(full_vals, probe_mode, |x| {
                 let mut smem = MemBuffer::new(sym.solve_in_place_scratch::<T::Elem>(1, solve_par));
                 let perm = PermRef::new_checked(&self.lblt_perm_fwd, &self.lblt_perm_inv, n);
                 let lblt = IntranodeLbltRef::new(
@@ -4781,7 +4858,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
                 "hermitian_inertia requires a Hermitian A - sigma B matrix",
             ));
         }
-        let ok = self.try_herm_lblt_with_ir(sigma, &vals, true)?;
+        let ok = self.try_herm_lblt_with_mode(sigma, &vals, true)?;
         self.stats.assemble_secs_last =
             (t_asm.elapsed().as_secs_f64() - self.stats.numeric_secs_last).max(0.0);
         if !ok {

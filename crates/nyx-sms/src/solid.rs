@@ -546,7 +546,7 @@ pub(crate) fn solve_qep_normalized(
     if items.is_empty() {
         return Err("no eigenfrequencies converged near the shift".into());
     }
-    if used_dense && items.len() > nev {
+    if items.len() > nev {
         items.sort_by(|a, b| (a.0.re - omega0).abs().total_cmp(&(b.0.re - omega0).abs()));
         items.truncate(nev);
     }
