@@ -429,14 +429,18 @@ struct PlaneSpec {
     hi: [f64; 2],
     nuv: [usize; 2],
     sign: f64,
+    /// Pure 1D/2D sampling on a 2D mesh (`y = 0` slice) vs full 3D plane sampling
+    is_1d_slice: bool,
+    line_axis: usize,
 }
 
-fn parse_plane_spec(
+fn parse_plane_spec_for_dim(
     pl: &Value,
     blo: [f64; 3],
     bhi: [f64; 3],
     default_h: f64,
     fallback_name: &str,
+    is_2d: bool,
 ) -> Result<PlaneSpec, Error> {
     if !pl.is_null() && !pl.is_object() {
         return Err(Error::invalid("plane specification must be a JSON object"));
@@ -448,9 +452,62 @@ fn parse_plane_spec(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| fallback_name.to_string());
-    let axis = axis_param(pl, "axis", 2)?;
+    let default_axis = if is_2d { 1 } else { 2 };
+    let axis = axis_param(pl, "axis", default_axis)?;
     let pos = f64_param(pl, "position", 0.0)?;
     let sign = if f64_param(pl, "normal_sign", 1.0)? < 0.0 { -1.0 } else { 1.0 };
+    if is_2d {
+        // 2D `MixedDiscretisation` stores `(x, z)` at indices `(0, 1)`; in wafer coordinates
+        // `x` is index 0, `z` is index 1 of `blo`/`bhi`, and `y` is out-of-plane (`0.0`).
+        let (x_lo, x_hi) = (blo[0], bhi[0]);
+        let (z_lo, z_hi) = (blo[1], bhi[1]);
+        let (def_lo, def_hi) = match axis {
+            1 => ([z_lo, x_lo], [z_hi, x_hi]), // uv_axes(1) = (z, x)
+            2 => ([x_lo, 0.0], [x_hi, 0.0]),   // uv_axes(2) = (x, y)
+            _ => ([0.0, z_lo], [0.0, z_hi]),   // uv_axes(0) = (y, z)
+        };
+        let lo = vec2_param(pl, "lo")?.unwrap_or(def_lo);
+        let hi = vec2_param(pl, "hi")?.unwrap_or(def_hi);
+        if axis == 1 {
+            if !(hi[0] > lo[0] && hi[1] > lo[1]) {
+                return Err(Error::invalid(format!("plane '{name}' needs hi > lo on both in-plane axes")));
+            }
+            let nuv = match pl.get("n").and_then(Value::as_array) {
+                Some(a) if a.len() == 2 => {
+                    [a[0].as_u64().unwrap_or(1).max(1) as usize, a[1].as_u64().unwrap_or(1).max(1) as usize]
+                }
+                _ => {
+                    let h = opt_f64(pl, "h")?.unwrap_or(default_h).max(1e-300);
+                    [((hi[0] - lo[0]) / h).ceil() as usize, ((hi[1] - lo[1]) / h).ceil() as usize]
+                }
+            };
+            return Ok(PlaneSpec { name, axis, pos, lo, hi, nuv, sign, is_1d_slice: false, line_axis: 0 });
+        }
+        // Horizontal (`axis = 2`, line along x) or vertical (`axis = 0`, line along z) slice in 2D:
+        // use 2D sampling when an explicit non-zero y-span is supplied, else integrate the 1D line cut at y = 0.
+        let (line_coord_idx, y_coord_idx, line_axis) = if axis == 2 { (0, 1, 0) } else { (1, 0, 2) };
+        if !hi[line_coord_idx].is_finite()
+            || !lo[line_coord_idx].is_finite()
+            || hi[line_coord_idx] <= lo[line_coord_idx]
+        {
+            return Err(Error::invalid(format!("plane '{name}' needs hi > lo along its in-plane axis")));
+        }
+        let has_y_span = hi[y_coord_idx] > lo[y_coord_idx];
+        let nuv = match pl.get("n").and_then(Value::as_array) {
+            Some(a) if a.len() == 2 => {
+                [a[0].as_u64().unwrap_or(1).max(1) as usize, a[1].as_u64().unwrap_or(1).max(1) as usize]
+            }
+            _ => {
+                let h = opt_f64(pl, "h")?.unwrap_or(default_h).max(1e-300);
+                let n0 =
+                    if line_coord_idx == 0 || has_y_span { ((hi[0] - lo[0]) / h).ceil().max(1.0) as usize } else { 1 };
+                let n1 =
+                    if line_coord_idx == 1 || has_y_span { ((hi[1] - lo[1]) / h).ceil().max(1.0) as usize } else { 1 };
+                [n0, n1]
+            }
+        };
+        return Ok(PlaneSpec { name, axis, pos, lo, hi, nuv, sign, is_1d_slice: !has_y_span, line_axis });
+    }
     let (iu, iv) = uv_axes(axis);
     let lo = vec2_param(pl, "lo")?.unwrap_or([blo[iu], blo[iv]]);
     let hi = vec2_param(pl, "hi")?.unwrap_or([bhi[iu], bhi[iv]]);
@@ -466,12 +523,70 @@ fn parse_plane_spec(
             [((hi[0] - lo[0]) / h).ceil() as usize, ((hi[1] - lo[1]) / h).ceil() as usize]
         }
     };
-    Ok(PlaneSpec { name, axis, pos, lo, hi, nuv, sign })
+    Ok(PlaneSpec { name, axis, pos, lo, hi, nuv, sign, is_1d_slice: false, line_axis: 0 })
 }
 
-/// Whether `result` carries 3D per-cell `E` fields or [`nyx_physics::EmeFieldBasis`] (and so the beam overlap applies).
+/// Samples a plane or 1D line cut on a 2D `(x, z)` mesh (`disc.dim == 2`, wafer `y = 0` symmetry), mapping `(x, z)` -> 2D `[x, z, 0.0]` for field lookup and `[x, y, z]` for 3D beam evaluation.
+fn sample_2d_overlap_plane(
+    sampler: &CellSampler,
+    loc: &Locator,
+    ps: &PlaneSpec,
+    out: &mut Vec<SurfaceSample>,
+) -> (f64, usize, usize) {
+    let mut n = [0.0; 3];
+    n[ps.axis.min(2)] = ps.sign;
+    let mut nf = Vec::with_capacity(sampler.scratch_cap());
+    let mut dxi = Vec::with_capacity(sampler.scratch_cap());
+    let mut area = 0.0;
+    let mut outside = 0usize;
+
+    if ps.is_1d_slice {
+        let coord_idx = if ps.axis == 2 { 0 } else { 1 };
+        let n_seg = ps.nuv[coord_idx].max(1);
+        let (a, b) = (ps.lo[coord_idx], ps.hi[coord_idx]);
+        let ds = (b - a) / n_seg as f64;
+        let g = 0.5 / 3f64.sqrt();
+        let w = ds.abs() * 0.5;
+        for i in 0..n_seg {
+            for gi in [-g, g] {
+                let s = a + (i as f64 + 0.5 + gi) * ds;
+                let (x3, q2) = if ps.line_axis == 0 {
+                    ([s, 0.0, ps.pos], [s, ps.pos, 0.0])
+                } else {
+                    ([ps.pos, 0.0, s], [ps.pos, s, 0.0])
+                };
+                match loc.locate(q2) {
+                    Some((c, xi)) => {
+                        let (e, h) = sampler.eval_in_cell_with_scratch(c, &xi, &mut nf, &mut dxi);
+                        out.push(SurfaceSample { x: x3, w, n, e, h });
+                        area += w;
+                    }
+                    None => outside += 1,
+                }
+            }
+        }
+        return (area, n_seg, outside);
+    }
+
+    let pts = crate::farfield::plane_grid_points(ps.axis, ps.pos, ps.lo, ps.hi, ps.nuv);
+    for (x3, w) in pts {
+        // 2D `MixedDiscretisation` stores `[x, z, 0.0]` regardless of `y` invariance.
+        let q2 = [x3[0], x3[2], 0.0];
+        match loc.locate(q2) {
+            Some((c, xi)) => {
+                let (e, h) = sampler.eval_in_cell_with_scratch(c, &xi, &mut nf, &mut dxi);
+                out.push(SurfaceSample { x: x3, w, n, e, h });
+                area += w;
+            }
+            None => outside += 1,
+        }
+    }
+    (area, ps.nuv[0] * ps.nuv[1], outside)
+}
+
+/// Whether `result` carries 2D or 3D per-cell `E` fields (including `modes`, `fdtd`, `driven`, `cavity`) or [`nyx_physics::EmeFieldBasis`].
 pub fn overlap_beam_applies(result: &SolveResult) -> bool {
-    result.dim == 3
+    matches!(result.dim, 2 | 3)
         && (nyx_physics::EmeFieldBasis::of(result).is_some()
             || result.solutions.iter().any(|s| s.cell_fields.iter().any(|f| f.name == "Ex" || f.name == "Esx")))
 }
@@ -504,10 +619,25 @@ pub fn overlap_beam_with_params(mesh: &Mesh, result: &SolveResult, params: &Valu
     }
 
     let sel = FieldSelection::from_params(params)?;
-    let sampler = CellSampler::new(mesh, result, &sel)?;
+    let sampler = CellSampler::new_for_overlap(mesh, result, &sel)?;
+    let is_2d = sampler.disc().dim == 2;
     let max_t = femcore::par::threads();
     let threads = usize_param(params, "threads", max_t)?.clamp(1, max_t);
-    let medium = medium_from_params(params, sampler.solution_value())?;
+    // In `ems::modes`, `sol.value` stores `n_eff` rather than optical frequency (Hz); resolve freq from
+    // `wavelength` / `freq` scalars instead.
+    let inferred_freq = if result.study == "modes" {
+        result
+            .scalar("freq")
+            .filter(|&f| f > 0.0 && f.is_finite())
+            .or_else(|| result.scalar("wavelength").filter(|&w| w > 0.0 && w.is_finite()).map(|w| C0 / w))
+    } else {
+        sampler
+            .solution_value()
+            .filter(|&f| f > 0.0 && f.is_finite())
+            .or_else(|| result.scalar("freq").filter(|&f| f > 0.0 && f.is_finite()))
+            .or_else(|| result.scalar("wavelength").filter(|&w| w > 0.0 && w.is_finite()).map(|w| C0 / w))
+    };
+    let medium = medium_from_params(params, inferred_freq)?;
 
     let (blo, bhi) = sampler.bbox();
     let default_h = sampler.default_h();
@@ -518,12 +648,12 @@ pub fn overlap_beam_with_params(mesh: &Mesh, result: &SolveResult, params: &Valu
         }
         let mut out = Vec::with_capacity(arr.len());
         for (idx, pval) in arr.iter().enumerate() {
-            out.push(parse_plane_spec(pval, blo, bhi, default_h, &format!("plane_{}", idx + 1))?);
+            out.push(parse_plane_spec_for_dim(pval, blo, bhi, default_h, &format!("plane_{}", idx + 1), is_2d)?);
         }
         out
     } else {
         let pl = params.get("plane").cloned().unwrap_or(Value::Null);
-        vec![parse_plane_spec(&pl, blo, bhi, default_h, "plane_1")?]
+        vec![parse_plane_spec_for_dim(&pl, blo, bhi, default_h, "plane_1", is_2d)?]
     };
 
     let use_h = match params.get("mode").and_then(Value::as_str) {
@@ -552,8 +682,11 @@ pub fn overlap_beam_with_params(mesh: &Mesh, result: &SolveResult, params: &Valu
 
     for (idx, ps) in plane_specs.iter().enumerate() {
         let mut samples = Vec::new();
-        let (area, ncell, outside) =
-            sampler.plane_grid(&loc, ps.axis, ps.pos, ps.lo, ps.hi, ps.nuv, ps.sign, &mut samples);
+        let (area, ncell, outside) = if is_2d {
+            sample_2d_overlap_plane(&sampler, &loc, ps, &mut samples)
+        } else {
+            sampler.plane_grid(&loc, ps.axis, ps.pos, ps.lo, ps.hi, ps.nuv, ps.sign, &mut samples)
+        };
         if samples.is_empty() {
             return Err(Error::invalid(format!("the overlap plane '{}' has no point inside the mesh", ps.name)));
         }
@@ -565,8 +698,15 @@ pub fn overlap_beam_with_params(mesh: &Mesh, result: &SolveResult, params: &Valu
         centre[iv] = 0.5 * (ps.lo[1] + ps.hi[1]);
         let mut ndir = [0.0; 3];
         ndir[ps.axis] = ps.sign;
-        let mut pol = [0.0; 3];
-        pol[iu] = 1.0;
+        let pol = if ps.axis == 1 {
+            [1.0, 0.0, 0.0]
+        } else if ps.axis == 0 && is_2d {
+            [0.0, 0.0, 1.0]
+        } else {
+            let mut p = [0.0; 3];
+            p[iu] = 1.0;
+            p
+        };
 
         let mut reports = Vec::with_capacity(beams_json.len());
         for bj in &beams_json {
@@ -725,5 +865,159 @@ mod tests {
         assert!(solve_lp_mode(1, 1, a, nco, ncl, lam_cut * 0.99).is_ok());
         let m = solve_lp_mode(0, 1, a, nco, ncl, lam_cut * 1.2).unwrap();
         assert!(m.n_eff > ncl && m.n_eff < nco && m.b > 0.0 && m.b < 1.0);
+    }
+
+    #[test]
+    fn overlap_beam_accepts_2d_modes_and_fdtd_slice() {
+        use femcore::fem_mixed::{lagrange_ref_nodes, LagrangeSpace};
+        use femcore::mesh::cells::{CellMesh, CellType};
+        use femcore::mesh::mixed::MixedDiscretisation;
+        use nyx_physics::{CellField, Scalar, Solution};
+
+        // 1. 2D waveguide `modes` cross-section in wafer `(x, z)` matching a focused TE Gaussian at `(0, 0, 0)`
+        let nx = 16usize;
+        let nz = 16usize;
+        let (xmin, xmax) = (-3.0e-6, 3.0e-6);
+        let (zmin, zmax) = (-3.0e-6, 3.0e-6);
+        let mut cm = CellMesh::<2>::new();
+        for iz in 0..=nz {
+            let z = zmin + (zmax - zmin) * iz as f64 / nz as f64;
+            for ix in 0..=nx {
+                let x = xmin + (xmax - xmin) * ix as f64 / nx as f64;
+                cm.points.push([x, z]);
+            }
+        }
+        for iz in 0..nz {
+            for ix in 0..nx {
+                let i0 = (iz * (nx + 1) + ix) as u32;
+                let i1 = i0 + 1;
+                let i2 = i0 + (nx as u32 + 1);
+                let i3 = i2 + 1;
+                cm.push_cell(CellType::Quad, &[i0, i1, i3, i2], 1);
+            }
+        }
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let refs = lagrange_ref_nodes(CellType::Quad, LagrangeSpace::Order1);
+        let nloc = refs.len();
+        let waist = 1.2e-6;
+        let lam = 1.55e-6;
+        let med = Medium::new(1.0, 1.0, C0 / lam).unwrap();
+        let beam = Beam::new(BeamShape::Gaussian { waist_m: waist }, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0])
+            .unwrap();
+        let zero = vec![0.0; md.n_cells() * nloc];
+        let mut ex = vec![0.0; md.n_cells() * nloc];
+        let mut hz = vec![0.0; md.n_cells() * nloc];
+        for ci in 0..md.n_cells() {
+            let cv = md.cell(ci);
+            for (a, _) in refs.iter().enumerate() {
+                let pt = md.point(cv[a] as usize);
+                let (eb, hb) = beam.fields(&med, [pt[0], 0.0, pt[1]]);
+                ex[ci * nloc + a] = eb[0].re;
+                hz[ci * nloc + a] = hb[2].re;
+            }
+        }
+        let modes_res = SolveResult {
+            physics: "ems".into(),
+            study: "modes".into(),
+            dim: 2,
+            order: 1,
+            solutions: vec![Solution {
+                label: "TE0".into(),
+                value: Some(2.4),
+                cell_fields: vec![
+                    CellField {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc,
+                        re: ex.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ey".into(),
+                        unit: "V/m".into(),
+                        nloc,
+                        re: zero.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ez".into(),
+                        unit: "V/m".into(),
+                        nloc,
+                        re: zero.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Hx".into(),
+                        unit: "A/m".into(),
+                        nloc,
+                        re: zero.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Hy".into(),
+                        unit: "A/m".into(),
+                        nloc,
+                        re: zero.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Hz".into(),
+                        unit: "A/m".into(),
+                        nloc,
+                        re: hz.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                ..Default::default()
+            }],
+            scalars: vec![("wavelength".into(), Scalar::Num(lam))],
+            ..Default::default()
+        };
+        assert!(overlap_beam_applies(&modes_res));
+        let mesh = Mesh::D2(cm.clone());
+        let rep = overlap_beam_with_params(
+            &mesh,
+            &modes_res,
+            &json!({
+                "plane": { "n": [24, 24] },
+                "beam": { "kind": "gaussian", "waist_m": waist }
+            }),
+        )
+        .unwrap();
+        let eta = rep["eta"].as_f64().unwrap();
+        assert!(eta > 0.99, "expected near-unity 2D mode overlap, got {eta}");
+
+        // 2. 2D `fdtd` result sampled along a horizontal `z = 1.0 um` slice (1D line cut in `(x, z)`)
+        let fdtd_res = SolveResult {
+            physics: "ems".into(),
+            study: "fdtd".into(),
+            dim: 2,
+            order: 1,
+            solutions: vec![Solution {
+                label: "fdtd: 193 THz".into(),
+                value: Some(C0 / lam),
+                cell_fields: modes_res.solutions[0].cell_fields.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(overlap_beam_applies(&fdtd_res));
+        let fdtd_rep = overlap_beam_with_params(
+            &mesh,
+            &fdtd_res,
+            &json!({
+                "plane": { "axis": "z", "position": 0.0, "n": [24, 1] },
+                "beam": { "kind": "gaussian", "waist_m": waist, "focus": [0.0, 0.0, 0.0], "direction": [0.0, 0.0, 1.0], "polarization": [1.0, 0.0, 0.0] }
+            }),
+        )
+        .unwrap();
+        let eta_fdtd = fdtd_rep["beams"][0]["eta_e"].as_f64().unwrap();
+        assert!(eta_fdtd > 0.99, "expected near-unity 2D FDTD horizontal slice overlap, got {eta_fdtd}");
     }
 }

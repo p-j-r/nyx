@@ -23,9 +23,9 @@ include_content = true
 version = "v0.8.1"
 repo_url = "https://github.com/p-j-r/nyx"
 licence = "AGPL-3.0-only OR LicenseRef-nyx-Commercial"
-catalog_hash = "b3:f4fdab528df0c454fb0684741f52d5e4"
+catalog_hash = "b3:133109c35504b38346ce3d7af51c9c7b"
 command_count = 155
-material_count = 47
+material_count = 54
 crate_count = 16
 rust_version = "1.99.1"
 # Optional Yakforms / Framaforms URL for the `/feedback/` page (see `docs/FEEDBACK_FORM.md`).
