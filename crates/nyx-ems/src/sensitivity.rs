@@ -492,14 +492,10 @@ fn waveguide_sensitivity(
     let mut lambda = -(beta * beta);
 
     let evals_pre: Vec<C> = neffs.iter().map(|&n| -((n * k0) * (n * k0))).collect();
-    let mut cluster = detect_degenerate_cluster(&evals_pre, mode_idx, 1e-5);
-    cluster.sort_by(|&a, &b| {
-        evals_pre[a]
-            .re
-            .total_cmp(&evals_pre[b].re)
-            .then_with(|| evals_pre[a].im.total_cmp(&evals_pre[b].im))
-            .then_with(|| a.cmp(&b))
-    });
+    // Keep canonical solver mode-index order returned by `detect_degenerate_cluster`;
+    // re-sorting degenerate eigenvalues by `(Re, Im)` depends on ~1e-15 rounding noise
+    // and can swap `cluster_rank` across branches.
+    let cluster = detect_degenerate_cluster(&evals_pre, mode_idx, 1e-5);
     let cluster_rank = cluster.iter().position(|&i| i == mode_idx).unwrap_or(0);
     let is_degenerate = cluster.len() > 1 && asm.a1.is_none();
 
@@ -1077,14 +1073,10 @@ fn cavity_sensitivity(
             k * k
         })
         .collect();
-    let mut cluster = detect_degenerate_cluster(&evals_cav, mode_idx, 1e-5);
-    cluster.sort_by(|&a, &b| {
-        evals_cav[a]
-            .re
-            .total_cmp(&evals_cav[b].re)
-            .then_with(|| evals_cav[a].im.total_cmp(&evals_cav[b].im))
-            .then_with(|| a.cmp(&b))
-    });
+    // Keep canonical solver mode-index order returned by `detect_degenerate_cluster`;
+    // re-sorting degenerate eigenvalues by `(Re, Im)` depends on ~1e-15 rounding noise
+    // and can swap `cluster_rank` across branches.
+    let cluster = detect_degenerate_cluster(&evals_cav, mode_idx, 1e-5);
     let cluster_rank = cluster.iter().position(|&i| i == mode_idx).unwrap_or(0);
     let is_degenerate = cluster.len() > 1;
     let (x_cluster, y_cluster): (Vec<Vec<C>>, Vec<Vec<C>>) = if is_degenerate {

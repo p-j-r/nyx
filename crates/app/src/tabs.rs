@@ -4382,7 +4382,7 @@ impl App {
         let mut zoom_bbox: Option<([f32; 3], [f32; 3])> = None;
         type SyncVpClip = Option<(Option<u8>, f32, bool, f32, Option<Arc<Vec<f32>>>)>;
         let mut sync_vp_clip: SyncVpClip = None;
-        let mut sync_vp_deform: Option<(bool, Option<f32>)> = None;
+        let mut sync_vp_deform: Option<(bool, Option<f32>, bool, BoundaryDisplayMode)> = None;
         let mesh_n_points = self.doc.mesh.as_ref().map(|m| m.n_points()).unwrap_or(0);
         let mut show_edges_local = self.show_edges;
         let display_title = self.results[cur]
@@ -4404,46 +4404,123 @@ impl App {
             Some(&display_title),
             |ui| {
                 let rv = &mut self.results[cur];
+                rv.sync_sol_warp();
                 let nsol = rv.sols.len();
+                let has_harmonic = rv.supports_harmonic_phase();
                 if nsol > 1 {
-                    if rv.playing {
-                        let step_ms = 180u64;
-                        let now = std::time::Instant::now();
-                        if rv.last_step.is_none_or(|t| {
-                            now.duration_since(t) >= std::time::Duration::from_millis(step_ms)
-                        }) {
-                            rv.sol = (rv.sol + 1) % nsol;
-                            rv.values_cache = None;
-                            rv.last_step = Some(now);
-                        }
-                        ui.ctx()
-                            .request_repaint_after(std::time::Duration::from_millis(step_ms));
-                    }
                     ui.horizontal(|ui| {
-                        let play_lbl = if rv.playing { "⏸ Pause" } else { "▶ Play" };
-                        if ui.small_button(play_lbl).clicked() {
+                        let play_lbl = if has_harmonic {
+                            if rv.playing {
+                                "⏹ Stop"
+                            } else {
+                                "Cycle modes"
+                            }
+                        } else if rv.playing {
+                            "⏸ Pause"
+                        } else {
+                            "▶ Play"
+                        };
+                        let play_hint = if has_harmonic {
+                            "Step sequentially through the solved modes"
+                        } else {
+                            "Play or pause solution sequence"
+                        };
+                        if ui.small_button(play_lbl).on_hover_text(play_hint).clicked() {
                             rv.playing = !rv.playing;
-                            rv.last_step = Some(std::time::Instant::now());
+                            if rv.playing {
+                                rv.phase_playing = false;
+                                rv.last_phase_step = None;
+                                rv.last_step = Some(std::time::Instant::now());
+                            }
                         }
                         if ui.small_button("<").clicked() && rv.sol > 0 {
                             rv.playing = false;
-                            rv.sol -= 1;
+                            let target = rv.sol - 1;
+                            rv.set_sol(target);
                         }
                         let mut s = rv.sol;
                         ui.spacing_mut().slider_width =
                             (ui.available_width() - 280.0).clamp(50.0, 220.0);
                         let rail = ui.visuals().text_color().gamma_multiply(0.35);
                         ui.visuals_mut().widgets.inactive.bg_fill = rail;
-                        ui.add(egui::Slider::new(&mut s, 0..=nsol - 1).show_value(false));
-                        rv.sol = s;
+                        if ui
+                            .add(egui::Slider::new(&mut s, 0..=nsol - 1).show_value(false))
+                            .changed()
+                        {
+                            rv.playing = false;
+                            rv.set_sol(s);
+                        }
                         if ui.small_button(">").clicked() && rv.sol + 1 < nsol {
                             rv.playing = false;
-                            rv.sol += 1;
+                            let target = rv.sol + 1;
+                            rv.set_sol(target);
                         }
                         ui.label(rv.sols[rv.sol].label.clone());
                     });
                 } else {
                     ui.label(rv.sols[0].label.clone());
+                }
+                if rv.supports_harmonic_phase() {
+                    let mut deg = rv.phase_rad.to_degrees().rem_euclid(360.0);
+                    egui::Frame::new()
+                        .stroke(egui::Stroke::new(1.0, theme::line(ui.ctx())))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Harmonic phase φ").small().strong());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.weak(format!("{deg:.0}°"));
+                                    },
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                let phase_lbl = if rv.phase_playing {
+                                    "⏸ Pause φ"
+                                } else {
+                                    "▶ Play φ"
+                                };
+                                if ui.small_button(phase_lbl).clicked() {
+                                    rv.phase_playing = !rv.phase_playing;
+                                    if rv.phase_playing {
+                                        rv.playing = false;
+                                        rv.last_phase_step = Some(std::time::Instant::now());
+                                    } else {
+                                        rv.last_phase_step = None;
+                                    }
+                                }
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 120.0).clamp(60.0, 200.0);
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut deg, 0.0..=360.0)
+                                            .suffix("°")
+                                            .fixed_decimals(0),
+                                    )
+                                    .changed()
+                                {
+                                    rv.phase_playing = false;
+                                    rv.last_phase_step = None;
+                                    rv.phase_rad = deg.to_radians();
+                                    rv.values_cache = None;
+                                    rv.disp_cache = None;
+                                }
+                                if ui.small_button("0°").clicked() {
+                                    rv.phase_playing = false;
+                                    rv.last_phase_step = None;
+                                    rv.phase_rad = 0.0;
+                                    rv.values_cache = None;
+                                    rv.disp_cache = None;
+                                }
+                            });
+                            ui.weak(if rv.has_disp {
+                                "Sweeps φ in [0, 360°]: moves deformed shape Re(u·e^{iφ}) and colors"
+                            } else {
+                                "Sweeps φ in [0, 360°]: animates harmonic field Re(F·e^{iφ})"
+                            });
+                        });
                 }
                 let sol = rv.sol.min(nsol - 1);
                 let names: Vec<String> = rv.sols[sol]
@@ -4465,6 +4542,27 @@ impl App {
                         });
                 });
                 field_component_strip(ui, rv, false);
+                if rv.current_solution_has_split_fields() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Interface fields");
+                        if ui
+                            .selectable_label(!rv.smooth_boundaries, "Split by material")
+                            .on_hover_text("Average within each material only, preserving jumps at interfaces (matches nyx figure)")
+                            .clicked()
+                        {
+                            rv.smooth_boundaries = false;
+                            rv.values_cache = None;
+                        }
+                        if ui
+                            .selectable_label(rv.smooth_boundaries, "Smoothed")
+                            .on_hover_text("Average across material boundaries into one continuous nodal field")
+                            .clicked()
+                        {
+                            rv.smooth_boundaries = true;
+                            rv.values_cache = None;
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
                     ui.label("Colours");
                     if ui
@@ -4501,39 +4599,72 @@ impl App {
                     rv.manual_range = Some(r);
                 }
 
-                // Static deformation controls with 1× true scale & undeformed outline (M3)
+                // Deformation amplitude controls with per-mode auto scale & 1× true scale on physical solves (`V2`, `V10`)
+                rv.sync_sol_warp();
+                let unscaled = rv.is_unscaled_eigenmode();
+                let bmode = rv.boundary_display_mode();
                 if rv.has_disp {
-                    ui.label("deformation scale");
+                    ui.horizontal(|ui| {
+                        ui.label("Deformation amplitude");
+                        if rv.sols.len() > 1 {
+                            ui.weak("per-mode");
+                        }
+                    });
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().slider_width =
-                            (ui.available_width() - 220.0).clamp(60.0, 180.0);
+                            (ui.available_width() - 230.0).clamp(60.0, 180.0);
                         let rail = ui.visuals().text_color().gamma_multiply(0.35);
                         ui.visuals_mut().widgets.inactive.bg_fill = rail;
-                        let max = (rv.auto_warp * 10.0).max(1.0);
-                        ui.add(
-                            egui::Slider::new(&mut rv.warp, 0.0..=max)
-                                .logarithmic(false)
-                                .custom_formatter(|v, _| format!("{:.3e}", v)),
-                        );
+                        let base_max = if rv.auto_warp > 0.0 {
+                            rv.auto_warp * 10.0
+                        } else {
+                            1.0
+                        };
+                        let max = base_max.max(rv.warp);
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut rv.warp, 0.0..=max)
+                                    .logarithmic(false)
+                                    .custom_formatter(|v, _| format!("{:.3e}", v)),
+                            )
+                            .changed()
+                        {
+                            rv.warp_is_auto = false;
+                        }
                         if ui.small_button("auto").clicked() {
                             rv.warp = rv.auto_warp;
+                            rv.warp_is_auto = true;
                         }
-                        if ui
+                        if unscaled {
+                            ui.add_enabled(false, egui::Button::new("1× n/a").small())
+                                .on_disabled_hover_text(
+                                    "Eigenmodes are unscaled; 1× physical scale applies only to static/driven solves",
+                                );
+                        } else if ui
                             .small_button("1×")
                             .on_hover_text("True 1:1 physical deformation scale")
                             .clicked()
                         {
                             rv.warp = 1.0;
+                            rv.warp_is_auto = false;
                         }
                         if ui.small_button("0").clicked() {
                             rv.warp = 0.0;
+                            rv.warp_is_auto = false;
                         }
                     });
+                    if unscaled {
+                        ui.weak("Eigenmodes are unscaled; 1× physical applies only to static/driven solves");
+                    }
                     ui.checkbox(&mut rv.show_undeformed, "Show undeformed outline");
-                    sync_vp_deform =
-                        Some((rv.show_undeformed, (rv.warp != 0.0).then_some(rv.warp)));
+                    sync_vp_deform = Some((
+                        rv.show_undeformed,
+                        (rv.warp != 0.0).then_some(rv.warp),
+                        unscaled,
+                        bmode,
+                    ));
                 } else {
-                    sync_vp_deform = Some((false, None));
+                    sync_vp_deform = Some((false, None, unscaled, bmode));
                 }
 
                 // 3D visualization controls: Clip plane & surface transparency (L2)
@@ -4638,9 +4769,11 @@ impl App {
             };
             self.vp.slice_values = svals;
         }
-        if let Some((show_und, def_scale)) = sync_vp_deform {
+        if let Some((show_und, def_scale, def_unscaled, bmode)) = sync_vp_deform {
             self.vp.show_undeformed = show_und;
             self.vp.deformation_scale = def_scale;
+            self.vp.deformation_unscaled = def_unscaled;
+            self.vp.boundary_mode = bmode;
         }
         if let Some(bb) = zoom_bbox {
             self.vp.fit_bbox = Some(bb);
@@ -5245,6 +5378,7 @@ impl App {
         };
         ui.heading("Analysis");
         let mut export: Option<&'static str> = None;
+        let mut pick: Option<usize> = None;
         {
             let rv = &mut self.results[cur];
             let selectable = rv.physics.as_deref() == Some("ems");
@@ -5371,7 +5505,6 @@ impl App {
             }
             // the modes
             ui.add_space(4.0);
-            let mut pick = None;
             for (i, r) in a.rows.iter().enumerate() {
                 let colour = states
                     .iter()
@@ -5404,12 +5537,6 @@ impl App {
                         pick = Some(i);
                     }
                 });
-            }
-            if let Some(i) = pick {
-                if i < rv.sols.len() {
-                    rv.sol = i;
-                    rv.values_cache = None;
-                }
             }
             for (gi, g) in a.groups.iter().enumerate() {
                 let names: Vec<String> = g.members.iter().map(|i| (i + 1).to_string()).collect();
@@ -5454,6 +5581,12 @@ impl App {
                     ui.ctx().copy_text(a.table());
                 }
             });
+        }
+        if let Some(i) = pick {
+            let rv = &mut self.results[cur];
+            if i < rv.sols.len() {
+                rv.set_sol(i);
+            }
         }
         if let Some(kind) = export {
             self.export_analysis(kind);
@@ -5657,8 +5790,7 @@ impl App {
                 if let Some(i) = nearest_solution(&at, x) {
                     let rv = &mut self.results[cur];
                     if i != rv.sol {
-                        rv.sol = i;
-                        rv.values_cache = None;
+                        rv.set_sol(i);
                     }
                 }
             }
@@ -5705,7 +5837,7 @@ pub fn field_component_strip(ui: &mut Ui, rv: &mut ResultView, compact: bool) {
         .iter()
         .position(|f| f.family == cur_fam && f.component == cur_comp && f.part == FieldPart::Im);
     let has_re_im = re_idx.is_some() && im_idx.is_some();
-    let has_phase = fields[cur_idx].imag_pair.is_some();
+    let has_phase = compact && rv.supports_harmonic_phase();
 
     if comps.len() <= 1 && !has_re_im && !has_phase {
         return;
@@ -5754,16 +5886,32 @@ pub fn field_component_strip(ui: &mut Ui, rv: &mut ResultView, compact: bool) {
             if let Some(i_i) = im_idx {
                 if ui.selectable_label(cur_idx == i_i, "Im").clicked() {
                     rv.field = i_i;
+                    rv.phase_playing = false;
+                    rv.last_phase_step = None;
                     rv.phase_rad = 0.0;
                     rv.values_cache = None;
+                    rv.disp_cache = None;
                 }
             }
         }
         if has_phase {
             ui.separator();
-            ui.weak("φ");
+            let phase_btn = if rv.phase_playing { "⏸ φ" } else { "▶ φ" };
+            if ui
+                .small_button(phase_btn)
+                .on_hover_text("Animate harmonic phase φ through 0°–360°")
+                .clicked()
+            {
+                rv.phase_playing = !rv.phase_playing;
+                if rv.phase_playing {
+                    rv.playing = false;
+                    rv.last_phase_step = Some(std::time::Instant::now());
+                } else {
+                    rv.last_phase_step = None;
+                }
+            }
             let mut deg = rv.phase_rad.to_degrees().rem_euclid(360.0);
-            ui.spacing_mut().slider_width = if compact { 80.0 } else { 108.0 };
+            ui.spacing_mut().slider_width = 80.0;
             if ui
                 .add(
                     egui::Slider::new(&mut deg, 0.0..=360.0)
@@ -5772,12 +5920,18 @@ pub fn field_component_strip(ui: &mut Ui, rv: &mut ResultView, compact: bool) {
                 )
                 .changed()
             {
+                rv.phase_playing = false;
+                rv.last_phase_step = None;
                 rv.phase_rad = deg.to_radians();
                 rv.values_cache = None;
+                rv.disp_cache = None;
             }
             if rv.phase_rad.abs() > 1e-4 && ui.small_button("0°").clicked() {
+                rv.phase_playing = false;
+                rv.last_phase_step = None;
                 rv.phase_rad = 0.0;
                 rv.values_cache = None;
+                rv.disp_cache = None;
             }
         }
     });
@@ -5923,8 +6077,7 @@ fn driven_sparam_plot(ui: &mut Ui, rv: &mut ResultView) {
                 .collect();
             if let Some(idx) = nearest_solution(&xs, x_hz) {
                 if idx != rv.sol {
-                    rv.sol = idx;
-                    rv.values_cache = None;
+                    rv.set_sol(idx);
                 }
             }
         }

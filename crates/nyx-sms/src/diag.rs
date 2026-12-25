@@ -347,7 +347,7 @@ pub(crate) fn maybe_warn_fewer_modes(problem: &crate::problem::Problem, result: 
     if diag.warnings.iter().any(|w| w.code == "fewer_modes_found") {
         return;
     }
-    let msg = format!("requested {requested} {} mode(s), found {found}", problem.study.kind());
+    let msg = format!("requested {requested} mode(s) from the {} study, found {found}", problem.study.kind());
     diag.warnings.push(DiagnosticWarning {
         code: "fewer_modes_found".into(),
         severity: DiagnosticSeverity::Warning,

@@ -966,7 +966,7 @@ fn eigs_near_with_solver_diag<T: FaerScalar>(
         Symmetry::Hermitian => Kind::Hermitian,
         Symmetry::General => Kind::General,
     };
-    let default_ncv = (2 * nev).max(nev + 15).max(nev + 3 * block);
+    let default_ncv = (2 * nev).max(nev + 15).max(nev + 5 * block);
     let ncv = match (opts.ncv, max_dim) {
         (c, _) if c > 0 => Some(c),
         (_, Some(cap)) if cap > 0 => Some(default_ncv.min(cap)),
@@ -1284,13 +1284,13 @@ fn opts_of(tol: f64, block: usize) -> EigenOptions {
         tol: tol_override().unwrap_or(tol),
         block,
         ncv: 0,
-        par_solve_min_n: 0,
+        par_solve_min_n: par_solve_min_n(),
     }
 }
 
-/// Column-parallel solves for the complex stages: the old complex eigensolver spread the columns of a block over the pool for n > 5000. `NYX_PAR_SOLVE_MIN_N=<n>` changes
-/// the size from which it happens, `0` turns it off (sequential solves), for benchmarking.
-fn par_solve_min_n_complex() -> usize {
+/// Column-parallel triangular-solve threshold for shift-and-invert blocks (`NYX_PAR_SOLVE_MIN_N=<n>`,
+/// default `5000`; `0` forces sequential block solves for benchmarking).
+fn par_solve_min_n() -> usize {
     use std::sync::OnceLock;
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
@@ -1299,14 +1299,6 @@ fn par_solve_min_n_complex() -> usize {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .unwrap_or(5000)
     })
-}
-
-fn definiteness(spd: bool) -> Definiteness {
-    if spd {
-        Definiteness::PositiveDefinite
-    } else {
-        Definiteness::General
-    }
 }
 
 fn real_pairs(p: Pairs<f64>) -> EigPairs {
@@ -1322,8 +1314,8 @@ fn real_pairs(p: Pairs<f64>) -> EigPairs {
     }
 }
 
-/// Real symmetric pencil `A x = lambda M x` with `M` positive definite, eigenvalues nearest `sigma`; a shift at or below zero is taken to
-/// leave `A - sigma M` positive definite (Cholesky), otherwise LU is used. `project` removes a known null space from every operator result.
+/// Real symmetric pencil `A x = lambda M x` with `M` positive definite, eigenvalues nearest `sigma`;
+/// tries Cholesky first and falls back to `LBL^H`/LU if `A - sigma M` is indefinite. `project` removes a known null space from every operator result.
 pub fn eigs_sym(
     a: &RCsr,
     m: &RCsr,
@@ -1338,7 +1330,7 @@ pub fn eigs_sym(
         sigma,
         nev,
         Symmetry::Hermitian,
-        definiteness(sigma <= 0.0),
+        Definiteness::PositiveDefinite,
         &opts_of(opts.tol, opts.block),
         project,
     )?;
@@ -1423,10 +1415,7 @@ pub fn eigs_complex_projected(
     max_dim: usize,
     project: Option<Projector<C64>>,
 ) -> Result<CEigPairs, String> {
-    let opts = EigenOptions {
-        par_solve_min_n: par_solve_min_n_complex(),
-        ..opts_of(tol, 0)
-    };
+    let opts = opts_of(tol, 0);
     let p = eigs_near_capped(
         a,
         b,
@@ -1458,10 +1447,7 @@ pub fn eigs_complex_projected_mixed(
     tol: f64,
     project: Option<Projector<C64>>,
 ) -> Result<CEigPairs, String> {
-    let opts = EigenOptions {
-        par_solve_min_n: par_solve_min_n_complex(),
-        ..opts_of(tol, 0)
-    };
+    let opts = opts_of(tol, 0);
     let p = eigs_near_mixed(a, b, sigma, nev, Symmetry::General, &opts, project)?;
     Ok(CEigPairs {
         values: p.values,
@@ -1557,10 +1543,7 @@ impl ComplexEigsSession {
         if nev == 0 || (n > SMALL_DENSE_EIGS_MAX_N && nev >= n) {
             return Err("number of eigenvalues must be between 1 and n-1".into());
         }
-        let opts = EigenOptions {
-            par_solve_min_n: par_solve_min_n_complex(),
-            ..opts_of(tol, 0)
-        };
+        let opts = opts_of(tol, 0);
         let block_curr = if self.block_size > 0 {
             self.block_size
         } else {
@@ -1584,7 +1567,7 @@ impl ComplexEigsSession {
 
         if let (Some(fac), Some(eps_sess)) = (&self.fac, &mut self.eps) {
             let block = self.block_size;
-            let default_ncv = (2 * nev).max(nev + 15).max(nev + 3 * block);
+            let default_ncv = (2 * nev).max(nev + 15).max(nev + 5 * block);
             let ncv_opt = self
                 .max_dim
                 .filter(|&c| c > 0)
@@ -1672,7 +1655,7 @@ impl ComplexEigsSession {
                         block = 1;
                     }
                 }
-                let default_ncv = (2 * nev).max(nev + 15).max(nev + 3 * block);
+                let default_ncv = (2 * nev).max(nev + 15).max(nev + 5 * block);
                 let ncv = self
                     .max_dim
                     .filter(|&c| c > 0)
@@ -1981,7 +1964,7 @@ impl QuadraticComplexEigsSession {
 
         let tol_eff = tol_override().unwrap_or(tol);
         let tol_inner = (tol_eff * 0.05).max(1e-14).min(tol_eff);
-        let min_n = par_solve_min_n_complex();
+        let min_n = par_solve_min_n();
 
         if let (Some(fac), Some(p_prime), Some(eps_sess)) =
             (&self.fac, &self.p_prime, &mut self.eps)

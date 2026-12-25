@@ -1,0 +1,744 @@
+// SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-nyx-Commercial
+// Copyright (C) 2026 p-j-r
+//! 3D high-order baseline benchmark suite (Section 3 of `docs/architecture/PLAN_HIGH_ORDER_3D.md`).
+//!
+//! Emits a single structured JSON object to stdout (progress lines, if `NYX_PROFILE=1`, go to stderr):
+//!
+//!   cargo build --release -p nyx-engine --example bench3d
+//!   target/release/examples/bench3d [--case <name>] [--order <1|2>] [--pretty]
+
+use nyx_engine::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::f64::consts::PI;
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// Exact SI speed of light in vacuum (m/s).
+const C0: f64 = 299_792_458.0;
+
+/// First positive root of `d/dx [x j_1(x)] = 0` (TM11 mode of a PEC spherical cavity).
+const SPHERE_TM11_X: f64 = 2.743_707_269_992_269;
+
+/// Default outer dimensions of the isotropic elastic box (m).
+const BOX_LX: f64 = 1.0e-6;
+const BOX_LY: f64 = 0.85e-6;
+const BOX_LZ: f64 = 0.70e-6;
+const BOX_E_PA: f64 = 169.0e9;
+const BOX_NU: f64 = 0.28;
+const BOX_RHO: f64 = 2329.0;
+const BOX_H: f64 = 0.078e-6;
+
+/// Sphere cavity radius (m) and target mesh size for ~10k order-2 DOFs.
+const SPHERE_R: f64 = 0.025;
+const SPHERE_H: f64 = 0.0085;
+
+/// Dielectric block cavity geometry and mesh sizing.
+const BLOCK_OUTER_HALF: f64 = 1.0;
+const BLOCK_INNER_HALF: f64 = 0.5;
+const BLOCK_EPS_R: f64 = 12.1;
+const BLOCK_H: f64 = 0.25;
+/// Extrapolated lowest wavenumber `k0` from 3-grid exact-volume refinement (PLAN_HIGH_ORDER_3D.md Section 2.5 cited 1.4896..1.4898).
+const BLOCK_K0_REF: f64 = 1.46721;
+
+/// Mirror-cell element size in silicon for the Chan et al. (2012) benchmarks.
+const CHAN_H_SI: f64 = 55.0e-9;
+
+/// NGSolve Section 2.3 reference frequencies (Hz) for Chan 2012 mechanics at Gamma: breathing & next mode.
+const CHAN_MECH_NGSOLVE_REF: [f64; 2] = [6.07e9, 6.87e9];
+
+const ALL_CASES: [&str; 6] = [
+    "elastic_box_shift0",
+    "elastic_box_shift3ghz",
+    "chan2012_mechanics",
+    "chan2012_optics",
+    "metal_sphere",
+    "dielectric_block",
+];
+
+#[derive(Debug, Clone, Serialize)]
+struct Timings {
+    mesh: f64,
+    solve: f64,
+    solve_reported: f64,
+    total: f64,
+    stages: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct BenchResult {
+    case: String,
+    order: u8,
+    cells: usize,
+    dofs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    solver_kind: Option<String>,
+    computed: Vec<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    computed_k0: Option<Vec<f64>>,
+    reference: Vec<f64>,
+    reference_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference_extra: Option<Value>,
+    rel_errors: Vec<f64>,
+    max_rel_error: f64,
+    timings_secs: Timings,
+    peak_rss_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    curved_cells: Option<usize>,
+    log: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct BenchSuite {
+    schema_version: u32,
+    os: &'static str,
+    arch: &'static str,
+    threads: usize,
+    factor_threads: usize,
+    order: u8,
+    results: Vec<BenchResult>,
+}
+
+#[derive(Deserialize)]
+struct PhotonicsDataset {
+    chan2012_mirror_cell: ChanSection,
+}
+
+#[derive(Deserialize)]
+struct ValidationTarget {
+    reference_value: f64,
+}
+
+#[derive(Deserialize)]
+struct ChanSection {
+    period_m: f64,
+    thickness_m: f64,
+    width_m: f64,
+    hole_along_m: f64,
+    hole_across_m: f64,
+    n_si: f64,
+    c11_pa: f64,
+    c12_pa: f64,
+    c44_pa: f64,
+    rho_kg_m3: f64,
+    optical_targets: Vec<ValidationTarget>,
+    mechanical_targets: Vec<ValidationTarget>,
+}
+
+struct Cli {
+    case: String,
+    order: u8,
+    pretty: bool,
+}
+
+fn parse_cli(args: &[String]) -> Result<Cli, String> {
+    let mut case = "all".to_string();
+    let mut order: u8 = 2;
+    let mut pretty = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "Usage: bench3d [--case <name>] [--order <1|2>] [--pretty]\n\n\
+                     Cases: all, {}\n\
+                     Default: --case all --order 2",
+                    ALL_CASES.join(", ")
+                );
+                std::process::exit(0);
+            }
+            "--case" => {
+                let next = args.get(i + 1).ok_or("--case requires a value")?;
+                case = next.clone();
+                i += 1;
+            }
+            s if s.starts_with("--case=") => {
+                case = s["--case=".len()..].to_string();
+            }
+            "--order" => {
+                let next = args.get(i + 1).ok_or("--order requires a value")?;
+                order = next.parse::<u8>().map_err(|_| format!("invalid --order value: {next}"))?;
+                i += 1;
+            }
+            s if s.starts_with("--order=") => {
+                let val = &s["--order=".len()..];
+                order = val.parse::<u8>().map_err(|_| format!("invalid --order value: {val}"))?;
+            }
+            "--pretty" => pretty = true,
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+    if order != 1 && order != 2 {
+        return Err(format!("unsupported --order {order} (expected 1 or 2)"));
+    }
+    if case != "all" && !ALL_CASES.contains(&case.as_str()) {
+        return Err(format!("unknown --case '{case}' (expected all or one of: {})", ALL_CASES.join(", ")));
+    }
+    Ok(Cli { case, order, pretty })
+}
+
+fn cmd(e: &mut Engine, name: &str, args: Value) -> Value {
+    e.call(name, &args).unwrap_or_else(|err| panic!("command `{name}` failed: {err}"))
+}
+
+fn side(z: f64) -> String {
+    format!("outer & plane(z = {z:e})")
+}
+
+fn load_chan_section() -> Result<ChanSection, String> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("benchmarks")
+        .join("validation")
+        .join("photonics_benchmarks.json");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let ds: PhotonicsDataset =
+        serde_json::from_str(&text).map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    Ok(ds.chan2012_mirror_cell)
+}
+
+/// Exact sorted eigenfrequencies (Hz) of an isotropic elastic box `[0, Lx] x [0, Ly] x [0, Lz]`
+/// with sliding/roller symmetry BCs (`u . n = 0`, zero tangential traction) on all 6 faces.
+///
+/// For wave numbers `(nx, ny, nz)` with `m = count(n_i > 0) >= 1`:
+/// there is always 1 longitudinal mode (`c_L`) and `m - 1` transverse polarizations (`c_T`).
+fn exact_elastic_box_modes(lx: f64, ly: f64, lz: f64, e_pa: f64, nu: f64, rho: f64, count: usize) -> Vec<f64> {
+    let mu = e_pa / (2.0 * (1.0 + nu));
+    let lam = e_pa * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+    let c_l = ((lam + 2.0 * mu) / rho).sqrt();
+    let c_t = (mu / rho).sqrt();
+
+    let mut freqs = Vec::new();
+    let n_max = 8usize;
+    for nx in 0..=n_max {
+        for ny in 0..=n_max {
+            for nz in 0..=n_max {
+                let active = usize::from(nx > 0) + usize::from(ny > 0) + usize::from(nz > 0);
+                if active == 0 {
+                    continue;
+                }
+                let k_over_pi = ((nx as f64 / lx).powi(2) + (ny as f64 / ly).powi(2) + (nz as f64 / lz).powi(2)).sqrt();
+                freqs.push(0.5 * c_l * k_over_pi);
+                for _ in 0..(active - 1) {
+                    freqs.push(0.5 * c_t * k_over_pi);
+                }
+            }
+        }
+    }
+    freqs.sort_by(f64::total_cmp);
+    freqs.truncate(count);
+    freqs
+}
+
+/// Parses stage durations from progress/solver log lines ending in `": <seconds> s"`.
+fn parse_stage_timings(lines: &[String]) -> BTreeMap<String, f64> {
+    let mut stages = BTreeMap::new();
+    for line in lines {
+        let trimmed = line.trim();
+        let Some(body) = trimmed.strip_suffix(" s") else {
+            continue;
+        };
+        let Some((label, secs_str)) = body.rsplit_once(": ") else {
+            continue;
+        };
+        if let Ok(secs) = secs_str.trim().parse::<f64>() {
+            if secs.is_finite() && secs >= 0.0 {
+                let key = label.trim().to_string();
+                if !key.is_empty() {
+                    stages.insert(key, secs);
+                }
+            }
+        }
+    }
+    stages
+}
+
+fn rel_error_stats(computed: &[f64], reference: &[f64]) -> (Vec<f64>, f64) {
+    let errs: Vec<f64> = computed
+        .iter()
+        .zip(reference.iter())
+        .map(|(c, r)| if r.abs() > 0.0 { (c - r).abs() / r.abs() } else { (c - r).abs() })
+        .collect();
+    let max_err = errs.iter().copied().fold(0.0_f64, f64::max);
+    (errs, max_err)
+}
+
+struct SolveSummary {
+    cells: usize,
+    dofs: usize,
+    solver_kind: Option<String>,
+    curved_cells: Option<usize>,
+    freqs: Vec<f64>,
+    timings: Timings,
+    log: Vec<String>,
+}
+
+fn mesh_and_solve(e: &mut Engine, physics: &str) -> Result<SolveSummary, String> {
+    let t_mesh = Instant::now();
+    e.mesh_now().map_err(|err| format!("mesh_now failed: {err}"))?;
+    let mesh_secs = t_mesh.elapsed().as_secs_f64();
+
+    let model = e.model().ok_or("no model after mesh_now")?;
+    let cells = model.mesh().n_cells();
+    let curved_cells = model.report().and_then(|r| r.curved.as_ref()).map(|c| c.cells);
+
+    let t_solve = Instant::now();
+    let job_id = e.start_solve(None).map_err(|err| format!("start_solve failed: {err}"))?;
+    e.wait(job_id).map_err(|err| format!("wait(solve) failed: {err}"))?;
+    let solve_secs = t_solve.elapsed().as_secs_f64();
+    let job_log = e.jobs().log(job_id);
+
+    let (res, _stale) = e.result(physics).ok_or_else(|| format!("no result for physics '{physics}'"))?;
+    let dofs = res.dofs;
+    let solve_reported = res.seconds;
+    let solver_kind = res.diagnostics.as_ref().map(|d| d.solver_kind.clone());
+
+    let mut freqs: Vec<f64> =
+        res.solutions.iter().filter_map(|s| s.value.or_else(|| s.eigenvalue.map(|ev| ev[0]))).collect();
+    freqs.sort_by(f64::total_cmp);
+
+    let mut combined_log = Vec::new();
+    for line in &res.log {
+        combined_log.push(line.clone());
+    }
+    for line in &job_log {
+        if !combined_log.contains(line) {
+            combined_log.push(line.clone());
+        }
+    }
+    let stages = parse_stage_timings(&combined_log);
+
+    let timings = Timings { mesh: mesh_secs, solve: solve_secs, solve_reported, total: mesh_secs + solve_secs, stages };
+    Ok(SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log: combined_log })
+}
+
+fn run_elastic_box(case_name: &str, order: u8, f_search: f64) -> Result<BenchResult, String> {
+    let mut e = Engine::new();
+    cmd(&mut e, "project_new", json!({ "title": case_name, "dim": 3 }));
+    cmd(&mut e, "add_box", json!({ "name": "box", "min": [0.0, 0.0, 0.0], "max": [BOX_LX, BOX_LY, BOX_LZ] }));
+    cmd(&mut e, "add_overlay", json!({ "regions": [{ "name": "solid", "input": "box" }] }));
+    cmd(&mut e, "set_mesh", json!({ "h": BOX_H }));
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "sms",
+            "study": "eigenfrequency",
+            "order": order,
+            "study_params": { "n_modes": 13, "f_search": f_search }
+        }),
+    );
+    cmd(
+        &mut e,
+        "set_material",
+        json!({
+            "physics": "sms",
+            "region": "solid",
+            "material": { "E": BOX_E_PA, "nu": BOX_NU, "rho": BOX_RHO }
+        }),
+    );
+    let faces = [
+        "outer & plane(x = 0)".to_string(),
+        format!("outer & plane(x = {BOX_LX:e})"),
+        "outer & plane(y = 0)".to_string(),
+        format!("outer & plane(y = {BOX_LY:e})"),
+        "outer & plane(z = 0)".to_string(),
+        format!("outer & plane(z = {BOX_LZ:e})"),
+    ];
+    for face in &faces {
+        cmd(
+            &mut e,
+            "add_condition",
+            json!({ "physics": "sms", "on": face, "kind": "symmetry", "params": { "parity": "even" } }),
+        );
+    }
+
+    let SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log } = mesh_and_solve(&mut e, "sms")?;
+    let n_compare = 12usize.min(freqs.len());
+    let exact = exact_elastic_box_modes(BOX_LX, BOX_LY, BOX_LZ, BOX_E_PA, BOX_NU, BOX_RHO, n_compare);
+    let computed: Vec<f64> = freqs.iter().copied().take(n_compare).collect();
+    let (rel_errors, max_rel_error) = rel_error_stats(&computed, &exact);
+
+    Ok(BenchResult {
+        case: case_name.to_string(),
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        computed: freqs,
+        computed_k0: None,
+        reference: exact,
+        reference_kind: "analytical_elastic_box_first_12_modes_hz".to_string(),
+        reference_extra: Some(json!({
+            "box_m": [BOX_LX, BOX_LY, BOX_LZ],
+            "E_pa": BOX_E_PA,
+            "nu": BOX_NU,
+            "rho_kg_m3": BOX_RHO,
+            "h_m": BOX_H,
+            "f_search_hz": f_search,
+            "n_modes_requested": 13,
+            "n_modes_compared": n_compare,
+        })),
+        rel_errors,
+        max_rel_error,
+        timings_secs: timings,
+        peak_rss_bytes: nyx_engine::process::peak_memory().map(|(ws, _)| ws),
+        curved_cells,
+        log,
+    })
+}
+
+/// Exact mirror-cell geometry setup reused from `crates/nyx-engine/tests/it/validation_photonics.rs`.
+fn chan_cell(c: &ChanSection, h_si: f64, with_air: bool) -> Engine {
+    let (half_a, half_w, half_t, air) = (0.5 * c.period_m, 0.5 * c.width_m, 0.5 * c.thickness_m, 1.0e-6);
+    let mut e = Engine::new();
+    cmd(&mut e, "project_new", json!({ "title": "Chan 2012 mirror cell", "dim": 2 }));
+    cmd(
+        &mut e,
+        "add_ellipse",
+        json!({ "name": "hole", "center": [0.0, 0.0], "radii": [0.5 * c.hole_across_m, 0.5 * c.hole_along_m] }),
+    );
+    cmd(&mut e, "add_rect", json!({ "name": "strip", "min": [0.0, -half_a], "max": [half_w, half_a] }));
+    cmd(&mut e, "add_difference", json!({ "name": "beam", "a": "strip", "b": ["hole"] }));
+    let mut regions = vec![json!({ "name": "si", "input": "beam" })];
+    let mut layers = vec![json!({ "thickness": half_t, "n": (half_t / h_si).round().max(2.0) as usize })];
+    if with_air {
+        cmd(&mut e, "add_rect", json!({ "name": "cell", "min": [0.0, -half_a], "max": [air, half_a] }));
+        regions.insert(0, json!({ "name": "air", "input": "cell" }));
+        layers.push(json!({ "thickness": 0.2e-6, "n": 3, "fill": "air" }));
+        layers.push(json!({ "thickness": air - half_t - 0.2e-6, "n": 5, "fill": "air" }));
+    }
+    cmd(&mut e, "add_overlay", json!({ "regions": regions }));
+    if with_air {
+        cmd(&mut e, "add_size", json!({ "sel": "region(si)", "h": h_si }));
+    }
+    cmd(
+        &mut e,
+        "add_periodic",
+        json!({ "sel_a": side(-half_a), "sel_b": side(half_a), "translation": [0.0, 0.0, c.period_m] }),
+    );
+    let h = if with_air { 2.5 * h_si } else { h_si };
+    cmd(&mut e, "set_mesh", json!({ "h": h, "sweep": layers, "sweep_axis": "Z", "curved": with_air }));
+    e
+}
+
+fn run_chan2012_mechanics(order: u8) -> Result<BenchResult, String> {
+    let c = load_chan_section()?;
+    let half_a = 0.5 * c.period_m;
+    let mut e = chan_cell(&c, CHAN_H_SI, false);
+    let toml = format!(
+        "format = 2\nname = \"beam_si\"\nkind = \"semiconductor\"\npoint_group = \"m-3m\"\ndensity = \"{} kg/m^3\"\nsource = \"Chan 2012\"\n\
+         [elastic]\nclass = \"cubic\"\nunit = \"Pa\"\nc11 = {}\nc12 = {}\nc44 = {}\nsource = \"Chan 2012\"\n",
+        c.rho_kg_m3, c.c11_pa, c.c12_pa, c.c44_pa
+    );
+    cmd(&mut e, "add_material", json!({ "name": "beam_si", "toml": toml }));
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({ "physics": "sms", "study": "eigenfrequency", "order": order, "study_params": { "n_modes": 3, "f_search": 2.0e9 } }),
+    );
+    cmd(&mut e, "set_material", json!({ "physics": "sms", "region": "si", "material": "beam_si" }));
+    for plane in ["outer & plane(x = 0)", "zmin"] {
+        cmd(
+            &mut e,
+            "add_condition",
+            json!({ "physics": "sms", "on": plane, "kind": "symmetry", "params": { "parity": "even" } }),
+        );
+    }
+    cmd(&mut e, "set_param", json!({ "name": "phase", "value": 0.0 }));
+    cmd(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "sms", "on": side(half_a), "kind": "periodic", "params": { "dest": side(-half_a), "phase": "phase" } }),
+    );
+
+    let SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log } = mesh_and_solve(&mut e, "sms")?;
+    let compared: Vec<f64> = if freqs.len() >= 3 { vec![freqs[1], freqs[2]] } else { freqs.clone() };
+    let reference = CHAN_MECH_NGSOLVE_REF.to_vec();
+    let (rel_errors, max_rel_error) = rel_error_stats(&compared, &reference);
+    let paper_breathing = c.mechanical_targets.get(2).map(|t| t.reference_value);
+
+    Ok(BenchResult {
+        case: "chan2012_mechanics".to_string(),
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        computed: freqs,
+        computed_k0: None,
+        reference,
+        reference_kind: "ngsolve_sec2_3_gamma_breathing_and_next_hz".to_string(),
+        reference_extra: Some(json!({
+            "h_si_m": CHAN_H_SI,
+            "phase_rad": 0.0,
+            "compared_mode_indices": [1, 2],
+            "paper_breathing_target_hz": paper_breathing,
+        })),
+        rel_errors,
+        max_rel_error,
+        timings_secs: timings,
+        peak_rss_bytes: nyx_engine::process::peak_memory().map(|(ws, _)| ws),
+        curved_cells,
+        log,
+    })
+}
+
+fn run_chan2012_optics(order: u8) -> Result<BenchResult, String> {
+    let c = load_chan_section()?;
+    let half_a = 0.5 * c.period_m;
+    let mut e = chan_cell(&c, CHAN_H_SI, true);
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({ "physics": "ems", "study": "cavity", "order": order, "study_params": { "f_search": 1.8e14, "n_modes": 4 } }),
+    );
+    for (region, eps) in [("air", 1.0), ("si", c.n_si * c.n_si)] {
+        cmd(&mut e, "set_material", json!({ "physics": "ems", "region": region, "material": { "eps_r": eps } }));
+    }
+    cmd(&mut e, "add_condition", json!({ "physics": "ems", "on": "zmin", "kind": "pmc", "params": {} }));
+    cmd(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "ems", "on": side(half_a), "kind": "periodic", "params": { "dest": side(-half_a), "phase": PI } }),
+    );
+
+    let SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log } = mesh_and_solve(&mut e, "ems")?;
+    let compared: Vec<f64> = freqs.iter().copied().take(2).collect();
+    let reference: Vec<f64> = c.optical_targets.iter().map(|t| t.reference_value).collect();
+    let (rel_errors, max_rel_error) = rel_error_stats(&compared, &reference);
+
+    Ok(BenchResult {
+        case: "chan2012_optics".to_string(),
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        computed: freqs,
+        computed_k0: None,
+        reference,
+        reference_kind: "photonics_benchmarks_json_optical_gap_edges_X_hz".to_string(),
+        reference_extra: Some(json!({
+            "h_si_m": CHAN_H_SI,
+            "phase_rad": PI,
+            "compared_mode_indices": [0, 1],
+        })),
+        rel_errors,
+        max_rel_error,
+        timings_secs: timings,
+        peak_rss_bytes: nyx_engine::process::peak_memory().map(|(ws, _)| ws),
+        curved_cells,
+        log,
+    })
+}
+
+fn run_metal_sphere(order: u8) -> Result<BenchResult, String> {
+    let f_tm11 = C0 * SPHERE_TM11_X / (2.0 * PI * SPHERE_R);
+    let f_search = 0.9 * f_tm11;
+
+    let mut e = Engine::new();
+    cmd(&mut e, "project_new", json!({ "title": "PEC spherical cavity", "dim": 3 }));
+    cmd(&mut e, "add_sphere", json!({ "name": "cavity", "center": [0.0, 0.0, 0.0], "r": SPHERE_R }));
+    cmd(&mut e, "add_overlay", json!({ "regions": [{ "name": "air", "input": "cavity" }] }));
+    cmd(&mut e, "set_mesh", json!({ "h": SPHERE_H, "curved": true }));
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "cavity",
+            "order": order,
+            "study_params": { "f_search": f_search, "n_modes": 4 }
+        }),
+    );
+    cmd(
+        &mut e,
+        "set_material",
+        json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0, "mu_r": 1.0 } }),
+    );
+
+    let SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log } = mesh_and_solve(&mut e, "ems")?;
+    let compared: Vec<f64> = freqs.iter().copied().take(3).collect();
+    let reference = vec![f_tm11; compared.len()];
+    let (rel_errors, max_rel_error) = rel_error_stats(&compared, &reference);
+
+    Ok(BenchResult {
+        case: "metal_sphere".to_string(),
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        computed: freqs,
+        computed_k0: None,
+        reference,
+        reference_kind: "analytical_pec_sphere_tm11_triplet_hz".to_string(),
+        reference_extra: Some(json!({
+            "radius_m": SPHERE_R,
+            "h_m": SPHERE_H,
+            "curved_requested": true,
+            "tm11_k0_r": SPHERE_TM11_X,
+            "f_search_hz": f_search,
+        })),
+        rel_errors,
+        max_rel_error,
+        timings_secs: timings,
+        peak_rss_bytes: nyx_engine::process::peak_memory().map(|(ws, _)| ws),
+        curved_cells,
+        log,
+    })
+}
+
+fn run_dielectric_block(order: u8) -> Result<BenchResult, String> {
+    let f_ref = C0 * BLOCK_K0_REF / (2.0 * PI);
+    let f_search = 0.9 * f_ref;
+
+    let mut e = Engine::new();
+    cmd(&mut e, "project_new", json!({ "title": "Dielectric block in PEC cavity", "dim": 3 }));
+    cmd(
+        &mut e,
+        "add_box",
+        json!({
+            "name": "outer_box",
+            "min": [-BLOCK_OUTER_HALF, -BLOCK_OUTER_HALF, -BLOCK_OUTER_HALF],
+            "max": [BLOCK_OUTER_HALF, BLOCK_OUTER_HALF, BLOCK_OUTER_HALF]
+        }),
+    );
+    cmd(
+        &mut e,
+        "add_box",
+        json!({
+            "name": "diel_block",
+            "min": [-BLOCK_INNER_HALF, -BLOCK_INNER_HALF, -BLOCK_INNER_HALF],
+            "max": [BLOCK_INNER_HALF, BLOCK_INNER_HALF, BLOCK_INNER_HALF]
+        }),
+    );
+    cmd(
+        &mut e,
+        "add_overlay",
+        json!({
+            "regions": [
+                { "name": "air", "input": "outer_box" },
+                { "name": "dielectric", "input": "diel_block" }
+            ]
+        }),
+    );
+    // Uniform h = 0.25 hits the +/-0.5 block planes exactly on the lattice grid (volumes 7.0 and 1.0, zero warnings).
+    cmd(&mut e, "set_mesh", json!({ "h": BLOCK_H }));
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "cavity",
+            "order": order,
+            "study_params": { "f_search": f_search, "n_modes": 4 }
+        }),
+    );
+    cmd(
+        &mut e,
+        "set_material",
+        json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0, "mu_r": 1.0 } }),
+    );
+    cmd(
+        &mut e,
+        "set_material",
+        json!({ "physics": "ems", "region": "dielectric", "material": { "eps_r": BLOCK_EPS_R, "mu_r": 1.0 } }),
+    );
+
+    let SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log } = mesh_and_solve(&mut e, "ems")?;
+    let k0s: Vec<f64> = freqs.iter().map(|f| 2.0 * PI * f / C0).collect();
+    let compared: Vec<f64> = freqs.iter().copied().take(1).collect();
+    let reference = vec![f_ref];
+    let (rel_errors, max_rel_error) = rel_error_stats(&compared, &reference);
+
+    Ok(BenchResult {
+        case: "dielectric_block".to_string(),
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        computed: freqs,
+        computed_k0: Some(k0s),
+        reference,
+        reference_kind: "extrapolated_3grid_exact_volume_k0_1.46721_hz".to_string(),
+        reference_extra: Some(json!({
+            "outer_half_m": BLOCK_OUTER_HALF,
+            "inner_half_m": BLOCK_INNER_HALF,
+            "eps_r_block": BLOCK_EPS_R,
+            "h_m": BLOCK_H,
+            "k0_reference_extrapolated": BLOCK_K0_REF,
+            "plan_sec2_5_k0_range": [1.4896, 1.4898],
+            "reference_is_extrapolated": true,
+            "nyx_note": "Both lattice (tets) and swept (prisms) exact-volume meshes of [-0.5,0.5]^3 in [-1,1]^3 with eps_r=12.1 converge from below to k0~1.467 rather than 1.4897",
+            "f_search_hz": f_search,
+        })),
+        rel_errors,
+        max_rel_error,
+        timings_secs: timings,
+        peak_rss_bytes: nyx_engine::process::peak_memory().map(|(ws, _)| ws),
+        curved_cells,
+        log,
+    })
+}
+
+fn run_case(name: &str, order: u8) -> Result<BenchResult, String> {
+    match name {
+        "elastic_box_shift0" => run_elastic_box(name, order, 0.0),
+        "elastic_box_shift3ghz" => run_elastic_box(name, order, 3.0e9),
+        "chan2012_mechanics" => run_chan2012_mechanics(order),
+        "chan2012_optics" => run_chan2012_optics(order),
+        "metal_sphere" => run_metal_sphere(order),
+        "dielectric_block" => run_dielectric_block(order),
+        other => Err(format!("unknown case: {other}")),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = match parse_cli(&args) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("bench3d: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    nyx_engine::init_thread_pool();
+    let threads = femcore::par::threads();
+    let factor_threads = femcore::par::factor_threads();
+
+    let selected: Vec<&str> = if cli.case == "all" { ALL_CASES.to_vec() } else { vec![cli.case.as_str()] };
+
+    let mut results = Vec::with_capacity(selected.len());
+    for name in selected {
+        match run_case(name, cli.order) {
+            Ok(r) => results.push(r),
+            Err(err) => {
+                eprintln!("bench3d: case '{name}' failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let suite = BenchSuite {
+        schema_version: 1,
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        threads,
+        factor_threads,
+        order: cli.order,
+        results,
+    };
+
+    let out = if cli.pretty { serde_json::to_string_pretty(&suite) } else { serde_json::to_string(&suite) };
+    match out {
+        Ok(s) => println!("{s}"),
+        Err(err) => {
+            eprintln!("bench3d: failed to serialize JSON: {err}");
+            std::process::exit(1);
+        }
+    }
+}

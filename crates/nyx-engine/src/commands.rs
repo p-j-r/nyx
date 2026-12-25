@@ -1695,7 +1695,7 @@ impl Engine {
                     raw_mat
                 };
                 let m: MaterialAssign = serde_json::from_value(resolved_mat)
-                    .map_err(|e| Error::invalid(format!("invalid `material`: {e}; pass a material name, {{\"material\", \"euler_deg\" | \"cut\"}}, or inline scalar/tensor properties (with optional \"euler_deg\" and SI units)")))?;
+                    .map_err(|e| Error::invalid(format!("invalid `material`: {e}; pass a material name, {{\"material\", \"euler_deg\" | \"cut\"}}, or inline scalar/tensor properties (with optional \"euler_deg\" and SI units); for a full stiffness tensor, define the material with add_material")))?;
                 self.project.need_spec(get_str(args, "physics")?)?.materials.insert(region, m);
                 ok()
             }

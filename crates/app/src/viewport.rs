@@ -229,9 +229,12 @@ pub struct Viewport {
     /// optional interior volume mesh & nodal values for cross-section slicing on the clip plane
     pub slice_mesh: Option<Arc<MixedDiscretisation>>,
     pub slice_values: Option<Arc<Vec<f32>>>,
-    /// deformation exaggeration scale badge & undeformed wireframe toggle
+    /// deformation exaggeration scale badge, unscaled eigenmode flag & undeformed wireframe toggle
     pub deformation_scale: Option<f32>,
+    pub deformation_unscaled: bool,
     pub show_undeformed: bool,
+    /// material-interface field mode badge drawn below colorbar (`V7`)
+    pub boundary_mode: crate::state::BoundaryDisplayMode,
     /// human-readable boundary & domain names for hover probes
     pub boundary_names: HashMap<i32, String>,
     pub domain_names: HashMap<i32, String>,
@@ -304,7 +307,9 @@ impl Default for Viewport {
             slice_mesh: None,
             slice_values: None,
             deformation_scale: None,
+            deformation_unscaled: false,
             show_undeformed: false,
+            boundary_mode: crate::state::BoundaryDisplayMode::None,
             boundary_names: HashMap::new(),
             domain_names: HashMap::new(),
             hover_domain: None,
@@ -1378,7 +1383,18 @@ impl Viewport {
                         }
                     }
                 }
-                draw_colorbar(&painter, rect, range, cmap, unit, title, ink);
+                draw_colorbar(
+                    &painter,
+                    rect,
+                    &ColorbarSpec {
+                        range,
+                        cmap,
+                        unit,
+                        title,
+                        boundary_mode: self.boundary_mode,
+                    },
+                    ink,
+                );
                 if let Some(h) = hover {
                     if let Some((t_idx, l, _)) = self.scene.pick(active_tris, h) {
                         let tri = active_tris[t_idx];
@@ -1489,14 +1505,14 @@ impl Viewport {
         }
         if let Some(scale) = deform_badge_scale {
             let _ = banner_y;
-            draw_banner(
-                &painter,
-                rect,
-                banner_y,
-                &format!("Deformation ×{} (exaggerated)", format_scale(scale)),
-                accent_col,
-                ink,
-            );
+            let text = if self.deformation_unscaled {
+                "Deformation (not to scale)".to_string()
+            } else if (scale - 1.0).abs() < 1e-3 {
+                "Deformation ×1 (true scale)".to_string()
+            } else {
+                format!("Deformation ×{} (exaggerated)", format_scale(scale))
+            };
+            draw_banner(&painter, rect, banner_y, &text, accent_col, ink);
         }
 
         if let Some(text) = &out.probe {
@@ -2553,10 +2569,10 @@ fn format_coord(v: f32) -> String {
 }
 
 fn format_scale(s: f32) -> String {
-    if (s - s.round()).abs() < 1e-3 && s.abs() < 1e5 {
-        format!("{s:.0}")
-    } else if s.abs() >= 1000.0 || s.abs() < 0.01 {
+    if s.abs() > 0.0 && (s.abs() >= 1000.0 || s.abs() < 0.01) {
         format!("{s:.2e}")
+    } else if (s - s.round()).abs() < 1e-3 && s.abs() < 1e5 {
+        format!("{s:.0}")
     } else {
         let t = format!("{s:.2}");
         t.trim_end_matches('0').trim_end_matches('.').to_string()
@@ -2601,15 +2617,22 @@ fn draw_banner(
     painter.galley(r.min + Vec2::new(9.0, 4.0), galley, ink.text);
 }
 
-fn draw_colorbar(
-    painter: &egui::Painter,
-    rect: Rect,
+struct ColorbarSpec<'a> {
     range: (f32, f32),
     cmap: Colormap,
-    unit: &str,
-    title: &str,
-    ink: &Ink,
-) {
+    unit: &'a str,
+    title: &'a str,
+    boundary_mode: crate::state::BoundaryDisplayMode,
+}
+
+fn draw_colorbar(painter: &egui::Painter, rect: Rect, spec: &ColorbarSpec<'_>, ink: &Ink) {
+    let ColorbarSpec {
+        range,
+        cmap,
+        unit,
+        title,
+        boundary_mode,
+    } = *spec;
     let w = 16.0;
     let bar = Rect::from_min_max(
         Pos2::new(rect.right() - 90.0, rect.top() + 40.0),
@@ -2677,6 +2700,37 @@ fn draw_colorbar(
         FontId::proportional(12.0),
         ink.text,
     );
+    match boundary_mode {
+        crate::state::BoundaryDisplayMode::None => {}
+        crate::state::BoundaryDisplayMode::PerMaterial => {
+            painter.text(
+                Pos2::new(bar.left(), bar.bottom() + 10.0),
+                Align2::LEFT_TOP,
+                "Per-material",
+                FontId::proportional(11.0),
+                rgb(tokens::SUCCESS.get(ink.mode)),
+            );
+        }
+        crate::state::BoundaryDisplayMode::Smoothed => {
+            let text_col = rgb(tokens::ACTIVITY_TEXT.get(ink.mode));
+            let border_col = rgb(tokens::ACTIVITY.get(ink.mode));
+            let galley =
+                painter.layout_no_wrap("smoothed".into(), FontId::proportional(11.0), text_col);
+            let pad = Vec2::new(6.0, 2.0);
+            let pill = Rect::from_min_size(
+                Pos2::new(bar.left(), bar.bottom() + 8.0),
+                galley.size() + pad * 2.0,
+            );
+            painter.rect_filled(pill, 4.0, rgb(tokens::ACTIVITY_TINT.get(ink.mode)));
+            painter.rect_stroke(
+                pill,
+                4.0,
+                Stroke::new(1.0, border_col),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(pill.min + pad, galley, text_col);
+        }
+    }
 }
 
 pub fn format_value(v: f32) -> String {
@@ -3030,6 +3084,10 @@ mod region_tests {
         assert_eq!(format_coord(-0.3771), "-0.377");
         assert_eq!(format_scale(10.0), "10");
         assert_eq!(format_scale(2.5), "2.5");
+        assert_eq!(format_scale(1e-6), "1.00e-6");
+        assert_eq!(format_scale(1.4e-6), "1.40e-6");
+        assert_eq!(format_scale(0.0), "0");
+        assert_eq!(format_scale(1500.0), "1.50e3");
         let bounds = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(400.0, 300.0));
         let r = clamp_tooltip_rect(Pos2::new(395.0, 295.0), Vec2::new(120.0, 24.0), bounds);
         assert!(r.right() <= bounds.right() && r.bottom() <= bounds.bottom());

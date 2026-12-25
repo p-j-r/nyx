@@ -660,10 +660,10 @@ fn eigen_solid_sensitivity(
     // lambda = (2 pi f)^2 => df/dp = dlambda/dp / (8 pi^2 f)
     let dlam_to_df = c(1.0 / (8.0 * PI * PI * f_hz.re), 0.0);
 
-    let mut cluster = detect_degenerate_cluster(&evals, mode_idx, 1e-5);
-    cluster.sort_by(|&a, &b| {
-        evals[a].re.total_cmp(&evals[b].re).then_with(|| evals[a].im.total_cmp(&evals[b].im)).then_with(|| a.cmp(&b))
-    });
+    // Keep canonical solver mode-index order returned by `detect_degenerate_cluster`;
+    // re-sorting degenerate eigenvalues by `(Re, Im)` depends on ~1e-15 rounding noise
+    // and can swap `cluster_rank` across branches.
+    let cluster = detect_degenerate_cluster(&evals, mode_idx, 1e-5);
     let cluster_rank = cluster.iter().position(|&i| i == mode_idx).unwrap_or(0);
     let is_degenerate = cluster.len() > 1;
     if is_degenerate {
@@ -1017,10 +1017,10 @@ fn cross_section_sensitivity(
     let dlam_to_df = c(1.0, 0.0) / (f_hz * (8.0 * PI * PI));
 
     let evals: Vec<C> = freqs.iter().map(|&f| (f * (2.0 * PI)) * (f * (2.0 * PI))).collect();
-    let mut cluster = detect_degenerate_cluster(&evals, mode_idx, 1e-5);
-    cluster.sort_by(|&a, &b| {
-        evals[a].re.total_cmp(&evals[b].re).then_with(|| evals[a].im.total_cmp(&evals[b].im)).then_with(|| a.cmp(&b))
-    });
+    // Keep canonical solver mode-index order returned by `detect_degenerate_cluster`;
+    // re-sorting degenerate eigenvalues by `(Re, Im)` depends on ~1e-15 rounding noise
+    // and can swap `cluster_rank` across branches.
+    let cluster = detect_degenerate_cluster(&evals, mode_idx, 1e-5);
     let cluster_rank = cluster.iter().position(|&i| i == mode_idx).unwrap_or(0);
     let is_degenerate = cluster.len() > 1;
     let (x_cluster, y_cluster): (Vec<Vec<C>>, Vec<Vec<C>>) = if is_degenerate {
@@ -1521,10 +1521,10 @@ fn piezo_eigen_sensitivity(
     let mut lambda = evals[mode_idx];
     let x_free = &red_vecs[mode_idx];
 
-    let mut cluster = detect_degenerate_cluster(&evals, mode_idx, 1e-5);
-    cluster.sort_by(|&a, &b| {
-        evals[a].re.total_cmp(&evals[b].re).then_with(|| evals[a].im.total_cmp(&evals[b].im)).then_with(|| a.cmp(&b))
-    });
+    // Keep canonical solver mode-index order returned by `detect_degenerate_cluster`;
+    // re-sorting degenerate eigenvalues by `(Re, Im)` depends on ~1e-15 rounding noise
+    // and can swap `cluster_rank` across branches.
+    let cluster = detect_degenerate_cluster(&evals, mode_idx, 1e-5);
     let cluster_rank = cluster.iter().position(|&i| i == mode_idx).unwrap_or(0);
     let is_degenerate = cluster.len() > 1 && !is_qep;
 
