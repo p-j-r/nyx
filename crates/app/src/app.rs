@@ -1373,8 +1373,7 @@ impl App {
             if let Some(i) = self.current {
                 let rv = &mut self.results[i];
                 if !rv.sols.is_empty() {
-                    rv.sol = mode_idx.min(rv.sols.len() - 1);
-                    rv.values_cache = None;
+                    rv.set_sol(mode_idx);
                 }
             }
         }
@@ -1485,7 +1484,7 @@ impl App {
                     run_id: run_id.clone(),
                 };
                 if !rv.sols.is_empty() {
-                    rv.sol = mode_idx.min(rv.sols.len() - 1);
+                    rv.set_sol(mode_idx);
                 }
                 self.results.push(rv);
             }
@@ -2692,19 +2691,38 @@ impl App {
             preview.or_else(|| self.doc.view.clone())
         };
 
-        // Drive transient / mode animation playback regardless of which inspector tab is open (`J4`)
+        // Drive harmonic phase φ sweep (`V11`) and mode/transient stepping (`J4`) regardless of active inspector tab
         if show_results {
             if let Some(i) = self.current {
                 if let Some(rv) = self.results.get_mut(i) {
+                    rv.sync_sol_warp();
                     let nsol = rv.sols.len();
+                    if rv.phase_playing {
+                        if rv.supports_harmonic_phase() {
+                            let now = Instant::now();
+                            let dt = rv
+                                .last_phase_step
+                                .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.1));
+                            rv.last_phase_step = Some(now);
+                            let step_rad = dt * std::f32::consts::TAU / 2.5;
+                            rv.phase_rad =
+                                (rv.phase_rad + step_rad).rem_euclid(std::f32::consts::TAU);
+                            rv.values_cache = None;
+                            rv.disp_cache = None;
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(16));
+                        } else {
+                            rv.phase_playing = false;
+                            rv.last_phase_step = None;
+                        }
+                    }
                     if rv.playing && nsol > 1 {
                         let step_ms = 180u64;
                         let now = Instant::now();
                         if rv.last_step.is_none_or(|t| {
                             now.duration_since(t) >= std::time::Duration::from_millis(step_ms)
                         }) {
-                            rv.sol = (rv.sol + 1) % nsol;
-                            rv.values_cache = None;
+                            rv.set_sol((rv.sol + 1) % nsol);
                             rv.last_step = Some(now);
                         }
                         ui.ctx()
@@ -2753,7 +2771,8 @@ impl App {
         let mesh_n_points = self.doc.mesh.as_ref().map(|m| m.n_points()).unwrap_or(0);
         if show_results {
             if let Some(i) = self.current {
-                if let Some(rv) = self.results.get(i) {
+                if let Some(rv) = self.results.get_mut(i) {
+                    rv.sync_sol_warp();
                     let slice_vals = if rv.result.dim == 3 && rv.clip_axis.is_some() {
                         rv.vertex_slice_values(mesh_n_points)
                     } else {
@@ -2779,6 +2798,8 @@ impl App {
                     self.vp.slice_values = slice_vals;
                     self.vp.show_undeformed = rv.show_undeformed;
                     self.vp.deformation_scale = (rv.warp != 0.0).then_some(rv.warp);
+                    self.vp.deformation_unscaled = rv.is_unscaled_eigenmode();
+                    self.vp.boundary_mode = rv.boundary_display_mode();
                 }
             }
         } else {
@@ -2795,6 +2816,8 @@ impl App {
             self.vp.slice_values = None;
             self.vp.show_undeformed = false;
             self.vp.deformation_scale = None;
+            self.vp.deformation_unscaled = false;
+            self.vp.boundary_mode = crate::state::BoundaryDisplayMode::None;
         }
 
         let stale = if show_results {

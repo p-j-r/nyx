@@ -24,7 +24,7 @@ scripts. The numerics are pure Rust (no Python is needed to build or run anythin
 
 **When nyx is not the right tool.** nyx is research software at version 0.8.1, before 1.0: project files carry a `format` number and a file of another format is
 refused, not converted. Solid mechanics is linear (no contact or nonlinear solids). Geometry comes from nyx's own parametric kernel, GDS (`import_gds`) and PLC
-files; STEP is export only (`export_step`). The `results.xdmf` index is for nyx and its tools, not for ParaView or VisIt. See [Limits](#limits).
+files; STEP is export only (`export_step`). For ParaView, export a result with `export_vtu`; the `results.xdmf` index is for nyx and its tools only. See [Limits](#limits).
 
 ## Layout
 
@@ -213,6 +213,7 @@ for a viewer.
 **`results.xdmf`** (XML, next to the `.h5`): the light index of that heavy data, for **nyx and its tools only, not for ParaView or VisIt** (the file says so: their
 order of the quadratic cell nodes differs from nyx's, stated in `CellNodeOrder`). It names `points`, `cells` and the stored fields as they are, with their
 shapes; several solutions become a temporal collection. A test resolves every reference against the HDF5 file.
+To open a result in ParaView, write a `.vtu` file with `export_vtu`.
 
 **Parallel output** (cargo feature `phdf5`) is not available: the feature is a stub with no MPI code, and `export_results` with `parallel=true` returns an error ("parallel HDF5 (MPI-IO) is not available in this build"). Results files are always written serially.
 

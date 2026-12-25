@@ -12,6 +12,7 @@ use crate::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
 use crate::mesh::cells::CellType;
 use crate::mesh::mixed::FacetType;
 use crate::mesh::{MixedDiscretisation, SimplexMesh};
+use std::collections::HashMap;
 
 /// Barycentric coordinates of the local dofs (vertices, then edge midpoints).
 pub fn local_bary(dim: usize, order: usize) -> Vec<Vec<f64>> {
@@ -189,6 +190,17 @@ pub struct Display {
     pub tri_label: Vec<i32>,
 }
 
+/// Surface display mesh split at material/domain interfaces so discontinuous cell fields
+/// (e.g. normal electric field across a dielectric wall) keep distinct values on each side.
+#[derive(Clone, Debug)]
+pub struct SplitDisplay {
+    pub display: Display,
+    /// Domain label (`cell_labels`) owning each display vertex, parallel to `display.dofs`.
+    pub point_label: Vec<i32>,
+    /// True when at least one surface DOF is shared across two or more distinct domain labels.
+    pub has_material_boundaries: bool,
+}
+
 impl Display {
     pub fn new(mesh: &SimplexMesh, order: usize) -> Self {
         let d = mesh.dim;
@@ -258,6 +270,20 @@ impl Display {
     /// Surface display mesh built directly on a [`MixedDiscretisation`] without tetrahedralising
     /// quadrilaterals or splitting structured surface quads.
     pub fn from_mixed(mixed: &MixedDiscretisation, order: usize) -> Self {
+        Self::build_mixed(mixed, order, false).display
+    }
+
+    /// Surface display mesh built on a [`MixedDiscretisation`] with vertices split per material
+    /// domain so discontinuous fields keep their interface jumps.
+    pub fn from_mixed_split(mixed: &MixedDiscretisation, order: usize) -> SplitDisplay {
+        Self::build_mixed(mixed, order, true)
+    }
+
+    fn build_mixed(
+        mixed: &MixedDiscretisation,
+        order: usize,
+        split_by_material: bool,
+    ) -> SplitDisplay {
         let d = mixed.dim;
         let ord = if order <= 1 { 1 } else { 2 };
         let space = if ord == 1 {
@@ -266,16 +292,18 @@ impl Display {
             LagrangeSpace::Order2Serendipity
         };
         let dm = MixedLagrangeDofMap::new(mixed, space);
-        let mut tris_dof: Vec<[usize; 3]> = vec![];
+        let mut tris_keys: Vec<[(usize, i32); 3]> = vec![];
         let mut tri_label: Vec<i32> = vec![];
 
         fn push_tri(
-            tris_dof: &mut Vec<[usize; 3]>,
+            tris_keys: &mut Vec<[(usize, i32); 3]>,
             tri_label: &mut Vec<i32>,
             v: [usize; 3],
             e: Option<[usize; 3]>,
-            label: i32,
+            pt_label: i32,
+            vis_label: i32,
         ) {
+            let k = |dof: usize| (dof, pt_label);
             if let Some([e01, e02, e12]) = e {
                 for s in [
                     [v[0], e01, e02],
@@ -283,21 +311,23 @@ impl Display {
                     [e02, e12, v[2]],
                     [e01, e12, e02],
                 ] {
-                    tris_dof.push(s);
-                    tri_label.push(label);
+                    tris_keys.push([k(s[0]), k(s[1]), k(s[2])]);
+                    tri_label.push(vis_label);
                 }
             } else {
-                tris_dof.push(v);
-                tri_label.push(label);
+                tris_keys.push([k(v[0]), k(v[1]), k(v[2])]);
+                tri_label.push(vis_label);
             }
         }
         fn push_quad(
-            tris_dof: &mut Vec<[usize; 3]>,
+            tris_keys: &mut Vec<[(usize, i32); 3]>,
             tri_label: &mut Vec<i32>,
             v: [usize; 4],
             e: Option<[usize; 4]>,
-            label: i32,
+            pt_label: i32,
+            vis_label: i32,
         ) {
+            let k = |dof: usize| (dof, pt_label);
             if let Some([e01, e12, e23, e30]) = e {
                 for s in [
                     [v[0], e01, e30],
@@ -307,73 +337,127 @@ impl Display {
                     [e01, e12, e23],
                     [e01, e23, e30],
                 ] {
-                    tris_dof.push(s);
-                    tri_label.push(label);
+                    tris_keys.push([k(s[0]), k(s[1]), k(s[2])]);
+                    tri_label.push(vis_label);
                 }
             } else {
-                tris_dof.push([v[0], v[1], v[2]]);
-                tri_label.push(label);
-                tris_dof.push([v[0], v[2], v[3]]);
-                tri_label.push(label);
+                tris_keys.push([k(v[0]), k(v[1]), k(v[2])]);
+                tri_label.push(vis_label);
+                tris_keys.push([k(v[0]), k(v[2]), k(v[3])]);
+                tri_label.push(vis_label);
             }
         }
 
         if d == 2 {
             for c in 0..mixed.n_cells() {
                 let cd = dm.cell_dofs(c);
-                let label = mixed.cell_labels[c];
+                let vis_label = mixed.cell_labels[c];
+                let pt_label = if split_by_material { vis_label } else { 0 };
                 match mixed.cell_type(c) {
                     CellType::Tri => push_tri(
-                        &mut tris_dof,
+                        &mut tris_keys,
                         &mut tri_label,
                         [cd[0], cd[1], cd[2]],
                         (ord == 2).then(|| [cd[3], cd[4], cd[5]]),
-                        label,
+                        pt_label,
+                        vis_label,
                     ),
                     CellType::Quad => push_quad(
-                        &mut tris_dof,
+                        &mut tris_keys,
                         &mut tri_label,
                         [cd[0], cd[1], cd[2], cd[3]],
                         (ord == 2).then(|| [cd[4], cd[5], cd[6], cd[7]]),
-                        label,
+                        pt_label,
+                        vis_label,
                     ),
                     other => unreachable!("2D mixed cell {other:?}"),
                 }
             }
         } else {
+            let (tri_face_dom, quad_face_dom) = if split_by_material {
+                let mut tf_dom = vec![i32::MAX; mixed.tri_faces.len()];
+                let mut qf_dom = vec![i32::MAX; mixed.quad_faces.len()];
+                for c in 0..mixed.n_cells() {
+                    let dom = mixed.cell_labels[c];
+                    for &tf in mixed.cell_tri_face_ids(c) {
+                        let slot = &mut tf_dom[tf as usize];
+                        if dom < *slot {
+                            *slot = dom;
+                        }
+                    }
+                    for &qf in mixed.cell_quad_face_ids(c) {
+                        let slot = &mut qf_dom[qf as usize];
+                        if dom < *slot {
+                            *slot = dom;
+                        }
+                    }
+                }
+                (tf_dom, qf_dom)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
             let mut fbuf = Vec::new();
             for f in 0..mixed.n_facets() {
                 dm.facet_dofs(mixed, f, &mut fbuf);
-                let label = mixed.facet_labels[f];
+                let vis_label = mixed.facet_labels[f];
+                let fv = mixed.facet(f);
+                let pt_label = if split_by_material {
+                    match mixed.facet_type(f) {
+                        FacetType::Tri3 => mixed
+                            .tri_face_index([fv[0], fv[1], fv[2]])
+                            .and_then(|tf| tri_face_dom.get(tf).copied())
+                            .filter(|&l| l != i32::MAX)
+                            .unwrap_or(vis_label),
+                        FacetType::Quad4 => mixed
+                            .quad_face_index([fv[0], fv[1], fv[2], fv[3]])
+                            .and_then(|qf| quad_face_dom.get(qf).copied())
+                            .filter(|&l| l != i32::MAX)
+                            .unwrap_or(vis_label),
+                        FacetType::Edge2 => vis_label,
+                    }
+                } else {
+                    0
+                };
                 match mixed.facet_type(f) {
                     FacetType::Tri3 => push_tri(
-                        &mut tris_dof,
+                        &mut tris_keys,
                         &mut tri_label,
                         [fbuf[0], fbuf[1], fbuf[2]],
                         (ord == 2).then(|| [fbuf[3], fbuf[4], fbuf[5]]),
-                        label,
+                        pt_label,
+                        vis_label,
                     ),
                     FacetType::Quad4 => push_quad(
-                        &mut tris_dof,
+                        &mut tris_keys,
                         &mut tri_label,
                         [fbuf[0], fbuf[1], fbuf[2], fbuf[3]],
                         (ord == 2).then(|| [fbuf[4], fbuf[5], fbuf[6], fbuf[7]]),
-                        label,
+                        pt_label,
+                        vis_label,
                     ),
                     FacetType::Edge2 => unreachable!("3D mixed facet Edge2"),
                 }
             }
         }
 
-        let mut used: Vec<usize> = tris_dof.iter().flatten().copied().collect();
-        used.sort_unstable();
-        used.dedup();
-        let mut map = std::collections::HashMap::with_capacity(used.len());
-        for (i, &dof) in used.iter().enumerate() {
-            map.insert(dof, i as u32);
+        let mut used_keys: Vec<(usize, i32)> = tris_keys.iter().flatten().copied().collect();
+        used_keys.sort_unstable();
+        used_keys.dedup();
+        let has_material_boundaries = split_by_material
+            && used_keys
+                .windows(2)
+                .any(|w| w[0].0 == w[1].0 && w[0].1 != w[1].1);
+        let mut map: HashMap<(usize, i32), u32> = HashMap::with_capacity(used_keys.len());
+        let mut dofs = Vec::with_capacity(used_keys.len());
+        let mut point_label = Vec::with_capacity(used_keys.len());
+        for (i, &(dof, lab)) in used_keys.iter().enumerate() {
+            map.insert((dof, lab), i as u32);
+            dofs.push(dof);
+            point_label.push(lab);
         }
         let co = dm.dof_coordinates(mixed);
-        let points = used
+        let points = dofs
             .iter()
             .map(|&dof| {
                 let mut p = [0f32; 3];
@@ -383,16 +467,20 @@ impl Display {
                 p
             })
             .collect();
-        let tris = tris_dof
+        let tris = tris_keys
             .iter()
             .map(|t| [map[&t[0]], map[&t[1]], map[&t[2]]])
             .collect();
-        Display {
-            dim: d,
-            dofs: used,
-            points,
-            tris,
-            tri_label,
+        SplitDisplay {
+            display: Display {
+                dim: d,
+                dofs,
+                points,
+                tris,
+                tri_label,
+            },
+            point_label,
+            has_material_boundaries,
         }
     }
 }
@@ -543,6 +631,70 @@ pub fn node_average_mixed(
     acc
 }
 
+/// Averages padded per-cell scalar values `vals[c * stride + a]` strictly within each domain
+/// (`mixed.cell_labels[c]`), returning one value per split display point `(display_dofs[i], point_label[i])`.
+/// When `cf_order == 1 && disp_order == 2`, prolongs per-material P1 averages to P2 edge midpoints
+/// within the same domain label so interface discontinuities remain unblended on quadratic display meshes.
+pub fn node_average_mixed_split(
+    mixed: &MixedDiscretisation,
+    vals: &[f64],
+    cf_order: usize,
+    cf_space: LagrangeSpace,
+    disp_order: usize,
+    display_dofs: &[usize],
+    point_label: &[i32],
+) -> Vec<f64> {
+    assert_eq!(display_dofs.len(), point_label.len());
+    let dm = MixedLagrangeDofMap::new(mixed, cf_space);
+    let n = dm.n_dofs;
+    let stride = mixed.max_lagrange_nloc(cf_space);
+    assert_eq!(vals.len(), mixed.n_cells() * stride);
+
+    let mut per_mat: HashMap<(usize, i32), (f64, u32)> = HashMap::with_capacity(display_dofs.len());
+    let mut global_sum = vec![0.0; n];
+    let mut global_cnt = vec![0u32; n];
+    for c in 0..mixed.n_cells() {
+        let lab = mixed.cell_labels[c];
+        for (a, &d) in dm.cell_dofs(c).iter().enumerate() {
+            let v = vals[c * stride + a];
+            let entry = per_mat.entry((d, lab)).or_insert((0.0, 0));
+            entry.0 += v;
+            entry.1 += 1;
+            global_sum[d] += v;
+            global_cnt[d] += 1;
+        }
+    }
+
+    let lookup = |d: usize, lab: i32| -> f64 {
+        if let Some(&(sum, cnt)) = per_mat.get(&(d, lab)) {
+            if cnt > 0 {
+                return sum / cnt as f64;
+            }
+        }
+        let gc = global_cnt.get(d).copied().unwrap_or(0);
+        if gc > 0 {
+            global_sum[d] / gc as f64
+        } else {
+            0.0
+        }
+    };
+
+    let nv = mixed.n_points();
+    let prolong = cf_order == 1 && disp_order == 2;
+    (0..display_dofs.len())
+        .map(|i| {
+            let d = display_dofs[i];
+            let lab = point_label[i];
+            if prolong && d >= nv {
+                if let Some(&(a, b)) = mixed.edges.get(d - nv) {
+                    return 0.5 * (lookup(a as usize, lab) + lookup(b as usize, lab));
+                }
+            }
+            lookup(d, lab)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,5 +828,63 @@ mod tests {
                 assert!((g - e).abs() < 1e-13, "got {g} expected {e}");
             }
         }
+    }
+
+    #[test]
+    fn split_display_and_per_material_average_preserve_interface_jump() {
+        // Two 2D triangles sharing the diagonal edge (1)-(2): domain 1 has Ex=1.0, domain 2 has Ex=5.8.
+        let mut cm_multi = CellMesh::<2>::new();
+        cm_multi.points = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        cm_multi.push_cell(CellType::Tri, &[0, 1, 2], 1);
+        cm_multi.push_cell(CellType::Tri, &[1, 3, 2], 2);
+        let md_multi = MixedDiscretisation::from_cell_mesh(&cm_multi).unwrap();
+
+        for (cf_order, disp_order) in [(1usize, 1usize), (1, 2), (2, 2)] {
+            let split = Display::from_mixed_split(&md_multi, disp_order);
+            assert!(
+                split.has_material_boundaries,
+                "expected multi-material boundary detection for disp_order={disp_order}"
+            );
+            let cf_space = if cf_order == 1 {
+                LagrangeSpace::Order1
+            } else {
+                LagrangeSpace::Order2Serendipity
+            };
+            let stride = md_multi.max_lagrange_nloc(cf_space);
+            let mut vals = vec![0.0; md_multi.n_cells() * stride];
+            vals[..stride].fill(1.0);
+            vals[stride..2 * stride].fill(5.8);
+
+            let split_vals = node_average_mixed_split(
+                &md_multi,
+                &vals,
+                cf_order,
+                cf_space,
+                disp_order,
+                &split.display.dofs,
+                &split.point_label,
+            );
+            assert_eq!(split_vals.len(), split.display.dofs.len());
+            for (pt, &lab) in split.point_label.iter().enumerate() {
+                let want = if lab == 1 { 1.0 } else { 5.8 };
+                assert!(
+                    (split_vals[pt] - want).abs() < 1e-12,
+                    "cf_order={cf_order} disp_order={disp_order} label={lab}: got {}",
+                    split_vals[pt]
+                );
+            }
+            // Confirm global mixed averaging does blend the shared diagonal to 3.4.
+            let mixed_avg = node_average_mixed(&md_multi, &vals, 1, cf_space);
+            assert!((mixed_avg[1] - 3.4).abs() < 1e-12);
+        }
+
+        // Single-material mesh has no boundary splits and matches `Display::from_mixed`.
+        let sm_single = crate::testkit::rect(1.0, 0.5, 2, 2);
+        let md_single = MixedDiscretisation::from_simplex_mesh(&sm_single).unwrap();
+        let plain = Display::from_mixed(&md_single, 2);
+        let split_single = Display::from_mixed_split(&md_single, 2);
+        assert!(!split_single.has_material_boundaries);
+        assert_eq!(split_single.display.dofs, plain.dofs);
+        assert_eq!(split_single.display.tris, plain.tris);
     }
 }

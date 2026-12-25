@@ -7,8 +7,8 @@
 use nyx_engine::analysis::ModeAnalysis;
 use nyx_engine::facade::physics::SolveResult;
 use nyx_engine::facade::{
-    mixed_lagrange_space_for_stride, node_average_mixed, Display, LagrangeSpace,
-    MixedDiscretisation, ViewMesh,
+    mixed_lagrange_space_for_stride, node_average_mixed, node_average_mixed_split, Display,
+    LagrangeSpace, MixedDiscretisation, SplitDisplay, ViewMesh,
 };
 use nyx_engine::MeshedModel;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -137,6 +137,49 @@ pub enum FieldPart {
     Im,
 }
 
+/// How discontinuous derived fields (e.g. normal `E` across a dielectric wall) are shown at material interfaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BoundaryDisplayMode {
+    #[default]
+    None,
+    PerMaterial,
+    Smoothed,
+}
+
+fn is_discontinuous_field(family: &str, name: &str) -> bool {
+    let bare = name
+        .strip_prefix("Re ")
+        .or_else(|| name.strip_prefix("Im "))
+        .unwrap_or(name);
+    matches!(family, "E" | "D" | "H" | "B" | "J" | "q" | "S")
+        || matches!(
+            bare,
+            "|E|"
+                | "|Exz|"
+                | "|Ey|"
+                | "|D|"
+                | "|H|"
+                | "|B|"
+                | "|J|"
+                | "|q|"
+                | "|S|"
+                | "von Mises"
+                | "Q_opt"
+                | "Q_joule"
+                | "Sxx"
+                | "Syy"
+                | "Szz"
+                | "Sxy"
+                | "Syz"
+                | "Sxz"
+                | "Srr"
+                | "Srz"
+                | "Stt"
+        )
+        || bare.contains("stress")
+        || bare.contains("flux")
+}
+
 /// Where a `ResultView` came from: either the engine's live solution or a non-mutating sweep/run preview.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum ResultOrigin {
@@ -171,6 +214,10 @@ pub struct ViewField {
     pub imag_pair: Option<usize>,
     source: ViewFieldSource,
     values: std::sync::OnceLock<Vec<f64>>,
+    /// Per-material values indexed directly by display vertex (`display.dofs` / `point_label`), preserving jumps.
+    split_values: Option<Vec<f64>>,
+    /// True when this field has un-averaged per-cell source backing.
+    pub has_cell_source: bool,
 }
 
 impl ViewField {
@@ -197,6 +244,8 @@ impl ViewField {
                 component_idx,
             },
             values: std::sync::OnceLock::new(),
+            split_values: None,
+            has_cell_source: false,
         }
     }
 
@@ -213,6 +262,8 @@ impl ViewField {
             imag_pair: None,
             source: ViewFieldSource::Projected,
             values: lock,
+            split_values: None,
+            has_cell_source: false,
         }
     }
 
@@ -294,6 +345,8 @@ pub struct ViewSolution {
     dim: usize,
     /// displacement per dof, `dim` values each (solid mechanics): materialized lazily for complex modes
     disp: std::sync::OnceLock<Option<Vec<f64>>>,
+    /// imaginary displacement per dof (`dim` values each) materialized lazily for complex modes
+    disp_im: std::sync::OnceLock<Option<Vec<f64>>>,
 }
 
 impl ViewSolution {
@@ -328,6 +381,51 @@ impl ViewSolution {
             })
             .as_deref()
     }
+
+    /// Imaginary part of displacement per dof (`dim` values each) for complex-valued modes/driven solves.
+    pub fn disp_im(&self) -> Option<&[f64]> {
+        self.disp_im
+            .get_or_init(|| {
+                let axes: &[&str] = if self.dim == 3 {
+                    &["x", "y", "z"]
+                } else {
+                    &["x", "z"]
+                };
+                let comps: Vec<&[f64]> = axes
+                    .iter()
+                    .filter_map(|ax| {
+                        self.fields
+                            .iter()
+                            .find(|f| {
+                                f.family == "u" && f.component == *ax && f.part == FieldPart::Im
+                            })
+                            .map(ViewField::values)
+                    })
+                    .collect();
+                if comps.len() != axes.len() {
+                    return None;
+                }
+                let n = comps.first()?.len();
+                let mut d = vec![0.0; n * self.dim];
+                for (k, c) in comps.iter().enumerate() {
+                    if c.len() != n {
+                        return None;
+                    }
+                    for i in 0..n {
+                        d[i * self.dim + k] = c[i];
+                    }
+                }
+                Some(d)
+            })
+            .as_deref()
+    }
+
+    /// True if this solution carries any imaginary displacement component (`Im ux`, `Im uy`, `Im uz`).
+    pub fn has_complex_disp(&self) -> bool {
+        self.fields
+            .iter()
+            .any(|f| f.family == "u" && f.part == FieldPart::Im)
+    }
 }
 
 fn has_disp_in_solution(s: &nyx_engine::facade::physics::Solution, dim: usize) -> bool {
@@ -344,20 +442,28 @@ fn has_disp_in_solution(s: &nyx_engine::facade::physics::Solution, dim: usize) -
 }
 
 fn max_disp_abs_in_solution(s: &nyx_engine::facade::physics::Solution, dim: usize) -> Option<f64> {
-    if let Some(u) = s.field("u") {
-        return Some(u.values.iter().fold(0.0f64, |m, x| m.max(x.abs())));
+    if !has_disp_in_solution(s, dim) {
+        return None;
     }
-    let axes: &[&str] = if dim == 3 {
-        &["x", "y", "z"]
-    } else {
-        &["x", "z"]
-    };
     let mut maxd = 0.0f64;
-    for ax in axes {
-        let f = s.field(&format!("Re u{ax}"))?;
-        maxd = f.values.iter().fold(maxd, |m, x| m.max(x.abs()));
+    let mut found = false;
+    if let Some(u) = s.field("u") {
+        found = true;
+        maxd = u.values.iter().fold(maxd, |m, x| m.max(x.abs()));
     }
-    Some(maxd)
+    if let Some(mag) = s.field("|u|") {
+        found = true;
+        maxd = mag.values.iter().fold(maxd, |m, x| m.max(x.abs()));
+    }
+    // Include out-of-plane `uy` as well as `ux`/`uz` in 2D so pure twisting modes set a unit scale
+    // instead of dividing by in-plane rounding noise (`V2`).
+    for name in ["Re ux", "Re uy", "Re uz", "Im ux", "Im uy", "Im uz"] {
+        if let Some(f) = s.field(name) {
+            found = true;
+            maxd = f.values.iter().fold(maxd, |m, x| m.max(x.abs()));
+        }
+    }
+    found.then_some(maxd)
 }
 
 fn classify_field_name(name: &str) -> (String, String, FieldPart) {
@@ -552,15 +658,112 @@ fn synthesize_projected_norms(fields: &mut Vec<ViewField>, min_dofs: usize) {
     }
 }
 
+fn attach_split_norms(fields: &mut [ViewField], n_split: usize) {
+    let mut updates: Vec<(usize, Vec<f64>)> = Vec::new();
+    for (idx, f) in fields.iter().enumerate() {
+        if f.split_values.is_some() || !is_discontinuous_field(&f.family, &f.name) {
+            continue;
+        }
+        if f.component == "|·|" {
+            let mut acc = vec![0.0; n_split];
+            let mut comp_count = 0usize;
+            let mut all_split = true;
+            for axis in ["x", "y", "z"] {
+                let Some(base_f) = fields.iter().find(|g| {
+                    g.family == f.family && g.component == axis && g.part != FieldPart::Im
+                }) else {
+                    continue;
+                };
+                let Some(sv_re) = base_f
+                    .split_values
+                    .as_deref()
+                    .filter(|v| v.len() == n_split)
+                else {
+                    all_split = false;
+                    break;
+                };
+                let sv_im = base_f
+                    .imag_pair
+                    .and_then(|j| fields.get(j))
+                    .and_then(|g| g.split_values.as_deref())
+                    .filter(|v| v.len() == n_split);
+                comp_count += 1;
+                for (k, slot) in acc.iter_mut().enumerate() {
+                    let re = sv_re[k];
+                    let im = sv_im.map_or(0.0, |v| v[k]);
+                    *slot += re * re + im * im;
+                }
+            }
+            if all_split && comp_count >= 2 {
+                for v in &mut acc {
+                    *v = v.sqrt();
+                }
+                updates.push((idx, acc));
+            }
+        } else if f.name == "|Exz|" {
+            let pair_of = |axis: &str| {
+                let re_f = fields
+                    .iter()
+                    .find(|g| g.family == "E" && g.component == axis && g.part != FieldPart::Im)?;
+                let re_sv = re_f
+                    .split_values
+                    .as_deref()
+                    .filter(|v| v.len() == n_split)?;
+                let im_sv = re_f
+                    .imag_pair
+                    .and_then(|j| fields.get(j))
+                    .and_then(|g| g.split_values.as_deref())
+                    .filter(|v| v.len() == n_split);
+                Some((re_sv, im_sv))
+            };
+            if let (Some((rx, ix)), Some((rz, iz))) = (pair_of("x"), pair_of("z")) {
+                let xz = (0..n_split)
+                    .map(|k| {
+                        let vx = rx[k] * rx[k] + ix.map_or(0.0, |v| v[k] * v[k]);
+                        let vz = rz[k] * rz[k] + iz.map_or(0.0, |v| v[k] * v[k]);
+                        (vx + vz).sqrt()
+                    })
+                    .collect();
+                updates.push((idx, xz));
+            }
+        } else if matches!(f.name.as_str(), "|Ey|") {
+            if let Some(re_f) = fields
+                .iter()
+                .find(|g| g.family == "E" && g.component == "y" && g.part != FieldPart::Im)
+            {
+                if let Some(re_sv) = re_f.split_values.as_deref().filter(|v| v.len() == n_split) {
+                    let im_sv = re_f
+                        .imag_pair
+                        .and_then(|j| fields.get(j))
+                        .and_then(|g| g.split_values.as_deref())
+                        .filter(|v| v.len() == n_split);
+                    let mag = (0..n_split)
+                        .map(|k| re_sv[k].hypot(im_sv.map_or(0.0, |v| v[k])))
+                        .collect();
+                    updates.push((idx, mag));
+                }
+            }
+        }
+    }
+    for (idx, sv) in updates {
+        fields[idx].split_values = Some(sv);
+        fields[idx].has_cell_source = true;
+    }
+}
+
 fn view_solution(
     mesh: &MixedDiscretisation,
     result: &Arc<SolveResult>,
     sol_idx: usize,
-    study: &str,
-    dim: usize,
-    result_order: u8,
     disp_order: usize,
+    split: &SplitDisplay,
 ) -> ViewSolution {
+    let study = result.study.as_str();
+    let dim = result.dim as usize;
+    let result_order = result.order.clamp(1, 2);
+    let split_dofs = &split.display.dofs;
+    let split_labels = &split.point_label;
+    let split_boundaries = split.has_material_boundaries;
     let s = &result.solutions[sol_idx];
     let mut fields: Vec<ViewField> = Vec::new();
     for (raw_field_idx, f) in s.fields.iter().enumerate() {
@@ -637,10 +840,54 @@ fn view_solution(
         {
             push_if_absent(&mut fields, cf.name.clone(), &cf.re);
         }
+
+        if split_boundaries {
+            let (cf_fam, _, _) = classify_field_name(&cf.name);
+            if is_discontinuous_field(&cf_fam, &cf.name) {
+                let attach_split = |fields: &mut [ViewField], idx: usize, raw: &[f64]| {
+                    let sv = node_average_mixed_split(
+                        mesh,
+                        raw,
+                        cf_order,
+                        cf_space,
+                        disp_order,
+                        split_dofs,
+                        split_labels,
+                    );
+                    fields[idx].split_values = Some(sv);
+                    fields[idx].has_cell_source = true;
+                };
+                if cf.name.starts_with("Re ") || cf.name.starts_with("Im ") {
+                    if let Some(idx) = fields.iter().position(|f| f.name == cf.name) {
+                        attach_split(&mut fields, idx, &cf.re);
+                    }
+                } else if has_im {
+                    let re_name = format!("Re {}", cf.name);
+                    let im_name = format!("Im {}", cf.name);
+                    if let Some(idx) = fields
+                        .iter()
+                        .position(|f| f.name == re_name || f.name == cf.name)
+                    {
+                        attach_split(&mut fields, idx, &cf.re);
+                    }
+                    if let Some(idx) = fields.iter().position(|f| f.name == im_name) {
+                        attach_split(&mut fields, idx, &cf.im);
+                    }
+                } else if let Some(idx) = fields
+                    .iter()
+                    .position(|f| f.name == cf.name || f.name == format!("Re {}", cf.name))
+                {
+                    attach_split(&mut fields, idx, &cf.re);
+                }
+            }
+        }
     }
 
     synthesize_projected_norms(&mut fields, min_dofs);
     link_imag_pairs(&mut fields);
+    if split_boundaries {
+        attach_split_norms(&mut fields, split_dofs.len());
+    }
 
     ViewSolution {
         label: s.label.clone(),
@@ -656,8 +903,12 @@ fn view_solution(
         sol_idx,
         dim,
         disp: std::sync::OnceLock::new(),
+        disp_im: std::sync::OnceLock::new(),
     }
 }
+
+/// Cached evaluated field values `(sol_idx, field_idx, phase_bits, smooth_boundaries, values)`.
+pub type ValuesCache = Option<(usize, usize, u32, bool, Arc<Vec<f32>>)>;
 
 /// One result on display, with the plot settings.
 pub struct ResultView {
@@ -668,6 +919,10 @@ pub struct ResultView {
     pub sols: Vec<ViewSolution>,
     pub has_disp: bool,
     pub display: Display,
+    /// True when surface DOFs split across material boundaries (`V7`).
+    pub has_material_boundaries: bool,
+    /// False (default): plot per-material cell projections keeping interface jumps; true: global nodal smooth.
+    pub smooth_boundaries: bool,
     pub sol: usize,
     pub field: usize,
     pub phase_rad: f32,
@@ -675,17 +930,25 @@ pub struct ResultView {
     pub manual_range: Option<(f32, f32)>,
     pub warp: f32,
     pub auto_warp: f32,
+    /// Per-solution auto deformation scales computed independently per mode (`V2`).
+    pub sol_auto_warps: Vec<f32>,
+    /// Tracks whether the active `warp` follows `auto_warp` automatically when switching modes.
+    pub warp_is_auto: bool,
+    last_warp_sol: usize,
     pub result_gen: u64,
     pub values_gen: u64,
     pub disp_gen: u64,
-    pub values_cache: Option<(usize, usize, u32, Arc<Vec<f32>>)>,
-    pub disp_cache: Option<(usize, Arc<Vec<f32>>)>,
+    pub values_cache: ValuesCache,
+    pub disp_cache: Option<(usize, u32, Arc<Vec<f32>>)>,
     heat_undershoot: std::sync::OnceLock<Option<(f64, f64)>>,
     /// polarization of the modes (Stokes parameters, Poincare sphere); an analysis is computed from a result, it is not part of it
     pub analysis: Option<ModeAnalysis>,
-    /// time/mode animation playback state
+    /// time/mode stepping playback state
     pub playing: bool,
     pub last_step: Option<std::time::Instant>,
+    /// smooth harmonic phase `φ` animation playback state (`V11`)
+    pub phase_playing: bool,
+    pub last_phase_step: Option<std::time::Instant>,
     /// 3D clip plane axis (`0=X, 1=Y, 2=Z`)
     pub clip_axis: Option<u8>,
     /// normalized bounding-box clip fraction (`0.0..=1.0`)
@@ -709,35 +972,26 @@ impl ResultView {
     ) -> Self {
         let dim = result.dim as usize;
         let disp_order = result.field_sample_order();
-        let res_order = result.order.clamp(1, 2);
-        let display = Display::from_mixed(mesh, disp_order);
+        let split = Display::from_mixed_split(mesh, disp_order);
+        let has_material_boundaries = split.has_material_boundaries;
         let sols: Vec<ViewSolution> = (0..result.solutions.len())
-            .map(|sol_idx| {
-                view_solution(
-                    mesh,
-                    &result,
-                    sol_idx,
-                    &result.study,
-                    dim,
-                    res_order,
-                    disp_order,
-                )
-            })
+            .map(|sol_idx| view_solution(mesh, &result, sol_idx, disp_order, &split))
             .collect();
-        // deformation scale such that the largest displacement is 10 % of the model size
-        let mut auto_warp = 0.0;
-        if let Some(maxd) = result
+        let display = split.display;
+        // Per-mode auto deformation scale so the largest displacement (including `uy`) is 10–20 % of the model size (`V2`).
+        let (lo, hi) = bbox_of(&display);
+        let size = (0..dim).map(|k| (hi[k] - lo[k]) as f64).fold(0.0, f64::max);
+        let factor = if sols.len() > 1 { 0.2 } else { 0.1 };
+        let sol_auto_warps: Vec<f32> = result
             .solutions
             .iter()
-            .filter_map(|s| max_disp_abs_in_solution(s, dim))
-            .next()
-        {
-            let (lo, hi) = bbox_of(&display);
-            let size = (0..dim).map(|k| (hi[k] - lo[k]) as f64).fold(0.0, f64::max);
-            if maxd > 0.0 && size > 0.0 {
-                auto_warp = ((if sols.len() > 1 { 0.2 } else { 0.1 }) * size / maxd) as f32;
-            }
-        }
+            .map(|s| {
+                max_disp_abs_in_solution(s, dim)
+                    .filter(|&maxd| maxd > 0.0 && size > 0.0)
+                    .map_or(0.0, |maxd| (factor * size / maxd) as f32)
+            })
+            .collect();
+        let auto_warp = sol_auto_warps.first().copied().unwrap_or(0.0);
         let field = sols
             .first()
             .and_then(|s| {
@@ -754,6 +1008,8 @@ impl ResultView {
             sols,
             has_disp,
             display,
+            has_material_boundaries,
+            smooth_boundaries: false,
             sol: 0,
             field,
             phase_rad: 0.0,
@@ -761,6 +1017,9 @@ impl ResultView {
             manual_range: None,
             warp: if has_disp { auto_warp } else { 0.0 },
             auto_warp,
+            sol_auto_warps,
+            warp_is_auto: true,
+            last_warp_sol: 0,
             result_gen: next_gen(),
             values_gen: next_gen(),
             disp_gen: next_gen(),
@@ -770,6 +1029,8 @@ impl ResultView {
             analysis: None,
             playing: false,
             last_step: None,
+            phase_playing: false,
+            last_phase_step: None,
             clip_axis: None,
             clip_offset: 1.0,
             clip_invert: false,
@@ -777,6 +1038,126 @@ impl ResultView {
             show_undeformed: false,
             sparam_phase: false,
             sparam_pair: None,
+        }
+    }
+
+    /// Selects a solution index and updates caches and per-mode deformation scale (`V2`).
+    pub fn set_sol(&mut self, sol: usize) {
+        if self.sols.is_empty() {
+            return;
+        }
+        let target = sol.min(self.sols.len() - 1);
+        if self.sol != target {
+            self.sol = target;
+            self.values_cache = None;
+            self.disp_cache = None;
+        }
+        self.sync_sol_warp();
+    }
+
+    /// Keeps `auto_warp` (and `warp` when `warp_is_auto`) aligned with `self.sol`.
+    pub fn sync_sol_warp(&mut self) {
+        if self.sols.is_empty() {
+            return;
+        }
+        let sol = self.sol.min(self.sols.len() - 1);
+        if self.last_warp_sol != sol {
+            self.last_warp_sol = sol;
+            self.auto_warp = self.sol_auto_warps.get(sol).copied().unwrap_or(0.0);
+            if self.warp_is_auto {
+                self.warp = if self.sols[sol].has_disp {
+                    self.auto_warp
+                } else {
+                    0.0
+                };
+            }
+            self.disp_cache = None;
+        }
+    }
+
+    /// True when eigenvectors/modes are unit-normalized (`a.u.`) rather than physical metres (`V10`).
+    pub fn is_unscaled_eigenmode(&self) -> bool {
+        if matches!(
+            self.result.study.as_str(),
+            "eigenfrequency"
+                | "axisymmetric_eigenfrequency"
+                | "modes"
+                | "axisymmetric_modes"
+                | "bloch"
+                | "modal"
+                | "eigenmode"
+        ) {
+            return true;
+        }
+        self.sols
+            .get(self.sol.min(self.sols.len().saturating_sub(1)))
+            .and_then(|s| {
+                s.fields
+                    .iter()
+                    .find(|f| matches!(f.name.as_str(), "u" | "|u|" | "Re ux"))
+            })
+            .is_some_and(|f| f.unit == "a.u." || f.unit.is_empty())
+    }
+
+    /// True when harmonic phase `φ` animates either the active complex field or the active displacement mode (`V11`).
+    pub fn supports_harmonic_phase(&self) -> bool {
+        let Some(s) = self
+            .sols
+            .get(self.sol.min(self.sols.len().saturating_sub(1)))
+        else {
+            return false;
+        };
+        let cur_paired = s
+            .fields
+            .get(self.field.min(s.fields.len().saturating_sub(1)))
+            .is_some_and(|f| f.imag_pair.is_some());
+        cur_paired
+            || (s.has_disp
+                && (self.is_unscaled_eigenmode()
+                    || s.has_complex_disp()
+                    || matches!(
+                        self.result.study.as_str(),
+                        "driven" | "frequency_response" | "harmonic"
+                    )))
+    }
+
+    /// True when the active solution carries per-material split discontinuous fields (`V7`).
+    pub fn current_solution_has_split_fields(&self) -> bool {
+        if !self.has_material_boundaries {
+            return false;
+        }
+        self.sols
+            .get(self.sol.min(self.sols.len().saturating_sub(1)))
+            .is_some_and(|s| s.fields.iter().any(|f| f.split_values.is_some()))
+    }
+
+    /// Boundary indicator badge shown below the viewport colorbar (`V7`).
+    pub fn boundary_display_mode(&self) -> BoundaryDisplayMode {
+        if !self.has_material_boundaries {
+            return BoundaryDisplayMode::None;
+        }
+        let Some(s) = self
+            .sols
+            .get(self.sol.min(self.sols.len().saturating_sub(1)))
+        else {
+            return BoundaryDisplayMode::None;
+        };
+        let Some(f) = s
+            .fields
+            .get(self.field.min(s.fields.len().saturating_sub(1)))
+        else {
+            return BoundaryDisplayMode::None;
+        };
+        if f.split_values.is_some() {
+            if self.smooth_boundaries {
+                BoundaryDisplayMode::Smoothed
+            } else {
+                BoundaryDisplayMode::PerMaterial
+            }
+        } else if is_discontinuous_field(&f.family, &f.name) {
+            BoundaryDisplayMode::Smoothed
+        } else {
+            BoundaryDisplayMode::None
         }
     }
 
@@ -816,7 +1197,8 @@ impl ResultView {
         }
     }
 
-    /// Evaluates the currently selected field at display nodes, applying harmonic phase `cos(φ)*Re - sin(φ)*Im` when paired.
+    /// Evaluates the currently selected field at display nodes, applying harmonic phase `cos(φ)*Re - sin(φ)*Im` when paired
+    /// (and instantaneous `|Re(u·e^{iφ})|` for `|u|`), while keeping per-material jumps when `smooth_boundaries` is false (`V7`, `V11`).
     pub fn field_values(&mut self) -> Arc<Vec<f32>> {
         if self.sols.is_empty() {
             return Arc::new(Vec::new());
@@ -828,37 +1210,122 @@ impl ResultView {
         }
         let field = self.field.min(nf - 1);
         let phase_bits = self.phase_rad.to_bits();
-        if let Some((s, f, pb, v)) = &self.values_cache {
-            if *s == sol && *f == field && *pb == phase_bits {
+        let smooth_flag = self.smooth_boundaries;
+        if let Some((s, f, pb, sm, v)) = &self.values_cache {
+            if *s == sol && *f == field && *pb == phase_bits && *sm == smooth_flag {
                 return v.clone();
             }
         }
+        let use_split = self.has_material_boundaries && !smooth_flag;
+        let phased_u_mag = {
+            let s = &self.sols[sol];
+            s.fields[field].name == "|u|"
+                && self.phase_rad.abs() > 1e-6
+                && self.supports_harmonic_phase()
+        };
         let s = &self.sols[sol];
         let re_f = &s.fields[field];
-        let re_vals = re_f.values();
-        let v = if self.phase_rad.abs() > 1e-6 {
-            if let Some(im_f) = re_f.imag_pair.and_then(|j| s.fields.get(j)) {
-                let im_vals = im_f.values();
-                let (sin_p, cos_p) = (self.phase_rad.sin() as f64, self.phase_rad.cos() as f64);
+        let v = if phased_u_mag {
+            let (sin_p, cos_p) = (self.phase_rad.sin() as f64, self.phase_rad.cos() as f64);
+            let comp_pairs: Vec<(&[f64], Option<&[f64]>)> = ["x", "y", "z"]
+                .iter()
+                .filter_map(|ax| {
+                    let cf = s.fields.iter().find(|f| {
+                        f.family == "u" && f.component == *ax && f.part != FieldPart::Im
+                    })?;
+                    let im = cf
+                        .imag_pair
+                        .and_then(|j| s.fields.get(j))
+                        .map(ViewField::values);
+                    Some((cf.values(), im))
+                })
+                .collect();
+            if !comp_pairs.is_empty() {
                 let picked: Vec<f32> = self
                     .display
                     .dofs
                     .iter()
                     .map(|&d| {
-                        let r = re_vals.get(d).copied().unwrap_or(0.0);
-                        let im = im_vals.get(d).copied().unwrap_or(0.0);
-                        (cos_p * r - sin_p * im) as f32
+                        let sq: f64 = comp_pairs
+                            .iter()
+                            .map(|(rv, iv)| {
+                                let r = rv.get(d).copied().unwrap_or(0.0);
+                                let im = iv.and_then(|v| v.get(d).copied()).unwrap_or(0.0);
+                                let inst = cos_p * r - sin_p * im;
+                                inst * inst
+                            })
+                            .sum();
+                        sq.sqrt() as f32
                     })
                     .collect();
                 Arc::new(picked)
             } else {
-                Arc::new(self.display.pick(re_vals))
+                let vals = re_f.values();
+                let picked: Vec<f32> = self
+                    .display
+                    .dofs
+                    .iter()
+                    .map(|&d| (cos_p.abs() * vals.get(d).copied().unwrap_or(0.0)) as f32)
+                    .collect();
+                Arc::new(picked)
+            }
+        } else if use_split
+            && re_f
+                .split_values
+                .as_ref()
+                .is_some_and(|sv| sv.len() == self.display.dofs.len())
+        {
+            let re_sv = re_f.split_values.as_deref().unwrap();
+            if self.phase_rad.abs() > 1e-6 {
+                if let Some(im_f) = re_f.imag_pair.and_then(|j| s.fields.get(j)) {
+                    let (sin_p, cos_p) = (self.phase_rad.sin() as f64, self.phase_rad.cos() as f64);
+                    let im_sv = im_f
+                        .split_values
+                        .as_deref()
+                        .filter(|v| v.len() == self.display.dofs.len());
+                    let im_global = im_f.values();
+                    let picked: Vec<f32> = (0..self.display.dofs.len())
+                        .map(|pt| {
+                            let r = re_sv[pt];
+                            let im = im_sv.map(|v| v[pt]).unwrap_or_else(|| {
+                                im_global.get(self.display.dofs[pt]).copied().unwrap_or(0.0)
+                            });
+                            (cos_p * r - sin_p * im) as f32
+                        })
+                        .collect();
+                    Arc::new(picked)
+                } else {
+                    Arc::new(re_sv.iter().map(|&x| x as f32).collect())
+                }
+            } else {
+                Arc::new(re_sv.iter().map(|&x| x as f32).collect())
             }
         } else {
-            Arc::new(self.display.pick(re_vals))
+            let re_vals = re_f.values();
+            if self.phase_rad.abs() > 1e-6 {
+                if let Some(im_f) = re_f.imag_pair.and_then(|j| s.fields.get(j)) {
+                    let im_vals = im_f.values();
+                    let (sin_p, cos_p) = (self.phase_rad.sin() as f64, self.phase_rad.cos() as f64);
+                    let picked: Vec<f32> = self
+                        .display
+                        .dofs
+                        .iter()
+                        .map(|&d| {
+                            let r = re_vals.get(d).copied().unwrap_or(0.0);
+                            let im = im_vals.get(d).copied().unwrap_or(0.0);
+                            (cos_p * r - sin_p * im) as f32
+                        })
+                        .collect();
+                    Arc::new(picked)
+                } else {
+                    Arc::new(self.display.pick(re_vals))
+                }
+            } else {
+                Arc::new(self.display.pick(re_vals))
+            }
         };
         self.values_gen = next_gen();
-        self.values_cache = Some((sol, field, phase_bits, v.clone()));
+        self.values_cache = Some((sol, field, phase_bits, smooth_flag, v.clone()));
         v
     }
 
@@ -894,25 +1361,47 @@ impl ResultView {
         ))
     }
 
-    /// Displacement of each display point (3 values each) of the current solution.
+    /// Displacement of each display point (3 values each) of the current solution at `self.phase_rad` (`cos(φ)*Re - sin(φ)*Im`, `V11`).
     pub fn displacement(&mut self) -> Option<Arc<Vec<f32>>> {
+        if self.sols.is_empty() {
+            return None;
+        }
+        self.sync_sol_warp();
         let sol = self.sol.min(self.sols.len() - 1);
-        if let Some((s, v)) = &self.disp_cache {
-            if *s == sol {
+        let apply_phase = self.phase_rad.abs() > 1e-6 && self.supports_harmonic_phase();
+        let phase_bits = if apply_phase {
+            self.phase_rad.to_bits()
+        } else {
+            0
+        };
+        if let Some((s, pb, v)) = &self.disp_cache {
+            if *s == sol && *pb == phase_bits {
                 return Some(v.clone());
             }
         }
-        let d = self.sols[sol].disp()?;
+        let d_re = self.sols[sol].disp()?;
+        let d_im = apply_phase.then(|| self.sols[sol].disp_im()).flatten();
         let dim = self.result.dim as usize;
         let mut out = vec![0f32; self.display.dofs.len() * 3];
-        for (i, &dof) in self.display.dofs.iter().enumerate() {
-            for k in 0..dim {
-                out[3 * i + k] = d[dof * dim + k] as f32;
+        if apply_phase {
+            let (sin_p, cos_p) = (self.phase_rad.sin() as f64, self.phase_rad.cos() as f64);
+            for (i, &dof) in self.display.dofs.iter().enumerate() {
+                for k in 0..dim {
+                    let re = d_re[dof * dim + k];
+                    let im = d_im.map_or(0.0, |v| v[dof * dim + k]);
+                    out[3 * i + k] = (cos_p * re - sin_p * im) as f32;
+                }
+            }
+        } else {
+            for (i, &dof) in self.display.dofs.iter().enumerate() {
+                for k in 0..dim {
+                    out[3 * i + k] = d_re[dof * dim + k] as f32;
+                }
             }
         }
         let v = Arc::new(out);
         self.disp_gen = next_gen();
-        self.disp_cache = Some((sol, v.clone()));
+        self.disp_cache = Some((sol, phase_bits, v.clone()));
         Some(v)
     }
 
@@ -920,23 +1409,60 @@ impl ResultView {
         if let Some(r) = self.manual_range {
             return r;
         }
-        if self.phase_rad.abs() > 1e-6 {
+        if !self.sols.is_empty() && self.phase_rad.abs() > 1e-6 {
             let sol = self.sol.min(self.sols.len() - 1);
+            let supports_phase = self.supports_harmonic_phase();
             let s = &self.sols[sol];
-            if let Some(re_f) = s.fields.get(self.field) {
-                if let Some(im_f) = re_f.imag_pair.and_then(|j| s.fields.get(j)) {
-                    let re_vals = re_f.values();
-                    let im_vals = im_f.values();
+            let fidx = self.field.min(s.fields.len().saturating_sub(1));
+            if let Some(re_f) = s.fields.get(fidx) {
+                if re_f.name == "|u|" && supports_phase {
+                    let vals = re_f.values();
                     let max_mag = self
                         .display
                         .dofs
                         .iter()
-                        .map(|&d| {
-                            let r = re_vals.get(d).copied().unwrap_or(0.0);
-                            let im = im_vals.get(d).copied().unwrap_or(0.0);
-                            r.hypot(im)
-                        })
+                        .map(|&d| vals.get(d).copied().unwrap_or(0.0).abs())
                         .fold(0.0f64, f64::max);
+                    if max_mag.is_finite() && max_mag > 0.0 {
+                        return (0.0, max_mag as f32);
+                    }
+                }
+                if let Some(im_f) = re_f.imag_pair.and_then(|j| s.fields.get(j)) {
+                    let use_split = self.has_material_boundaries && !self.smooth_boundaries;
+                    let max_mag = if use_split
+                        && re_f
+                            .split_values
+                            .as_ref()
+                            .is_some_and(|v| v.len() == self.display.dofs.len())
+                    {
+                        let re_sv = re_f.split_values.as_deref().unwrap();
+                        let im_sv = im_f
+                            .split_values
+                            .as_deref()
+                            .filter(|v| v.len() == self.display.dofs.len());
+                        let im_global = im_f.values();
+                        (0..self.display.dofs.len())
+                            .map(|pt| {
+                                let r = re_sv[pt];
+                                let im = im_sv.map(|v| v[pt]).unwrap_or_else(|| {
+                                    im_global.get(self.display.dofs[pt]).copied().unwrap_or(0.0)
+                                });
+                                r.hypot(im)
+                            })
+                            .fold(0.0f64, f64::max)
+                    } else {
+                        let re_vals = re_f.values();
+                        let im_vals = im_f.values();
+                        self.display
+                            .dofs
+                            .iter()
+                            .map(|&d| {
+                                let r = re_vals.get(d).copied().unwrap_or(0.0);
+                                let im = im_vals.get(d).copied().unwrap_or(0.0);
+                                r.hypot(im)
+                            })
+                            .fold(0.0f64, f64::max)
+                    };
                     if max_mag.is_finite() && max_mag > 0.0 {
                         let m = max_mag as f32;
                         return (-m, m);
@@ -1170,5 +1696,236 @@ mod tests {
         assert!((vals[pos_v0] - (-8.0)).abs() < 1e-4, "got {}", vals[pos_v0]);
         let (rlo, rhi) = rv.range();
         assert!((rlo + rhi).abs() < 1e-4 && rhi > 12.0);
+    }
+
+    #[test]
+    fn v2_per_mode_auto_warp_includes_uy_and_updates_on_mode_switch() {
+        use nyx_engine::facade::physics::{Field, Solution};
+        use nyx_engine::facade::SimplexMesh;
+        let mesh = MixedDiscretisation::from_simplex_mesh(&SimplexMesh::new(
+            2,
+            vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            vec![0, 1, 2],
+            vec![1],
+            vec![0, 1, 1, 2, 2, 0],
+            vec![1, 1, 1],
+        ))
+        .unwrap();
+
+        let result = Arc::new(SolveResult {
+            physics: "sms".into(),
+            study: "axisymmetric_eigenfrequency".into(),
+            order: 1,
+            dim: 2,
+            dofs: 9,
+            seconds: 0.01,
+            solutions: vec![
+                Solution {
+                    label: "mode 1".into(),
+                    fields: vec![
+                        Field::scalar("|u|", "a.u.", vec![1.0, 1.0, 1.0]),
+                        Field::scalar("Re ux", "a.u.", vec![2.5e-9, 0.0, -1.0e-9]),
+                        Field::scalar("Re uz", "a.u.", vec![1.0e-9, 0.0, 0.0]),
+                        Field::scalar("Re uy", "a.u.", vec![0.0, 1.0, 0.5]),
+                    ],
+                    ..Default::default()
+                },
+                Solution {
+                    label: "mode 2".into(),
+                    fields: vec![
+                        Field::scalar("|u|", "a.u.", vec![0.5, 0.5, 0.5]),
+                        Field::scalar("Re ux", "a.u.", vec![0.5, 0.0, 0.0]),
+                        Field::scalar("Re uz", "a.u.", vec![0.0, 0.5, 0.0]),
+                        Field::scalar("Re uy", "a.u.", vec![1.0e-12, 0.0, 0.0]),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+
+        let mut rv = ResultView::new("Modes".into(), Some("sms".into()), result, &mesh);
+        assert!(rv.is_unscaled_eigenmode());
+        // Mode 1 is pure uy twist: maxd = 1.0 (not 2.5e-9 noise), so auto_warp = 0.2 * 1.0 / 1.0 = 0.2.
+        assert!((rv.auto_warp - 0.2).abs() < 1e-6, "got {}", rv.auto_warp);
+        assert!((rv.warp - 0.2).abs() < 1e-6);
+
+        // Switching to mode 2 (maxd = 0.5) updates auto_warp to 0.4.
+        rv.set_sol(1);
+        assert!((rv.auto_warp - 0.4).abs() < 1e-6, "got {}", rv.auto_warp);
+        assert!((rv.warp - 0.4).abs() < 1e-6);
+
+        // Manual warp override is preserved across mode switches.
+        rv.warp = 0.0;
+        rv.warp_is_auto = false;
+        rv.set_sol(0);
+        assert_eq!(rv.warp, 0.0);
+        assert!((rv.auto_warp - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn v11_harmonic_phase_moves_displacement_for_complex_and_real_modes() {
+        use nyx_engine::facade::physics::{CellField, Field, Solution};
+        use nyx_engine::facade::SimplexMesh;
+        let mesh = MixedDiscretisation::from_simplex_mesh(&SimplexMesh::new(
+            2,
+            vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            vec![0, 1, 2],
+            vec![1],
+            vec![0, 1, 1, 2, 2, 0],
+            vec![1, 1, 1],
+        ))
+        .unwrap();
+
+        // Mode 1: complex displacement (`Re` + `Im` via cell_fields). Mode 2: real displacement `u`.
+        let result = Arc::new(SolveResult {
+            physics: "sms".into(),
+            study: "eigenfrequency".into(),
+            order: 1,
+            dim: 2,
+            dofs: 6,
+            seconds: 0.01,
+            solutions: vec![
+                Solution {
+                    label: "complex mode".into(),
+                    fields: vec![
+                        Field::scalar("|u|", "a.u.", vec![2.0, 2.0, 2.0]),
+                        Field::scalar("Re ux", "a.u.", vec![1.0, 0.0, 0.0]),
+                        Field::scalar("Re uz", "a.u.", vec![0.0, 1.0, 0.0]),
+                    ],
+                    cell_fields: vec![
+                        CellField {
+                            name: "ux".into(),
+                            unit: "a.u.".into(),
+                            nloc: 3,
+                            re: vec![1.0, 0.0, 0.0],
+                            im: vec![2.0, 0.0, 0.0],
+                            sample_order: Some(1),
+                        },
+                        CellField {
+                            name: "uz".into(),
+                            unit: "a.u.".into(),
+                            nloc: 3,
+                            re: vec![0.0, 1.0, 0.0],
+                            im: vec![0.0, -3.0, 0.0],
+                            sample_order: Some(1),
+                        },
+                    ],
+                    ..Default::default()
+                },
+                Solution {
+                    label: "real mode".into(),
+                    fields: vec![Field::vector(
+                        "u",
+                        "a.u.",
+                        &["x", "z"],
+                        &[vec![1.0, 0.0, 0.0], vec![0.0, 0.5, 0.0]],
+                    )],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+
+        let mut rv = ResultView::new("Modes".into(), Some("sms".into()), result, &mesh);
+        assert!(rv.supports_harmonic_phase());
+        let p0 = rv.display.dofs.iter().position(|&d| d == 0).unwrap();
+
+        // Complex mode at φ = 90°: cos(90)*Re - sin(90)*Im = -Im(ux) = -2.0.
+        rv.phase_rad = std::f32::consts::FRAC_PI_2;
+        let d_90 = rv.displacement().unwrap();
+        assert!((d_90[3 * p0] - (-2.0)).abs() < 1e-4, "got {}", d_90[3 * p0]);
+        // Colorbar range for `|u|` stays locked at full envelope (0.0, 2.0) across φ.
+        assert_eq!(rv.range(), (0.0, 2.0));
+
+        // Real mode at φ = 180°: cos(180)*u = -u = -1.0.
+        rv.set_sol(1);
+        rv.phase_rad = std::f32::consts::PI;
+        let d_180 = rv.displacement().unwrap();
+        assert!(
+            (d_180[3 * p0] - (-1.0)).abs() < 1e-4,
+            "got {}",
+            d_180[3 * p0]
+        );
+    }
+
+    #[test]
+    fn v7_split_material_boundaries_default_and_smoothed_toggle() {
+        use nyx_engine::facade::physics::{CellField, Field, Solution};
+        use nyx_engine::facade::SimplexMesh;
+        // Two triangles sharing diagonal (1)-(2): domain 1 has Ex=1.0, domain 2 has Ex=5.8.
+        let mesh = MixedDiscretisation::from_simplex_mesh(&SimplexMesh::new(
+            2,
+            vec![0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0, 1, 2, 1, 3, 2],
+            vec![1, 2],
+            vec![0, 1, 1, 3, 3, 2, 2, 0],
+            vec![1, 1, 1, 1],
+        ))
+        .unwrap();
+
+        let result = Arc::new(SolveResult {
+            physics: "ems".into(),
+            study: "modes".into(),
+            order: 1,
+            dim: 2,
+            dofs: 4,
+            seconds: 0.01,
+            solutions: vec![Solution {
+                label: "mode 1".into(),
+                fields: vec![
+                    Field::scalar("|E|", "a.u.", vec![1.0, 3.4, 3.4, 5.8]),
+                    Field::scalar("Ex", "a.u.", vec![1.0, 3.4, 3.4, 5.8]),
+                    Field::scalar("Ez", "a.u.", vec![0.0, 0.0, 0.0, 0.0]),
+                ],
+                cell_fields: vec![
+                    CellField {
+                        name: "Ex".into(),
+                        unit: "a.u.".into(),
+                        nloc: 3,
+                        re: vec![1.0, 1.0, 1.0, 5.8, 5.8, 5.8],
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ez".into(),
+                        unit: "a.u.".into(),
+                        nloc: 3,
+                        re: vec![0.0; 6],
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let mut rv = ResultView::new("Modes".into(), Some("ems".into()), result, &mesh);
+        assert!(rv.has_material_boundaries);
+        assert!(!rv.smooth_boundaries);
+        assert!(rv.current_solution_has_split_fields());
+        assert_eq!(rv.boundary_display_mode(), BoundaryDisplayMode::PerMaterial);
+
+        // Default `|E|` and `Ex` preserve exact 1.0 / 5.8 interface jump (never blended to 3.4).
+        let vals_mag = rv.field_values();
+        assert!(
+            !vals_mag.iter().any(|&v| (v - 3.4).abs() < 1e-3),
+            "{vals_mag:?}"
+        );
+        rv.field = 1; // Ex
+        let vals_split = rv.field_values();
+        assert!(vals_split.iter().any(|&v| (v - 1.0).abs() < 1e-4));
+        assert!(vals_split.iter().any(|&v| (v - 5.8).abs() < 1e-4));
+        assert!(!vals_split.iter().any(|&v| (v - 3.4).abs() < 1e-3));
+
+        // Toggling `smooth_boundaries = true` exposes the blended 3.4 nodal mean and `Smoothed` mode.
+        rv.smooth_boundaries = true;
+        assert_eq!(rv.boundary_display_mode(), BoundaryDisplayMode::Smoothed);
+        let vals_smooth = rv.field_values();
+        assert!(
+            vals_smooth.iter().any(|&v| (v - 3.4).abs() < 1e-4),
+            "{vals_smooth:?}"
+        );
     }
 }
