@@ -17,10 +17,12 @@ use femcore::linalg::hmat2d::{dense_cholesky_solve_many, HMatrix2d, HMatrix2dOpt
 use femcore::linalg::linop::LinearOperator;
 use femcore::linalg::scalar::{Scalar as _, C64};
 use femcore::material;
+use femcore::planar::stack::{aniso_equiv_eps, aniso_schur_2x2, tensor_is_anisotropic};
 use femcore::planar::wilton::triangle_potentials_at;
 use femcore::planar::{LayeredStack as CoreLayeredStack, PlanarModel, StaticGreenTable};
 use nyx_physics::{
-    CapacitanceMatrixData, Discretisation, Scalar, Solution, SolveResult, SpatialErrorEstimate, TlsMeta,
+    CapacitanceMatrixData, DiagnosticSeverity, Discretisation, Scalar, Solution, SolveResult, SpatialErrorEstimate,
+    TlsMeta,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
@@ -266,14 +268,140 @@ fn subdivide_panels_1_to_4(panels: &[Panel]) -> Vec<Panel> {
     out
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AnisoInterfaceKernel {
+    a_top: [[f64; 2]; 2],
+    a_bot: [[f64; 2]; 2],
+}
+
+impl AnisoInterfaceKernel {
+    #[inline]
+    fn from_tensors(m_top: [[f64; 3]; 3], m_bot: [[f64; 3]; 3]) -> Self {
+        Self { a_top: aniso_schur_2x2(m_top), a_bot: aniso_schur_2x2(m_bot) }
+    }
+
+    #[inline]
+    fn iso_tensor(eps_r: f64) -> [[f64; 3]; 3] {
+        [[eps_r, 0.0, 0.0], [0.0, eps_r, 0.0], [0.0, 0.0, eps_r]]
+    }
+
+    /// Evaluates the exact anisotropic half-space electrostatic Green's function
+    /// $G(\Delta x, \Delta y) = \frac{1}{2\pi\varepsilon_0 (\sqrt{\mathbf{r}_\perp^T \mathbf{A}_+ \mathbf{r}_\perp} + \sqrt{\mathbf{r}_\perp^T \mathbf{A}_- \mathbf{r}_\perp})}$, $\mathbf{r}_\perp = (-\Delta y, \Delta x)$.
+    #[inline]
+    fn eval_hs(&self, dx: f64, dy: f64) -> f64 {
+        let rpx = -dy;
+        let rpy = dx;
+        let qt = (rpx * (self.a_top[0][0] * rpx + self.a_top[0][1] * rpy)
+            + rpy * (self.a_top[1][0] * rpx + self.a_top[1][1] * rpy))
+            .max(1.0e-30);
+        let qb = (rpx * (self.a_bot[0][0] * rpx + self.a_bot[0][1] * rpy)
+            + rpy * (self.a_bot[1][0] * rpx + self.a_bot[1][1] * rpy))
+            .max(1.0e-30);
+        let denom = qt.sqrt() + qb.sqrt();
+        1.0 / (2.0 * PI * EPS0 * denom.max(1.0e-30))
+    }
+
+    /// Evaluates $\frac{1}{\text{area}} \int_T G_{\mathrm{aniso}}^{\mathrm{HS}}(\mathbf{x}' - \mathbf{x}_0)\,dS'$
+    /// via the divergence theorem and edge-by-edge `asinh` 8-point Gauss-Legendre polar quadrature.
+    fn eval_tri_integral(&self, x0: [f64; 2], mut verts: [[f64; 2]; 3], area: f64) -> f64 {
+        const GL8_X: [f64; 4] =
+            [0.183_434_642_495_649_8, 0.525_532_409_916_329, 0.796_666_477_413_626_7, 0.960_289_856_497_536_2];
+        const GL8_W: [f64; 4] =
+            [0.362_683_783_378_362, 0.313_706_645_877_887_3, 0.222_381_034_453_374_48, 0.101_228_536_290_376_26];
+        let signed2 = (verts[1][0] - verts[0][0]) * (verts[2][1] - verts[0][1])
+            - (verts[1][1] - verts[0][1]) * (verts[2][0] - verts[0][0]);
+        if signed2 < 0.0 {
+            verts.swap(1, 2);
+        }
+        let mut total = 0.0_f64;
+        for k in 0..3 {
+            let va = verts[k];
+            let vb = verts[(k + 1) % 3];
+            let ex = vb[0] - va[0];
+            let ey = vb[1] - va[1];
+            let len = ex.hypot(ey);
+            if len <= 1.0e-30 {
+                continue;
+            }
+            let e = [ex / len, ey / len];
+            // Right-hand outward unit normal for CCW edge k.
+            let n = [e[1], -e[0]];
+            let rx0 = va[0] - x0[0];
+            let ry0 = va[1] - x0[1];
+            let dk = rx0 * n[0] + ry0 * n[1];
+            if dk.abs() <= 1.0e-15 * len {
+                continue;
+            }
+            let u0 = rx0 * e[0] + ry0 * e[1];
+            let u1 = u0 + len;
+            let abs_d = dk.abs();
+            let t0 = (u0 / abs_d).asinh();
+            let t1 = (u1 / abs_d).asinh();
+            let mid = 0.5 * (t0 + t1);
+            let half = 0.5 * (t1 - t0);
+            let mut edge_sum = 0.0_f64;
+            for (&xi, &wi) in GL8_X.iter().zip(&GL8_W) {
+                for sign in [-1.0_f64, 1.0_f64] {
+                    let tau = mid + half * sign * xi;
+                    let u = abs_d * tau.sinh();
+                    let rx = dk * n[0] + u * e[0];
+                    let ry = dk * n[1] + u * e[1];
+                    let r_len = rx.hypot(ry).max(1.0e-30);
+                    let rpx = -ry / r_len;
+                    let rpy = rx / r_len;
+                    let qt = (rpx * (self.a_top[0][0] * rpx + self.a_top[0][1] * rpy)
+                        + rpy * (self.a_top[1][0] * rpx + self.a_top[1][1] * rpy))
+                        .max(1.0e-30);
+                    let qb = (rpx * (self.a_bot[0][0] * rpx + self.a_bot[0][1] * rpy)
+                        + rpy * (self.a_bot[1][0] * rpx + self.a_bot[1][1] * rpy))
+                        .max(1.0e-30);
+                    edge_sum += wi / (qt.sqrt() + qb.sqrt());
+                }
+            }
+            total += (dk * half / (2.0 * PI * EPS0)) * edge_sum;
+        }
+        total / area.max(1.0e-30)
+    }
+}
+
 /// Evaluates `P_{ij} = 1 / (A_i A_j) int_{T_i} int_{T_j} G(|r - r'|) dA' dA` for panel pair `(pi, pj)`.
-fn panel_pair_elastance(pi: &Panel, pj: &Panel, c0: f64, images: &[(f64, f64)], same_idx: bool) -> f64 {
+fn panel_pair_elastance(
+    pi: &Panel,
+    pj: &Panel,
+    c0: f64,
+    images: &[(f64, f64)],
+    same_idx: bool,
+    aniso: Option<&AnisoInterfaceKernel>,
+) -> f64 {
     let dist = (pi.center[0] - pj.center[0]).hypot(pi.center[1] - pj.center[1]);
     let h_pair = pi.radius + pj.radius;
     let near = same_idx || dist < 4.0 * h_pair;
 
-    let mut val = 0.0;
-    if near {
+    let mut direct_phys = 0.0_f64;
+    let mut val = 0.0_f64;
+    if let Some(ak) = aniso {
+        if near {
+            let eval_dir = |outer: &Panel, inner: &Panel| -> f64 {
+                let mut s0 = 0.0;
+                for q in 0..6 {
+                    s0 += QUAD6_W[q] * ak.eval_tri_integral(outer.q_pts_6[q], inner.v, inner.area);
+                }
+                s0
+            };
+            direct_phys = if same_idx { eval_dir(pi, pj) } else { 0.5 * (eval_dir(pi, pj) + eval_dir(pj, pi)) };
+        } else {
+            let mut s0 = 0.0;
+            for qa in 0..4 {
+                let pa = pi.q_pts_4[qa];
+                let wa = QUAD4_W[qa];
+                for qb in 0..4 {
+                    let pb = pj.q_pts_4[qb];
+                    s0 += wa * QUAD4_W[qb] * ak.eval_hs(pa[0] - pb[0], pa[1] - pb[1]);
+                }
+            }
+            direct_phys = s0;
+        }
+    } else if near {
         // Exact analytical polar integration over inner triangle combined with 6-point Dunavant
         // quadrature over outer triangle, symmetrized between (pi, pj) and (pj, pi).
         let eval_dir = |outer: &Panel, inner: &Panel| -> f64 {
@@ -329,7 +457,7 @@ fn panel_pair_elastance(pi: &Panel, pj: &Panel, c0: f64, images: &[(f64, f64)], 
             val += w_n * sn;
         }
     }
-    c0 * val
+    direct_phys + c0 * val
 }
 
 trait BemPanel: Sync {
@@ -538,11 +666,12 @@ fn assemble_and_solve_bem_with_threshold(
     n_term: usize,
     stack: &LayeredStack,
     hmat_threshold: usize,
+    aniso: Option<&AnisoInterfaceKernel>,
 ) -> Result<(Matrix, Matrix, f64, &'static str), String> {
     let c0 = 1.0 / (4.0 * PI * EPS0 * stack.eps_eff());
     let images = stack.images();
     solve_real_elastance_system(panels, n_term, hmat_threshold, HMatrix2dOptions::default(), |i, j| {
-        panel_pair_elastance(&panels[i], &panels[j], c0, &images, i == j)
+        panel_pair_elastance(&panels[i], &panels[j], c0, &images, i == j, aniso)
     })
 }
 
@@ -552,8 +681,9 @@ fn assemble_and_solve_bem(
     panels: &[Panel],
     n_term: usize,
     stack: &LayeredStack,
+    aniso: Option<&AnisoInterfaceKernel>,
 ) -> Result<(Matrix, Matrix, f64, &'static str), String> {
-    assemble_and_solve_bem_with_threshold(panels, n_term, stack, DENSE_CHOLESKY_MAX_N)
+    assemble_and_solve_bem_with_threshold(panels, n_term, stack, DENSE_CHOLESKY_MAX_N, aniso)
 }
 
 /// Applies log-space SPD Richardson extrapolation (`r = 2`, `w_1 = 2.0`) to coarse (`c0`) and
@@ -652,8 +782,11 @@ fn domain_scalar_eps(mesh: &Discretisation, spec: &Problem) -> BTreeMap<i32, f64
     for d in mesh.domain_labels() {
         let eps = if let Some(t) = spec.materials.aniso.get(&d).and_then(|a| a.permittivity.as_ref()) {
             let m = material::tensor_global(t, spec.materials.aniso[&d].euler_deg);
-            // For layered isotropic/uniaxial substrates, the geometric mean sqrt(eps_xy * eps_z) or arithmetic trace
-            (m[0][0] + m[1][1] + m[2][2]) / 3.0
+            if tensor_is_anisotropic(m) {
+                aniso_equiv_eps(m)
+            } else {
+                (m[0][0] + m[1][1] + m[2][2]) / 3.0
+            }
         } else {
             spec.materials.get(d, "eps_r").or_else(|| spec.materials.default.get("eps_r").copied()).unwrap_or(1.0)
         };
@@ -1392,13 +1525,13 @@ fn assemble_and_solve_bem_complex_loss(
     let re_imgs: Vec<(f64, f64)> = c_images.iter().map(|&(w, d)| (w[0], d)).collect();
     let im_imgs: Vec<(f64, f64)> = c_images.iter().map(|&(w, d)| (w[1], d)).collect();
     assemble_complex_c_from_entry(panels, n_term, |i, j| {
-        let s_re = panel_pair_elastance(&panels[i], &panels[j], 1.0, &re_imgs, i == j);
+        let s_re = panel_pair_elastance(&panels[i], &panels[j], 1.0, &re_imgs, i == j, None);
         let s_im = if c_images.is_empty() {
             0.0
         } else {
             // Subtract the direct 1/rho term from panel_pair_elastance so s_im contains only image terms
-            panel_pair_elastance(&panels[i], &panels[j], 1.0, &im_imgs, i == j)
-                - panel_pair_elastance(&panels[i], &panels[j], 1.0, &[], i == j)
+            panel_pair_elastance(&panels[i], &panels[j], 1.0, &im_imgs, i == j, None)
+                - panel_pair_elastance(&panels[i], &panels[j], 1.0, &[], i == j, None)
         };
         c2_mul(c0, [s_re, s_im])
     })
@@ -1506,24 +1639,42 @@ pub fn solve_planar_bem_with_stack(
         );
     }
 
-    let (terminals, panels, detected_stack) = if mesh.dim == 3 {
-        let (t, p, s, _z) = extract_3d_panels_and_stack(mesh, spec)?;
-        (t, p, s)
+    let (terminals, panels, detected_stack, z_sheet_opt) = if mesh.dim == 3 {
+        let (t, p, s, z) = extract_3d_panels_and_stack(mesh, spec)?;
+        (t, p, s, Some(z))
     } else {
-        extract_2d_panels_and_stack(mesh, spec)?
+        let (t, p, s) = extract_2d_panels_and_stack(mesh, spec)?;
+        (t, p, s, None)
     };
     let stack = stack_override.unwrap_or(detected_stack);
+    let (aniso_kernel, buried_aniso) = detect_aniso_interface_3d(mesh, spec, &stack, z_sheet_opt);
     let n_term = terminals.len();
     let n_panels = panels.len();
 
-    let (c_coarse, _q_coarse, coarse_res, solver_tag) = assemble_and_solve_bem(&panels, n_term, &stack)?;
+    let (c_coarse, _q_coarse, coarse_res, solver_tag) =
+        assemble_and_solve_bem(&panels, n_term, &stack, aniso_kernel.as_ref())?;
     let mut diag = DfsDiag::new(solver_tag);
+    if aniso_kernel.is_some() {
+        diag.push_warning(
+            "planar_bem_anisotropic_substrate",
+            DiagnosticSeverity::Info,
+            "planar_bem is using the exact Schur-cofactor anisotropic half-space Green's function at the conductor interface",
+        );
+    }
+    if buried_aniso {
+        diag.push_warning(
+            "planar_bem_anisotropic_averaged",
+            DiagnosticSeverity::Warning,
+            "non-adjacent buried anisotropic layer reflections are approximated via equivalent isotropic permittivity det(A)^(1/4)",
+        );
+    }
     diag.max_algebraic_residual = coarse_res;
     let mut log = Vec::new();
     let fine_panels_opt = spec.richardson.then(|| subdivide_panels_1_to_4(&panels));
     let mut maxwell_matrix_f = if let Some(ref fine_panels) = fine_panels_opt {
         let n_fine = fine_panels.len();
-        let (c_fine, _, fine_res, fine_tag) = assemble_and_solve_bem(fine_panels, n_term, &stack)?;
+        let (c_fine, _, fine_res, fine_tag) =
+            assemble_and_solve_bem(fine_panels, n_term, &stack, aniso_kernel.as_ref())?;
         diag.solver_kind = fine_tag.into();
         diag.max_algebraic_residual = diag.max_algebraic_residual.max(fine_res);
         let c_ext = extrapolate_spd_log_space(&c_coarse, &c_fine, 2.0)?;
@@ -1596,6 +1747,113 @@ pub fn solve_planar_bem_with_stack(
         log,
         t0,
     )
+}
+
+fn detect_aniso_interface_3d(
+    mesh: &Discretisation,
+    spec: &Problem,
+    stack: &LayeredStack,
+    z_sheet_opt: Option<f64>,
+) -> (Option<AnisoInterfaceKernel>, bool) {
+    if mesh.dim != 3 || spec.materials.aniso.is_empty() {
+        return (None, false);
+    }
+    let Some(z_sheet) = z_sheet_opt else {
+        return (None, false);
+    };
+    let mut min_above: BTreeMap<i32, f64> = BTreeMap::new();
+    let mut min_below: BTreeMap<i32, f64> = BTreeMap::new();
+    for ci in 0..mesh.n_cells() {
+        let dom = mesh.cell_labels[ci];
+        let c = mesh.cell(ci);
+        let zc = 0.25
+            * (mesh.point(c[0] as usize)[2]
+                + mesh.point(c[1] as usize)[2]
+                + mesh.point(c[2] as usize)[2]
+                + mesh.point(c[3] as usize)[2]);
+        let dz = zc - z_sheet;
+        if dz > 0.0 {
+            min_above.entry(dom).and_modify(|d| *d = (*d).min(dz)).or_insert(dz);
+        } else if dz < 0.0 {
+            let adz = -dz;
+            min_below.entry(dom).and_modify(|d| *d = (*d).min(adz)).or_insert(adz);
+        }
+    }
+    let dom_above = min_above.iter().min_by(|a, b| a.1.total_cmp(b.1)).map(|(&d, _)| d);
+    let dom_below = min_below.iter().min_by(|a, b| a.1.total_cmp(b.1)).map(|(&d, _)| d);
+    let aniso_tensor_for = |dom: i32| -> Option<[[f64; 3]; 3]> {
+        let a = spec.materials.aniso.get(&dom)?;
+        let t = a.permittivity.as_ref()?;
+        let m = material::tensor_global(t, a.euler_deg);
+        tensor_is_anisotropic(m).then_some(m)
+    };
+    let t_above = dom_above.and_then(aniso_tensor_for);
+    let t_below = dom_below.and_then(aniso_tensor_for);
+    let mut buried_aniso = false;
+    for &d in spec.materials.aniso.keys() {
+        if Some(d) != dom_above && Some(d) != dom_below && aniso_tensor_for(d).is_some() {
+            buried_aniso = true;
+        }
+    }
+    if t_above.is_none() && t_below.is_none() {
+        return (None, buried_aniso);
+    }
+    let m_top = t_above.unwrap_or_else(|| AnisoInterfaceKernel::iso_tensor(stack.eps_top));
+    let m_bot = t_below.unwrap_or_else(|| AnisoInterfaceKernel::iso_tensor(stack.eps_sub));
+    (Some(AnisoInterfaceKernel::from_tensors(m_top, m_bot)), buried_aniso)
+}
+
+fn detect_aniso_interface_core_stack(stack: &CoreLayeredStack) -> (Option<AnisoInterfaceKernel>, bool) {
+    let h_tot = stack.total_height_m();
+    let z_tol = 1.0e-9 * h_tot.max(1.0e-30);
+    let below_idx = stack
+        .layers
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.z1 <= stack.z_sheet + z_tol)
+        .max_by(|(_, a), (_, b)| a.z1.total_cmp(&b.z1))
+        .map(|(i, _)| i);
+    let above_idx = stack
+        .layers
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.z0 >= stack.z_sheet - z_tol)
+        .min_by(|(_, a), (_, b)| a.z0.total_cmp(&b.z0))
+        .map(|(i, _)| i);
+
+    let active_tensor = |m_opt: Option<[[f64; 3]; 3]>| m_opt.filter(|&m| tensor_is_anisotropic(m));
+    let (eps_below_iso, t_below) = if let Some(bi) = below_idx {
+        (stack.layers[bi].eps_r, active_tensor(stack.layers[bi].eps_tensor))
+    } else if !stack.bottom_pec {
+        (stack.bot_eps_r, active_tensor(stack.bot_eps_tensor))
+    } else {
+        (1.0, None)
+    };
+    let (eps_above_iso, t_above) = if let Some(ai) = above_idx {
+        (stack.layers[ai].eps_r, active_tensor(stack.layers[ai].eps_tensor))
+    } else if !stack.top_pec {
+        (stack.top_eps_r, active_tensor(stack.top_eps_tensor))
+    } else {
+        (1.0, None)
+    };
+    let mut buried_aniso = false;
+    for (idx, l) in stack.layers.iter().enumerate() {
+        if Some(idx) != below_idx && Some(idx) != above_idx && active_tensor(l.eps_tensor).is_some() {
+            buried_aniso = true;
+        }
+    }
+    if below_idx.is_some() && !stack.bottom_pec && active_tensor(stack.bot_eps_tensor).is_some() {
+        buried_aniso = true;
+    }
+    if above_idx.is_some() && !stack.top_pec && active_tensor(stack.top_eps_tensor).is_some() {
+        buried_aniso = true;
+    }
+    if t_below.is_none() && t_above.is_none() {
+        return (None, buried_aniso);
+    }
+    let m_top = t_above.unwrap_or_else(|| AnisoInterfaceKernel::iso_tensor(eps_above_iso));
+    let m_bot = t_below.unwrap_or_else(|| AnisoInterfaceKernel::iso_tensor(eps_below_iso));
+    (Some(AnisoInterfaceKernel::from_tensors(m_top, m_bot)), buried_aniso)
 }
 
 #[allow(clippy::type_complexity)]
@@ -2534,6 +2792,7 @@ fn sheet_duffy_reg<F: Fn(f64) -> [f64; 2]>(p: [f64; 2], v: [[f64; 2]; 3], area: 
     sum
 }
 
+#[allow(clippy::too_many_arguments)]
 fn panel3d_pair_elastance_real(
     pi: &Panel3d,
     pj: &Panel3d,
@@ -2541,8 +2800,9 @@ fn panel3d_pair_elastance_real(
     table: &StaticGreenTable,
     h_min_layer: f64,
     cache: Option<&OffPlaneGreenCache>,
+    aniso: Option<&AnisoInterfaceKernel>,
 ) -> f64 {
-    panel3d_pair_elastance_impl(pi, pj, same_idx, table, h_min_layer, cache, false)[0]
+    panel3d_pair_elastance_impl(pi, pj, same_idx, table, h_min_layer, cache, aniso, false)[0]
 }
 
 fn panel3d_pair_elastance_complex(
@@ -2553,7 +2813,7 @@ fn panel3d_pair_elastance_complex(
     h_min_layer: f64,
     cache: Option<&OffPlaneGreenCache>,
 ) -> [f64; 2] {
-    panel3d_pair_elastance_impl(pi, pj, same_idx, table, h_min_layer, cache, true)
+    panel3d_pair_elastance_impl(pi, pj, same_idx, table, h_min_layer, cache, None, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2564,6 +2824,7 @@ fn panel3d_pair_elastance_impl(
     table: &StaticGreenTable,
     h_min_layer: f64,
     cache: Option<&OffPlaneGreenCache>,
+    aniso: Option<&AnisoInterfaceKernel>,
     want_complex: bool,
 ) -> [f64; 2] {
     let inv4pe = 1.0 / (4.0 * PI * EPS0);
@@ -2571,8 +2832,9 @@ fn panel3d_pair_elastance_impl(
     let h_pair = pi.radius + pj.radius;
     let near = same_idx || dist < 4.0 * h_pair;
 
-    // Sheet-Sheet fast path via StaticGreenTable
+    // Sheet-Sheet fast path via StaticGreenTable (with exact anisotropic half-space singularity when active)
     if !pi.is_wall && !pj.is_wall {
+        let aniso_real = if want_complex { None } else { aniso };
         let c_inf = if want_complex { c64_to_arr(table.c_inf_sheet_complex()) } else { [table.c_inf_sheet(), 0.0] };
         if !near {
             let mut sum = [0.0_f64; 2];
@@ -2584,6 +2846,8 @@ fn panel3d_pair_elastance_impl(
                     let rho = (pa[0] - pb[0]).hypot(pa[1] - pb[1]).max(1.0e-30);
                     let g = if want_complex {
                         c64_to_arr(table.eval_sheet_complex(rho))
+                    } else if let Some(ak) = aniso_real {
+                        [ak.eval_hs(pa[0] - pb[0], pa[1] - pb[1]) + table.eval_sheet_reg(rho), 0.0]
                     } else {
                         [table.eval_sheet(rho), 0.0]
                     };
@@ -2595,16 +2859,32 @@ fn panel3d_pair_elastance_impl(
             return sum;
         }
 
-        let eval_dir_sing = |outer: &Panel3d, inner: &Panel3d| -> f64 {
-            let mut s0 = 0.0;
-            for q in 0..6 {
-                s0 += QUAD6_W[q] * inner.frame.eval_inv_r(outer.q_pts_6[q]);
-            }
-            s0 / inner.frame.area
+        let sing_pref = if let Some(ak) = aniso_real {
+            let eval_dir_aniso = |outer: &Panel3d, inner: &Panel3d| -> f64 {
+                let iv2 =
+                    [[inner.v[0][0], inner.v[0][1]], [inner.v[1][0], inner.v[1][1]], [inner.v[2][0], inner.v[2][1]]];
+                let mut s0 = 0.0;
+                for q in 0..6 {
+                    let po = [outer.q_pts_6[q][0], outer.q_pts_6[q][1]];
+                    s0 += QUAD6_W[q] * ak.eval_tri_integral(po, iv2, inner.frame.area);
+                }
+                s0
+            };
+            let an_val =
+                if same_idx { eval_dir_aniso(pi, pj) } else { 0.5 * (eval_dir_aniso(pi, pj) + eval_dir_aniso(pj, pi)) };
+            [an_val, 0.0]
+        } else {
+            let eval_dir_sing = |outer: &Panel3d, inner: &Panel3d| -> f64 {
+                let mut s0 = 0.0;
+                for q in 0..6 {
+                    s0 += QUAD6_W[q] * inner.frame.eval_inv_r(outer.q_pts_6[q]);
+                }
+                s0 / inner.frame.area
+            };
+            let sing_int =
+                if same_idx { eval_dir_sing(pi, pj) } else { 0.5 * (eval_dir_sing(pi, pj) + eval_dir_sing(pj, pi)) };
+            [c_inf[0] * inv4pe * sing_int, c_inf[1] * inv4pe * sing_int]
         };
-        let sing_int =
-            if same_idx { eval_dir_sing(pi, pj) } else { 0.5 * (eval_dir_sing(pi, pj) + eval_dir_sing(pj, pi)) };
-        let sing_pref = [c_inf[0] * inv4pe * sing_int, c_inf[1] * inv4pe * sing_int];
 
         let thin_layer = h_min_layer < 0.2 * h_pair;
         let reg_val = if thin_layer {
@@ -2960,6 +3240,7 @@ fn planar_model_to_panel2d(p: &Panel3d) -> Option<Panel> {
     Panel::new([[p.v[0][0], p.v[0][1]], [p.v[1][0], p.v[1][1]], [p.v[2][0], p.v[2][1]]], p.terminal, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_planar_model_real(
     panels: &[Panel3d],
     n_term: usize,
@@ -2967,6 +3248,7 @@ fn solve_planar_model_real(
     table: &StaticGreenTable,
     h_min_layer: f64,
     cache: Option<&OffPlaneGreenCache>,
+    aniso: Option<&AnisoInterfaceKernel>,
 ) -> Result<(Matrix, Matrix, f64, &'static str), String> {
     let has_walls = cache.is_some();
     if !has_walls {
@@ -2978,7 +3260,7 @@ fn solve_planar_model_real(
                 n_term,
                 DENSE_CHOLESKY_MAX_N,
                 HMatrix2dOptions::default(),
-                |i, j| panel_pair_elastance(&panels_2d[i], &panels_2d[j], c0, &fp.real_images, i == j),
+                |i, j| panel_pair_elastance(&panels_2d[i], &panels_2d[j], c0, &fp.real_images, i == j, aniso),
             );
         }
     }
@@ -2989,7 +3271,7 @@ fn solve_planar_model_real(
         HMatrix2dOptions::default()
     };
     solve_real_elastance_system(panels, n_term, DENSE_CHOLESKY_MAX_N, hmat_opts, |i, j| {
-        panel3d_pair_elastance_real(&panels[i], &panels[j], i == j, table, h_min_layer, cache)
+        panel3d_pair_elastance_real(&panels[i], &panels[j], i == j, table, h_min_layer, cache, aniso)
     })
 }
 
@@ -3016,12 +3298,12 @@ fn solve_planar_model_weak_loss_rayleigh(
                 let c0 = [fp.c_inf_complex.re / (4.0 * PI * EPS0), fp.c_inf_complex.im / (4.0 * PI * EPS0)];
                 let re_imgs: Vec<(f64, f64)> = fp.complex_images.iter().map(|&(w, d)| (w.re, d)).collect();
                 let im_imgs: Vec<(f64, f64)> = fp.complex_images.iter().map(|&(w, d)| (w.im, d)).collect();
-                let s_re = panel_pair_elastance(&panels_2d[i], &panels_2d[j], 1.0, &re_imgs, i == j);
+                let s_re = panel_pair_elastance(&panels_2d[i], &panels_2d[j], 1.0, &re_imgs, i == j, None);
                 let s_im = if fp.complex_images.is_empty() {
                     0.0
                 } else {
-                    panel_pair_elastance(&panels_2d[i], &panels_2d[j], 1.0, &im_imgs, i == j)
-                        - panel_pair_elastance(&panels_2d[i], &panels_2d[j], 1.0, &[], i == j)
+                    panel_pair_elastance(&panels_2d[i], &panels_2d[j], 1.0, &im_imgs, i == j, None)
+                        - panel_pair_elastance(&panels_2d[i], &panels_2d[j], 1.0, &[], i == j, None)
                 };
                 c2_mul(c0, [s_re, s_im])[1]
             } else {
@@ -3084,12 +3366,12 @@ fn solve_planar_model_complex(
             let re_imgs: Vec<(f64, f64)> = fp.complex_images.iter().map(|&(w, d)| (w.re, d)).collect();
             let im_imgs: Vec<(f64, f64)> = fp.complex_images.iter().map(|&(w, d)| (w.im, d)).collect();
             return assemble_complex_c_from_entry(&panels_2d, n_term, |i, j| {
-                let s_re = panel_pair_elastance(&panels_2d[i], &panels_2d[j], 1.0, &re_imgs, i == j);
+                let s_re = panel_pair_elastance(&panels_2d[i], &panels_2d[j], 1.0, &re_imgs, i == j, None);
                 let s_im = if fp.complex_images.is_empty() {
                     0.0
                 } else {
-                    panel_pair_elastance(&panels_2d[i], &panels_2d[j], 1.0, &im_imgs, i == j)
-                        - panel_pair_elastance(&panels_2d[i], &panels_2d[j], 1.0, &[], i == j)
+                    panel_pair_elastance(&panels_2d[i], &panels_2d[j], 1.0, &im_imgs, i == j, None)
+                        - panel_pair_elastance(&panels_2d[i], &panels_2d[j], 1.0, &[], i == j, None)
                 };
                 c2_mul(c0, [s_re, s_im])
             });
@@ -3277,9 +3559,31 @@ pub fn solve_planar_bem_with_planar_model(pm: &PlanarModel, spec: &Problem) -> R
         }
     });
 
-    let (c_coarse, q_coarse, coarse_res, solver_tag) =
-        solve_planar_model_real(&panels, n_term, &pm.stack, &table, h_min_layer, cache_real.as_ref())?;
+    let (aniso_kernel, buried_aniso) = detect_aniso_interface_core_stack(&pm.stack);
+    let (c_coarse, q_coarse, coarse_res, solver_tag) = solve_planar_model_real(
+        &panels,
+        n_term,
+        &pm.stack,
+        &table,
+        h_min_layer,
+        cache_real.as_ref(),
+        aniso_kernel.as_ref(),
+    )?;
     let mut diag = DfsDiag::new(solver_tag);
+    if aniso_kernel.is_some() {
+        diag.push_warning(
+            "planar_bem_anisotropic_substrate",
+            DiagnosticSeverity::Info,
+            "planar_bem is using the exact Schur-cofactor anisotropic half-space Green's function at the conductor interface",
+        );
+    }
+    if buried_aniso {
+        diag.push_warning(
+            "planar_bem_anisotropic_averaged",
+            DiagnosticSeverity::Warning,
+            "non-adjacent buried anisotropic layer reflections are approximated via equivalent isotropic permittivity det(A)^(1/4)",
+        );
+    }
     diag.max_algebraic_residual = coarse_res;
     let mut log = Vec::new();
 
@@ -3300,8 +3604,15 @@ pub fn solve_planar_bem_with_planar_model(pm: &PlanarModel, spec: &Problem) -> R
     let (mut maxwell_matrix_f, q_active) = if let Some(ref fine_panels) = fine_panels_opt {
         let n_fine = fine_panels.len();
         let fine_n_sheet = n_fine - n_wall;
-        let (c_fine, q_fine, fine_res, fine_tag) =
-            solve_planar_model_real(fine_panels, n_term, &pm.stack, &table, h_min_layer, cache_real.as_ref())?;
+        let (c_fine, q_fine, fine_res, fine_tag) = solve_planar_model_real(
+            fine_panels,
+            n_term,
+            &pm.stack,
+            &table,
+            h_min_layer,
+            cache_real.as_ref(),
+            aniso_kernel.as_ref(),
+        )?;
         diag.solver_kind = fine_tag.into();
         diag.max_algebraic_residual = diag.max_algebraic_residual.max(fine_res);
         let c_ext = extrapolate_spd_log_space(&c_coarse, &c_fine, 2.0)?;
@@ -3493,8 +3804,10 @@ mod tests {
         assert_eq!(panels.len(), 64);
         let stack =
             LayeredStack { eps_top: 1.0, eps_sub: 11.45, eps_bot: 1.0, t_sub: 500e-6, grounded_backplane: true };
-        let (c_chol, _, res_chol, tag_chol) = assemble_and_solve_bem_with_threshold(&panels, 2, &stack, 512).unwrap();
-        let (c_hmat, _, res_hmat, tag_hmat) = assemble_and_solve_bem_with_threshold(&panels, 2, &stack, 16).unwrap();
+        let (c_chol, _, res_chol, tag_chol) =
+            assemble_and_solve_bem_with_threshold(&panels, 2, &stack, 512, None).unwrap();
+        let (c_hmat, _, res_hmat, tag_hmat) =
+            assemble_and_solve_bem_with_threshold(&panels, 2, &stack, 16, None).unwrap();
         assert_eq!(tag_chol, "dense_cholesky");
         assert_eq!(tag_hmat, "hmat2d_cg");
         assert!(res_chol < 1e-11 && res_hmat < 1e-8);
@@ -3570,6 +3883,8 @@ mod tests {
                 eps_r: 11.45,
                 mu_r: 1.0,
                 tan_delta: 2.0e-4,
+                sigma: 0.0,
+                eps_tensor: None,
                 label: Some(1),
                 name: "si_base".into(),
             },
@@ -3579,6 +3894,8 @@ mod tests {
                 eps_r: 3.9,
                 mu_r: 1.0,
                 tan_delta: 1.2e-3,
+                sigma: 0.0,
+                eps_tensor: None,
                 label: Some(2),
                 name: "sio2_box".into(),
             },
@@ -3588,6 +3905,8 @@ mod tests {
                 eps_r: 9.8,
                 mu_r: 1.0,
                 tan_delta: 8.0e-4,
+                sigma: 0.0,
+                eps_tensor: None,
                 label: Some(3),
                 name: "al2o3_cap".into(),
             },
@@ -3597,6 +3916,8 @@ mod tests {
                 eps_r: 2.65,
                 mu_r: 1.0,
                 tan_delta: 5.0e-4,
+                sigma: 0.0,
+                eps_tensor: None,
                 label: Some(4),
                 name: "bcb_passivation".into(),
             },
@@ -3606,6 +3927,8 @@ mod tests {
                 eps_r: 1.0,
                 mu_r: 1.0,
                 tan_delta: 0.0,
+                sigma: 0.0,
+                eps_tensor: None,
                 label: Some(5),
                 name: "air_cavity".into(),
             },
@@ -3617,8 +3940,12 @@ mod tests {
             top_pec: true,
             bot_eps_r: 1.0,
             bot_tan_delta: 0.0,
+            bot_sigma: 0.0,
             top_eps_r: 1.0,
             top_tan_delta: 0.0,
+            top_sigma: 0.0,
+            top_eps_tensor: None,
+            bot_eps_tensor: None,
             box_bounds: Some(([0.0, 120.0e-6], [0.0, 120.0e-6])),
         };
         let pm = build_two_pad_box_planar_model(stack5.clone(), true, 96);
@@ -3666,12 +3993,12 @@ mod tests {
             2,
             10_000,
             HMatrix2dOptions { eta: 0.5, ..Default::default() },
-            |i, j| panel3d_pair_elastance_real(&p3d[i], &p3d[j], i == j, &tbl, h_min, Some(&cache)),
+            |i, j| panel3d_pair_elastance_real(&p3d[i], &p3d[j], i == j, &tbl, h_min, Some(&cache), None),
         )
         .unwrap();
         let (c_hmat, _, r_h, t_h) =
             solve_real_elastance_system(&p3d, 2, 32, HMatrix2dOptions { eta: 0.5, ..Default::default() }, |i, j| {
-                panel3d_pair_elastance_real(&p3d[i], &p3d[j], i == j, &tbl, h_min, Some(&cache))
+                panel3d_pair_elastance_real(&p3d[i], &p3d[j], i == j, &tbl, h_min, Some(&cache), None)
             })
             .unwrap();
         assert_eq!(t_d, "dense_cholesky");
@@ -3724,6 +4051,8 @@ mod tests {
                     eps_r: 1.0,
                     mu_r: 1.0,
                     tan_delta: 0.0,
+                    sigma: 0.0,
+                    eps_tensor: None,
                     label: Some(1),
                     name: "bot".into(),
                 },
@@ -3733,6 +4062,8 @@ mod tests {
                     eps_r: 1.0,
                     mu_r: 1.0,
                     tan_delta: 0.0,
+                    sigma: 0.0,
+                    eps_tensor: None,
                     label: Some(2),
                     name: "top".into(),
                 },
@@ -3742,8 +4073,12 @@ mod tests {
             top_pec: true,
             bot_eps_r: 1.0,
             bot_tan_delta: 0.0,
+            bot_sigma: 0.0,
             top_eps_r: 1.0,
             top_tan_delta: 0.0,
+            top_sigma: 0.0,
+            top_eps_tensor: None,
+            bot_eps_tensor: None,
             box_bounds: Some(([0.0, 90.0e-6], [0.0, 90.0e-6])),
         };
         let mut pts = Vec::new();
@@ -3889,5 +4224,25 @@ mod tests {
             relm * 100.0
         );
         assert!(rel0 < 0.005, "wall_panels vs exact 3D box images rel0 = {:.3}%", rel0 * 100.0);
+    }
+
+    #[test]
+    fn aniso_interface_kernel_isotropic_matches_wilton_within_1e12() {
+        let eps1 = 1.0_f64;
+        let eps2 = 11.45_f64;
+        let ak = AnisoInterfaceKernel::from_tensors(
+            AnisoInterfaceKernel::iso_tensor(eps1),
+            AnisoInterfaceKernel::iso_tensor(eps2),
+        );
+        let tri = [[0.0_f64, 0.0], [30.0e-6, 0.0], [8.0e-6, 26.0e-6]];
+        let area = 0.5
+            * ((tri[1][0] - tri[0][0]) * (tri[2][1] - tri[0][1]) - (tri[1][1] - tri[0][1]) * (tri[2][0] - tri[0][0]));
+        let c0 = 1.0 / (4.0 * PI * EPS0 * 0.5 * (eps1 + eps2));
+        for x0 in [[11.0e-6, 9.0e-6], [2.0e-6, 1.5e-6], [42.0e-6, -6.0e-6], [8.0e-6, 25.9e-6]] {
+            let got = ak.eval_tri_integral(x0, tri, area);
+            let exact = c0 * (triangle_potentials_at(x0, tri, 0.0).0 / area);
+            let rel = (got - exact).abs() / exact.abs();
+            assert!(rel < 1.0e-12, "x0={x0:?}: got={got:.15e} vs exact={exact:.15e} (rel={rel:.3e})");
+        }
     }
 }

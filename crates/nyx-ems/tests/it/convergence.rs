@@ -274,6 +274,7 @@ fn driven_waveport_sparameter_h_and_p_convergence() {
                 max_hdm_solves: 5,
                 strict_prom_tol: false,
                 seed_freqs_hz: Vec::new(),
+                store_fields_at: Vec::new(),
                 solver: "auto".into(),
                 blr_tol: 1e-6,
                 sweep_mode: "auto".into(),

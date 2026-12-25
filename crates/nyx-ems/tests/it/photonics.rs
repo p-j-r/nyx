@@ -154,3 +154,67 @@ fn lossless_soi_strip_over_40k_unknowns_converges_cleanly_in_arnoldi_real() {
     let te0 = common::neff(&r.solutions[0]).0;
     assert!((te0 - 2.438).abs() < 0.02, "unexpected TE0 neff = {te0}");
 }
+
+/// `V1`: a subwavelength silicon strip with `guided_only = true` and `n_modes = 4` must return only
+/// converged guided modes (2 modes above air cladding), dropping any unconverged continuum Ritz estimates.
+#[test]
+fn v1_subwavelength_strip_guided_only_returns_only_converged_modes() {
+    let um = 1e-6;
+    let rect = common::part;
+    let parts = [
+        rect(-1.5 * um, -1.5 * um, 1.5 * um, 1.5 * um, 1, None),
+        rect(-0.15 * um, -0.1275 * um, 0.15 * um, 0.1275 * um, 2, Some(35e-9)),
+    ];
+    let mesh = common::parts_mesh(&parts, 90e-9);
+    let mut spec = common::emw();
+    spec.order = 2;
+    spec.guided_only = true;
+    spec.materials.set(1, "eps_r", 1.0);
+    spec.materials.set(1, "mu_r", 1.0);
+    spec.materials.set(2, "eps_r", 3.42_f64.powi(2));
+    spec.materials.set(2, "mu_r", 1.0);
+    spec.study = Study::Modes { freq: 299_792_458.0 / 1.55e-6, n_target: 1.0, evanescent: false, n_modes: 4 };
+    let r = common::solve(&mesh, &spec).unwrap();
+    let diag = r.diagnostics.as_ref().expect("solver diagnostics");
+    assert_eq!(
+        r.solutions.len(),
+        2,
+        "expected exactly 2 guided modes (no spurious continuum modes), got {:?} (warnings: {:?})",
+        r.solutions.iter().map(|s| s.eigenvalue).collect::<Vec<_>>(),
+        diag.warnings
+    );
+    assert!(
+        diag.per_mode_residuals.iter().all(|&res| res.is_finite() && res <= 1e-6),
+        "kept mode residuals exceed 1e-6: {:?}",
+        diag.per_mode_residuals
+    );
+    let n0 = common::neff(&r.solutions[0]).0;
+    let n1 = common::neff(&r.solutions[1]).0;
+    assert!((n0 - 1.474).abs() < 0.03, "unexpected mode 0 neff = {n0}");
+    assert!((n1 - 1.194).abs() < 0.03, "unexpected mode 1 neff = {n1}");
+}
+
+/// `PH11`: wide multimode Si waveguide with `guided_only = true` and `n_modes > 18` must not panic
+/// in `arnoldi_real::max_dim_for`.
+#[test]
+fn ph11_wide_mmi_guided_only_large_nmodes_does_not_panic() {
+    let um = 1e-6;
+    let rect = common::part;
+    let parts = [
+        rect(-3.0 * um, -1.2 * um, 3.0 * um, 1.2 * um, 1, None),
+        rect(-1.5 * um, 0.0, 1.5 * um, 0.22 * um, 2, Some(30e-9)),
+    ];
+    let mesh = common::parts_mesh(&parts, 120e-9);
+    let mut spec = common::emw();
+    spec.order = 2;
+    spec.guided_only = true;
+    spec.materials.set(1, "eps_r", 1.447_f64.powi(2));
+    spec.materials.set(1, "mu_r", 1.0);
+    spec.materials.set(2, "eps_r", 3.50_f64.powi(2));
+    spec.materials.set(2, "mu_r", 1.0);
+    spec.study = Study::Modes { freq: 299_792_458.0 / 1.31e-6, n_target: 2.9, evanescent: false, n_modes: 30 };
+    let r = common::solve(&mesh, &spec).unwrap();
+    assert!(!r.solutions.is_empty(), "expected guided modes in 3 um MMI");
+    let top_n = common::neff(&r.solutions[0]).0;
+    assert!(top_n > 2.7 && top_n < 3.5, "unexpected highest index {top_n}");
+}

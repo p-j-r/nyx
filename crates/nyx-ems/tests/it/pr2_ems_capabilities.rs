@@ -37,7 +37,8 @@ struct BoxResolver;
 impl LabelResolver for BoxResolver {
     fn domains(&self, region: &str) -> Result<Vec<i32>, Error> {
         match region {
-            "air" | "cavity" | "interior" | "vacuum" | "copper_wall" => Ok(vec![1]),
+            "air" | "cavity" | "interior" | "vacuum" => Ok(vec![1]),
+            "copper_wall" => Ok(vec![2]),
             _ => Err(Error::invalid(format!("unknown region '{region}'"))),
         }
     }
@@ -540,6 +541,7 @@ fn fr_s2_1_copper_te101_cavity_shift_q_material_and_fixed_point() {
 
     let mut spec_inline_mat = ProblemSpec::new("ems", 2, "cavity");
     spec_inline_mat.study.params = json!({ "n_modes": 1, "f_search": f_pec });
+    spec_inline_mat.materials.insert("cavity".into(), MaterialAssign::Props([("eps_r".into(), 1.0)].into()));
     spec_inline_mat
         .materials
         .insert("copper_wall".into(), MaterialAssign::Props([("eps_r".into(), 1.0), ("sigma".into(), sigma)].into()));
@@ -612,6 +614,7 @@ fn g7_3_diffraction_port_lossy_adjacent_medium_matches_complex_fresnel_oracle() 
             max_hdm_solves: 5,
             strict_prom_tol: true,
             seed_freqs_hz: vec![],
+            store_fields_at: vec![],
             solver: "auto".into(),
             blr_tol: 1e-6,
             sweep_mode: "auto".into(),

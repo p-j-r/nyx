@@ -161,7 +161,7 @@ impl Pol2d {
 
 /// Spatial dimensionality of an FDTD simulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "dim", rename_all = "snake_case")]
+#[serde(tag = "dim", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FdtdDim {
     TwoD { polarization: Pol2d },
     ThreeD,
@@ -169,6 +169,7 @@ pub enum FdtdDim {
 
 /// Automatic wavelength-aware non-uniform grid sizing specification.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AutoGridSpec {
     /// Shortest vacuum wavelength `lambda_min` (m) resolved by the simulation.
     pub wavelength_min_m: f64,
@@ -204,6 +205,7 @@ impl Default for AutoGridSpec {
 
 /// Planar layer / interface refinement specification along a wafer axis (`0 = x`, `1 = y`, `2 = z`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LayerRefinementSpec {
     /// Axis index (`0 = x`, `1 = y`, `2 = z`).
     pub axis: usize,
@@ -221,6 +223,7 @@ pub struct LayerRefinementSpec {
 
 /// Axis-aligned 3D override box imposing local maximum Yee cell steps `(dx, dy, dz)`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GridOverrideBox {
     pub lo: [f64; 3],
     pub hi: [f64; 3],
@@ -230,6 +233,7 @@ pub struct GridOverrideBox {
 
 /// Full grid generation specification (`AutoGrid`, explicit uniform steps, or explicit vertex coordinates).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GridSpec {
     /// Automatic wavelength-graded grid parameters (used unless `uniform_dl` or `explicit_vertices` overrides an axis).
     #[serde(default)]

@@ -37,7 +37,7 @@ use nyx_physics::{
     DiagnosticSeverity, DiagnosticWarning, DrivenPortData, Field, FieldFrame, Scalar as PhysScalar, Solution,
     SolveResult,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -203,6 +203,7 @@ pub struct PlanarIeAssembly {
     deflated_dn_bins: BTreeMap<(usize, usize), Vec<usize>>,
     solver_choice: String,
     grid_density_bumped: bool,
+    diag_warnings: Vec<DiagnosticWarning>,
 }
 
 impl PlanarIeAssembly {
@@ -364,6 +365,7 @@ fn build_mu_dual_stack(stack: &LayeredStack) -> LayeredStack {
             z1: l.z1,
             eps_r: 1.0 / l.mu_r.max(1e-30),
             tan_delta: 0.0,
+            sigma: 0.0,
             mu_r: 1.0,
             ..l.clone()
         })
@@ -375,8 +377,12 @@ fn build_mu_dual_stack(stack: &LayeredStack) -> LayeredStack {
         top_pec: stack.top_pec,
         bot_eps_r: 1.0,
         bot_tan_delta: 0.0,
+        bot_sigma: 0.0,
         top_eps_r: 1.0,
         top_tan_delta: 0.0,
+        top_sigma: 0.0,
+        top_eps_tensor: None,
+        bot_eps_tensor: None,
         box_bounds: stack.box_bounds,
     }
 }
@@ -2162,9 +2168,59 @@ pub fn assemble_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result<PlanarI
     let a = x1 - x0;
     let b = y1 - y0;
     let box_origin = [x0, y0];
+    let wall_tol = 1e-9 * a.min(b);
+
+    // W3: Excise dedicated gap-port / lumped-branch sheet triangles when separate from conducting sheets
+    // (multiple distinct sheet labels, referenced by a lumped port/branch without explicit branch_geoms,
+    // and not annotated as pec or surface_impedance), wiring opposing touching rims into branch pads.
+    let mut distinct_sheet_labs: BTreeSet<i32> = BTreeSet::new();
+    for p in &pm.panels {
+        if let Some(lab) = p.sheet_label {
+            distinct_sheet_labs.insert(lab);
+        }
+    }
+    let mut conductor_only_labs: BTreeSet<i32> = problem.pec.iter().copied().collect();
+    for ibc in &problem.surface_impedance {
+        conductor_only_labs.extend(ibc.labels.iter().copied());
+    }
+    let has_explicit_geom =
+        |name: &str| -> bool { problem.branch_geoms.get(name).is_some_and(|g| g.start.is_some() && g.end.is_some()) };
+    let mut gap_sheet_labs: BTreeSet<i32> = BTreeSet::new();
+    if distinct_sheet_labs.len() >= 2 {
+        let mut mark_candidate_labs = |name: &str, labels: &[i32]| {
+            if !has_explicit_geom(name) {
+                for &l in labels {
+                    if distinct_sheet_labs.contains(&l) && !conductor_only_labs.contains(&l) {
+                        gap_sheet_labs.insert(l);
+                    }
+                }
+            }
+        };
+        for lp in &problem.lumped_ports {
+            mark_candidate_labs(&lp.name, &lp.labels);
+        }
+        for le in &problem.lumped_elements {
+            mark_candidate_labs(&le.name, &le.labels);
+        }
+        for jj in &problem.lumped_jj {
+            mark_candidate_labs(&jj.name, &jj.labels);
+        }
+    }
+    let kept_panel_count =
+        pm.panels.iter().filter(|p| !p.sheet_label.is_some_and(|l| gap_sheet_labs.contains(&l))).count();
+    if kept_panel_count == 0 {
+        gap_sheet_labs.clear();
+    }
 
     let mut tris: Vec<TriGeom2d> = Vec::with_capacity(pm.panels.len());
     let mut areas_sorted = Vec::with_capacity(pm.panels.len());
+    let mut orig_to_kept: Vec<Option<usize>> = vec![None; pm.panels.len()];
+    let mut kept_orig_indices: Vec<usize> = Vec::with_capacity(pm.panels.len());
+    let mut gap_cent_sum: BTreeMap<i32, ([f64; 2], f64)> = BTreeMap::new();
+    let mut gap_touches_wall: BTreeMap<i32, bool> = BTreeMap::new();
+    let mut gap_edges: BTreeMap<i32, BTreeMap<(usize, usize), [f64; 2]>> = BTreeMap::new();
+    let mut gap_verts: BTreeMap<i32, BTreeSet<usize>> = BTreeMap::new();
+
     for (ti, p) in pm.panels.iter().enumerate() {
         let v3 = pm.panel_vertices_2d(ti);
         let verts = [
@@ -2174,8 +2230,60 @@ pub fn assemble_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result<PlanarI
         ];
         let centroid =
             [(verts[0][0] + verts[1][0] + verts[2][0]) / 3.0, (verts[0][1] + verts[1][1] + verts[2][1]) / 3.0];
+        if let Some(lab) = p.sheet_label.filter(|l| gap_sheet_labs.contains(l)) {
+            let entry = gap_cent_sum.entry(lab).or_insert(([0.0, 0.0], 0.0));
+            entry.0[0] += centroid[0] * p.area;
+            entry.0[1] += centroid[1] * p.area;
+            entry.1 += p.area;
+            let on_wall = verts.iter().any(|pt| {
+                pt[0] <= wall_tol || (a - pt[0]).abs() <= wall_tol || pt[1] <= wall_tol || (b - pt[1]).abs() <= wall_tol
+            });
+            if on_wall {
+                gap_touches_wall.insert(lab, true);
+            }
+            let e_map = gap_edges.entry(lab).or_default();
+            let v_set = gap_verts.entry(lab).or_default();
+            for k in 0..3 {
+                let va = p.verts[k];
+                let vb = p.verts[(k + 1) % 3];
+                v_set.insert(va);
+                let pa = verts[k];
+                let pb = verts[(k + 1) % 3];
+                e_map.insert((va.min(vb), va.max(vb)), [0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1])]);
+            }
+            continue;
+        }
+        let kept_idx = tris.len();
+        orig_to_kept[ti] = Some(kept_idx);
+        kept_orig_indices.push(ti);
         areas_sorted.push(p.area);
         tris.push(TriGeom2d { verts, centroid, area: p.area, sheet_label: p.sheet_label });
+    }
+    let mut gap_edge_touching: BTreeMap<i32, BTreeMap<usize, ([f64; 2], usize)>> = BTreeMap::new();
+    let mut gap_vert_touching: BTreeMap<i32, BTreeSet<usize>> = BTreeMap::new();
+    if !gap_sheet_labs.is_empty() {
+        for (kept_idx, &orig_ti) in kept_orig_indices.iter().enumerate() {
+            let vs = pm.panels[orig_ti].verts;
+            for &lab in &gap_sheet_labs {
+                if let Some(e_map) = gap_edges.get(&lab) {
+                    for k in 0..3 {
+                        let key = (vs[k].min(vs[(k + 1) % 3]), vs[k].max(vs[(k + 1) % 3]));
+                        if let Some(&mid) = e_map.get(&key) {
+                            let ent =
+                                gap_edge_touching.entry(lab).or_default().entry(kept_idx).or_insert(([0.0, 0.0], 0));
+                            ent.0[0] += mid[0];
+                            ent.0[1] += mid[1];
+                            ent.1 += 1;
+                        }
+                    }
+                }
+                if let Some(v_set) = gap_verts.get(&lab) {
+                    if vs.iter().any(|v| v_set.contains(v)) {
+                        gap_vert_touching.entry(lab).or_default().insert(kept_idx);
+                    }
+                }
+            }
+        }
     }
     areas_sorted.sort_by(|x, y| x.total_cmp(y));
     let h_ref = (2.0 * areas_sorted[areas_sorted.len() / 2].max(1e-30)).sqrt();
@@ -2221,8 +2329,8 @@ pub fn assemble_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result<PlanarI
     let mut tri_half_edges: Vec<Vec<LocalEdgeRef>> = vec![Vec::new(); tris.len()];
     let mut edge_vertices_seen: BTreeMap<(usize, usize), usize> = BTreeMap::new();
 
-    for p in &pm.panels {
-        let vs = p.verts;
+    for &orig_ti in &kept_orig_indices {
+        let vs = pm.panels[orig_ti].verts;
         for k in 0..3 {
             let va = vs[k].min(vs[(k + 1) % 3]);
             let vb = vs[k].max(vs[(k + 1) % 3]);
@@ -2243,23 +2351,26 @@ pub fn assemble_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result<PlanarI
     };
 
     for e in &pm.edges {
+        let (Some(tp), Some(tm)) = (orig_to_kept[e.t_plus], orig_to_kept[e.t_minus]) else {
+            continue;
+        };
         let opp_p = [(pm.vertices[e.opp_plus][0] - x0).clamp(0.0, a), (pm.vertices[e.opp_plus][1] - y0).clamp(0.0, b)];
         let opp_m =
             [(pm.vertices[e.opp_minus][0] - x0).clamp(0.0, a), (pm.vertices[e.opp_minus][1] - y0).clamp(0.0, b)];
         let e_idx = edges.len();
-        let h_plus = make_half(e.t_plus, opp_p, 1.0, e.length);
-        let h_minus = make_half(e.t_minus, opp_m, -1.0, e.length);
-        tri_half_edges[e.t_plus].push(LocalEdgeRef { edge_idx: e_idx, half_idx: 0 });
-        tri_half_edges[e.t_minus].push(LocalEdgeRef { edge_idx: e_idx, half_idx: 1 });
+        let h_plus = make_half(tp, opp_p, 1.0, e.length);
+        let h_minus = make_half(tm, opp_m, -1.0, e.length);
+        tri_half_edges[tp].push(LocalEdgeRef { edge_idx: e_idx, half_idx: 0 });
+        tri_half_edges[tm].push(LocalEdgeRef { edge_idx: e_idx, half_idx: 1 });
         edges.push(EdgeSlot { length: e.length, halves: vec![h_plus, h_minus] });
-        edge_to_tri_pair.push((e.t_plus, Some(e.t_minus)));
+        edge_to_tri_pair.push((tp, Some(tm)));
     }
 
     // Wall-touching boundary half-RWG edges.
-    let wall_tol = 1e-9 * a.min(b);
     let mut tri_touches_wall = vec![false; tris.len()];
     let mut wall_edges_cand: Vec<(usize, usize, usize, usize)> = Vec::new();
-    for (ti, p) in pm.panels.iter().enumerate() {
+    for (ti, &orig_ti) in kept_orig_indices.iter().enumerate() {
+        let p = &pm.panels[orig_ti];
         for k in 0..3 {
             let va = p.verts[k];
             let vb = p.verts[(k + 1) % 3];
@@ -2330,22 +2441,146 @@ pub fn assemble_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result<PlanarI
         }),
     );
 
+    let resolve_branch_or_excised_gap = |name: &str,
+                                         labels: &[i32],
+                                         direction: [f64; 3],
+                                         mode: &str|
+     -> Result<(PadProjection, PadProjection, bool), String> {
+        let explicit = problem.branch_geoms.get(name);
+        let has_explicit = explicit.is_some_and(|g| g.start.is_some() && g.end.is_some());
+        if !has_explicit && !labels.is_empty() && labels.iter().all(|l| gap_sheet_labs.contains(l)) {
+            let mut anchors: BTreeMap<usize, [f64; 2]> = BTreeMap::new();
+            for &lab in labels {
+                if let Some(emap) = gap_edge_touching.get(&lab) {
+                    for (&kt, &(sum_xy, cnt)) in emap {
+                        let avg = [sum_xy[0] / (cnt as f64), sum_xy[1] / (cnt as f64)];
+                        anchors.entry(kt).or_insert(avg);
+                    }
+                }
+            }
+            if anchors.is_empty() {
+                for &lab in labels {
+                    if let Some(vset) = gap_vert_touching.get(&lab) {
+                        for &kt in vset {
+                            anchors.entry(kt).or_insert(tris[kt].centroid);
+                        }
+                    }
+                }
+            }
+            if anchors.is_empty() {
+                return Err(format!(
+                        "excised gap sheet for lumped branch '{name}' (labels {labels:?}) touches no conducting sheet triangles"
+                    ));
+            }
+            let (mut cx_sum, mut cy_sum, mut area_sum) = (0.0, 0.0, 0.0);
+            let mut any_wall = false;
+            for &lab in labels {
+                if let Some(&(cs, a_s)) = gap_cent_sum.get(&lab) {
+                    cx_sum += cs[0];
+                    cy_sum += cs[1];
+                    area_sum += a_s;
+                }
+                if gap_touches_wall.get(&lab).copied().unwrap_or(false) {
+                    any_wall = true;
+                }
+            }
+            let gap_c = if area_sum > 0.0 {
+                [cx_sum / area_sum, cy_sum / area_sum]
+            } else {
+                let k = anchors.len() as f64;
+                let sx: f64 = anchors.values().map(|p| p[0]).sum();
+                let sy: f64 = anchors.values().map(|p| p[1]).sum();
+                [sx / k, sy / k]
+            };
+            let d2_len = direction[0].hypot(direction[1]);
+            let u2 = if d2_len > 1e-12 {
+                [direction[0] / d2_len, direction[1] / d2_len]
+            } else {
+                // Infer gap separation direction from connected touching rim clusters if available.
+                let touched: Vec<usize> = anchors.keys().copied().collect();
+                let touched_set: BTreeSet<usize> = touched.iter().copied().collect();
+                let mut v_to_touched: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+                for &kt in &touched {
+                    for &v in &pm.panels[kept_orig_indices[kt]].verts {
+                        v_to_touched.entry(v).or_default().push(kt);
+                    }
+                }
+                let mut seen_c = BTreeSet::new();
+                let mut cluster_cents = Vec::new();
+                for &root in &touched {
+                    if !seen_c.insert(root) {
+                        continue;
+                    }
+                    let mut q = vec![root];
+                    let mut c_sum = [0.0, 0.0];
+                    let mut c_cnt = 0usize;
+                    while let Some(cur) = q.pop() {
+                        let pt = anchors[&cur];
+                        c_sum[0] += pt[0];
+                        c_sum[1] += pt[1];
+                        c_cnt += 1;
+                        for &v in &pm.panels[kept_orig_indices[cur]].verts {
+                            if let Some(nbrs) = v_to_touched.get(&v) {
+                                for &nb in nbrs {
+                                    if touched_set.contains(&nb) && seen_c.insert(nb) {
+                                        q.push(nb);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cluster_cents.push([c_sum[0] / (c_cnt as f64), c_sum[1] / (c_cnt as f64)]);
+                }
+                if cluster_cents.len() >= 2 {
+                    let dv = [cluster_cents[1][0] - cluster_cents[0][0], cluster_cents[1][1] - cluster_cents[0][1]];
+                    let nrm = dv[0].hypot(dv[1]);
+                    if nrm > 1e-30 {
+                        [dv[0] / nrm, dv[1] / nrm]
+                    } else {
+                        [1.0, 0.0]
+                    }
+                } else {
+                    [1.0, 0.0]
+                }
+            };
+            let mut start_tris = Vec::new();
+            let mut end_tris = Vec::new();
+            for (&kt, &pt) in &anchors {
+                let s = (pt[0] - gap_c[0]) * u2[0] + (pt[1] - gap_c[1]) * u2[1];
+                if s <= 0.0 {
+                    start_tris.push(kt);
+                } else {
+                    end_tris.push(kt);
+                }
+            }
+            let mk_pad = |ts: Vec<usize>| {
+                let sum_a: f64 = ts.iter().map(|&t| tris[t].area).sum();
+                let weights = if sum_a > 0.0 {
+                    ts.iter().map(|&t| tris[t].area / sum_a).collect()
+                } else {
+                    vec![1.0 / (ts.len().max(1) as f64); ts.len()]
+                };
+                PadProjection { tri_indices: ts, weights }
+            };
+            if !start_tris.is_empty() && !end_tris.is_empty() {
+                return Ok((mk_pad(start_tris), mk_pad(end_tris), false));
+            } else if any_wall {
+                let single = if !start_tris.is_empty() { start_tris } else { end_tris };
+                return Ok((mk_pad(single), PadProjection { tri_indices: Vec::new(), weights: Vec::new() }, true));
+            } else {
+                let all_t: Vec<usize> = anchors.keys().copied().collect();
+                return Ok((mk_pad(all_t), PadProjection { tri_indices: Vec::new(), weights: Vec::new() }, false));
+            }
+        }
+        resolve_branch_pads(name, labels, direction, mode, explicit, &tris, box_origin, a, b)
+    };
+
     // Assemble ports & passive lumped branches.
     let mut branches: Vec<AssembledBranch> = Vec::new();
     let mut port_names = Vec::with_capacity(problem.lumped_ports.len());
     let mut port_z0 = Vec::with_capacity(problem.lumped_ports.len());
     for lp in &problem.lumped_ports {
-        let (p_s, p_e, gw) = resolve_branch_pads(
-            &lp.name,
-            &lp.labels,
-            lp.direction,
-            &lp.mode,
-            problem.branch_geoms.get(&lp.name),
-            &tris,
-            box_origin,
-            a,
-            b,
-        )?;
+        let (p_s, p_e, gw) = resolve_branch_or_excised_gap(&lp.name, &lp.labels, lp.direction, &lp.mode)?;
         let div_col = branch_divergence_column(n_tris, &p_s, &p_e);
         port_names.push(lp.name.clone());
         port_z0.push(lp.z0);
@@ -2361,17 +2596,7 @@ pub fn assemble_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result<PlanarI
     let n_ports = branches.len();
 
     for le in &problem.lumped_elements {
-        let (p_s, p_e, gw) = resolve_branch_pads(
-            &le.name,
-            &le.labels,
-            le.direction,
-            &le.mode,
-            problem.branch_geoms.get(&le.name),
-            &tris,
-            box_origin,
-            a,
-            b,
-        )?;
+        let (p_s, p_e, gw) = resolve_branch_or_excised_gap(&le.name, &le.labels, le.direction, &le.mode)?;
         match le.topology {
             LumpedElementTopology::Parallel | LumpedElementTopology::Series => {
                 let div_col = branch_divergence_column(n_tris, &p_s, &p_e);
@@ -2491,17 +2716,7 @@ pub fn assemble_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result<PlanarI
     }
 
     for jj in &problem.lumped_jj {
-        let (p_s, p_e, gw) = resolve_branch_pads(
-            &jj.name,
-            &jj.labels,
-            jj.direction,
-            "single",
-            problem.branch_geoms.get(&jj.name),
-            &tris,
-            box_origin,
-            a,
-            b,
-        )?;
+        let (p_s, p_e, gw) = resolve_branch_or_excised_gap(&jj.name, &jj.labels, jj.direction, "single")?;
         let (l_j_res, _) = resolve_jj_l_and_ej(jj.l_j, jj.e_j_hz);
         let inv_l = jj_inv_l_tot(l_j_res, jj.e_l_hz);
         let l_j_h = if inv_l > 0.0 { 1.0 / inv_l } else { 0.0 };
@@ -2516,6 +2731,36 @@ pub fn assemble_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result<PlanarI
         });
     }
     let n_branches = branches.len();
+
+    // Detect lumped ports/branches whose start & end terminals share kept conducting triangles or interior RWG edges.
+    let mut kept_interior_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for &(ta, tb_opt) in &edge_to_tri_pair {
+        if let Some(tb) = tb_opt {
+            kept_interior_edges.insert((ta.min(tb), ta.max(tb)));
+        }
+    }
+    let mut diag_warnings: Vec<DiagnosticWarning> = Vec::new();
+    for br in &branches {
+        if br.start_tris.is_empty() || br.end_tris.is_empty() {
+            continue;
+        }
+        let start_set: BTreeSet<usize> = br.start_tris.iter().copied().collect();
+        let shorted = br.end_tris.iter().any(|t| start_set.contains(t))
+            || br
+                .start_tris
+                .iter()
+                .any(|&ts| br.end_tris.iter().any(|&te| kept_interior_edges.contains(&(ts.min(te), ts.max(te)))));
+        if shorted {
+            diag_warnings.push(DiagnosticWarning {
+                code: "planar_ie_port_shorted_by_metal".into(),
+                severity: DiagnosticSeverity::Warning,
+                message: format!(
+                    "lumped branch/port '{}' start and end terminals share conducting triangles or interior RWG edges; port is shorted by metal (place port on a dedicated gap sheet or across an open gap)",
+                    br.name
+                ),
+            });
+        }
+    }
 
     // Qin-Zhang connected components over `(edges UNION branches)`.
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_tris];
@@ -2905,6 +3150,7 @@ pub fn assemble_planar_ie(pm: &PlanarModel, problem: &Problem) -> Result<PlanarI
         deflated_dn_bins,
         solver_choice,
         grid_density_bumped,
+        diag_warnings,
     })
 }
 
@@ -3118,7 +3364,7 @@ pub fn solve_planar_ie_system(asm: &PlanarIeAssembly) -> Result<PlanarIeSweep, S
         }
     }
 
-    let mut diag_warnings = Vec::new();
+    let mut diag_warnings = asm.diag_warnings.clone();
     if p_ports > 0 {
         diag_warnings.push(DiagnosticWarning {
             code: "s_matrix_passivity_reciprocity".into(),
@@ -3257,7 +3503,7 @@ pub fn planar_ie_fields(asm: &PlanarIeAssembly, sweep: &PlanarIeSweep) -> Result
         FieldFrame { lateral: 0, normal: 2, propagation: 1, left_handed: false, outside: Vec::new() }.scalar(),
     ];
 
-    let log = vec![format!(
+    let mut log = vec![format!(
         "planar_ie [{:.4}..{:.4} GHz, {} points, {} port(s), grid {}x{}, backend={}]: {} HDM solve(s), {} total DOFs ({} RWG + {} charge + {} branch + {} pole), {} krylov iters, {:.4} s",
         asm.spec.f_min / 1e9,
         asm.spec.f_max / 1e9,
@@ -3275,6 +3521,11 @@ pub fn planar_ie_fields(asm: &PlanarIeAssembly, sweep: &PlanarIeSweep) -> Result
         sweep.total_krylov_iters,
         sweep.sweep_seconds,
     )];
+    for w in &sweep.diag_warnings {
+        if w.severity == DiagnosticSeverity::Warning {
+            log.push(format!("warning [{}]: {}", w.code, w.message));
+        }
+    }
 
     Ok(SolveResult {
         physics: "ems".into(),
@@ -3444,8 +3695,12 @@ mod tests {
             top_pec: true,
             bot_eps_r: 1.0,
             bot_tan_delta: 0.0,
+            bot_sigma: 0.0,
             top_eps_r: 1.0,
             top_tan_delta: 0.0,
+            top_sigma: 0.0,
+            top_eps_tensor: None,
+            bot_eps_tensor: None,
             box_bounds: Some(([0.0, box_a], [0.0, box_b])),
         };
         let mut labels = BTreeSet::new();
@@ -3497,8 +3752,12 @@ mod tests {
             top_pec: true,
             bot_eps_r: 1.0,
             bot_tan_delta: 0.0,
+            bot_sigma: 0.0,
             top_eps_r: 1.0,
             top_tan_delta: 0.0,
+            top_sigma: 0.0,
+            top_eps_tensor: None,
+            bot_eps_tensor: None,
             box_bounds: Some(([0.0, box_a], [0.0, box_b])),
         };
         PlanarModel::from_mesh_2d(&mesh2d, &BTreeSet::from([1, 2]), stack, true, &PlanarModelOptions::default())
@@ -3517,6 +3776,8 @@ mod tests {
                 eps_r: 9.8,
                 mu_r: 1.0,
                 tan_delta: 0.0,
+                sigma: 0.0,
+                eps_tensor: None,
             },
             DielectricLayer {
                 name: "vacuum".into(),
@@ -3526,6 +3787,8 @@ mod tests {
                 eps_r: 1.0,
                 mu_r: 1.0,
                 tan_delta: 0.0,
+                sigma: 0.0,
+                eps_tensor: None,
             },
         ];
         (layers, h_sub)
@@ -3646,6 +3909,8 @@ mod tests {
                 eps_r: 1.0,
                 mu_r: 1.0,
                 tan_delta: 0.0,
+                sigma: 0.0,
+                eps_tensor: None,
             },
             DielectricLayer {
                 name: "air_top".into(),
@@ -3655,6 +3920,8 @@ mod tests {
                 eps_r: 1.0,
                 mu_r: 1.0,
                 tan_delta: 0.0,
+                sigma: 0.0,
+                eps_tensor: None,
             },
         ];
         let pm_wide =
@@ -3919,6 +4186,8 @@ mod tests {
                 eps_r: 1.0,
                 mu_r: 1.0,
                 tan_delta: 0.0,
+                sigma: 0.0,
+                eps_tensor: None,
             },
             DielectricLayer {
                 name: "top".into(),
@@ -3928,6 +4197,8 @@ mod tests {
                 eps_r: 1.0,
                 mu_r: 1.0,
                 tan_delta: 0.0,
+                sigma: 0.0,
+                eps_tensor: None,
             },
         ];
         let pm = make_shifted_rect_planar_model(5e-3, 6e-3, 10e-3, 3e-3, 5, 2, a, b, layers, z_s);

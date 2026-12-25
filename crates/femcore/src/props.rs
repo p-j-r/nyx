@@ -645,6 +645,116 @@ impl Materials {
                 .any(|a| a.permittivity_im.is_some() || a.is_non_symmetric())
     }
 
+    /// True if any domain carries a non-zero bulk electrical conductivity `sigma` (S/m).
+    pub fn has_conductive_loss(&self) -> bool {
+        self.default.get("sigma").is_some_and(|&v| v.abs() > 0.0)
+            || self
+                .domains
+                .values()
+                .any(|m| m.get("sigma").is_some_and(|&v| v.abs() > 0.0))
+            || self
+                .aniso
+                .values()
+                .any(|a| a.electrical_conductivity.is_some())
+    }
+
+    /// Returns the global symmetric 3x3 bulk electrical conductivity tensor `sigma` (S/m) for `domain`.
+    pub fn sigma_tensor(&self, domain: i32) -> [[f64; 3]; 3] {
+        if let Some(a) = self.aniso.get(&domain) {
+            if let Some(ref t) = a.electrical_conductivity {
+                return material::tensor_global(t, a.euler_deg);
+            }
+        }
+        material::iso_tensor(self.get(domain, "sigma").unwrap_or(0.0))
+    }
+
+    /// Returns a copy with bulk Ohmic conductivity `sigma` folded into imaginary permittivity
+    /// `Delta eps_r_im = sigma / (2 * pi * freq_hz * eps_0)` for fixed-frequency EM solvers.
+    pub fn with_conductive_loss_at(&self, freq_hz: f64) -> Self {
+        if !self.has_conductive_loss() || freq_hz <= 0.0 || !freq_hz.is_finite() {
+            return self.clone();
+        }
+        const EPS0: f64 = 8.854_187_812_8e-12;
+        let omega_eps0 = 2.0 * std::f64::consts::PI * freq_hz * EPS0;
+        let mut out = self.clone();
+
+        let mut dom_ids = std::collections::BTreeSet::new();
+        dom_ids.extend(self.domains.keys().copied());
+        dom_ids.extend(self.aniso.keys().copied());
+
+        for d in dom_ids {
+            let sig_g = self.sigma_tensor(d);
+            let has_sig = sig_g.iter().flatten().any(|&v| v != 0.0);
+            let prev_im_scalar = self.get(d, "eps_r_im").unwrap_or(0.0);
+            let is_iso_sig = (sig_g[0][0] - sig_g[1][1]).abs()
+                <= 1e-12 * sig_g[0][0].abs().max(1.0)
+                && (sig_g[0][0] - sig_g[2][2]).abs() <= 1e-12 * sig_g[0][0].abs().max(1.0)
+                && sig_g[0][1].abs() <= 1e-12 * sig_g[0][0].abs().max(1.0)
+                && sig_g[0][2].abs() <= 1e-12 * sig_g[0][0].abs().max(1.0)
+                && sig_g[1][2].abs() <= 1e-12 * sig_g[0][0].abs().max(1.0);
+            let has_aniso_im = self
+                .aniso
+                .get(&d)
+                .is_some_and(|a| a.permittivity_im.is_some());
+
+            if has_sig || self.default.get("sigma").is_some_and(|&v| v != 0.0) {
+                if has_aniso_im || !is_iso_sig {
+                    let an = out.aniso.entry(d).or_default();
+                    let euler = an.euler_deg;
+                    let mut im_g = match self.aniso.get(&d).and_then(|a| a.permittivity_im.as_ref())
+                    {
+                        Some(t) => material::tensor_global(t, euler),
+                        None => material::iso_tensor(prev_im_scalar),
+                    };
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            im_g[i][j] += sig_g[i][j] / omega_eps0;
+                        }
+                    }
+                    let r = material::rotation(euler);
+                    let mut im_c = [[0.0_f64; 3]; 3];
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            let mut s = 0.0;
+                            for p in 0..3 {
+                                for q in 0..3 {
+                                    s += r[p][a] * im_g[p][q] * r[q][b];
+                                }
+                            }
+                            im_c[a][b] = s;
+                        }
+                    }
+                    an.permittivity_im = Some(material::Tensor::Symmetric {
+                        xx: im_c[0][0],
+                        yy: im_c[1][1],
+                        zz: im_c[2][2],
+                        xy: 0.5 * (im_c[0][1] + im_c[1][0]),
+                        yz: 0.5 * (im_c[1][2] + im_c[2][1]),
+                        xz: 0.5 * (im_c[0][2] + im_c[2][0]),
+                    });
+                } else {
+                    out.set(d, "eps_r_im", prev_im_scalar + sig_g[0][0] / omega_eps0);
+                }
+            }
+            if let Some(m) = out.domains.get_mut(&d) {
+                m.remove("sigma");
+            }
+            if let Some(a) = out.aniso.get_mut(&d) {
+                a.electrical_conductivity = None;
+            }
+        }
+
+        if let Some(&s_def) = self.default.get("sigma") {
+            if s_def != 0.0 {
+                let prev_def = self.default.get("eps_r_im").copied().unwrap_or(0.0);
+                out.default
+                    .insert("eps_r_im".into(), prev_def + s_def / omega_eps0);
+            }
+            out.default.remove("sigma");
+        }
+        out
+    }
+
     /// Sets the real electric gyrotropy / Voigt axial vector $\mathbf{g} = (g_x, g_y, g_z)$ on `domain`
     /// ($\boldsymbol{\varepsilon} = \boldsymbol{\varepsilon}_{\text{sym}} + i \mathbf{G}_\times$, where $\mathbf{G}_\times \mathbf{E} = \mathbf{g} \times \mathbf{E}$).
     pub fn set_gyrotropy(&mut self, domain: i32, g: [f64; 3]) {

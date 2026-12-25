@@ -144,6 +144,13 @@ pub struct BlochSolve {
 /// Solves a 3D `Study::Bloch` problem through its three stages (`assemble_bloch`, `solve_bloch_eigen`, `bloch_fields_cells`).
 pub fn solve_bloch(mesh: &Discretisation, problem: &Problem) -> Result<SolveResult, String> {
     let t0 = Instant::now();
+    let prob_eff;
+    let problem = if problem.materials.has_conductive_loss() {
+        prob_eff = problem.with_conductive_loss_at(problem.study.reference_freq());
+        &prob_eff
+    } else {
+        problem
+    };
     let asm = assemble_bloch(mesh, problem)?;
     let solved = solve_bloch_eigen(&asm)?;
     let mut r = bloch_fields_cells(mesh, problem, &asm, &solved)?;
@@ -309,6 +316,13 @@ pub fn assemble_bloch(mesh: &Discretisation, problem: &Problem) -> Result<BlochA
     })?;
 
     let order = if problem.order == 1 { 1 } else { 2 };
+    let prob_eff;
+    let problem = if problem.materials.has_conductive_loss() {
+        prob_eff = problem.with_conductive_loss_at(freq);
+        &prob_eff
+    } else {
+        problem
+    };
     let mats = MixedCellMaterials::from_simplex_3d(mesh, problem)?;
     let mut is_non_symmetric = mats.is_non_symmetric;
     let pml_table = EmPmlTable::from_simplex(mesh, &problem.materials, freq, true, false);
@@ -856,6 +870,13 @@ pub fn bloch_fields_cells(
 /// Solves a 3D `Study::Bloch` problem natively on `Tet + Prism + Hex` (`MixedDiscretisation`).
 pub fn solve_bloch_mixed(_mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Problem) -> Result<SolveResult, String> {
     let t0 = Instant::now();
+    let prob_eff;
+    let problem = if problem.materials.has_conductive_loss() {
+        prob_eff = problem.with_conductive_loss_at(problem.study.reference_freq());
+        &prob_eff
+    } else {
+        problem
+    };
     let (asm, ned_mixed) = assemble_bloch_mixed(mixed, problem)?;
     let solved = solve_bloch_eigen(&asm)?;
     let mut r = bloch_fields_cells_mixed(mixed, &ned_mixed, problem, &asm, &solved)?;
@@ -922,6 +943,13 @@ pub fn assemble_bloch_mixed(
     })?;
 
     let order = if problem.order == 1 { 1 } else { 2 };
+    let prob_eff;
+    let problem = if problem.materials.has_conductive_loss() {
+        prob_eff = problem.with_conductive_loss_at(freq);
+        &prob_eff
+    } else {
+        problem
+    };
     let mats = MixedCellMaterials::from_problem(mesh, problem)?;
     let pml_table = EmPmlTable::from_mixed(mesh, &problem.materials, freq, true, false);
     let pml_cells = pml_table.pml_cells_mask();

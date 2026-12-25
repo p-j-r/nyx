@@ -5,8 +5,8 @@
 //! and SVD-stabilized Matrix-Pencil / Prony `ResonanceFinder` extracting `(f_0, Q)` from cavity ringdown tails (ADR 145).
 
 use super::grid::{sample_staggered, FdtdDim, YeeFields, YeeGrid, C0, EPS0, MU0};
-use super::modes_bridge::{rh_uv_axes, solve_yee_plane_mode, YeeModeProfile};
-use super::subpixel::{DomainMedium, FdtdGeometryOracle};
+use super::modes_bridge::{rh_uv_axes, solve_yee_plane_mode_with_mats, YeeModeProfile};
+use super::subpixel::{DomainMedium, FdtdGeometryOracle, YeeMaterialCoeffs};
 use crate::problem::Problem;
 use femcore::linalg::csr::{c, C};
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,7 @@ use std::f64::consts::PI;
 
 /// Temporal excitation pulse envelope `s(t)`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FdtdWaveform {
     /// Smoothly windowed broadband Gaussian-modulated carrier pulse centered at `f0_hz` with 1/e spectral half-width `fwidth_hz`.
     ///
@@ -300,7 +300,7 @@ pub enum FdtdSourceSpec {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum FdtdSourceSpecWire {
     ModeSource {
         name: String,
@@ -946,6 +946,23 @@ impl CompiledSource {
         default_medium: DomainMedium,
         dt: f64,
     ) -> Result<Self, String> {
+        let mut warnings = Vec::new();
+        Self::compile_with_mats(spec, grid, oracle, problem, boundaries, media, default_medium, None, dt, &mut warnings)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_with_mats(
+        spec: &FdtdSourceSpec,
+        grid: &YeeGrid,
+        oracle: &FdtdGeometryOracle,
+        problem: &Problem,
+        boundaries: &super::ade_pml::FdtdBoundaries,
+        media: &BTreeMap<i32, DomainMedium>,
+        default_medium: DomainMedium,
+        mats: Option<&YeeMaterialCoeffs>,
+        dt: f64,
+        warnings: &mut Vec<(&'static str, String)>,
+    ) -> Result<Self, String> {
         let is_2d = matches!(grid.dim, FdtdDim::TwoD { .. });
         match spec {
             FdtdSourceSpec::ModeSource {
@@ -960,13 +977,14 @@ impl CompiledSource {
                 waveform,
             } => {
                 let f0 = waveform.center_freq_hz();
-                let profile = solve_yee_plane_mode(
+                let profile = solve_yee_plane_mode_with_mats(
                     grid,
                     oracle,
                     problem,
                     boundaries,
                     media,
                     default_medium,
+                    mats,
                     *axis,
                     *position_m,
                     *direction,
@@ -975,6 +993,7 @@ impl CompiledSource {
                     f0,
                     *mode_index,
                     *n_eff_guess,
+                    warnings,
                 )?;
                 // Distance from `plane_pos_m` to `h_cell_idx` center along `+sign * e_axis` is `-0.5 * dp[h_cell_idx]` (upstream!):
                 // so `H(y_h, t_{n+1/2})` leads `E(y_e, t_n)` in phase by `+0.5 * dp_h * Re(neff) / C0`!
@@ -1336,6 +1355,7 @@ pub(crate) fn validate_window_kind(kind: &str) -> Result<(), String> {
 /// Controls model order, ringdown time window bounds/taper, multi-order stability filtering,
 /// and stacked multi-probe Matrix-Pencil fitting across all `FieldTimeMonitor` probes.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResonanceFinderConfig {
     /// Extraction algorithm (`"prony"` default, `"fdm"`, or `"prony_stacked"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1494,7 +1514,7 @@ pub enum FdtdMonitorSpec {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::enum_variant_names)] // Serde snake_case tag names require `*_monitor`.
 enum FdtdMonitorSpecWire {
     FieldMonitor {

@@ -1562,45 +1562,57 @@ pub fn solve_axisymmetric(mesh: &Discretisation, problem: &Problem) -> Result<So
     if n_modes < 1 {
         return Err("at least one mode is needed".into());
     }
-    let mut mat = AxiMaterial::from_problem_at_freq(mesh, problem, f_search)?;
+    let eff0;
+    let mut prob_eff = if problem.materials.has_conductive_loss() {
+        eff0 = problem.with_conductive_loss_at(f_search);
+        &eff0
+    } else {
+        problem
+    };
+    let mut mat = AxiMaterial::from_problem_at_freq(mesh, prob_eff, f_search)?;
     let mut asm = assemble_axisym_with_bcs_and_sheets_with_temp(
         mesh,
         &mat,
         azimuthal_order as f64,
-        problem.order,
+        prob_eff.order,
         f_search,
-        &problem.pec,
-        &problem.surface_impedance,
-        &problem.sheet_2d,
-        problem.imported_potential.as_deref(),
-        problem.sheet2d_temperature(),
-        problem.cell_temperatures.as_deref(),
-        &problem.pmc,
+        &prob_eff.pec,
+        &prob_eff.surface_impedance,
+        &prob_eff.sheet_2d,
+        prob_eff.imported_potential.as_deref(),
+        prob_eff.sheet2d_temperature(),
+        prob_eff.cell_temperatures.as_deref(),
+        &prob_eff.pmc,
     )?;
-    let mut modes = solve_axisym_pairs_with_allow_empty(&asm, f_search, n_modes, problem.axisym_allow_empty)?;
-    if let Some(f_mode) = problem.fixed_point_ibc_freq(f_search, modes.freqs.iter().copied()) {
-        mat = AxiMaterial::from_problem_at_freq(mesh, problem, f_mode)?;
+    let mut modes = solve_axisym_pairs_with_allow_empty(&asm, f_search, n_modes, prob_eff.axisym_allow_empty)?;
+    let eff1;
+    if let Some(f_mode) = prob_eff.fixed_point_ibc_freq(f_search, modes.freqs.iter().copied()) {
+        if problem.materials.has_conductive_loss() {
+            eff1 = problem.with_conductive_loss_at(f_mode);
+            prob_eff = &eff1;
+        }
+        mat = AxiMaterial::from_problem_at_freq(mesh, prob_eff, f_mode)?;
         asm = assemble_axisym_with_bcs_and_sheets_with_temp(
             mesh,
             &mat,
             azimuthal_order as f64,
-            problem.order,
+            prob_eff.order,
             f_mode,
-            &problem.pec,
-            &problem.surface_impedance,
-            &problem.sheet_2d,
-            problem.imported_potential.as_deref(),
-            problem.sheet2d_temperature(),
-            problem.cell_temperatures.as_deref(),
-            &problem.pmc,
+            &prob_eff.pec,
+            &prob_eff.surface_impedance,
+            &prob_eff.sheet_2d,
+            prob_eff.imported_potential.as_deref(),
+            prob_eff.sheet2d_temperature(),
+            prob_eff.cell_temperatures.as_deref(),
+            &prob_eff.pmc,
         )?;
-        modes = solve_axisym_pairs_with_allow_empty(&asm, f_mode, n_modes, problem.axisym_allow_empty)?;
+        modes = solve_axisym_pairs_with_allow_empty(&asm, f_mode, n_modes, prob_eff.axisym_allow_empty)?;
     }
     let mut solutions = vec![];
     let mut scalars = vec![];
     let mut mode_scalars = vec![];
-    let q_opt_modes = if problem.has_loss() && !modes.freqs_c.is_empty() {
-        Some(crate::heat_source::compute_2d_axisym_heat_source_simplex(mesh, problem, &mat, &modes)?)
+    let q_opt_modes = if prob_eff.has_loss() && !modes.freqs_c.is_empty() {
+        Some(crate::heat_source::compute_2d_axisym_heat_source_simplex(mesh, prob_eff, &mat, &modes)?)
     } else {
         None
     };
@@ -1733,15 +1745,27 @@ pub fn solve_axisymmetric_mixed(
     }
     let m = azimuthal_order as f64;
     let mut f_eval = f_search;
-    let (mut asm, mut ned, mut phi_map) = assemble_axisym_mixed(mixed, problem, m, f_eval)?;
-    let mut modes = solve_axisym_pairs_with_allow_empty(&asm, f_eval, n_modes, problem.axisym_allow_empty)?;
-    if let Some(f_mode) = problem.fixed_point_ibc_freq(f_search, modes.freqs.iter().copied()) {
+    let eff0;
+    let mut prob_eff = if problem.materials.has_conductive_loss() {
+        eff0 = problem.with_conductive_loss_at(f_search);
+        &eff0
+    } else {
+        problem
+    };
+    let (mut asm, mut ned, mut phi_map) = assemble_axisym_mixed(mixed, prob_eff, m, f_eval)?;
+    let mut modes = solve_axisym_pairs_with_allow_empty(&asm, f_eval, n_modes, prob_eff.axisym_allow_empty)?;
+    let eff1;
+    if let Some(f_mode) = prob_eff.fixed_point_ibc_freq(f_search, modes.freqs.iter().copied()) {
         f_eval = f_mode;
-        (asm, ned, phi_map) = assemble_axisym_mixed(mixed, problem, m, f_eval)?;
-        modes = solve_axisym_pairs_with_allow_empty(&asm, f_eval, n_modes, problem.axisym_allow_empty)?;
+        if problem.materials.has_conductive_loss() {
+            eff1 = problem.with_conductive_loss_at(f_eval);
+            prob_eff = &eff1;
+        }
+        (asm, ned, phi_map) = assemble_axisym_mixed(mixed, prob_eff, m, f_eval)?;
+        modes = solve_axisym_pairs_with_allow_empty(&asm, f_eval, n_modes, prob_eff.axisym_allow_empty)?;
     }
 
-    let mats_f = MixedCellMaterials::from_problem(mixed, problem)?;
+    let mats_f = MixedCellMaterials::from_problem(mixed, prob_eff)?;
     let eps_rz: Vec<C3> = (0..mixed.n_cells())
         .map(|ci| {
             let re_rz = plane_tensor(mats_f.eps_phys_re.get_cell(&mixed.cell_labels, ci), 2);
@@ -1751,13 +1775,13 @@ pub fn solve_axisymmetric_mixed(
         .collect();
     let mui_rz: Vec<C3> =
         (0..mixed.n_cells()).map(|ci| iso_mu_inv_c3(*mats_f.mur_phys.get_cell(&mixed.cell_labels, ci))).collect();
-    let pml_table_f = EmPmlTable::from_mixed_axisym(mixed, &problem.materials, f_eval, true, false);
+    let pml_table_f = EmPmlTable::from_mixed_axisym(mixed, &prob_eff.materials, f_eval, true, false);
     let pml_f = pml_table_f.has_any().then_some(&pml_table_f);
 
     let mut solutions = Vec::with_capacity(modes.freqs_c.len());
     let mut scalars = Vec::new();
     let mut mode_scalars = Vec::new();
-    let q_opt_modes = if problem.has_loss() && !modes.freqs_c.is_empty() {
+    let q_opt_modes = if prob_eff.has_loss() && !modes.freqs_c.is_empty() {
         Some(crate::heat_source::compute_2d_axisym_heat_source_mixed(mixed, &ned, &phi_map, problem, &modes)?)
     } else {
         None

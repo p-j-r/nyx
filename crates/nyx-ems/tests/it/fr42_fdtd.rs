@@ -469,6 +469,7 @@ fn fem_seeded_mode_source_and_monitor_waveguide_step_and_splitter_vs_driven() {
             max_hdm_solves: 1,
             strict_prom_tol: false,
             seed_freqs_hz: vec![],
+            store_fields_at: vec![],
             solver: "auto".into(),
             blr_tol: 1e-6,
             sweep_mode: "auto".into(),
@@ -646,6 +647,7 @@ fn fem_seeded_mode_source_and_monitor_waveguide_step_and_splitter_vs_driven() {
             max_hdm_solves: 1,
             strict_prom_tol: false,
             seed_freqs_hz: vec![],
+            store_fields_at: vec![],
             solver: "auto".into(),
             blr_tol: 1e-6,
             sweep_mode: "auto".into(),
@@ -1746,4 +1748,272 @@ fn pcbc7_pcbc8_pcbc9_point_dft_matches_time_dft_and_scales_linearly_with_dipole_
     let ez0 = c(fmon.ez[0][0], fmon.ez[0][1]).norm();
     let ez_sc = c(fmon_sc.ez[0][0], fmon_sc.ez[0][1]).norm();
     assert!((ez_sc - 0.01 * ez0).abs() / ez0 < 1e-10, "dipole moment scaling mismatch: {ez_sc} vs {}", 0.01 * ez0);
+}
+
+fn analytical_slab_neff(n_clad: f64, n_core: f64, n_sub: f64, thickness_m: f64, freq_hz: f64, tm_pol: bool) -> f64 {
+    let k0 = 2.0 * PI * freq_hz / nyx_ems::C0;
+    let f = |neff: f64| -> f64 {
+        let kappa = k0 * (n_core * n_core - neff * neff).max(0.0).sqrt();
+        let gc = k0 * (neff * neff - n_clad * n_clad).max(0.0).sqrt();
+        let gs = k0 * (neff * neff - n_sub * n_sub).max(0.0).sqrt();
+        let (ac, as_) = if tm_pol {
+            let nc2 = n_core * n_core;
+            (gc * nc2 / (n_clad * n_clad), gs * nc2 / (n_sub * n_sub))
+        } else {
+            (gc, gs)
+        };
+        kappa * thickness_m - (ac / kappa).atan() - (as_ / kappa).atan()
+    };
+    let mut lo = n_clad.max(n_sub) + 1e-6;
+    let mut hi = n_core - 1e-6;
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if f(mid) >= 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+#[test]
+fn ph9_3_fdtd_config_denies_unknown_fields() {
+    let bad_root = serde_json::from_value::<FdtdStudyConfig>(json!({
+        "bogus_key": 123
+    }));
+    assert!(bad_root.is_err(), "unknown root field in FdtdStudyConfig must fail serde");
+
+    let bad_source = serde_json::from_value::<FdtdSourceSpec>(json!({
+        "kind": "point_dipole",
+        "name": "d",
+        "position": [0.0, 0.0, 0.0],
+        "component": 2,
+        "waveform": { "kind": "ricker", "f0_hz": 1e9, "amplitude": 1.0 },
+        "extra_typo": true
+    }));
+    assert!(bad_source.is_err(), "unknown field in FdtdSourceSpec must fail serde");
+
+    let bad_monitor = serde_json::from_value::<FdtdMonitorSpec>(json!({
+        "kind": "mode_monitor",
+        "name": "m",
+        "axis": 0,
+        "position_m": 0.0,
+        "freqs_hz": [1.93e14],
+        "window": [-1e-6, 1e-6]
+    }));
+    assert!(bad_monitor.is_err(), "unknown field in FdtdMonitorSpec must fail serde");
+
+    let bad_grid = serde_json::from_value::<nyx_ems::GridSpec>(json!({
+        "uniform_dl": [1e-8, 1e-8, 1e-8],
+        "unknown_grid_key": 42
+    }));
+    assert!(bad_grid.is_err(), "unknown field in GridSpec must fail serde");
+}
+
+#[test]
+fn ph1_ph2_ph5_ph7_soi_2d_slab_mode_selection_convergence_and_timing() {
+    use nyx_ems::fdtd::{assemble_fdtd, fdtd_fields, solve_fdtd, Pol2d};
+    let n_si = 3.476;
+    let n_box = 1.444;
+    let eps_si = n_si * n_si;
+    let eps_box = n_box * n_box;
+    let f_mid = 193.414e12;
+    let freqs = vec![188.0e12, f_mid, 199.0e12];
+
+    let x_pts = vec![-1.6e-6, 3.6e-6];
+    let z_pts = vec![-2.6e-6, -1.0e-6, 0.0, 0.24e-6, 1.44e-6];
+    let sm = structured_2d_mesh(&x_pts, &z_pts, |_x, z| {
+        if z < -1.0e-6 {
+            1 // thick Si handle (1.6 um)
+        } else if z < 0.0 {
+            2 // SiO2 BOX (1.0 um)
+        } else if z <= 0.24e-6 {
+            3 // thin Si slab core (0.24 um)
+        } else {
+            2 // SiO2 top clad
+        }
+    });
+    let mesh = Mesh::from_solver_mesh(&sm).unwrap();
+
+    let n_ana_te = analytical_slab_neff(n_box, n_si, n_box, 0.24e-6, f_mid, false);
+    let n_ana_tm = analytical_slab_neff(n_box, n_si, n_box, 0.24e-6, f_mid, true);
+
+    let build_cfg = |dl: f64, pol: Pol2d, guess: Option<f64>, win: Option<([f64; 2], [f64; 2])>| {
+        let mut cfg = FdtdStudyConfig {
+            polarization_2d: pol,
+            subpixel: SubpixelMode::Volumetric,
+            shutoff_energy_ratio: 1e-7,
+            boundaries: FdtdBoundaries {
+                faces: [
+                    FdtdBcFace::default_cpml(10),
+                    FdtdBcFace::default_cpml(10),
+                    FdtdBcFace::Pec,
+                    FdtdBcFace::Pec,
+                    FdtdBcFace::default_cpml(10),
+                    FdtdBcFace::default_cpml(10),
+                ],
+            },
+            ..Default::default()
+        };
+        cfg.grid.uniform_dl = Some([dl, 1.0, dl]);
+        let (w_lo, w_hi) = win.map_or((None, None), |(a, b)| (Some(a), Some(b)));
+        cfg.sources.push(FdtdSourceSpec::ModeSource {
+            name: "src".into(),
+            axis: 0,
+            position_m: -0.6e-6,
+            direction: 1.0,
+            mode_index: 1,
+            n_eff_guess: guess,
+            window_lo: w_lo,
+            window_hi: w_hi,
+            waveform: FdtdWaveform::Ricker { f0_hz: f_mid, amplitude: 1.0 },
+        });
+        cfg.monitors.push(FdtdMonitorSpec::ModeMonitor {
+            name: "p1".into(),
+            axis: 0,
+            position_m: 0.4e-6,
+            forward_sign: 1.0,
+            mode_index: 1,
+            n_eff_guess: guess,
+            window_lo: w_lo,
+            window_hi: w_hi,
+            freqs_hz: freqs.clone(),
+        });
+        cfg.monitors.push(FdtdMonitorSpec::ModeMonitor {
+            name: "p2".into(),
+            axis: 0,
+            position_m: 2.2e-6,
+            forward_sign: 1.0,
+            mode_index: 1,
+            n_eff_guess: guess,
+            window_lo: w_lo,
+            window_hi: w_hi,
+            freqs_hz: freqs.clone(),
+        });
+        cfg
+    };
+    let make_prob = |cfg: FdtdStudyConfig| {
+        let mut p = Problem::new(Study::Fdtd(Box::new(cfg)), 1);
+        p.materials.set(1, "eps_r", eps_si);
+        p.materials.set(2, "eps_r", eps_box);
+        p.materials.set(3, "eps_r", eps_si);
+        p
+    };
+
+    // PH1 (a): Unwindowed multi-dielectric without n_eff_guess warns cleanly and lands on high-index handle mode.
+    let prob_unwin = make_prob(build_cfg(0.025e-6, Pol2d::TmEy, None, None));
+    let asm_unwin = assemble_fdtd(&mesh, &prob_unwin).unwrap();
+    assert!(
+        asm_unwin.assembly_warnings.iter().any(|(code, _)| *code == "fdtd_mode_unwindowed_higher_index"),
+        "expected unwindowed higher-index substrate warning, got {:?}",
+        asm_unwin.assembly_warnings
+    );
+    let neff_unwin = match &asm_unwin.sources[0] {
+        nyx_ems::fdtd::CompiledSource::Mode { profile, .. } => profile.neff.re,
+        _ => panic!("expected Mode source"),
+    };
+    assert!(neff_unwin > 3.3, "expected unwindowed handle mode > 3.3, got {neff_unwin}");
+
+    // PH1 (b): Unwindowed with n_eff_guess near core on non-degenerate 0.85 um (>3.5x core) handle selects core mode without warning.
+    let z_pts_nd = vec![-1.85e-6, -1.0e-6, 0.0, 0.24e-6, 1.44e-6];
+    let sm_nd = structured_2d_mesh(&x_pts, &z_pts_nd, |_x, z| {
+        if z < -1.0e-6 {
+            1
+        } else if z < 0.0 {
+            2
+        } else if z <= 0.24e-6 {
+            3
+        } else {
+            2
+        }
+    });
+    let mesh_nd = Mesh::from_solver_mesh(&sm_nd).unwrap();
+    let mut cfg_nd = build_cfg(0.025e-6, Pol2d::TmEy, Some(n_ana_te), None);
+    cfg_nd.monitors.truncate(1);
+    if let FdtdMonitorSpec::ModeMonitor { freqs_hz, .. } = &mut cfg_nd.monitors[0] {
+        *freqs_hz = vec![f_mid];
+    }
+    let prob_nd = make_prob(cfg_nd);
+    let asm_nd = assemble_fdtd(&mesh_nd, &prob_nd).unwrap();
+    assert!(
+        !asm_nd.assembly_warnings.iter().any(|(code, _)| *code == "fdtd_mode_unwindowed_higher_index"),
+        "did not expect substrate warning once core mode selected via n_eff_guess, got {:?}",
+        asm_nd.assembly_warnings
+    );
+    let neff_nd = match &asm_nd.sources[0] {
+        nyx_ems::fdtd::CompiledSource::Mode { profile, .. } => profile.neff.re,
+        _ => panic!("expected Mode source"),
+    };
+    assert!(
+        (neff_nd - n_ana_te).abs() / n_ana_te < 0.015,
+        "PH1 unwindowed n_eff_guess core neff {neff_nd} vs analytical {n_ana_te}"
+    );
+
+    // PH2 + PH5 + PH7: Windowed on full 1.6 um handle wafer across broadband [188, 193.4, 199 THz], plus grid convergence!
+    let win = ([-0.65e-6, 0.0], [0.89e-6, 0.0]);
+    let prob_te_25 = make_prob(build_cfg(0.025e-6, Pol2d::TmEy, None, Some(win)));
+    let asm_te_25 = assemble_fdtd(&mesh, &prob_te_25).unwrap();
+    assert!(
+        !asm_te_25.assembly_warnings.iter().any(|(code, _)| *code == "fdtd_mode_unwindowed_higher_index"),
+        "did not expect substrate warning on windowed core mode"
+    );
+    let solved_te_25 = solve_fdtd(&asm_te_25).unwrap();
+    let res_te_25 = fdtd_fields(&asm_te_25, &solved_te_25).unwrap();
+    assert!(
+        res_te_25.seconds >= asm_te_25.assembly_seconds + solved_te_25.solve_seconds,
+        "PH5: expected total SolveResult::seconds ({}) >= assembly ({}) + solve ({})",
+        res_te_25.seconds,
+        asm_te_25.assembly_seconds,
+        solved_te_25.solve_seconds
+    );
+    assert!(res_te_25.log[0].contains("assembly "), "PH5: log should report assembly time: {}", res_te_25.log[0]);
+    let md = FdtdMonitorData::of(&res_te_25).unwrap();
+    let p1 = md.mode_monitors.iter().find(|m| m.name == "p1").unwrap();
+    let p2 = md.mode_monitors.iter().find(|m| m.name == "p2").unwrap();
+    assert!(
+        (p1.neff[1][0] - n_ana_te).abs() / n_ana_te < 0.015,
+        "PH1/PH7 TmEy neff[1] = {} too far from analytical {n_ana_te}",
+        p1.neff[1][0]
+    );
+    for fi in 0..freqs.len() {
+        let a1 = c(p1.a_forward[fi][0], p1.a_forward[fi][1]).norm();
+        let a2 = c(p2.a_forward[fi][0], p2.a_forward[fi][1]).norm();
+        let s21_sq = (a2 / a1.max(1e-30)).powi(2);
+        assert!(
+            s21_sq > 0.90 && s21_sq < 1.05,
+            "PH2 broadband ModeMonitor |S21|^2 at fi={fi} = {s21_sq} (p2 neff = {})",
+            p2.neff[fi][0]
+        );
+    }
+
+    // PH7: Windowed finer grid (15 nm) converges smoothly toward analytical root without 2D-y sliver drift
+    let win = ([-0.65e-6, 0.0], [0.89e-6, 0.0]);
+    let prob_te_15 = make_prob(build_cfg(0.015e-6, Pol2d::TmEy, None, Some(win)));
+    let asm_te_15 = assemble_fdtd(&mesh, &prob_te_15).unwrap();
+    let solved_te_15 = solve_fdtd(&asm_te_15).unwrap();
+    let res_te_15 = fdtd_fields(&asm_te_15, &solved_te_15).unwrap();
+    let md_15 = FdtdMonitorData::of(&res_te_15).unwrap();
+    let neff_te_15 = md_15.mode_monitors.iter().find(|m| m.name == "p1").unwrap().neff[1][0];
+    assert!(
+        (neff_te_15 - n_ana_te).abs() / n_ana_te < 0.01,
+        "PH7 TmEy 15nm neff {neff_te_15} vs analytical {n_ana_te}"
+    );
+    assert!(
+        (neff_te_15 - p1.neff[1][0]).abs() < 0.03,
+        "PH7 grid convergence drift too large: 15nm={neff_te_15} vs 25nm={}",
+        p1.neff[1][0]
+    );
+
+    // PH7: Verify TeHy polarization 1D Yee slab eigenmode matches analytical TM0 root & converges smoothly
+    let prob_tm_20 = make_prob(build_cfg(0.020e-6, Pol2d::TeHy, Some(n_ana_tm), Some(win)));
+    let asm_tm_20 = assemble_fdtd(&mesh, &prob_tm_20).unwrap();
+    let neff_tm_20 = match &asm_tm_20.sources[0] {
+        nyx_ems::fdtd::CompiledSource::Mode { profile, .. } => profile.neff.re,
+        _ => panic!("expected Mode source"),
+    };
+    assert!(
+        (neff_tm_20 - n_ana_tm).abs() / n_ana_tm < 0.025,
+        "PH7 TeHy 20nm neff {neff_tm_20} vs analytical {n_ana_tm}"
+    );
 }

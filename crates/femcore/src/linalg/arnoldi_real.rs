@@ -101,9 +101,13 @@ fn max_dim_for(n: usize, nev: usize, opts: &EigOpts) -> usize {
     let cap = if opts.max_dim > 0 {
         opts.max_dim
     } else if n > 40_000 {
-        (50_000_000 / n.max(1)).clamp(4 * nev + 24, 240)
+        let min_dim = (2 * nev + 16).min(n);
+        let pref_lo = (4 * nev + 24).min(240);
+        (50_000_000 / n.max(1)).clamp(pref_lo, 240).max(min_dim)
     } else {
-        (60_000_000 / n.max(1)).clamp(4 * nev + 24, 600)
+        let min_dim = (2 * nev + 16).min(n);
+        let pref_lo = (4 * nev + 24).min(600);
+        (60_000_000 / n.max(1)).clamp(pref_lo, 600).max(min_dim)
     };
     cap.min(n)
 }
@@ -909,6 +913,10 @@ mod tests {
         assert_eq!(max_dim_for(12_345, 4, &o), 600);
         assert_eq!(max_dim_for(49_673, 4, &o), 240);
         assert_eq!(max_dim_for(200_000, 4, &o), 240);
+        // PH11: large `nev` on both small and >40k problems must never panic in `clamp(min, max)`.
+        assert_eq!(max_dim_for(50_000, 90, &o), 240);
+        assert_eq!(max_dim_for(50_000, 150, &o), 316);
+        assert_eq!(max_dim_for(500, 150, &o), 500);
         // 2.5 n dim doubles at the restart peak stays under ~1.2 GB for every size above the small-problem branch
         for n in [40_001usize, 100_000, 200_000, 400_000, 1_000_000] {
             let dim = max_dim_for(n, 4, &o);

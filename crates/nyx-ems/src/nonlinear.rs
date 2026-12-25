@@ -686,6 +686,7 @@ fn clone_problem_at_freq(problem: &Problem, freq_hz: f64) -> Result<Problem, Str
         max_hdm_solves: 4,
         strict_prom_tol: false,
         seed_freqs_hz: Vec::new(),
+        store_fields_at: Vec::new(),
         solver: "direct".into(),
         blr_tol: 1e-6,
         sweep_mode: "auto".into(),

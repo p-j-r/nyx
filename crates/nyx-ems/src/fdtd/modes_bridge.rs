@@ -5,13 +5,14 @@
 
 use super::ade_pml::{FdtdBcFace, FdtdBoundaries};
 use super::grid::{FdtdDim, Pol2d, YeeGrid, C0, MU0};
-use super::subpixel::{DomainMedium, FdtdGeometryOracle, PointClass};
+use super::subpixel::{DomainMedium, FdtdGeometryOracle, PointClass, YeeMaterialCoeffs};
 use crate::modes::{assemble_modes_with_bcs_and_symmetry, solve_mode_pairs, EpsCell};
 use crate::modes_complex::{assemble_modes_complex_with_bcs, solve_mode_pairs_complex};
 use crate::problem::{Problem, Symmetry};
 use femcore::edge::{cell_data, edge_basis, tri_g};
 use femcore::fem::{geometry, shape};
 use femcore::linalg::csr::{c, C};
+use femcore::linalg::driver::dense_eigh;
 use femcore::mesh::SimplexMesh;
 use femcore::optical::{EpsC, MuC};
 use std::collections::BTreeMap;
@@ -96,6 +97,48 @@ pub fn solve_yee_plane_mode(
     mode_index: usize,
     n_eff_guess: Option<f64>,
 ) -> Result<YeeModeProfile, String> {
+    let mut warnings = Vec::new();
+    solve_yee_plane_mode_with_mats(
+        grid,
+        oracle,
+        problem,
+        boundaries,
+        media,
+        default_medium,
+        None,
+        axis,
+        position_m,
+        sign,
+        window_lo,
+        window_hi,
+        freq_hz,
+        mode_index,
+        n_eff_guess,
+        &mut warnings,
+    )
+}
+
+/// Like [`solve_yee_plane_mode`], additionally receiving assembled [`YeeMaterialCoeffs`] so 2D `(x, z)`
+/// cross-sections solve the exact 1D discrete Yee slab eigensystem directly and collecting slice warnings.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_yee_plane_mode_with_mats(
+    grid: &YeeGrid,
+    oracle: &FdtdGeometryOracle,
+    problem: &Problem,
+    boundaries: &FdtdBoundaries,
+    media: &BTreeMap<i32, DomainMedium>,
+    default_medium: DomainMedium,
+    mats: Option<&YeeMaterialCoeffs>,
+    axis: usize,
+    position_m: f64,
+    sign: f64,
+    window_lo: Option<[f64; 2]>,
+    window_hi: Option<[f64; 2]>,
+    freq_hz: f64,
+    mode_index: usize,
+    n_eff_guess: Option<f64>,
+    warnings: &mut Vec<(&'static str, String)>,
+) -> Result<YeeModeProfile, String> {
     if !(freq_hz.is_finite() && freq_hz > 0.0) {
         return Err(format!("FDTD mode solver requires positive finite freq_hz (got {freq_hz})"));
     }
@@ -115,6 +158,29 @@ pub fn solve_yee_plane_mode(
     let plane_pos_m = grid.axis_vertices(axis)[plane_idx];
     let dir_sign = if sign >= 0.0 { 1.0 } else { -1.0 };
     let h_cell_idx = if dir_sign > 0.0 { plane_idx - 1 } else { plane_idx };
+
+    if let (FdtdDim::TwoD { polarization }, Some(yee_mats)) = (grid.dim, mats) {
+        if matches!(polarization, Pol2d::TmEy | Pol2d::TeHy) {
+            return solve_yee_plane_mode_1d_slab(
+                grid,
+                oracle,
+                boundaries,
+                yee_mats,
+                polarization,
+                axis,
+                plane_idx,
+                plane_pos_m,
+                h_cell_idx,
+                dir_sign,
+                window_lo,
+                window_hi,
+                freq_hz,
+                mode_index,
+                n_eff_guess,
+                warnings,
+            );
+        }
+    }
 
     let (u_ax, v_ax) = rh_uv_axes(axis);
     let vu_all = grid.axis_vertices(u_ax);
@@ -177,7 +243,7 @@ pub fn solve_yee_plane_mode(
 
     let n_target = n_eff_guess.unwrap_or(max_n_slice * 0.98).max(1.0);
     let order = problem.order.clamp(1, 2);
-    let k_req = (mode_index + 3).max(4);
+    let k_req = if n_eff_guess.is_some() { (mode_index + 5).max(8) } else { (mode_index + 3).max(4) };
     let k0 = 2.0 * PI * freq_hz / C0;
     let omega = 2.0 * PI * freq_hz;
 
@@ -208,9 +274,11 @@ pub fn solve_yee_plane_mode(
         if modes.neff.is_empty() {
             return Err("FDTD ModeSource/ModeMonitor: 2D FEM eigensolver found zero modes on port cross-section".into());
         }
-        // Sort converged propagating modes by descending Re(neff) (matching `WavePortBc` in `nyx-ems::driven`)
-        let mut idxs: Vec<usize> = (0..modes.neff.len()).collect();
-        idxs.sort_by(|&a, &b| modes.neff[b].0.abs().total_cmp(&modes.neff[a].0.abs()));
+        let mut idxs: Vec<usize> = (0..modes.neff.len()).filter(|&i| modes.neff[i].0.abs() > 1e-6).collect();
+        if idxs.is_empty() {
+            idxs = (0..modes.neff.len()).collect();
+        }
+        sort_mode_indices_by_guess(&mut idxs, n_eff_guess, |i| modes.neff[i].0.abs());
         let pick = idxs.get(mode_index.saturating_sub(1)).copied().unwrap_or(idxs[0]);
         let nf = c(modes.neff[pick].0.abs(), -modes.neff[pick].1.abs());
         let et_c: Vec<C> = modes.et[pick].iter().map(|&v| c(v, 0.0)).collect();
@@ -246,8 +314,11 @@ pub fn solve_yee_plane_mode(
         if mc.neff.is_empty() {
             return Err("FDTD ModeSource/ModeMonitor: complex 2D FEM eigensolver found zero modes".into());
         }
-        let mut idxs: Vec<usize> = (0..mc.neff.len()).collect();
-        idxs.sort_by(|&a, &b| mc.neff[b].re.abs().total_cmp(&mc.neff[a].re.abs()));
+        let mut idxs: Vec<usize> = (0..mc.neff.len()).filter(|&i| mc.neff[i].re.abs() > 1e-6).collect();
+        if idxs.is_empty() {
+            idxs = (0..mc.neff.len()).collect();
+        }
+        sort_mode_indices_by_guess(&mut idxs, n_eff_guess, |i| mc.neff[i].re.abs());
         let pick = idxs.get(mode_index.saturating_sub(1)).copied().unwrap_or(idxs[0]);
         let mut nf = mc.neff[pick];
         if nf.re < 0.0 {
@@ -391,6 +462,18 @@ pub fn solve_yee_plane_mode(
 
     let z_mode_ohm = (omega * MU0 / beta_plus.re.abs().max(1e-12)).max(1e-6);
 
+    if window_lo.is_none() && window_hi.is_none() {
+        check_2d_fem_unwindowed_substrate(
+            &mesh_2d,
+            &cell_eps_3x3,
+            &cell_mu_r,
+            &sampler,
+            n_eff_guess,
+            neff.re,
+            warnings,
+        );
+    }
+
     Ok(YeeModeProfile {
         freq_hz,
         axis,
@@ -409,6 +492,607 @@ pub fn solve_yee_plane_mode(
         h_v_samples,
         monitor_patches: patches_raw,
     })
+}
+
+fn sort_mode_indices_by_guess(idxs: &mut [usize], n_eff_guess: Option<f64>, neff_of: impl Fn(usize) -> f64) {
+    if let Some(guess) = n_eff_guess {
+        idxs.sort_by(|&a, &b| {
+            let da = (neff_of(a) - guess).abs();
+            let db = (neff_of(b) - guess).abs();
+            da.total_cmp(&db).then_with(|| neff_of(b).total_cmp(&neff_of(a)))
+        });
+    } else {
+        idxs.sort_by(|&a, &b| neff_of(b).total_cmp(&neff_of(a)));
+    }
+}
+
+fn check_unwindowed_regions(
+    regions: &[(i32, f64, f64, f64)],
+    n_eff_guess: Option<f64>,
+    selected_neff: f64,
+    warnings: &mut Vec<(&'static str, String)>,
+) {
+    let valid: Vec<_> = regions.iter().copied().filter(|&(_, m, n, _)| m > 0.0 && n > 1.05).collect();
+    if valid.len() < 2 {
+        return;
+    }
+    let total_energy: f64 = valid.iter().map(|r| r.3).sum();
+    let mut flagged: Option<(i32, f64, f64, i32, f64, f64, f64)> = None;
+    for &(dom_h, m_h, n_h, e_h) in &valid {
+        if n_h < 1.5 {
+            continue;
+        }
+        for &(dom_c, m_c, n_c, _) in &valid {
+            if dom_h == dom_c && (m_h - m_c).abs() <= 1e-18 {
+                continue;
+            }
+            if m_h >= 3.0 * m_c && n_h >= n_c - 0.05 {
+                let frac = if total_energy > 0.0 { e_h / total_energy } else { 0.0 };
+                if flagged.as_ref().is_none_or(|cur| m_h > cur.1) {
+                    flagged = Some((dom_h, m_h, n_h, dom_c, m_c, n_c, frac));
+                }
+            }
+        }
+    }
+    if let Some((dom_h, m_h, n_h, dom_c, m_c, n_c, handle_frac)) = flagged {
+        if n_eff_guess.is_none() || handle_frac > 0.50 {
+            warnings.push((
+                "fdtd_mode_unwindowed_higher_index",
+                format!(
+                    "FDTD ModeSource/ModeMonitor without window_lo/window_hi spans thick high-index region domain {dom_h} \
+                     (extent {m_h:.3e}, n={n_h:.3}, modal_energy_frac={handle_frac:.2}) alongside thinner core domain {dom_c} \
+                     (extent {m_c:.3e}, n={n_c:.3}); selected n_eff = {selected_neff:.4}. \
+                     Specify window_lo/window_hi around the waveguide core (or set n_eff_guess near the core mode effective index) to avoid substrate/handle modes."
+                ),
+            ));
+        }
+    }
+}
+
+fn check_2d_fem_unwindowed_substrate(
+    mesh: &SimplexMesh,
+    cell_eps_3x3: &[[[f64; 3]; 3]],
+    cell_mu_r: &[f64],
+    sampler: &SliceFemSampler<'_>,
+    n_eff_guess: Option<f64>,
+    selected_neff: f64,
+    warnings: &mut Vec<(&'static str, String)>,
+) {
+    let mut by_dom: BTreeMap<i32, (f64, f64, f64)> = BTreeMap::new();
+    for ci in 0..mesh.n_cells() {
+        let cv = mesh.cell(ci);
+        let p0 = mesh.point(cv[0] as usize);
+        let p1 = mesh.point(cv[1] as usize);
+        let p2 = mesh.point(cv[2] as usize);
+        let area = 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])).abs();
+        let ep = &cell_eps_3x3[ci];
+        let n_here = ((ep[0][0].max(ep[1][1]).max(ep[2][2])) * cell_mu_r[ci]).max(1.0).sqrt();
+        let e = by_dom.entry(mesh.cell_labels[ci]).or_insert((0.0, n_here, 0.0));
+        e.0 += area;
+        e.1 = e.1.max(n_here);
+    }
+    if by_dom.values().filter(|v| v.1 > 1.05).count() < 2 {
+        return;
+    }
+    if n_eff_guess.is_some() {
+        let eta0 = MU0 * C0;
+        for ci in 0..mesh.n_cells() {
+            let cv = mesh.cell(ci);
+            let p0 = mesh.point(cv[0] as usize);
+            let p1 = mesh.point(cv[1] as usize);
+            let p2 = mesh.point(cv[2] as usize);
+            let area = 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])).abs();
+            let cen = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0];
+            let (e0, e1, h0, h1) = sampler.eval_eh(cen);
+            let w_e = (e0.norm_sqr() + e1.norm_sqr()) + eta0 * eta0 * (h0.norm_sqr() + h1.norm_sqr());
+            if let Some(entry) = by_dom.get_mut(&mesh.cell_labels[ci]) {
+                entry.2 += area * w_e;
+            }
+        }
+    }
+    let regions: Vec<(i32, f64, f64, f64)> = by_dom.into_iter().map(|(d, (a, n, e))| (d, a, n, e)).collect();
+    check_unwindowed_regions(&regions, n_eff_guess, selected_neff, warnings);
+}
+
+/// Solves the exact 1D discrete Yee slab eigenproblem on a 2D `(x, z)` FDTD cross-section (`Pol2d::TmEy` or `Pol2d::TeHy`),
+/// eliminating dummy-`y` sliver triangles and matching staggered Yee material coefficients and BCs directly.
+#[allow(clippy::too_many_arguments)]
+fn solve_yee_plane_mode_1d_slab(
+    grid: &YeeGrid,
+    oracle: &FdtdGeometryOracle,
+    boundaries: &FdtdBoundaries,
+    mats: &YeeMaterialCoeffs,
+    polarization: Pol2d,
+    axis: usize,
+    plane_idx: usize,
+    plane_pos_m: f64,
+    h_cell_idx: usize,
+    dir_sign: f64,
+    window_lo: Option<[f64; 2]>,
+    window_hi: Option<[f64; 2]>,
+    freq_hz: f64,
+    mode_index: usize,
+    n_eff_guess: Option<f64>,
+    warnings: &mut Vec<(&'static str, String)>,
+) -> Result<YeeModeProfile, String> {
+    let t_ax = if axis == 0 { 2 } else { 0 };
+    let (u_ax, v_ax) = rh_uv_axes(axis);
+    let vt_all = grid.axis_vertices(t_ax);
+    let ct_all = grid.axis_centers(t_ax);
+    let dpt_all = grid.axis_dp(t_ax);
+    let ddt_all = grid.axis_dd(t_ax);
+    let nt_all = ct_all.len();
+    let (it0, it1) = window_cell_range(vt_all, window_lo.map(|w| w[0]), window_hi.map(|w| w[0]));
+    let nt_win = it1 - it0;
+
+    let outer_lo = it0 == 0;
+    let outer_hi = it1 == nt_all;
+    let face_lo = boundaries.faces[2 * t_ax];
+    let face_hi = boundaries.faces[2 * t_ax + 1];
+    let is_bloch = outer_lo
+        && outer_hi
+        && matches!(face_lo, FdtdBcFace::Periodic { .. })
+        && matches!(face_hi, FdtdBcFace::Periodic { .. });
+    let pmc_lo = matches!(face_lo, FdtdBcFace::Pmc);
+    let pmc_hi = matches!(face_hi, FdtdBcFace::Pmc);
+
+    let inv_ex = mats.inv_eps_x.as_slice();
+    let inv_ey = mats.inv_eps_y.as_slice();
+    let inv_ez = mats.inv_eps_z.as_slice();
+    let inv_mx = mats.inv_mu_x.as_slice();
+    let inv_my = mats.inv_mu_y.as_slice();
+    let inv_mz = mats.inv_mu_z.as_slice();
+    let pec_lx = mats.pec_len_x.as_slice();
+    let pec_ly = mats.pec_len_y.as_slice();
+    let pec_lz = mats.pec_len_z.as_slice();
+
+    let to_grid_idx = |ia: usize, it: usize| -> usize {
+        let mut ijk = [0usize; 3];
+        ijk[axis] = ia;
+        ijk[t_ax] = it;
+        grid.idx(ijk[0], ijk[1], ijk[2])
+    };
+    let other_cell = if dir_sign > 0.0 { plane_idx } else { plane_idx - 1 };
+
+    let k0 = 2.0 * PI * freq_hz / C0;
+    let omega = 2.0 * PI * freq_hz;
+    let eta0 = MU0 * C0;
+
+    let (neff, beta_plus, patches_raw, e_u_samples, e_v_samples, h_u_samples, h_v_samples, cell_energies) =
+        match polarization {
+            Pol2d::TmEy => {
+                let n_nodes = if is_bloch { nt_win } else { nt_win + 1 };
+                let mut node_of = vec![None; n_nodes];
+                let mut active_nodes = Vec::new();
+                for local in 0..n_nodes {
+                    let it = it0 + local;
+                    let outer_dirichlet =
+                        !is_bloch && ((outer_lo && it == 0 && !pmc_lo) || (outer_hi && it == nt_all && !pmc_hi));
+                    let g_p = to_grid_idx(plane_idx, it);
+                    let g_h = to_grid_idx(h_cell_idx, it);
+                    let inv_mu_par = if axis == 0 { inv_mz[g_h] } else { inv_mx[g_h] };
+                    let valid = !outer_dirichlet && pec_ly[g_p] > 0.0 && inv_ey[g_p] > 0.0 && inv_mu_par > 0.0;
+                    if valid {
+                        node_of[local] = Some(active_nodes.len());
+                        active_nodes.push((local, it));
+                    }
+                }
+                let nf = active_nodes.len();
+                if nf == 0 {
+                    return Err("FDTD 1D Yee TmEy slab solver has zero free vertices on port cross-section".into());
+                }
+                let mut b_diag = vec![0.0; nf];
+                let mut a_mat = vec![0.0; nf * nf];
+                for (k, &(_, it)) in active_nodes.iter().enumerate() {
+                    let g_p = to_grid_idx(plane_idx, it);
+                    let g_h = to_grid_idx(h_cell_idx, it);
+                    let inv_mu_par = if axis == 0 { inv_mz[g_h] } else { inv_mx[g_h] };
+                    let eps_y = 1.0 / inv_ey[g_p];
+                    let wt = if !is_bloch && outer_lo && it == 0 && pmc_lo {
+                        0.5 * dpt_all[0]
+                    } else if !is_bloch && outer_hi && it == nt_all && pmc_hi {
+                        0.5 * dpt_all[nt_all - 1]
+                    } else {
+                        ddt_all[it]
+                    };
+                    b_diag[k] = wt * inv_mu_par;
+                    a_mat[k * nf + k] = k0 * k0 * wt * eps_y;
+                }
+                for cell in 0..nt_win {
+                    let it = it0 + cell;
+                    let g_m = to_grid_idx(plane_idx, it);
+                    let inv_mu_perp = if axis == 0 { inv_mx[g_m] } else { inv_mz[g_m] };
+                    let w = inv_mu_perp / dpt_all[it];
+                    let rl = if is_bloch && cell + 1 == nt_win { 0 } else { cell + 1 };
+                    match (node_of[cell], node_of[rl]) {
+                        (Some(kl), Some(kr)) => {
+                            a_mat[kl * nf + kl] -= w;
+                            a_mat[kr * nf + kr] -= w;
+                            a_mat[kl * nf + kr] += w;
+                            a_mat[kr * nf + kl] += w;
+                        }
+                        (Some(kl), None) => a_mat[kl * nf + kl] -= w,
+                        (None, Some(kr)) => a_mat[kr * nf + kr] -= w,
+                        (None, None) => {}
+                    }
+                }
+                let (neff_val, eig_x) = solve_1d_symmetric_modes(&a_mat, &b_diag, k0, mode_index, n_eff_guess)?;
+                let mut ey_nodes = vec![0.0_f64; n_nodes];
+                for (k, &(local, _)) in active_nodes.iter().enumerate() {
+                    ey_nodes[local] = eig_x[k];
+                }
+                let mut hz_nodes = vec![0.0_f64; n_nodes];
+                let h_sign = if axis == 0 { dir_sign } else { -dir_sign };
+                for local in 0..n_nodes {
+                    let it = it0 + local;
+                    let g_h = to_grid_idx(h_cell_idx, it);
+                    let inv_mu_par = if axis == 0 { inv_mz[g_h] } else { inv_mx[g_h] };
+                    hz_nodes[local] = h_sign * (neff_val / eta0) * inv_mu_par * ey_nodes[local];
+                }
+
+                let mut patches = Vec::with_capacity(nt_win);
+                let mut cell_en = Vec::with_capacity(nt_win);
+                let mut best_amp = 0.0_f64;
+                let mut p_sum = 0.0_f64;
+                for cell in 0..nt_win {
+                    let it = it0 + cell;
+                    let rl = if is_bloch && cell + 1 == nt_win { 0 } else { cell + 1 };
+                    let ey_c = 0.5 * (ey_nodes[cell] + ey_nodes[rl]);
+                    let h_c = 0.5 * (hz_nodes[cell] + hz_nodes[rl]);
+                    if ey_c.abs() > best_amp.abs() {
+                        best_amp = ey_c;
+                    }
+                    let (eu, ev, hu, hv) = if axis == 0 {
+                        (c(ey_c, 0.0), c(0.0, 0.0), c(0.0, 0.0), c(h_c, 0.0))
+                    } else {
+                        (c(0.0, 0.0), c(ey_c, 0.0), c(h_c, 0.0), c(0.0, 0.0))
+                    };
+                    let mut p3 = [0.0; 3];
+                    p3[axis] = plane_pos_m;
+                    p3[t_ax] = ct_all[it];
+                    let area = dpt_all[it]; // 2D dpy == 1.0 m
+                    p_sum += 0.5 * dir_sign * (eu * hv.conj() - ev * hu.conj()).re * area;
+                    let (iu, iv) = if axis == 0 { (0, it) } else { (it, 0) };
+                    patches.push(ModePatchSample {
+                        iu,
+                        iv,
+                        pos_3d: p3,
+                        area_m2: area,
+                        e_u: eu,
+                        e_v: ev,
+                        h_u: hu,
+                        h_v: hv,
+                    });
+                    cell_en.push((ey_c * ey_c) * area);
+                }
+                let sign_rot = if best_amp < 0.0 { -1.0 } else { 1.0 };
+                let flip_h = if p_sum < 0.0 { -1.0 } else { 1.0 };
+                let scale = sign_rot / p_sum.abs().max(1e-30).sqrt();
+                for mp in &mut patches {
+                    mp.e_u *= scale;
+                    mp.e_v *= scale;
+                    mp.h_u *= scale * flip_h;
+                    mp.h_v *= scale * flip_h;
+                }
+                let mut eu_s = Vec::new();
+                let mut ev_s = Vec::new();
+                let mut hu_s = Vec::new();
+                let mut hv_s = Vec::new();
+                let n_sample_verts = nt_win + 1;
+                for local in 0..n_sample_verts {
+                    let src = if is_bloch && local == nt_win { 0 } else { local };
+                    let it = it0 + local;
+                    let e_val = c(ey_nodes[src] * scale, 0.0);
+                    let h_val = c(hz_nodes[src] * scale * flip_h, 0.0);
+                    if axis == 0 {
+                        if e_val.norm() > 1e-18 {
+                            eu_s.push((to_grid_idx(plane_idx, it), e_val));
+                        }
+                        if h_val.norm() > 1e-18 {
+                            hv_s.push((to_grid_idx(h_cell_idx, it), h_val));
+                        }
+                    } else {
+                        if e_val.norm() > 1e-18 {
+                            ev_s.push((to_grid_idx(plane_idx, it), e_val));
+                        }
+                        if h_val.norm() > 1e-18 {
+                            hu_s.push((to_grid_idx(h_cell_idx, it), h_val));
+                        }
+                    }
+                }
+                (c(neff_val, 0.0), c(neff_val * k0, 0.0), patches, eu_s, ev_s, hu_s, hv_s, cell_en)
+            }
+            Pol2d::TeHy => {
+                let mut cell_of = vec![None; nt_win];
+                let mut active_cells = Vec::new();
+                for cell in 0..nt_win {
+                    let it = it0 + cell;
+                    let g_p = to_grid_idx(plane_idx, it);
+                    let g_h = to_grid_idx(h_cell_idx, it);
+                    let inv_eps_par = if axis == 0 {
+                        if pec_lz[g_p] > 0.0 {
+                            inv_ez[g_p]
+                        } else {
+                            0.0
+                        }
+                    } else if pec_lx[g_p] > 0.0 {
+                        inv_ex[g_p]
+                    } else {
+                        0.0
+                    };
+                    let inv_mu_y = inv_my[g_h];
+                    if inv_eps_par > 0.0 && inv_mu_y > 0.0 {
+                        cell_of[cell] = Some(active_cells.len());
+                        active_cells.push((cell, it));
+                    }
+                }
+                let nf = active_cells.len();
+                if nf == 0 {
+                    return Err("FDTD 1D Yee TeHy slab solver has zero active cells on port cross-section".into());
+                }
+                let mut b_diag = vec![0.0; nf];
+                let mut a_mat = vec![0.0; nf * nf];
+                for (k, &(_, it)) in active_cells.iter().enumerate() {
+                    let g_p = to_grid_idx(plane_idx, it);
+                    let g_h = to_grid_idx(h_cell_idx, it);
+                    let inv_eps_par = if axis == 0 { inv_ez[g_p] } else { inv_ex[g_p] };
+                    let inv_mu_y = inv_my[g_h];
+                    b_diag[k] = dpt_all[it] * inv_eps_par;
+                    a_mat[k * nf + k] = k0 * k0 * dpt_all[it] / inv_mu_y;
+                }
+                let inv_eps_perp_vertex = |ia: usize, it: usize| -> f64 {
+                    let g = to_grid_idx(ia, it);
+                    if axis == 0 {
+                        if pec_lx[g] > 0.0 {
+                            inv_ex[g]
+                        } else {
+                            0.0
+                        }
+                    } else if pec_lz[g] > 0.0 {
+                        inv_ez[g]
+                    } else {
+                        0.0
+                    }
+                };
+                for cell in 1..nt_win {
+                    let it = it0 + cell;
+                    let ie = 0.5 * (inv_eps_perp_vertex(h_cell_idx, it) + inv_eps_perp_vertex(other_cell, it));
+                    let w = ie / ddt_all[it];
+                    if w > 0.0 {
+                        if let (Some(kl), Some(kr)) = (cell_of[cell - 1], cell_of[cell]) {
+                            a_mat[kl * nf + kl] -= w;
+                            a_mat[kr * nf + kr] -= w;
+                            a_mat[kl * nf + kr] += w;
+                            a_mat[kr * nf + kl] += w;
+                        }
+                    }
+                }
+                if is_bloch {
+                    let ie = 0.5 * (inv_eps_perp_vertex(h_cell_idx, 0) + inv_eps_perp_vertex(other_cell, 0));
+                    let w = ie / ddt_all[0];
+                    if w > 0.0 {
+                        if let (Some(kl), Some(kr)) = (cell_of[nt_win - 1], cell_of[0]) {
+                            a_mat[kl * nf + kl] -= w;
+                            a_mat[kr * nf + kr] -= w;
+                            a_mat[kl * nf + kr] += w;
+                            a_mat[kr * nf + kl] += w;
+                        }
+                    }
+                } else {
+                    if outer_lo && pmc_lo {
+                        if let Some(k0c) = cell_of[0] {
+                            let ie0 = 0.5 * (inv_eps_perp_vertex(h_cell_idx, 0) + inv_eps_perp_vertex(other_cell, 0));
+                            a_mat[k0c * nf + k0c] -= 2.0 * ie0 / ddt_all[0];
+                        }
+                    }
+                    if outer_hi && pmc_hi {
+                        if let Some(knc) = cell_of[nt_win - 1] {
+                            let ien = 0.5
+                                * (inv_eps_perp_vertex(h_cell_idx, nt_all) + inv_eps_perp_vertex(other_cell, nt_all));
+                            a_mat[knc * nf + knc] -= 2.0 * ien / ddt_all[nt_all];
+                        }
+                    }
+                }
+                let (neff_val, eig_x) = solve_1d_symmetric_modes(&a_mat, &b_diag, k0, mode_index, n_eff_guess)?;
+                let mut hy_cells = vec![0.0_f64; nt_win];
+                let mut et_cells = vec![0.0_f64; nt_win];
+                let e_sign = if axis == 0 { -dir_sign } else { dir_sign };
+                let mut best_amp = 0.0_f64;
+                let mut p_sum = 0.0_f64;
+                for (k, &(cell, it)) in active_cells.iter().enumerate() {
+                    let hy = eig_x[k];
+                    let g_p = to_grid_idx(plane_idx, it);
+                    let inv_eps_par = if axis == 0 { inv_ez[g_p] } else { inv_ex[g_p] };
+                    let et = e_sign * (neff_val * eta0) * inv_eps_par * hy;
+                    hy_cells[cell] = hy;
+                    et_cells[cell] = et;
+                    if et.abs() > best_amp.abs() {
+                        best_amp = et;
+                    }
+                    if hy.abs() * eta0 > best_amp.abs() {
+                        best_amp = hy;
+                    }
+                }
+                let mut patches = Vec::with_capacity(nt_win);
+                let mut cell_en = Vec::with_capacity(nt_win);
+                for cell in 0..nt_win {
+                    let it = it0 + cell;
+                    let et = et_cells[cell];
+                    let hy = hy_cells[cell];
+                    let (eu, ev, hu, hv) = if axis == 0 {
+                        (c(0.0, 0.0), c(et, 0.0), c(hy, 0.0), c(0.0, 0.0))
+                    } else {
+                        (c(et, 0.0), c(0.0, 0.0), c(0.0, 0.0), c(hy, 0.0))
+                    };
+                    let mut p3 = [0.0; 3];
+                    p3[axis] = plane_pos_m;
+                    p3[t_ax] = ct_all[it];
+                    let area = dpt_all[it];
+                    p_sum += 0.5 * dir_sign * (eu * hv.conj() - ev * hu.conj()).re * area;
+                    let (iu, iv) = if axis == 0 { (0, it) } else { (it, 0) };
+                    patches.push(ModePatchSample {
+                        iu,
+                        iv,
+                        pos_3d: p3,
+                        area_m2: area,
+                        e_u: eu,
+                        e_v: ev,
+                        h_u: hu,
+                        h_v: hv,
+                    });
+                    cell_en.push((et * et + eta0 * eta0 * hy * hy) * area);
+                }
+                let sign_rot = if best_amp < 0.0 { -1.0 } else { 1.0 };
+                let flip_h = if p_sum < 0.0 { -1.0 } else { 1.0 };
+                let scale = sign_rot / p_sum.abs().max(1e-30).sqrt();
+                for mp in &mut patches {
+                    mp.e_u *= scale;
+                    mp.e_v *= scale;
+                    mp.h_u *= scale * flip_h;
+                    mp.h_v *= scale * flip_h;
+                }
+                let mut eu_s = Vec::new();
+                let mut ev_s = Vec::new();
+                let mut hu_s = Vec::new();
+                let mut hv_s = Vec::new();
+                for cell in 0..nt_win {
+                    let it = it0 + cell;
+                    let e_val = c(et_cells[cell] * scale, 0.0);
+                    let h_val = c(hy_cells[cell] * scale * flip_h, 0.0);
+                    if axis == 0 {
+                        if e_val.norm() > 1e-18 {
+                            ev_s.push((to_grid_idx(plane_idx, it), e_val));
+                        }
+                        if h_val.norm() > 1e-18 {
+                            hu_s.push((to_grid_idx(h_cell_idx, it), h_val));
+                        }
+                    } else {
+                        if e_val.norm() > 1e-18 {
+                            eu_s.push((to_grid_idx(plane_idx, it), e_val));
+                        }
+                        if h_val.norm() > 1e-18 {
+                            hv_s.push((to_grid_idx(h_cell_idx, it), h_val));
+                        }
+                    }
+                }
+                (c(neff_val, 0.0), c(neff_val * k0, 0.0), patches, eu_s, ev_s, hu_s, hv_s, cell_en)
+            }
+            Pol2d::Full => return Err("Pol2d::Full uses 2D FEM mode solver".into()),
+        };
+
+    if window_lo.is_none() && window_hi.is_none() {
+        let mut intervals: Vec<(i32, f64, f64, f64)> = Vec::new();
+        for cell in 0..nt_win {
+            let it = it0 + cell;
+            let mut p3 = [0.0; 3];
+            p3[axis] = plane_pos_m;
+            p3[t_ax] = ct_all[it];
+            let dom = match oracle.classify(p3) {
+                PointClass::Domain(d) => d,
+                PointClass::Pec | PointClass::Outside => continue,
+            };
+            let g_p = to_grid_idx(plane_idx, it);
+            let inv_e: f64 = match polarization {
+                Pol2d::TmEy => inv_ey[g_p],
+                Pol2d::TeHy => {
+                    if axis == 0 {
+                        inv_ez[g_p]
+                    } else {
+                        inv_ex[g_p]
+                    }
+                }
+                Pol2d::Full => 1.0,
+            };
+            let g_h = to_grid_idx(h_cell_idx, it);
+            let inv_m: f64 = match polarization {
+                Pol2d::TmEy => {
+                    if axis == 0 {
+                        inv_mz[g_h]
+                    } else {
+                        inv_mx[g_h]
+                    }
+                }
+                Pol2d::TeHy => inv_my[g_h],
+                Pol2d::Full => 1.0,
+            };
+            let n_loc = if inv_e > 0.0 && inv_m > 0.0 { (1.0_f64 / (inv_e * inv_m)).sqrt() } else { 1.0 };
+            let dp = dpt_all[it];
+            let en = cell_energies[cell];
+            if let Some(last) = intervals.last_mut() {
+                if last.0 == dom && n_loc > 1.05 && last.2 > 1.05 {
+                    last.1 += dp;
+                    last.2 = last.2.max(n_loc);
+                    last.3 += en;
+                    continue;
+                }
+            }
+            if n_loc > 1.05 {
+                intervals.push((dom, dp, n_loc, en));
+            }
+        }
+        check_unwindowed_regions(&intervals, n_eff_guess, neff.re, warnings);
+    }
+
+    let z_mode_ohm = (omega * MU0 / beta_plus.re.abs().max(1e-12)).max(1e-6);
+    Ok(YeeModeProfile {
+        freq_hz,
+        axis,
+        sign: dir_sign,
+        plane_idx,
+        plane_pos_m,
+        h_cell_idx,
+        neff,
+        beta: beta_plus,
+        z_mode_ohm,
+        u_axis: u_ax,
+        v_axis: v_ax,
+        e_u_samples,
+        e_v_samples,
+        h_u_samples,
+        h_v_samples,
+        monitor_patches: patches_raw,
+    })
+}
+
+fn solve_1d_symmetric_modes(
+    a_mat: &[f64],
+    b_diag: &[f64],
+    k0: f64,
+    mode_index: usize,
+    n_eff_guess: Option<f64>,
+) -> Result<(f64, Vec<f64>), String> {
+    let n = b_diag.len();
+    let inv_sqrt_b: Vec<f64> = b_diag.iter().map(|&b| 1.0 / b.max(1e-30).sqrt()).collect();
+    let mut m_flat = vec![0.0; n * n];
+    for i in 0..n {
+        for j in 0..=i {
+            let v = a_mat[i * n + j] * inv_sqrt_b[i] * inv_sqrt_b[j];
+            m_flat[i * n + j] = v;
+            m_flat[j * n + i] = v;
+        }
+    }
+    let (eigs, vecs) = dense_eigh(&m_flat, n)?;
+    let candidates: Vec<(usize, f64)> = eigs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &lam)| {
+            if lam > 1e-12 * k0 * k0 {
+                let neff = lam.sqrt() / k0;
+                (neff > 1e-6 && neff.is_finite()).then_some((idx, neff))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Err("FDTD 1D Yee slab eigensolver found zero propagating modes on port cross-section".into());
+    }
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    sort_mode_indices_by_guess(&mut order, n_eff_guess, |k| candidates[k].1);
+    let picked = order.get(mode_index.saturating_sub(1)).copied().unwrap_or(order[0]);
+    let (eig_idx, neff) = candidates[picked];
+    let x: Vec<f64> = (0..n).map(|i| vecs[eig_idx][i] * inv_sqrt_b[i]).collect();
+    Ok((neff, x))
 }
 
 fn window_cell_range(v: &[f64], lo_opt: Option<f64>, hi_opt: Option<f64>) -> (usize, usize) {

@@ -30,8 +30,48 @@ pub struct DielectricLayer {
     pub eps_r: f64,
     pub mu_r: f64,
     pub tan_delta: f64,
+    #[serde(default)]
+    pub sigma: f64,
+    #[serde(default)]
+    pub eps_tensor: Option<[[f64; 3]; 3]>,
     pub label: Option<i32>,
     pub name: String,
+}
+
+/// Returns `true` when symmetric 3x3 permittivity tensor `m` exhibits non-negligible anisotropy.
+#[inline]
+pub fn tensor_is_anisotropic(m: [[f64; 3]; 3]) -> bool {
+    let diag_min = m[0][0].min(m[1][1]).min(m[2][2]);
+    let diag_max = m[0][0].max(m[1][1]).max(m[2][2]);
+    let scale = diag_max.abs().max(1.0);
+    let off = m[0][1].abs().max(m[0][2].abs()).max(m[1][2].abs());
+    (diag_max - diag_min).abs() > 1.0e-9 * scale || off > 1.0e-9 * scale
+}
+
+/// Exact 2x2 lateral Schur cofactor $\mathbf{A} = \varepsilon_{zz}\boldsymbol{\varepsilon}_\parallel - \mathbf{c}\mathbf{c}^T$
+/// governing the quasi-static half-space potential across an anisotropic dielectric interface.
+#[inline]
+pub fn aniso_schur_2x2(m: [[f64; 3]; 3]) -> [[f64; 2]; 2] {
+    let ezz = m[2][2];
+    [
+        [
+            ezz * m[0][0] - m[0][2] * m[0][2],
+            ezz * m[0][1] - m[0][2] * m[1][2],
+        ],
+        [
+            ezz * m[1][0] - m[1][2] * m[0][2],
+            ezz * m[1][1] - m[1][2] * m[1][2],
+        ],
+    ]
+}
+
+/// Equivalent isotropic relative permittivity $\varepsilon_{\mathrm{eq}} = (\det\mathbf{A})^{1/4}$
+/// matching the azimuthal geometric mean of the Schur-cofactor interface singularity.
+#[inline]
+pub fn aniso_equiv_eps(m: [[f64; 3]; 3]) -> f64 {
+    let a = aniso_schur_2x2(m);
+    let det = (a[0][0] * a[1][1] - a[0][1] * a[1][0]).max(1.0e-30);
+    det.powf(0.25)
 }
 
 impl DielectricLayer {
@@ -41,11 +81,16 @@ impl DielectricLayer {
         (self.z1 - self.z0).max(0.0)
     }
 
-    /// Complex relative permittivity $\tilde{\varepsilon}_r = \varepsilon_r (1 - i \tan\delta)$
+    /// Complex relative permittivity $\tilde{\varepsilon}_r = \varepsilon_r (1 - i \tan\delta) - i \sigma / (\omega \varepsilon_0)$
     /// under the $\exp(+i\omega t)$ convention.
     #[inline]
-    pub fn complex_eps_r(&self, _freq_hz: f64) -> C64 {
-        C64::new(self.eps_r, -self.eps_r * self.tan_delta)
+    pub fn complex_eps_r(&self, freq_hz: f64) -> C64 {
+        let e_sig = if self.sigma != 0.0 && freq_hz > 0.0 && freq_hz.is_finite() {
+            self.sigma / (2.0 * std::f64::consts::PI * freq_hz * EPS0)
+        } else {
+            0.0
+        };
+        C64::new(self.eps_r, -(self.eps_r * self.tan_delta + e_sig))
     }
 }
 
@@ -64,8 +109,16 @@ pub struct LayeredStack {
     pub top_pec: bool,
     pub bot_eps_r: f64,
     pub bot_tan_delta: f64,
+    #[serde(default)]
+    pub bot_sigma: f64,
     pub top_eps_r: f64,
     pub top_tan_delta: f64,
+    #[serde(default)]
+    pub top_sigma: f64,
+    #[serde(default)]
+    pub top_eps_tensor: Option<[[f64; 3]; 3]>,
+    #[serde(default)]
+    pub bot_eps_tensor: Option<[[f64; 3]; 3]>,
     pub box_bounds: Option<([f64; 2], [f64; 2])>,
 }
 
@@ -462,6 +515,8 @@ impl LayeredStack {
                 eps_r: eps_sub,
                 mu_r: 1.0,
                 tan_delta: 0.0,
+                sigma: 0.0,
+                eps_tensor: None,
                 label: None,
                 name: "substrate".to_string(),
             }],
@@ -470,8 +525,12 @@ impl LayeredStack {
             top_pec: false,
             bot_eps_r: eff_bot,
             bot_tan_delta: 0.0,
+            bot_sigma: 0.0,
             top_eps_r: eps_top,
             top_tan_delta: 0.0,
+            top_sigma: 0.0,
+            top_eps_tensor: None,
+            bot_eps_tensor: None,
             box_bounds: None,
         }
     }
@@ -507,11 +566,20 @@ impl LayeredStack {
         (h_min, h_tot)
     }
 
-    /// Returns `true` if any layer or active semi-infinite outer region has `tan_delta > 0`.
+    /// Returns `true` if any layer or active semi-infinite outer region has `tan_delta > 0` or `sigma > 0`.
     pub fn is_lossy(&self) -> bool {
-        self.layers.iter().any(|l| l.tan_delta > 0.0)
-            || (!self.bottom_pec && self.bot_tan_delta > 0.0)
-            || (!self.top_pec && self.top_tan_delta > 0.0)
+        self.layers
+            .iter()
+            .any(|l| l.tan_delta > 0.0 || l.sigma > 0.0)
+            || (!self.bottom_pec && (self.bot_tan_delta > 0.0 || self.bot_sigma > 0.0))
+            || (!self.top_pec && (self.top_tan_delta > 0.0 || self.top_sigma > 0.0))
+    }
+
+    /// Returns `true` if any layer or active outer half-space has bulk Ohmic conductivity `sigma > 0`.
+    pub fn is_conductive(&self) -> bool {
+        self.layers.iter().any(|l| l.sigma > 0.0)
+            || (!self.bottom_pec && self.bot_sigma > 0.0)
+            || (!self.top_pec && self.top_sigma > 0.0)
     }
 
     /// Permittivity immediately below and above `z` as `(eps_below, eps_above)`.
@@ -545,15 +613,41 @@ impl LayeredStack {
     }
 
     /// Effective complex relative permittivity `0.5 * (eps_below + eps_above)` at plane `z` (`exp(+i omega t)`).
-    pub fn complex_eps_eff_at(&self, z: f64, _freq_hz: f64) -> C64 {
-        let (eb, ea) = self.adj_eps_at::<C64>(z);
-        (eb + ea).scale(0.5)
+    pub fn complex_eps_eff_at(&self, z: f64, freq_hz: f64) -> C64 {
+        let (_, h_tot) = self.scale_bounds();
+        let z_tol = 1.0e-11 * h_tot;
+        let half_space_eps = |eps_r: f64, tan_d: f64, sigma: f64| -> C64 {
+            let e_sig = if sigma != 0.0 && freq_hz > 0.0 && freq_hz.is_finite() {
+                sigma / (2.0 * std::f64::consts::PI * freq_hz * EPS0)
+            } else {
+                0.0
+            };
+            C64::new(eps_r, -(eps_r * tan_d + e_sig))
+        };
+        let eps_bot = half_space_eps(self.bot_eps_r, self.bot_tan_delta, self.bot_sigma);
+        let eps_top = half_space_eps(self.top_eps_r, self.top_tan_delta, self.top_sigma);
+        if self.layers.is_empty() {
+            return (eps_bot + eps_top).scale(0.5);
+        }
+        let mut below = eps_bot;
+        for l in &self.layers {
+            if z > l.z0 + z_tol {
+                below = l.complex_eps_r(freq_hz);
+            }
+        }
+        let mut above = eps_top;
+        for l in self.layers.iter().rev() {
+            if z < l.z1 - z_tol {
+                above = l.complex_eps_r(freq_hz);
+            }
+        }
+        (below + above).scale(0.5)
     }
 
     /// Returns a fast-path closed-form image series when `layers.len() <= 2 && !top_pec` and the
     /// stack reduces to uniform `top_eps_r` above `z_sheet` with at most one finite layer below `z_sheet`.
     pub fn try_image_series(&self) -> Option<ImageSeriesFastPath> {
-        if self.top_pec || self.layers.is_empty() || self.layers.len() > 2 {
+        if self.top_pec || self.layers.is_empty() || self.layers.len() > 2 || self.is_conductive() {
             return None;
         }
         let (_, h_tot) = self.scale_bounds();
@@ -877,10 +971,19 @@ impl LayeredStack {
         }
 
         // Initial downward projective admittances (a, b) with Y = a / b at bottom boundary.
+        let half_space_eps_c = |eps_r: f64, tan_d: f64, sigma: f64| -> C64 {
+            let e_sig = if sigma != 0.0 && freq_hz > 0.0 && freq_hz.is_finite() {
+                sigma / (omega * EPS0)
+            } else {
+                0.0
+            };
+            C64::new(eps_r, -(eps_r * tan_d + e_sig))
+        };
+        let eps_b = half_space_eps_c(self.bot_eps_r, self.bot_tan_delta, self.bot_sigma);
+        let eps_t = half_space_eps_c(self.top_eps_r, self.top_tan_delta, self.top_sigma);
         let (mut te_a_dn, mut te_b_dn) = if self.bottom_pec {
             (C64::new(1.0, 0.0), C64::new(0.0, 0.0))
         } else {
-            let eps_b = C64::new(self.bot_eps_r, -self.bot_eps_r * self.bot_tan_delta);
             let kz_b = branch_kz(eps_b.scale(k02) - C64::new(kt2, 0.0));
             let y_te_b = kz_b / C64::new(omega * MU0, 0.0);
             (y_te_b, C64::new(1.0, 0.0))
@@ -888,7 +991,6 @@ impl LayeredStack {
         let (mut tm_a_dn, mut tm_b_dn) = if self.bottom_pec {
             (C64::new(1.0, 0.0), C64::new(0.0, 0.0))
         } else {
-            let eps_b = C64::new(self.bot_eps_r, -self.bot_eps_r * self.bot_tan_delta);
             let kz_b = branch_kz(eps_b.scale(k02) - C64::new(kt2, 0.0));
             let z_tm_b = kz_b / eps_b.scale(omega * EPS0);
             (C64::new(1.0, 0.0), z_tm_b)
@@ -903,7 +1005,6 @@ impl LayeredStack {
         let (mut te_a_up, mut te_b_up) = if self.top_pec {
             (C64::new(1.0, 0.0), C64::new(0.0, 0.0))
         } else {
-            let eps_t = C64::new(self.top_eps_r, -self.top_eps_r * self.top_tan_delta);
             let kz_t = branch_kz(eps_t.scale(k02) - C64::new(kt2, 0.0));
             let y_te_t = kz_t / C64::new(omega * MU0, 0.0);
             (y_te_t, C64::new(1.0, 0.0))
@@ -911,7 +1012,6 @@ impl LayeredStack {
         let (mut tm_a_up, mut tm_b_up) = if self.top_pec {
             (C64::new(1.0, 0.0), C64::new(0.0, 0.0))
         } else {
-            let eps_t = C64::new(self.top_eps_r, -self.top_eps_r * self.top_tan_delta);
             let kz_t = branch_kz(eps_t.scale(k02) - C64::new(kt2, 0.0));
             let z_tm_t = kz_t / eps_t.scale(omega * EPS0);
             (C64::new(1.0, 0.0), z_tm_t)
@@ -1881,6 +1981,8 @@ mod tests {
                     eps_r: 1.0,
                     mu_r: 1.0,
                     tan_delta: 0.0,
+                    sigma: 0.0,
+                    eps_tensor: None,
                     label: Some(1),
                     name: "bot_vac".into(),
                 },
@@ -1890,6 +1992,8 @@ mod tests {
                     eps_r: 11.45,
                     mu_r: 1.0,
                     tan_delta: 0.0,
+                    sigma: 0.0,
+                    eps_tensor: None,
                     label: Some(2),
                     name: "si".into(),
                 },
@@ -1899,6 +2003,8 @@ mod tests {
                     eps_r: 3.9,
                     mu_r: 1.0,
                     tan_delta: 0.0,
+                    sigma: 0.0,
+                    eps_tensor: None,
                     label: Some(3),
                     name: "sio2".into(),
                 },
@@ -1908,6 +2014,8 @@ mod tests {
                     eps_r: 9.8,
                     mu_r: 1.0,
                     tan_delta: 0.0,
+                    sigma: 0.0,
+                    eps_tensor: None,
                     label: Some(4),
                     name: "alox".into(),
                 },
@@ -1917,6 +2025,8 @@ mod tests {
                     eps_r: 1.0,
                     mu_r: 1.0,
                     tan_delta: 0.0,
+                    sigma: 0.0,
+                    eps_tensor: None,
                     label: Some(5),
                     name: "top_vac".into(),
                 },
@@ -1926,8 +2036,12 @@ mod tests {
             top_pec: true,
             bot_eps_r: 1.0,
             bot_tan_delta: 0.0,
+            bot_sigma: 0.0,
             top_eps_r: 1.0,
             top_tan_delta: 0.0,
+            top_sigma: 0.0,
+            top_eps_tensor: None,
+            bot_eps_tensor: None,
             box_bounds: Some(([-2.0e-3, 2.0e-3], [-2.0e-3, 2.0e-3])),
         };
 
@@ -1986,6 +2100,8 @@ mod tests {
                 eps_r: eps,
                 mu_r: 1.0,
                 tan_delta: 1.0e-3,
+                sigma: 0.0,
+                eps_tensor: None,
                 label: Some(1),
                 name: "diel".into(),
             }],
@@ -1994,8 +2110,12 @@ mod tests {
             top_pec: true,
             bot_eps_r: 1.0,
             bot_tan_delta: 0.0,
+            bot_sigma: 0.0,
             top_eps_r: 1.0,
             top_tan_delta: 0.0,
+            top_sigma: 0.0,
+            top_eps_tensor: None,
+            bot_eps_tensor: None,
             box_bounds: None,
         };
 
@@ -2069,6 +2189,8 @@ mod tests {
                 eps_r: 2.2,
                 mu_r: 1.0,
                 tan_delta: 0.0,
+                sigma: 0.0,
+                eps_tensor: None,
                 label: Some(1),
                 name: "ptfe".into(),
             }],
@@ -2077,8 +2199,12 @@ mod tests {
             top_pec: true,
             bot_eps_r: 1.0,
             bot_tan_delta: 0.0,
+            bot_sigma: 0.0,
             top_eps_r: 1.0,
             top_tan_delta: 0.0,
+            top_sigma: 0.0,
+            top_eps_tensor: None,
+            bot_eps_tensor: None,
             box_bounds: Some(([0.0, a], [0.0, b])),
         };
         let kt_te101 = PI / a;
@@ -2115,6 +2241,8 @@ mod tests {
                     eps_r: eps1,
                     mu_r: 1.0,
                     tan_delta: 0.0,
+                    sigma: 0.0,
+                    eps_tensor: None,
                     label: Some(1),
                     name: "si".into(),
                 },
@@ -2124,6 +2252,8 @@ mod tests {
                     eps_r: eps2,
                     mu_r: 1.0,
                     tan_delta: 0.0,
+                    sigma: 0.0,
+                    eps_tensor: None,
                     label: Some(2),
                     name: "vac".into(),
                 },
@@ -2133,8 +2263,12 @@ mod tests {
             top_pec: true,
             bot_eps_r: 1.0,
             bot_tan_delta: 0.0,
+            bot_sigma: 0.0,
             top_eps_r: 1.0,
             top_tan_delta: 0.0,
+            top_sigma: 0.0,
+            top_eps_tensor: None,
+            bot_eps_tensor: None,
             box_bounds: Some(([0.0, a], [0.0, b])),
         };
 
@@ -2201,6 +2335,8 @@ mod tests {
                     eps_r: 11.45,
                     mu_r: 1.0,
                     tan_delta: 2.0e-5,
+                    sigma: 0.0,
+                    eps_tensor: None,
                     label: Some(1),
                     name: "si".into(),
                 },
@@ -2210,6 +2346,8 @@ mod tests {
                     eps_r: 3.9,
                     mu_r: 1.0,
                     tan_delta: 1.0e-3,
+                    sigma: 0.0,
+                    eps_tensor: None,
                     label: Some(2),
                     name: "oxide".into(),
                 },
@@ -2219,6 +2357,8 @@ mod tests {
                     eps_r: 1.0,
                     mu_r: 1.0,
                     tan_delta: 0.0,
+                    sigma: 0.0,
+                    eps_tensor: None,
                     label: Some(3),
                     name: "air".into(),
                 },
@@ -2228,8 +2368,12 @@ mod tests {
             top_pec: false,
             bot_eps_r: 1.0,
             bot_tan_delta: 0.0,
+            bot_sigma: 0.0,
             top_eps_r: 1.0,
             top_tan_delta: 0.0,
+            top_sigma: 0.0,
+            top_eps_tensor: None,
+            bot_eps_tensor: None,
             box_bounds: None,
         };
         let t1 = stack.static_green_table();

@@ -1835,6 +1835,7 @@ fn assemble_ibc_and_jj_3d_mixed_with_mode(
     let mut pert_ibc_tris = Vec::new();
     let mut direct_ibc_labels = Vec::new();
     let mut warnings = Vec::new();
+    let mut diag_warnings = Vec::new();
     let mut cell_sheet = vec![None; mesh.n_cells()];
 
     for &f in &pec_facets {
@@ -1867,9 +1868,11 @@ fn assemble_ibc_and_jj_3d_mixed_with_mode(
 
         let all_tri = bc_facets.iter().all(|&f| mesh.facet_type(f) == FacetType::Tri3);
         let mut edge_len_sum = 0.0_f64;
+        let mut h_min_sum = 0.0_f64;
         let mut area_tot = 0.0_f64;
         let mut edge_counts: BTreeMap<(u32, u32), usize> = BTreeMap::new();
         let mut n_tris_bc = 0usize;
+        let mut n_facets_bc = 0usize;
         for &f in &bc_facets {
             for tri in facet_tri_decomposition(mesh.facet(f)) {
                 let (p0, p1, p2) =
@@ -1887,23 +1890,27 @@ fn assemble_ibc_and_jj_3d_mixed_with_mode(
                 FacetType::Tri3 => &TRI_EDGES,
                 FacetType::Quad4 => &QUAD_EDGES,
             };
+            let mut f_min = f64::INFINITY;
             for &(i, j) in le {
                 let a = fv[i];
                 let b = fv[j];
+                f_min = f_min.min(norm3(sub3(mesh.point3(b as usize), mesh.point3(a as usize))));
                 *edge_counts.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+            if f_min.is_finite() {
+                h_min_sum += f_min;
+                n_facets_bc += 1;
             }
         }
         let h_sheet_mean = edge_len_sum / (n_tris_bc.max(1) as f64);
+        let h_min_mean = h_min_sum / (n_facets_bc.max(1) as f64);
         let perim_tot: f64 = edge_counts
             .iter()
             .filter(|(_, &cnt)| cnt == 1)
             .map(|(&(a, b), _)| norm3(sub3(mesh.point3(b as usize), mesh.point3(a as usize))))
             .sum();
-        let est_tris_across_width = if perim_tot > 0.0 && h_sheet_mean > 0.0 {
-            (2.0 * area_tot / perim_tot) / h_sheet_mean
-        } else {
-            f64::INFINITY
-        };
+        let est_cells_across_width =
+            if perim_tot > 0.0 && h_min_mean > 0.0 { (2.0 * area_tot / perim_tot) / h_min_mean } else { f64::INFINITY };
         let lambda_k = l_k_sq / MU0;
         let z_s_mag = r_s.hypot(omega_ref * l_k_sq);
         let use_perturbative = allow_perturbative
@@ -1935,13 +1942,26 @@ fn assemble_ibc_and_jj_3d_mixed_with_mode(
         }
 
         direct_ibc_labels.extend(bc.labels.iter().copied());
-        if allow_perturbative
-            && ned.order == 1
-            && ((l_k_sq > 0.0 && h_sheet_mean > 20.0 * lambda_k) || est_tris_across_width < 3.0)
-        {
-            warnings.push(format!(
-                "warning: surface_impedance in 'direct' mode at order 1 has coarse strip resolution (h_tri = {h_sheet_mean:.3e} m, L_k_sq/mu_0 = {lambda_k:.3e} m, est_tris_across_width = {est_tris_across_width:.2}); consider ibc_mode = 'perturbative' or 'auto' or order = 2"
-            ));
+        let is_coarse_strip = l_k_sq > 0.0
+            && ((ned.order == 1 && (h_sheet_mean > 20.0 * lambda_k || est_cells_across_width < 3.5))
+                || (ned.order >= 2 && est_cells_across_width < 2.0));
+        if is_coarse_strip {
+            let msg = if allow_perturbative && ned.order == 1 {
+                format!(
+                    "warning: surface_impedance in 'direct' mode at order 1 has coarse strip resolution (h_tri = {h_sheet_mean:.3e} m, h_min = {h_min_mean:.3e} m, L_k_sq/mu_0 = {lambda_k:.3e} m, est_cells_across_width = {est_cells_across_width:.2}); resolve strip/gap width with >= 4 elements or consider ibc_mode = 'perturbative' or 'auto' or order = 2"
+                )
+            } else {
+                format!(
+                    "warning: surface_impedance with L_k_sq = {l_k_sq:.3e} H/sq in 'direct' mode at order {} has coarse transverse strip resolution (est_cells_across_width = {est_cells_across_width:.2}, h_min = {h_min_mean:.3e} m); resolve strip and gap width with >= 4 elements at order 1 (>= 2 at order 2) for accurate kinetic-inductance E_t representation",
+                    ned.order
+                )
+            };
+            warnings.push(msg.clone());
+            diag_warnings.push(nyx_physics::DiagnosticWarning {
+                code: "surface_impedance_coarse_strip_mesh".into(),
+                severity: nyx_physics::DiagnosticSeverity::Warning,
+                message: msg,
+            });
         }
 
         let is_dispersive_split = split_dispersive && bc.f_ref <= 0.0 && bc.is_dispersive_eval();
@@ -2089,6 +2109,7 @@ fn assemble_ibc_and_jj_3d_mixed_with_mode(
             jj_ports,
             cell_sheet,
             warnings,
+            diag_warnings,
             dispersive_ibc_grams,
         },
         pec_facets,

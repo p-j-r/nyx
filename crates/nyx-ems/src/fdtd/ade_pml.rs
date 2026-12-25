@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 /// Outer boundary condition along one face (`-x, +x, -y, +y, -z, +z`) of the rectilinear FDTD domain.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FdtdBcFace {
     /// Convolutional Complex-Frequency-Shifted PML (`CPML`).
     Cpml {
@@ -102,6 +102,7 @@ impl FdtdBcFace {
 
 /// Six-face boundary specification `[x_minus, x_plus, y_minus, y_plus, z_minus, z_plus]`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FdtdBoundaries {
     pub faces: [FdtdBcFace; 6],
 }
@@ -630,6 +631,7 @@ impl CpmlState {
 ///
 /// Here `strength = f_k * omega_p^2` (rad^2 / s^2).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SusceptibilityPole {
     /// Resonance angular frequency `omega_0` (rad/s; `0.0` for a Drude pole).
     pub omega_0: f64,
@@ -641,6 +643,7 @@ pub struct SusceptibilityPole {
 
 /// Dispersive ADE material model attached to a 1-based domain label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DispersiveDomainSpec {
     pub eps_inf: f64,
     pub poles: Vec<SusceptibilityPole>,

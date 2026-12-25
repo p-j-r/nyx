@@ -495,6 +495,7 @@ pub enum Study {
         max_hdm_solves: usize,
         strict_prom_tol: bool,
         seed_freqs_hz: Vec<f64>,
+        store_fields_at: Vec<f64>,
         solver: String,
         blr_tol: f64,
         sweep_mode: String,
@@ -1495,11 +1496,20 @@ impl Problem {
     pub fn has_loss(&self) -> bool {
         let f_ref = self.study.reference_freq();
         self.materials.has_complex_permittivity()
+            || self.materials.has_conductive_loss()
             || self.surface_impedance.iter().any(SurfaceImpedanceBc::is_lossy)
             || self.thermo_optic_domains.values().any(ThermoOpticDomain::has_loss)
             || self.sheet_2d.iter().any(|s| s.has_loss(f_ref))
             || self.lumped_elements.iter().any(LumpedElementBc::has_loss)
             || !self.radiation.is_empty()
+    }
+
+    /// Returns a clone with bulk Ohmic conductivity `sigma` folded into imaginary permittivity
+    /// `Delta eps_r_im = sigma / (2 * pi * freq_hz * eps_0)` for fixed-frequency EM solvers.
+    pub fn with_conductive_loss_at(&self, freq_hz: f64) -> Self {
+        let mut out = self.clone();
+        out.materials = self.materials.with_conductive_loss_at(freq_hz);
+        out
     }
 
     /// Returns a fixed-point modal frequency `f_mode` (Hz) when at least one dynamic dispersive
@@ -3110,6 +3120,14 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                     )));
                 }
             }
+            let store_fields_at = sp.numbers("store_fields_at")?;
+            for &sf in &store_fields_at {
+                if !(sf > 0.0 && sf.is_finite()) {
+                    return Err(Error::invalid(format!(
+                        "driven study requires all entries of 'store_fields_at' to be positive finite numbers (got {sf})"
+                    )));
+                }
+            }
             let solver = sp.text("solver")?;
             if !DRIVEN_SOLVER_CHOICES.contains(&solver.as_str()) {
                 return Err(Error::invalid(format!(
@@ -3139,6 +3157,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
                 max_hdm_solves,
                 strict_prom_tol,
                 seed_freqs_hz,
+                store_fields_at,
                 solver,
                 blr_tol,
                 sweep_mode,

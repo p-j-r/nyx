@@ -629,9 +629,7 @@ pub fn solve_planar_stream_from_model(pm: &PlanarModel, spec: &Problem) -> Resul
         exc_idx: Option<usize>,
         is_ground_sheet: bool,
     }
-    let mut tris = Vec::with_capacity(pm.panels.len());
-    let mut cells = Vec::with_capacity(pm.panels.len() * 3);
-    let mut cell_labels = Vec::with_capacity(pm.panels.len());
+    let mut raw_tris = Vec::with_capacity(pm.panels.len());
     let mut max_lab = 0_i32;
 
     for pan in &pm.panels {
@@ -652,40 +650,189 @@ pub fn solve_planar_stream_from_model(pm: &PlanarModel, spec: &Problem) -> Resul
         max_lab = max_lab.max(lab);
         let exc_idx = pan.sheet_label.and_then(|l| label_to_exc.get(&l).copied());
         let is_ground_sheet = pan.sheet_label.is_some_and(|l| ground_sheet_labs.contains(&l));
-        tris.push(OrientedTri { v: [a, b, c], sheet_label: lab, exc_idx, is_ground_sheet });
-        cells.extend_from_slice(&[a, b, c]);
-        cell_labels.push(lab);
+        raw_tris.push(OrientedTri { v: [a, b, c], sheet_label: lab, exc_idx, is_ground_sheet });
     }
 
-    // Partition edges inside each (sheet_label) group so touching strips never erase each other's rim.
+    // M1: Detect gap-port CurrentTerminal sheets touching non-ground conductor sheets along >= 2
+    // disjoint contact chains, excise those port sheets, and merge touching conductor components.
+    let mut cond_edges: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for t in &raw_tris {
+        if t.exc_idx.is_none() && !t.is_ground_sheet {
+            for &(u, v) in &[(t.v[0], t.v[1]), (t.v[1], t.v[2]), (t.v[2], t.v[0])] {
+                cond_edges.insert((u.min(v), u.max(v)));
+            }
+        }
+    }
+    let mut exc_shared_edges: Vec<BTreeSet<(u32, u32)>> = vec![BTreeSet::new(); excitations.len()];
+    let mut exc_is_gap_port = vec![false; excitations.len()];
+    let mut gap_port_centroids = vec![[0.0_f64; 2]; excitations.len()];
+    let mut all_gap_port_edges: BTreeSet<(u32, u32)> = BTreeSet::new();
+
+    let partition_edge_chains = |edges: &BTreeSet<(u32, u32)>| -> Vec<Vec<(u32, u32)>> {
+        let mut adj: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+        for &(a, b) in edges {
+            adj.entry(a).or_default().push((a, b));
+            adj.entry(b).or_default().push((a, b));
+        }
+        let mut seen: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut chains = Vec::new();
+        for &e in edges {
+            if !seen.insert(e) {
+                continue;
+            }
+            let mut comp = vec![e];
+            let mut q = std::collections::VecDeque::from([e.0, e.1]);
+            while let Some(v) = q.pop_front() {
+                if let Some(inc) = adj.get(&v) {
+                    for &ne in inc {
+                        if seen.insert(ne) {
+                            comp.push(ne);
+                            q.push_back(ne.0);
+                            q.push_back(ne.1);
+                        }
+                    }
+                }
+            }
+            chains.push(comp);
+        }
+        chains
+    };
+
+    for (p, ex) in excitations.iter().enumerate() {
+        if ex.is_flux_loop {
+            continue;
+        }
+        let mut shared = BTreeSet::new();
+        let mut area_sum = 0.0_f64;
+        let mut cx_sum = 0.0_f64;
+        let mut cy_sum = 0.0_f64;
+        for t in &raw_tris {
+            if t.exc_idx == Some(p) {
+                let (pa, pb, pc) = (pt2(t.v[0]), pt2(t.v[1]), pt2(t.v[2]));
+                let a = 0.5 * ((pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0])).abs();
+                area_sum += a;
+                cx_sum += a * (pa[0] + pb[0] + pc[0]) / 3.0;
+                cy_sum += a * (pa[1] + pb[1] + pc[1]) / 3.0;
+                for &(u, v) in &[(t.v[0], t.v[1]), (t.v[1], t.v[2]), (t.v[2], t.v[0])] {
+                    let key = (u.min(v), u.max(v));
+                    if cond_edges.contains(&key) {
+                        shared.insert(key);
+                    }
+                }
+            }
+        }
+        if !shared.is_empty() {
+            let chains = partition_edge_chains(&shared);
+            if chains.len() < 2 {
+                return Err(format!(
+                    "planar_stream gap-port CurrentTerminal '{}' touches conductor sheet along only {} contact chain(s); expected at least 2 disjoint contact chains bridging a gap (or use FluxLoop on a closed ring)",
+                    ex.name,
+                    chains.len()
+                ));
+            }
+            exc_is_gap_port[p] = true;
+            gap_port_centroids[p] = if area_sum > 0.0 { [cx_sum / area_sum, cy_sum / area_sum] } else { [0.0, 0.0] };
+            all_gap_port_edges.extend(shared.iter().copied());
+            exc_shared_edges[p] = shared;
+        }
+    }
+
+    let mut tris = Vec::with_capacity(raw_tris.len());
+    let mut cells = Vec::with_capacity(raw_tris.len() * 3);
+    let mut cell_labels = Vec::with_capacity(raw_tris.len());
+    for t in raw_tris {
+        if let Some(p) = t.exc_idx {
+            if exc_is_gap_port[p] {
+                continue;
+            }
+        }
+        tris.push(t);
+        cells.extend_from_slice(&t.v);
+        cell_labels.push(t.sheet_label);
+    }
+    if tris.is_empty() {
+        return Err("planar_stream PlanarModel contains no conductor triangles after gap-port excision".into());
+    }
+
+    // Group non-ground conductor triangles into connected components (merging internal sheet seams).
+    let mut cond_tri_comp = vec![None::<usize>; tris.len()];
+    let mut cond_edge_tris: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+    for (ti, t) in tris.iter().enumerate() {
+        if t.exc_idx.is_none() && !t.is_ground_sheet {
+            for &(u, v) in &[(t.v[0], t.v[1]), (t.v[1], t.v[2]), (t.v[2], t.v[0])] {
+                cond_edge_tris.entry((u.min(v), u.max(v))).or_default().push(ti);
+            }
+        }
+    }
+    let mut next_comp = 0usize;
+    for start in 0..tris.len() {
+        let t = tris[start];
+        if t.exc_idx.is_some() || t.is_ground_sheet || cond_tri_comp[start].is_some() {
+            continue;
+        }
+        let cid = next_comp;
+        next_comp += 1;
+        cond_tri_comp[start] = Some(cid);
+        let mut q = std::collections::VecDeque::from([start]);
+        while let Some(ci) = q.pop_front() {
+            let ct = tris[ci];
+            for &(u, v) in &[(ct.v[0], ct.v[1]), (ct.v[1], ct.v[2]), (ct.v[2], ct.v[0])] {
+                if let Some(nbs) = cond_edge_tris.get(&(u.min(v), u.max(v))) {
+                    for &nb_i in nbs {
+                        if cond_tri_comp[nb_i].is_none() {
+                            cond_tri_comp[nb_i] = Some(cid);
+                            q.push_back(nb_i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Partition edges inside each (sheet or merged conductor component) group so touching strips never erase
+    // standalone excitation rims, while adjacent conductor sheets within a merged component drop internal seams.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum RimGroup {
+        Sheet(i32),
+        ConductorComp(usize),
+    }
     #[derive(Clone, Copy)]
     struct RimEdge {
         u: u32,
         v: u32,
         n_out: [f64; 2],
+        len: f64,
+        mid: [f64; 2],
+        group: RimGroup,
         exc_idx: Option<usize>,
         is_ground_sheet: bool,
     }
-    type EdgeOwner = (u32, u32, Option<usize>, bool);
-    let mut edge_owners: BTreeMap<(i32, u32, u32), Vec<EdgeOwner>> = BTreeMap::new();
-    for t in &tris {
+    type EdgeOwner = (u32, u32, RimGroup, Option<usize>, bool);
+    let mut edge_owners: BTreeMap<(RimGroup, u32, u32), Vec<EdgeOwner>> = BTreeMap::new();
+    for (ti, t) in tris.iter().enumerate() {
+        let group = match cond_tri_comp[ti] {
+            Some(cid) => RimGroup::ConductorComp(cid),
+            None => RimGroup::Sheet(t.sheet_label),
+        };
         for &(u, v) in &[(t.v[0], t.v[1]), (t.v[1], t.v[2]), (t.v[2], t.v[0])] {
-            let key = (t.sheet_label, u.min(v), u.max(v));
-            edge_owners.entry(key).or_default().push((u, v, t.exc_idx, t.is_ground_sheet));
+            let key = (group, u.min(v), u.max(v));
+            edge_owners.entry(key).or_default().push((u, v, group, t.exc_idx, t.is_ground_sheet));
         }
     }
     let mut rim_edges = Vec::new();
     for owners in edge_owners.values() {
         if owners.len() == 1 {
-            let (u, v, exc_idx, is_gnd) = owners[0];
+            let (u, v, group, exc_idx, is_gnd) = owners[0];
             let pu = pt2(u);
             let pv = pt2(v);
             let dx = pv[0] - pu[0];
             let dy = pv[1] - pu[1];
-            let len = dx.hypot(dy).max(1.0e-30);
+            let raw_len = dx.hypot(dy);
+            let len = raw_len.max(1.0e-30);
             // For a CCW triangle, outward right-hand normal of directed edge u->v is (dy, -dx) / len.
             let n_out = [dy / len, -dx / len];
-            rim_edges.push(RimEdge { u, v, n_out, exc_idx, is_ground_sheet: is_gnd });
+            let mid = [0.5 * (pu[0] + pv[0]), 0.5 * (pu[1] + pv[1])];
+            rim_edges.push(RimEdge { u, v, n_out, len: raw_len, mid, group, exc_idx, is_ground_sheet: is_gnd });
         }
     }
 
@@ -709,6 +856,135 @@ pub fn solve_planar_stream_from_model(pm: &PlanarModel, spec: &Problem) -> Resul
     // Classify each excitation's rim edges.
     for (p, ex) in excitations.iter().enumerate() {
         let term_lab = syn_term_base + (p as i32);
+        if exc_is_gap_port[p] {
+            let shared = &exc_shared_edges[p];
+            let mut touched_comps = BTreeSet::new();
+            let mut contact_verts = BTreeSet::new();
+            let mut port_len = 0.0_f64;
+            for re in &rim_edges {
+                if let RimGroup::ConductorComp(cid) = re.group {
+                    let k = (re.u.min(re.v), re.u.max(re.v));
+                    if shared.contains(&k) {
+                        touched_comps.insert(cid);
+                        contact_verts.insert(re.u);
+                        contact_verts.insert(re.v);
+                        port_len += re.len;
+                    }
+                }
+            }
+            if touched_comps.is_empty() {
+                return Err(format!(
+                    "planar_stream gap-port CurrentTerminal '{}' found no remaining conductor contact edges after excision",
+                    ex.name
+                ));
+            }
+            let non_port_edges: Vec<usize> = rim_edges
+                .iter()
+                .enumerate()
+                .filter_map(|(ei, re)| {
+                    if let RimGroup::ConductorComp(cid) = re.group {
+                        let k = (re.u.min(re.v), re.u.max(re.v));
+                        (touched_comps.contains(&cid) && !all_gap_port_edges.contains(&k)).then_some(ei)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut v_adj: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+            for &ei in &non_port_edges {
+                v_adj.entry(rim_edges[ei].u).or_default().push(ei);
+                v_adj.entry(rim_edges[ei].v).or_default().push(ei);
+            }
+            let mut seen_e = BTreeSet::new();
+            let mut flank_chains: Vec<Vec<usize>> = Vec::new();
+            for &start_ei in &non_port_edges {
+                if !seen_e.insert(start_ei) {
+                    continue;
+                }
+                let mut chain = vec![start_ei];
+                let mut q = std::collections::VecDeque::from([rim_edges[start_ei].u, rim_edges[start_ei].v]);
+                let mut touches_contact = false;
+                while let Some(v) = q.pop_front() {
+                    if contact_verts.contains(&v) {
+                        touches_contact = true;
+                    }
+                    if let Some(inc) = v_adj.get(&v) {
+                        for &ne in inc {
+                            if seen_e.insert(ne) {
+                                chain.push(ne);
+                                q.push_back(rim_edges[ne].u);
+                                q.push_back(rim_edges[ne].v);
+                            }
+                        }
+                    }
+                }
+                if touches_contact {
+                    flank_chains.push(chain);
+                }
+            }
+            if flank_chains.len() < 2 {
+                return Err(format!(
+                    "planar_stream gap-port CurrentTerminal '{}' found {} flanking conductor boundary chain(s); expected at least 2 separating opposing current sides",
+                    ex.name,
+                    flank_chains.len()
+                ));
+            }
+            let dx = ex.direction[0];
+            let dy = ex.direction[1];
+            let dlen = dx.hypot(dy);
+            let d_hat = if dlen > 1.0e-12 { [dx / dlen, dy / dlen] } else { [1.0, 0.0] };
+            let t_hat = [-d_hat[1], d_hat[0]];
+            let cx = gap_port_centroids[p];
+            let reg_h = (0.25 * port_len).max(1.0e-9);
+            let mut scored: Vec<(f64, Vec<usize>)> = flank_chains
+                .into_iter()
+                .map(|ch| {
+                    let score: f64 = ch
+                        .iter()
+                        .map(|&ei| {
+                            let re = &rim_edges[ei];
+                            let rx = re.mid[0] - cx[0];
+                            let ry = re.mid[1] - cx[1];
+                            let w = re.len / (rx * rx + ry * ry + reg_h * reg_h);
+                            w * (re.n_out[0] * t_hat[0] + re.n_out[1] * t_hat[1])
+                        })
+                        .sum();
+                    (score, ch)
+                })
+                .collect();
+            scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let lo_chain = scored.remove(0).1;
+            let hi_chain = scored.pop().unwrap().1;
+            for ei in hi_chain {
+                edge_labels[ei] = term_lab;
+                exc_term_counts[p] += 1;
+            }
+            for ei in lo_chain {
+                edge_labels[ei] = syn_gnd_lab;
+                gnd_count += 1;
+            }
+            for (_, rem_chain) in scored {
+                // Assign any secondary lateral branches by their local orientation sign near the gap.
+                let score_sum: f64 = rem_chain
+                    .iter()
+                    .map(|&ei| {
+                        let re = &rim_edges[ei];
+                        re.len * (re.n_out[0] * t_hat[0] + re.n_out[1] * t_hat[1])
+                    })
+                    .sum();
+                let target_lab = if score_sum >= 0.0 {
+                    exc_term_counts[p] += rem_chain.len();
+                    term_lab
+                } else {
+                    gnd_count += rem_chain.len();
+                    syn_gnd_lab
+                };
+                for ei in rem_chain {
+                    edge_labels[ei] = target_lab;
+                }
+            }
+            continue;
+        }
         let ex_edge_idxs: Vec<usize> =
             rim_edges.iter().enumerate().filter_map(|(ei, re)| (re.exc_idx == Some(p)).then_some(ei)).collect();
         if ex_edge_idxs.is_empty() {

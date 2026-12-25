@@ -300,6 +300,7 @@ fn golden_driven_3d_prom_v1() {
             max_hdm_solves: 6,
             strict_prom_tol: true,
             seed_freqs_hz: Vec::new(),
+            store_fields_at: Vec::new(),
             solver: "auto".into(),
             blr_tol: 1e-6,
             sweep_mode: "auto".into(),

@@ -2058,6 +2058,10 @@ fn named(
             (is_quasi_static_electro, &mat.optical, ctx.wavelength.filter(|&lam| lam <= 3e-4 || !has_em_section))
         {
             an.permittivity_im = None;
+            an.electrical_conductivity = None;
+            for &l in labels {
+                m.set(l, "sigma", 0.0);
+            }
             let eps_cryst = mat
                 .optical_permittivity(lambda, temp_k, [0.0; 3])
                 .map_err(|e| Error::invalid(format!("region '{region}': {e}")))?;
