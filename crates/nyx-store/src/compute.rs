@@ -223,7 +223,10 @@ pub fn derive_compute_plan(
             }
         }
         ComputeMode::Balanced => {
-            if c_eff >= 6 {
+            if hw.is_hybrid && hw.eff_cores.unwrap_or(0) >= 2 {
+                // Dedicated E-cores already absorb OS/background work, so keep all P-cores.
+                0
+            } else if c_eff >= 6 {
                 ((c_eff as f64) * 0.15).floor().max(1.0) as usize
             } else if c_eff >= 4 {
                 1
@@ -473,13 +476,22 @@ mod tests {
         assert_eq!(p4.max_concurrent_solves, 1);
 
         // 2. 6 P-core + 8 E-core (20T) / 32 GB hybrid laptop in Balanced:
-        // uses P-cores (6), reserves 1 -> 5 threads, factor capped at 5, 2 concurrent slots x 2T.
+        // uses P-cores (6), E-cores absorb OS headroom (reserve 0) -> 6 threads, factor capped at 6, 2 concurrent slots x 3T.
         let hybrid = mock_hw(20, 14, Some(6), Some(8), Some(14), 32);
         let ph = derive_compute_plan(&hybrid, None, &env);
-        assert_eq!(ph.single_job_threads, 5);
-        assert_eq!(ph.single_job_factor_threads, 5);
+        assert_eq!(ph.single_job_threads, 6);
+        assert_eq!(ph.single_job_factor_threads, 6);
+        assert_eq!(ph.reserved_os_cores, 0);
         assert!(ph.max_concurrent_solves >= 2);
         assert!(ph.max_concurrent_solves * ph.slot_threads <= ph.single_job_threads);
+
+        // 2b. Apple M4 (4 P-core + 6 E-core, 10T) / 16 GB in Balanced:
+        // E-cores absorb OS headroom so all 4 P-cores are allocated.
+        let m4 = mock_hw(10, 10, Some(4), Some(6), Some(4), 16);
+        let pm4 = derive_compute_plan(&m4, None, &env);
+        assert_eq!(pm4.single_job_threads, 4);
+        assert_eq!(pm4.single_job_factor_threads, 4);
+        assert_eq!(pm4.reserved_os_cores, 0);
 
         // 3. 16 P-core / 64 GB dual-CCX workstation (l3_domain = 8):
         // Dedicated reserves 1 -> 15T, factor capped at L3 domain 8T, allows multi-slot.
