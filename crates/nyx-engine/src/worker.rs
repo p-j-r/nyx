@@ -759,16 +759,27 @@ fn new_job_dir(job_root: Option<&Path>) -> Result<JobDir, Error> {
 fn exit_words(status: &std::process::ExitStatus, stderr: &str) -> String {
     let tail: Vec<&str> = stderr.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect();
     let tail = if tail.is_empty() { String::new() } else { format!("; it said: {}", tail.join(" / ")) };
+    let low = stderr.to_ascii_lowercase();
+    let oom_prefix = if low.contains("memory allocation of ")
+        || low.contains("allocation failed")
+        || low.contains("out of memory")
+        || low.contains("cannot allocate memory")
+        || low.contains("bad_alloc")
+    {
+        "out of memory in solver worker (try a coarser mesh, lower order, or an iterative/BLR solver); "
+    } else {
+        ""
+    };
     match status.code() {
         Some(c) => format!(
-            "exit code {c}{}{tail}",
+            "{oom_prefix}exit code {c}{}{tail}",
             if c < 0 || c as u32 >= 0xC000_0000 {
                 format!(" (0x{:08X}: the process crashed or ran out of memory)", c as u32)
             } else {
                 String::new()
             }
         ),
-        None => format!("it was ended by a signal{tail}"),
+        None => format!("{oom_prefix}it was ended by a signal{tail}"),
     }
 }
 
@@ -2017,5 +2028,16 @@ mod tests {
         assert_eq!(parse_stdin_budget_cmd("  {\"cmd\":\"budget\",\"threads\":0}\n"), Some(0));
         assert_eq!(parse_stdin_budget_cmd(r#"{"cmd":"other","threads":4}"#), None);
         assert_eq!(parse_stdin_budget_cmd("not json"), None);
+    }
+
+    #[test]
+    fn exit_words_highlights_oom_stderr() {
+        let status = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" })
+            .args(if cfg!(windows) { ["/C", "exit 3"] } else { ["-c", "exit 3"] })
+            .status()
+            .unwrap();
+        let msg = exit_words(&status, "memory allocation of 8589934592 bytes failed");
+        assert!(msg.starts_with("out of memory in solver worker"), "{msg}");
+        assert!(msg.contains("exit code 3"), "{msg}");
     }
 }

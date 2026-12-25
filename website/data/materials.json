@@ -1,5 +1,5 @@
 {
-  "count": 47,
+  "count": 54,
   "kinds": [
     "amorphous",
     "crystalline",
@@ -250,6 +250,42 @@
       ]
     },
     {
+      "id": "barium_titanate",
+      "name": "barium_titanate",
+      "kind": "crystalline",
+      "point_group": "4mm",
+      "reference_temperature": "298.15 K",
+      "density": "6020 kg/m^3",
+      "description": "Single-crystal tetragonal barium titanate BaTiO3 (4mm, Zgonik 1994 EO r51=730 / r33=28 pm/V clamped, eps_clamped perp=2180 par=56, Wemple 1968 Sellmeier) — high-Pockels / cryogenic ferroelectric EO oxide.",
+      "capabilities": [
+        "elastic",
+        "dielectric",
+        "optical",
+        "piezoelectric",
+        "electro_optic"
+      ],
+      "sources": [
+        {
+          "cite": "APPROXIMATE single-crystal tetragonal BaTiO3 room-temperature electromechanical, electro-optic, and optical baseline (Zgonik et al. 1994 / Wemple et al. 1968)"
+        },
+        {
+          "cite": "APPROXIMATE single-domain tetragonal BaTiO3 clamped and free relative permittivities at 298 K (Zgonik et al., Phys. Rev. B 50, 5941, 1994)"
+        },
+        {
+          "cite": "APPROXIMATE single-crystal tetragonal BaTiO3 constant-E stiffness C^E at 298 K (Zgonik et al., Phys. Rev. B 50, 5941, 1994 / Berlincourt & Jaffe 1958)"
+        },
+        {
+          "cite": "APPROXIMATE single-domain tetragonal BaTiO3 clamped and free linear Pockels coefficients at 633 nm (Zgonik et al., Phys. Rev. B 50, 5941, 1994)"
+        },
+        {
+          "cite": "APPROXIMATE single-crystal BaTiO3 uniaxial Sellmeier dispersion (Wemple, DiDomenico, Camlibel, J. Phys. Chem. Solids 29, 1797, 1968)"
+        },
+        {
+          "cite": "APPROXIMATE single-domain tetragonal BaTiO3 piezoelectric strain-charge coefficients at 298 K (Zgonik et al. 1994 / Berlincourt & Jaffe 1958)"
+        }
+      ]
+    },
+    {
       "id": "beta_tin_sc",
       "name": "beta_tin_sc",
       "kind": "superconductor",
@@ -408,6 +444,34 @@
         },
         {
           "cite": "APPROXIMATE single-crystal type-IIa diamond room-temperature Akhiezer acoustic viscosity tensor"
+        }
+      ]
+    },
+    {
+      "id": "fr4",
+      "name": "fr4",
+      "kind": "amorphous",
+      "point_group": "isotropic",
+      "reference_temperature": "293.15 K",
+      "density": "1850 kg/m^3",
+      "description": "Generic FR-4 woven-glass epoxy PCB laminate (eps_r=4.3, tan_delta=0.02 at 1 GHz, E=22 GPa, k=0.29 W/(m*K)) — baseline RF package/board substrate.",
+      "capabilities": [
+        "elastic",
+        "thermal",
+        "dielectric"
+      ],
+      "sources": [
+        {
+          "cite": "APPROXIMATE generic FR-4 PCB laminate mechanical, thermal, and GHz dielectric baseline (IPC-4101 / Djordjevic-Sarkar typical grade)"
+        },
+        {
+          "cite": "APPROXIMATE standard FR-4 RF relative permittivity (~4.2-4.5) and loss tangent (~0.018-0.022) at 1 GHz"
+        },
+        {
+          "cite": "APPROXIMATE generic FR-4 in-plane elastic modulus (~18-24 GPa) and effective Poisson's ratio"
+        },
+        {
+          "cite": "APPROXIMATE FR-4 through-plane/effective thermal conductivity (~0.29 W/(m*K)) and in-plane CTE"
         }
       ]
     },
@@ -761,7 +825,7 @@
           "verified": "2026-11-21"
         },
         {
-          "cite": "APPROXIMATE congruent LiNbO3 linear electro-optic Pockels tensor at 633 nm (Weis & Gaylord 1985 Table 4)"
+          "cite": "APPROXIMATE congruent LiNbO3 linear electro-optic Pockels tensor at 633 nm (Weis & Gaylord 1985 Table 4); NOTE on wavelength dispersion: 1550 nm Pockels coefficients are typically ~5-10% lower (e.g. clamped r33 ~ 26-28 pm/V, free ~ 28-30 pm/V) — override via {\"material\": \"lithium_niobate\", \"r33\": 27e-12} (SI m/V) when modeling 1550 nm dispersion explicitly"
         },
         {
           "cite": "APPROXIMATE congruent LiNbO3 second- and third-order nonlinear optical parameters (Shoji et al. 1997; DeSalvo et al. 1996)"
@@ -829,7 +893,7 @@
           "doi": "10.1063/1.1660528"
         },
         {
-          "cite": "APPROXIMATE congruent LiNbO3 linear electro-optic Pockels tensor at 633 nm (Weis & Gaylord 1985 Table 4)"
+          "cite": "APPROXIMATE congruent LiNbO3 linear electro-optic Pockels tensor at 633 nm (Weis & Gaylord 1985 Table 4); NOTE on wavelength dispersion: 1550 nm Pockels coefficients are typically ~5-10% lower (e.g. clamped r33 ~ 26-28 pm/V, free ~ 28-30 pm/V) — override via {\"material\": \"lithium_niobate\", \"r33\": 27e-12} (SI m/V) when modeling 1550 nm dispersion explicitly"
         },
         {
           "cite": "APPROXIMATE congruent LiNbO3 second- and third-order nonlinear optical parameters (Shoji et al. 1997; DeSalvo et al. 1996)"
@@ -905,7 +969,7 @@
           "verified": "2026-11-21"
         },
         {
-          "cite": "APPROXIMATE congruent LiNbO3 linear electro-optic Pockels tensor at 633 nm (Weis & Gaylord 1985 Table 4)"
+          "cite": "APPROXIMATE congruent LiNbO3 linear electro-optic Pockels tensor at 633 nm (Weis & Gaylord 1985 Table 4); NOTE on wavelength dispersion: 1550 nm Pockels coefficients are typically ~5-10% lower (e.g. clamped r33 ~ 26-28 pm/V, free ~ 28-30 pm/V) — override via {\"material\": \"lithium_niobate\", \"r33\": 27e-12} (SI m/V) when modeling 1550 nm dispersion explicitly"
         },
         {
           "cite": "APPROXIMATE congruent LiNbO3 second- and third-order nonlinear optical parameters (Shoji et al. 1997; DeSalvo et al. 1996)"
@@ -939,6 +1003,62 @@
         },
         {
           "cite": "APPROXIMATE room-temperature congruent LiNbO3 effective acoustic viscosity (order-of-magnitude GHz BAW attenuation baseline)"
+        }
+      ]
+    },
+    {
+      "id": "mold_compound",
+      "name": "mold_compound",
+      "kind": "amorphous",
+      "point_group": "isotropic",
+      "reference_temperature": "293.15 K",
+      "density": "1900 kg/m^3",
+      "description": "Silica-filled epoxy mold compound EMC (E=20 GPa, nu=0.25, rho=1900 kg/m^3, k=0.85 W/(m*K), CTE=12 ppm/K, eps_r=3.8, tan_delta=0.01) — standard IC/chiplet package encapsulant.",
+      "capabilities": [
+        "elastic",
+        "thermal",
+        "dielectric"
+      ],
+      "sources": [
+        {
+          "cite": "APPROXIMATE silica-filled epoxy mold compound (EMC) thermo-mechanical and GHz dielectric baseline (typical semiconductor packaging grade)"
+        },
+        {
+          "cite": "APPROXIMATE silica-filled epoxy mold compound GHz permittivity (~3.6-4.0) and loss tangent (~0.01) at 1 GHz"
+        },
+        {
+          "cite": "APPROXIMATE glass/silica-filled epoxy mold compound flexural/tensile modulus (~18-24 GPa) and Poisson's ratio below Tg"
+        },
+        {
+          "cite": "APPROXIMATE filled epoxy mold compound thermal conductivity (~0.7-1.0 W/(m*K)) and alpha-1 CTE (~10-14 ppm/K)"
+        }
+      ]
+    },
+    {
+      "id": "molybdenum",
+      "name": "molybdenum",
+      "kind": "metal",
+      "point_group": "isotropic",
+      "reference_temperature": "293.15 K",
+      "density": "10280 kg/m^3",
+      "description": "Polycrystalline molybdenum (Mo) at 293 K (E=329 GPa, nu=0.31, rho=10280 kg/m^3, k=138 W/(m*K), sigma=1.87e7 S/m) — standard BAW/FBAR electrode metal.",
+      "capabilities": [
+        "elastic",
+        "thermal",
+        "electrical"
+      ],
+      "sources": [
+        {
+          "cite": "APPROXIMATE polycrystalline bulk molybdenum elastic, thermal, and electrical baseline at 293 K (ASM Metals Handbook / Haynes CRC Handbook of Chemistry and Physics)"
+        },
+        {
+          "cite": "APPROXIMATE polycrystalline molybdenum VRH elastic moduli (Ledbetter & Reed / ASM Metals Handbook: E ~ 329 GPa, nu ~ 0.31)"
+        },
+        {
+          "cite": "APPROXIMATE annealed bulk molybdenum DC electrical conductivity (~53.4 nOhm*m resistivity at 293 K)"
+        },
+        {
+          "cite": "APPROXIMATE bulk molybdenum thermophysical properties at 300 K (Touloukian / CRC Handbook)"
         }
       ]
     },
@@ -1186,6 +1306,62 @@
         },
         {
           "cite": "APPROXIMATE crystalline alpha-quartz thermal properties near 300 K (anisotropic thermal conductivity 6.2 perp / 10.7 par W/(m*K) from handbook compilations)"
+        }
+      ]
+    },
+    {
+      "id": "ruthenium",
+      "name": "ruthenium",
+      "kind": "metal",
+      "point_group": "isotropic",
+      "reference_temperature": "293.15 K",
+      "density": "12370 kg/m^3",
+      "description": "Polycrystalline ruthenium (Ru) at 293 K (E=447 GPa, nu=0.30, rho=12370 kg/m^3, k=117 W/(m*K), sigma=1.41e7 S/m) — high-stiffness BAW electrode and diffusion barrier metal.",
+      "capabilities": [
+        "elastic",
+        "thermal",
+        "electrical"
+      ],
+      "sources": [
+        {
+          "cite": "APPROXIMATE polycrystalline ruthenium elastic, thermal, and electrical baseline at 293 K (Simmons & Wang / CRC Handbook)"
+        },
+        {
+          "cite": "APPROXIMATE polycrystalline ruthenium elastic moduli (Simmons & Wang VRH average: E ~ 447 GPa, nu ~ 0.30)"
+        },
+        {
+          "cite": "APPROXIMATE pure bulk ruthenium DC electrical conductivity (~71 nOhm*m resistivity at 293 K)"
+        },
+        {
+          "cite": "APPROXIMATE bulk ruthenium thermophysical properties at 300 K (CRC Handbook)"
+        }
+      ]
+    },
+    {
+      "id": "sac305_solder",
+      "name": "sac305_solder",
+      "kind": "metal",
+      "point_group": "isotropic",
+      "reference_temperature": "293.15 K",
+      "density": "7380 kg/m^3",
+      "description": "SAC305 Pb-free solder alloy (Sn-3.0Ag-0.5Cu, E=50 GPa, nu=0.36, rho=7380 kg/m^3, k=58.7 W/(m*K), sigma=7.6e6 S/m) — standard microbump/BGA interconnect.",
+      "capabilities": [
+        "elastic",
+        "thermal",
+        "electrical"
+      ],
+      "sources": [
+        {
+          "cite": "APPROXIMATE bulk Sn-3.0Ag-0.5Cu (SAC305) lead-free solder elastic, thermal, and electrical baseline at 293 K (NIST / JEDEC compilations)"
+        },
+        {
+          "cite": "APPROXIMATE as-reflowed SAC305 polycrystalline elastic modulus (~48-52 GPa at 293 K) and Poisson's ratio (~0.36)"
+        },
+        {
+          "cite": "APPROXIMATE bulk SAC305 electrical conductivity at 293 K (~13.2 uOhm*cm resistivity -> ~7.6e6 S/m)"
+        },
+        {
+          "cite": "APPROXIMATE SAC305 alloy thermophysical properties at 300 K (k ~ 58.7 W/(m*K), Cp ~ 232 J/(kg*K), CTE ~ 21.6 ppm/K)"
         }
       ]
     },
@@ -2163,6 +2339,34 @@
         },
         {
           "cite": "APPROXIMATE dirty-limit TiN thin-film thermal properties at 4 K (depends strongly on stoichiometry N/Ti and film thickness)"
+        }
+      ]
+    },
+    {
+      "id": "tungsten",
+      "name": "tungsten",
+      "kind": "metal",
+      "point_group": "isotropic",
+      "reference_temperature": "293.15 K",
+      "density": "19250 kg/m^3",
+      "description": "Polycrystalline tungsten (W) at 293 K (E=411 GPa, nu=0.28, rho=19250 kg/m^3, k=173 W/(m*K), sigma=1.89e7 S/m) — BAW SMR reflector and high-density interconnect metal.",
+      "capabilities": [
+        "elastic",
+        "thermal",
+        "electrical"
+      ],
+      "sources": [
+        {
+          "cite": "APPROXIMATE polycrystalline bulk tungsten elastic, thermal, and electrical baseline at 293 K (ASM Metals Handbook / Haynes CRC Handbook)"
+        },
+        {
+          "cite": "APPROXIMATE polycrystalline tungsten VRH elastic moduli (Featherston & Neighbours / ASM Handbook: E ~ 411 GPa, nu ~ 0.28)"
+        },
+        {
+          "cite": "APPROXIMATE pure bulk tungsten DC electrical conductivity (~52.8 nOhm*m resistivity at 293 K)"
+        },
+        {
+          "cite": "APPROXIMATE bulk tungsten thermophysical properties at 300 K (Touloukian / CRC Handbook)"
         }
       ]
     },

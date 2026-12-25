@@ -159,30 +159,57 @@ pub(crate) fn check_bcs_active_mixed(
     check_active_boundary_labels_groups(&known, bcs, extra)
 }
 
+/// Refuses conditions none of whose boundary numbers are in the mesh, naming them. A condition that keeps some of its
+/// faces (e.g. the others belong to regions left out by `active_domains`) is applied to those, and the lost numbers are
+/// reported in the progress log instead of being dropped silently (M4).
 fn check_active_boundary_labels_groups(
     known_vec: &[i32],
     bcs: &[crate::problem::Bc],
     extra: &[&[i32]],
 ) -> Result<(), String> {
     let known: BTreeSet<i32> = known_vec.iter().copied().collect();
-    let mut bad = Vec::new();
-    for grp in bcs
-        .iter()
-        .filter(|b| !matches!(b.kind, crate::problem::BcKind::InfiniteElement(_)))
-        .map(|b| b.labels.as_slice())
-        .chain(extra.iter().copied())
-    {
-        if !grp.is_empty() && !grp.iter().any(|l| known.contains(l)) {
-            bad.extend_from_slice(grp);
-        }
+    let (bad, partial) = missing_boundary_labels(
+        &known,
+        bcs.iter()
+            .filter(|b| !matches!(b.kind, crate::problem::BcKind::InfiniteElement(_)))
+            .map(|b| b.labels.as_slice())
+            .chain(extra.iter().copied()),
+    );
+    if !partial.is_empty() {
+        femcore::progress::note(format!(
+            "warning: boundary number(s) {partial:?} of a condition are not in this mesh and are ignored; the condition is applied to its remaining faces"
+        ));
     }
-    bad.sort();
-    bad.dedup();
     if bad.is_empty() {
         Ok(())
     } else {
         Err(format!("boundary number(s) {bad:?} do not exist in this mesh (it has {known_vec:?})"))
     }
+}
+
+/// Splits the labels of condition groups that are not in `known` into `(bad, partial)`: `bad` are the labels of groups
+/// none of whose labels exist, `partial` the missing labels of groups that keep at least one face.
+pub(crate) fn missing_boundary_labels<'a>(
+    known: &BTreeSet<i32>,
+    groups: impl IntoIterator<Item = &'a [i32]>,
+) -> (Vec<i32>, Vec<i32>) {
+    let (mut bad, mut partial) = (Vec::new(), Vec::new());
+    for grp in groups {
+        let missing: Vec<i32> = grp.iter().copied().filter(|l| !known.contains(l)).collect();
+        if missing.is_empty() {
+            continue;
+        }
+        if missing.len() == grp.len() {
+            bad.extend(missing);
+        } else {
+            partial.extend(missing);
+        }
+    }
+    for v in [&mut bad, &mut partial] {
+        v.sort_unstable();
+        v.dedup();
+    }
+    (bad, partial)
 }
 
 pub(crate) fn check_domain_labels_mixed(
@@ -243,4 +270,34 @@ pub(crate) fn cell_tensor_mixed(
         by_domain.insert(d, t);
     }
     Ok(mesh.cell_labels.iter().map(|l| by_domain[l]).collect())
+}
+
+#[cfg(test)]
+mod label_check_tests {
+    use super::*;
+    use crate::problem::{Bc, BcKind};
+
+    #[test]
+    fn a_condition_keeping_some_faces_passes_and_one_keeping_none_is_refused() {
+        let known = [1, 2, 3];
+        let partial = [Bc { labels: vec![2, 7, 8], kind: BcKind::Ground }];
+        let prog = femcore::progress::Progress::new();
+        {
+            let _g = femcore::progress::install(&prog);
+            assert!(check_active_boundary_labels_groups(&known, &partial, &[]).is_ok());
+        }
+        assert!(
+            prog.log().iter().any(|l| l.contains("[7, 8]") && l.contains("not in this mesh")),
+            "expected partial-face progress warning, got {:?}",
+            prog.log()
+        );
+        let none =
+            [Bc { labels: vec![2], kind: BcKind::Ground }, Bc { labels: vec![5, 6], kind: BcKind::Potential(1.0) }];
+        let err = check_active_boundary_labels_groups(&known, &none, &[]).unwrap_err();
+        assert!(err.contains("[5, 6]") && err.contains("do not exist"), "{err}");
+        let set: BTreeSet<i32> = known.iter().copied().collect();
+        let (bad, part) = missing_boundary_labels(&set, [&[2, 7, 8][..], &[5, 6][..], &[1][..]]);
+        assert_eq!(bad, vec![5, 6]);
+        assert_eq!(part, vec![7, 8]);
+    }
 }

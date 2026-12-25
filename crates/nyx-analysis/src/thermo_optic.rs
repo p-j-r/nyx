@@ -129,6 +129,8 @@ pub fn thermo_optic_with_params(mesh: &Mesh, result: &SolveResult, params: &Valu
     }
 
     let n_eff = if result.study == "modes" { sol.eigenvalue.map(|ev| ev[0]).or(sol.value) } else { None };
+    let n_g_wg = (result.study == "modes" && h_opt.is_some() && p_prop.abs() > 1e-30)
+        .then(|| (0.5 * EPS0 * u_total * C0 / p_prop.abs()).max(1e-30));
     let (n_g, n_g_source) = if let Some(ng) = params.get("n_g").and_then(Value::as_f64).filter(|&x| x > 0.0) {
         (ng, "params")
     } else if let Some(ng) = exact_num_scalar(result, &format!("n_g {}", sol_idx + 1))
@@ -144,6 +146,10 @@ pub fn thermo_optic_with_params(mesh: &Mesh, result: &SolveResult, params: &Valu
     } else {
         ((u_total / i_total).sqrt(), "rms_index_fallback")
     };
+    // Fixed-omega variational perturbation dn_eff/dT uses the non-dispersive waveguide group index
+    // n_g_wg = (c0 * eps0 / (2 * P_prop)) * int eps_r |E|^2 dA when H fields are present, whereas
+    // resonance tracking d_lambda/dT = (lambda / n_g) * dn_eff/dT divides by the full dispersive n_g.
+    let n_g_pert = n_g_wg.unwrap_or(n_g);
 
     let mut gamma_energy = BTreeMap::new();
     let mut gamma_intensity = BTreeMap::new();
@@ -167,21 +173,21 @@ pub fn thermo_optic_with_params(mesh: &Mesh, result: &SolveResult, params: &Valu
                 "dn_dT_per_k": dn_dt,
                 "gamma_energy": ge,
                 "gamma_intensity": gi,
-                "dn_eff_dT_contribution_per_k": n_g * ge * (dn_dt / n_dom),
+                "dn_eff_dT_contribution_per_k": n_g_pert * ge * (dn_dt / n_dom),
             }),
         );
     }
 
-    let dn_eff_dt = n_g * weighted_frac_dn_dt;
-    let delta_n_eff = has_dt_contrib.then(|| n_g * weighted_dt_num / u_total);
+    let dn_eff_dt = n_g_pert * weighted_frac_dn_dt;
+    let delta_n_eff = has_dt_contrib.then(|| n_g_pert * weighted_dt_num / u_total);
     let lambda_m = infer_wavelength_m(result, sol, params);
-    let d_lambda_dt = lambda_m.map(|lam| lam * weighted_frac_dn_dt);
+    let d_lambda_dt = lambda_m.map(|lam| lam * dn_eff_dt / n_g);
     let f_hz = if matches!(result.study.as_str(), "cavity" | "axisymmetric_modes" | "eigenfrequency") {
         sol.eigenvalue.map(|e| e[0]).or(sol.value).filter(|&f| f > 0.0)
     } else {
         lambda_m.map(|l| C0 / l)
     };
-    let df_dt = f_hz.map(|f| -f * weighted_frac_dn_dt);
+    let df_dt = f_hz.map(|f| -f * dn_eff_dt / n_g);
 
     Ok(json!({
         "analysis": "thermo_optic",
@@ -189,6 +195,7 @@ pub fn thermo_optic_with_params(mesh: &Mesh, result: &SolveResult, params: &Valu
         "n_eff": n_eff,
         "n_g": n_g,
         "n_g_source": n_g_source,
+        "n_g_waveguide": n_g_wg,
         "dn_eff_dT_per_k": dn_eff_dt,
         "delta_n_eff": delta_n_eff,
         "wavelength_m": lambda_m,
@@ -321,5 +328,109 @@ mod tests {
         assert!((out["dn_eff_dT_per_k"].as_f64().unwrap() - want_dn_dt).abs() < 1e-14);
         assert!((out["delta_n_eff"].as_f64().unwrap() - 10.0 * want_dn_dt).abs() < 1e-13);
         assert!((out["d_lambda_dT_m_per_k"].as_f64().unwrap() - 1.55e-6 / n_g * want_dn_dt).abs() < 1e-18);
+    }
+
+    #[test]
+    fn waveguide_mode_separates_waveguide_group_index_from_dispersive_n_g() {
+        let mut cm = CellMesh::<2>::new();
+        cm.points = vec![[0.0, 0.0], [1.0e-6, 0.0], [0.0, 1.0e-6], [1.0e-6, 1.0e-6]];
+        cm.push_cell(CellType::Quad, &[0, 1, 3, 2], 1);
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let stride = md.max_lagrange_nloc(LagrangeSpace::Order1);
+        let ex_val = 2.0_f64;
+        let hz_val = 1.5e-2_f64;
+        let z = vec![0.0; stride];
+        let eps1 = 12.0_f64;
+        let dn1 = 1.87e-4_f64;
+        let n_eff = 2.4_f64;
+        let n_g_disp = 4.191_f64;
+        let res = SolveResult {
+            physics: "ems".into(),
+            study: "modes".into(),
+            dim: 2,
+            order: 1,
+            solutions: vec![Solution {
+                label: "TE0".into(),
+                value: Some(n_eff),
+                eigenvalue: Some([n_eff, 0.0]),
+                cell_fields: vec![
+                    CellField {
+                        name: "Ex".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: vec![ex_val; stride],
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ey".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: z.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Ez".into(),
+                        unit: "V/m".into(),
+                        nloc: stride,
+                        re: z.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Hx".into(),
+                        unit: "A/m".into(),
+                        nloc: stride,
+                        re: z.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Hy".into(),
+                        unit: "A/m".into(),
+                        nloc: stride,
+                        re: z.clone(),
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                    CellField {
+                        name: "Hz".into(),
+                        unit: "A/m".into(),
+                        nloc: stride,
+                        re: vec![hz_val; stride],
+                        im: vec![],
+                        sample_order: Some(1),
+                    },
+                ],
+                ..Default::default()
+            }],
+            scalars: vec![
+                (
+                    "field frame".into(),
+                    nyx_physics::Scalar::Text(
+                        FieldFrame { lateral: 0, normal: 2, propagation: 1, left_handed: false, outside: vec![] }
+                            .to_text(),
+                    ),
+                ),
+                ("n_g 1".into(), nyx_physics::Scalar::Num(n_g_disp)),
+                ("wavelength".into(), nyx_physics::Scalar::Num(1.55e-6)),
+            ],
+            ..Default::default()
+        };
+        let params = json!({
+            "domain_names": { "1": "Core" },
+            "domain_materials": { "Core": { "eps_r": eps1, "dn_dT": dn1 } }
+        });
+        let out = thermo_optic_with_params(&Mesh::D2(cm), &res, &params).unwrap();
+        let u_tot = eps1 * ex_val * ex_val * 1e-12;
+        let p_prop = (0.5 * (-ex_val * hz_val) * 1e-12).abs();
+        let n_g_wg = 0.5 * EPS0 * u_tot * C0 / p_prop;
+        let want_dn_dt = n_g_wg * (dn1 / eps1.sqrt());
+        let want_dlam_dt = 1.55e-6 * want_dn_dt / n_g_disp;
+        assert!((out["n_g"].as_f64().unwrap() - n_g_disp).abs() < 1e-12);
+        assert!((out["n_g_waveguide"].as_f64().unwrap() - n_g_wg).abs() < 1e-12);
+        assert!((out["dn_eff_dT_per_k"].as_f64().unwrap() - want_dn_dt).abs() < 1e-14);
+        assert!((out["d_lambda_dT_m_per_k"].as_f64().unwrap() - want_dlam_dt).abs() < 1e-18);
     }
 }

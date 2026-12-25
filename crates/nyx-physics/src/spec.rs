@@ -50,11 +50,15 @@ impl MaterialAssign {
         }
     }
 
-    /// Returns the Bunge Z-X-Z Euler orientation angles in degrees (`[0.0; 3]` when omitted or inline-only).
+    /// Returns the Bunge Z-X-Z Euler orientation angles in degrees (`[0.0; 3]` when omitted or inline-only without `euler_deg`).
     pub fn euler_deg(&self) -> [f64; 3] {
         match self {
             Self::Oriented { euler_deg, .. } => *euler_deg,
             Self::Override { euler_deg: Some(e), .. } => *e,
+            Self::PropsTensor(map) => match map.get("euler_deg") {
+                Some(PropValue::Diag(e)) => *e,
+                _ => [0.0; 3],
+            },
             _ => [0.0; 3],
         }
     }
@@ -166,8 +170,21 @@ impl<'de> Deserialize<'de> for MaterialAssign {
                         MaterialAssign::Override { material, euler_deg, overrides }
                     });
                 }
-                if obj.contains_key("euler_deg") {
-                    return Err(de::Error::custom("'euler_deg' requires a 'material' name string"));
+                let inline_euler: Option<[f64; 3]> = match obj.remove("euler_deg") {
+                    Some(v) => {
+                        let angles: [f64; 3] = serde_json::from_value(v)
+                            .map_err(|e| de::Error::custom(format!("invalid inline 'euler_deg': {e}")))?;
+                        if angles.iter().any(|x| !x.is_finite()) {
+                            return Err(de::Error::custom("inline 'euler_deg' must contain 3 finite numbers"));
+                        }
+                        Some(angles)
+                    }
+                    None => None,
+                };
+                if inline_euler.is_some() && obj.is_empty() {
+                    return Err(de::Error::custom(
+                        "'euler_deg' without 'material' requires at least one inline property",
+                    ));
                 }
                 for (k, v) in &obj {
                     if v.is_string() {
@@ -176,7 +193,7 @@ impl<'de> Deserialize<'de> for MaterialAssign {
                         )));
                     }
                 }
-                if obj.values().all(Value::is_number) {
+                if inline_euler.is_none() && obj.values().all(Value::is_number) {
                     let mut props = BTreeMap::new();
                     for (k, v) in obj {
                         let num = v.as_f64().ok_or_else(|| {
@@ -191,6 +208,9 @@ impl<'de> Deserialize<'de> for MaterialAssign {
                     let pv: PropValue = serde_json::from_value(v)
                         .map_err(|e| de::Error::custom(format!("inline property '{k}' is invalid: {e}")))?;
                     tensor_props.insert(k, pv);
+                }
+                if let Some(angles) = inline_euler {
+                    tensor_props.insert("euler_deg".to_string(), PropValue::Diag(angles));
                 }
                 Ok(MaterialAssign::PropsTensor(tensor_props))
             }

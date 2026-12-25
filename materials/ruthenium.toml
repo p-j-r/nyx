@@ -1,0 +1,28 @@
+# Ruthenium (Ru): stiff high-work-function BAW electrode and seed/barrier metal.
+format = 2
+name = "ruthenium"
+description = "Polycrystalline ruthenium (Ru) at 293 K (E=447 GPa, nu=0.30, rho=12370 kg/m^3, k=117 W/(m*K), sigma=1.41e7 S/m) — high-stiffness BAW electrode and diffusion barrier metal."
+kind = "metal"
+point_group = "isotropic"
+reference_temperature = "293.15 K"
+source = { cite = "APPROXIMATE polycrystalline ruthenium elastic, thermal, and electrical baseline at 293 K (Simmons & Wang / CRC Handbook)" }
+density = "12370 kg/m^3"
+
+[elastic]
+unit = "GPa"
+E = 447.0
+nu = 0.30
+source = { cite = "APPROXIMATE polycrystalline ruthenium elastic moduli (Simmons & Wang VRH average: E ~ 447 GPa, nu ~ 0.30)" }
+
+[thermal]
+conductivity = 117.0
+conductivity_unit = "W/(m*K)"
+specific_heat = "238 J/(kg*K)"
+expansion = 6.4e-6
+expansion_unit = "1/K"
+source = { cite = "APPROXIMATE bulk ruthenium thermophysical properties at 300 K (CRC Handbook)" }
+
+[electrical]
+conductivity = 1.41e7
+conductivity_unit = "S/m"
+source = { cite = "APPROXIMATE pure bulk ruthenium DC electrical conductivity (~71 nOhm*m resistivity at 293 K)" }

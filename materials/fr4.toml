@@ -1,0 +1,29 @@
+# FR-4 epoxy-fiberglass PCB laminate: generic RF/package substrate baseline.
+format = 2
+name = "fr4"
+description = "Generic FR-4 woven-glass epoxy PCB laminate (eps_r=4.3, tan_delta=0.02 at 1 GHz, E=22 GPa, k=0.29 W/(m*K)) — baseline RF package/board substrate."
+kind = "amorphous"
+point_group = "isotropic"
+reference_temperature = "293.15 K"
+source = { cite = "APPROXIMATE generic FR-4 PCB laminate mechanical, thermal, and GHz dielectric baseline (IPC-4101 / Djordjevic-Sarkar typical grade)" }
+density = "1850 kg/m^3"
+
+[elastic]
+unit = "GPa"
+E = 22.0
+nu = 0.14
+source = { cite = "APPROXIMATE generic FR-4 in-plane elastic modulus (~18-24 GPa) and effective Poisson's ratio" }
+
+[thermal]
+conductivity = 0.29
+conductivity_unit = "W/(m*K)"
+specific_heat = "1150 J/(kg*K)"
+expansion = 1.4e-5
+expansion_unit = "1/K"
+source = { cite = "APPROXIMATE FR-4 through-plane/effective thermal conductivity (~0.29 W/(m*K)) and in-plane CTE" }
+
+[dielectric]
+eps_clamped = 4.3
+loss_tangent = 0.02
+loss_ref_freq = "1 GHz"
+source = { cite = "APPROXIMATE standard FR-4 RF relative permittivity (~4.2-4.5) and loss tangent (~0.018-0.022) at 1 GHz" }

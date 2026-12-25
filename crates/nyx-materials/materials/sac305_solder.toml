@@ -1,0 +1,28 @@
+# SAC305 lead-free solder alloy (Sn-3.0Ag-0.5Cu): flip-chip bump and SMT interconnect metal.
+format = 2
+name = "sac305_solder"
+description = "SAC305 Pb-free solder alloy (Sn-3.0Ag-0.5Cu, E=50 GPa, nu=0.36, rho=7380 kg/m^3, k=58.7 W/(m*K), sigma=7.6e6 S/m) — standard microbump/BGA interconnect."
+kind = "metal"
+point_group = "isotropic"
+reference_temperature = "293.15 K"
+source = { cite = "APPROXIMATE bulk Sn-3.0Ag-0.5Cu (SAC305) lead-free solder elastic, thermal, and electrical baseline at 293 K (NIST / JEDEC compilations)" }
+density = "7380 kg/m^3"
+
+[elastic]
+unit = "GPa"
+E = 50.0
+nu = 0.36
+source = { cite = "APPROXIMATE as-reflowed SAC305 polycrystalline elastic modulus (~48-52 GPa at 293 K) and Poisson's ratio (~0.36)" }
+
+[thermal]
+conductivity = 58.7
+conductivity_unit = "W/(m*K)"
+specific_heat = "232 J/(kg*K)"
+expansion = 2.16e-5
+expansion_unit = "1/K"
+source = { cite = "APPROXIMATE SAC305 alloy thermophysical properties at 300 K (k ~ 58.7 W/(m*K), Cp ~ 232 J/(kg*K), CTE ~ 21.6 ppm/K)" }
+
+[electrical]
+conductivity = 7.6e6
+conductivity_unit = "S/m"
+source = { cite = "APPROXIMATE bulk SAC305 electrical conductivity at 293 K (~13.2 uOhm*cm resistivity -> ~7.6e6 S/m)" }
