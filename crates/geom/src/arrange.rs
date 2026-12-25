@@ -2066,25 +2066,28 @@ pub(crate) fn edge_crosses_ray_x(ed: &Edge, curves: &[Curve], _fwd: bool, p: V2)
 /// (`+1` per upward crossing at `x > p[0]`, `-1` per downward crossing at `x > p[0]`).
 pub(crate) fn curve_winding_x(curve: &Curve, t0: f64, t1: f64, p: V2) -> i32 {
     match *curve {
-        Curve::Line { .. } => {
-            let (p0, p1) = (curve.eval(t0), curve.eval(t1));
-            if (p0[1] > p[1]) != (p1[1] > p[1]) {
-                let (pa, pb) = if p0[1] <= p1[1] { (p0, p1) } else { (p1, p0) };
-                if orient2d(pa, pb, p) > 0.0 {
-                    if p1[1] > p0[1] {
-                        1
-                    } else {
-                        -1
-                    }
-                } else {
-                    0
-                }
-            } else {
-                0
-            }
-        }
+        Curve::Line { .. } => line_winding_x(curve.eval(t0), curve.eval(t1), p),
         Curve::Circle { .. } | Curve::Ellipse { .. } => ellipse_arc_winding_x(t0, t1, curve, p),
         Curve::QuadraticBezier { .. } | Curve::CubicBezier { .. } => bezier_arc_winding_x(t0, t1, curve, p),
+    }
+}
+
+/// Signed crossing of the horizontal ray `[p[0], +inf) x {p[1]}` across the segment `p0 -> p1` (half-open in y, so a
+/// ray through a vertex shared by two segments with bitwise equal coordinates is counted exactly once).
+pub(crate) fn line_winding_x(p0: V2, p1: V2, p: V2) -> i32 {
+    if (p0[1] > p[1]) != (p1[1] > p[1]) {
+        let (pa, pb) = if p0[1] <= p1[1] { (p0, p1) } else { (p1, p0) };
+        if orient2d(pa, pb, p) > 0.0 {
+            if p1[1] > p0[1] {
+                1
+            } else {
+                -1
+            }
+        } else {
+            0
+        }
+    } else {
+        0
     }
 }
 
@@ -2243,17 +2246,6 @@ fn bezier_arc_winding_x(t0: f64, t1: f64, curve: &Curve, p: V2) -> i32 {
         prev = next;
     }
     w
-}
-
-/// Even-odd test of `p` against a loop (used to decide which outer loop a hole belongs to and for `locate`).
-pub(crate) fn point_in_loop(l: &Loop, edges: &[Edge], curves: &[Curve], p: V2) -> bool {
-    let mut inside = false;
-    for &(e, fwd) in &l.edges {
-        if edge_crosses_ray_x(&edges[e as usize], curves, fwd, p) {
-            inside = !inside;
-        }
-    }
-    inside
 }
 
 /// Evaluates an exact 2D offset of `shape` by signed `delta` (`> 0` outward, `< 0` inward) using `join`,

@@ -244,9 +244,12 @@ pub(crate) fn mixed_nodal_relations(
                     continue;
                 }
                 let es = mixed.edge_index(a, b).ok_or("source boundary facet edge missing from MixedDiscretisation")?;
-                let et = mixed
-                    .edge_index(map[&a], map[&b])
-                    .ok_or("an edge of the source boundary has no counterpart on the destination boundary (periodic meshing requires mesh size h <= period / 2)")?;
+                let et = mixed.edge_index(map[&a], map[&b]).ok_or_else(|| {
+                    format!(
+                        "periodic face triangles differ between source and destination boundary: vertices matched, edge ({}, {}) has no mapped counterpart; surface triangulations are not congruent",
+                        ekey.0, ekey.1
+                    )
+                })?;
                 for k in 0..ncomp {
                     out.push((nv + et + k * n1, nv + es + k * n1, f));
                 }
@@ -986,5 +989,36 @@ mod tests {
         let mut pairs: Vec<(usize, usize)> = rels.into_iter().map(|(d, s, _)| (s, d)).collect();
         pairs.sort_unstable();
         assert_eq!(pairs, vec![(0, 1), (2, 3), (4, 5)]);
+    }
+
+    #[test]
+    fn mixed_nodal_relations_reports_non_congruent_face_triangulation_when_vertices_match() {
+        let mut cm = CellMesh::<3>::new();
+        cm.points = vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ];
+        for t in [[0u32, 1, 3, 5], [0, 2, 3, 6], [0, 4, 5, 6], [3, 5, 6, 7], [0, 3, 5, 6]] {
+            cm.push_cell(CellType::Tet, &t, 1);
+        }
+        cm.push_facet(&[0, 3, 1], 10);
+        cm.push_facet(&[0, 2, 3], 10);
+        cm.push_facet(&[4, 5, 6], 20);
+        cm.push_facet(&[5, 7, 6], 20);
+
+        let mixed = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let dof_map = MixedLagrangeDofMap::new(&mixed, LagrangeSpace::Order2Serendipity);
+        let p = Periodic { phase: 0.3, source: vec![10], dest: vec![20] };
+        let err = mixed_nodal_relations(&mixed, &dof_map, 3, &p).unwrap_err();
+        assert!(
+            err.contains("periodic face triangles differ between source and destination boundary: vertices matched, edge (0, 3) has no mapped counterpart; surface triangulations are not congruent"),
+            "unexpected mixed_nodal_relations error: {err}"
+        );
     }
 }
