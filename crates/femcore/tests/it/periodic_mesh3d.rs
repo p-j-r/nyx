@@ -1303,3 +1303,134 @@ fn periodic_mesh_caps_h_above_half_period_with_warning() {
         g3.warnings
     );
 }
+
+/// Meshed volume of the region over its exact volume, minus one.
+fn volume_error(g: &MeshedGeom, region: &str) -> f64 {
+    let r = g
+        .eval
+        .regions()
+        .iter()
+        .position(|r| r.name == region)
+        .unwrap();
+    let id = g.labels.domains[r].id;
+    let v: f64 = (0..g.mesh.n_cells())
+        .filter(|&c| g.mesh.cell_labels[c] == id)
+        .map(|c| {
+            let v = g.mesh.cell(c);
+            let p = [0, 1, 2, 3].map(|i| pt(&g.mesh, v[i]));
+            geom::predicates::orient3d(p[0], p[1], p[2], p[3]).abs() / 6.0
+        })
+        .sum();
+    v / g.eval.regions()[r].measure - 1.0
+}
+
+/// The mirror cell of the silicon nanobeam of Chan et al. (Appl. Phys. Lett. 101, 081115, 2012), cut at the symmetry planes `x = 0` and
+/// `z = 0`: half width 264.5 nm, half thickness 110 nm, period 436 nm, an elliptical hole of 165 nm x 366 nm.
+fn nanobeam_cell(air: bool) -> Model {
+    let (w, t, a) = (264.5e-9, 110e-9, 436e-9);
+    let mut m = Model::new_3d();
+    let slab = m.box_("slab", (0.0, -a / 2.0, 0.0), (w, a / 2.0, t));
+    let hole = m.ellipse("hole", (0.0, 0.0), (183e-9, 82.5e-9), 0.0);
+    let post = m.extrude_along("post", geom::model::Axis::Z, hole, 0.0, t);
+    let beam = m.difference("beam", slab, &[post]);
+    if air {
+        let all = m.box_("all", (0.0, -a / 2.0, 0.0), (1e-6, a / 2.0, 1e-6));
+        m.overlay(&[("air", all), ("si", beam)]);
+    } else {
+        m.overlay(&[("si", beam)]);
+    }
+    m.periodic(
+        "cell",
+        Selector::parse(&format!("outer & plane(y = {:e})", -a / 2.0)).unwrap(),
+        Selector::parse(&format!("outer & plane(y = {:e})", a / 2.0)).unwrap(),
+        (0.0, a, 0.0),
+    );
+    m
+}
+
+#[test]
+fn a_periodic_slab_with_a_hole_keeps_its_volume_and_its_walls() {
+    use femcore::meshing::request::{mesh_request, MeshRequest, MesherRequest};
+    for (air, h) in [(false, 60e-9), (true, 150e-9)] {
+        let mut m = nanobeam_cell(air);
+        if air {
+            m.size(
+                "fine",
+                Selector::parse("region(si)").unwrap(),
+                Some(60e-9.into()),
+                None,
+                None,
+            );
+        }
+        let req = MeshRequest {
+            h,
+            mesher: MesherRequest::Simple,
+            ..MeshRequest::default()
+        };
+        let (g, rep) = mesh_request(&m.list, &req).unwrap();
+        assert_eq!(rep.mesher_used.as_deref(), Some("sheet3d"), "air: {air}");
+        let err = volume_error(&g, "si");
+        assert!(
+            err.abs() < 0.015,
+            "air: {air}, silicon volume off by {err:.4}"
+        );
+        assert_periodic_congruence_full(
+            &g,
+            "outer & plane(y = -218e-9)",
+            "outer & plane(y = 218e-9)",
+            [0.0, 436e-9, 0.0],
+            false,
+        );
+        // every facet of the symmetry plane x = 0 lies in it
+        let sel = g.select("outer & plane(x = 0)").unwrap();
+        for f in (0..g.mesh.n_facets()).filter(|&f| sel.contains(&g.mesh.facet_labels[f])) {
+            for &v in g.mesh.facet(f) {
+                assert!(pt(&g.mesh, v)[0].abs() < 1e-15);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_straight_mesh_that_loses_a_rim_says_so() {
+    use femcore::meshing::request::{mesh_request, MeshRequest, MesherRequest};
+    // The nanobeam cell lying on its side: the prism mesher pairs the walls of a Z stack only, so the lattice mesher takes it and chamfers
+    // the rim of the hole.
+    let (w, t, a) = (264.5e-9, 110e-9, 436e-9);
+    let mut m = Model::new_3d();
+    let slab = m.box_("slab", (0.0, 0.0, -a / 2.0), (w, t, a / 2.0));
+    let hole = m.ellipse("hole", (0.0, 0.0), (183e-9, 82.5e-9), 0.0);
+    let post = m.extrude("post", hole, 0.0, t);
+    let beam = m.difference("beam", slab, &[post]);
+    let all = m.box_("all", (0.0, 0.0, -a / 2.0), (1e-6, 1e-6, a / 2.0));
+    m.overlay(&[("air", all), ("si", beam)]);
+    m.size(
+        "fine",
+        Selector::parse("region(si)").unwrap(),
+        Some(40e-9.into()),
+        None,
+        None,
+    );
+    m.periodic(
+        "cell",
+        Selector::parse("outer & plane(z = -218e-9)").unwrap(),
+        Selector::parse("outer & plane(z = 218e-9)").unwrap(),
+        (0.0, 0.0, a),
+    );
+    let req = MeshRequest {
+        h: 100e-9,
+        mesher: MesherRequest::Simple,
+        ..MeshRequest::default()
+    };
+    let (g, rep) = mesh_request(&m.list, &req).unwrap();
+    assert_eq!(rep.mesher_used.as_deref(), Some("lattice"));
+    let err = volume_error(&g, "si");
+    assert!(err < -0.05, "silicon volume off by {err:.4}");
+    assert!(
+        rep.warnings
+            .iter()
+            .any(|w| w.contains("region 'si' meshed volume")),
+        "{:?}",
+        rep.warnings
+    );
+}
