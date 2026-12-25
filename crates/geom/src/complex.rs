@@ -1892,6 +1892,41 @@ impl Complex {
         self.check_topology3()
     }
 
+    /// Even-odd crossing of edge `e` with the ray `[p[0], +inf) x {p[1]}` (curve frame). A straight edge is tested on the
+    /// positions of its end vertices, which the edges meeting there share bit for bit: `Curve::eval` at a shared end can
+    /// differ in the last bits between the two edges, and a point level with that vertex was then counted as crossing on
+    /// one edge but not on the other, giving the wrong region (C6: holes with corners on one horizontal line lost cells
+    /// whose centroids sat exactly on that line).
+    pub(crate) fn edge_crosses_ray_x(&self, e: u32, p: V2) -> bool {
+        let ed = &self.edges[e as usize];
+        let curve = &self.curves[ed.curve as usize];
+        if matches!(curve, Curve::Line { .. }) {
+            if let (Some(a), Some(b)) = (
+                self.vertex_in_curve_frame(ed.v0, curve.eval(ed.t0)),
+                self.vertex_in_curve_frame(ed.v1, curve.eval(ed.t1)),
+            ) {
+                return crate::arrange::line_winding_x(a, b, p) != 0;
+            }
+        }
+        crate::arrange::edge_crosses_ray_x(ed, &self.curves, true, p)
+    }
+
+    /// Position of vertex `v` in the 2D curve frame, given the curve point `near` it should coincide with: vertices of a
+    /// top-level 2D complex are stored in world coordinates (`iv` maps them), those of a layer-stack overlay already in
+    /// the sweep frame. `None` when neither lies within a few tolerances of `near`.
+    fn vertex_in_curve_frame(&self, v: u32, near: V2) -> Option<V2> {
+        let vp = self.vertices.get(v as usize)?.p;
+        let iv = self.iv(vp);
+        let tol = 64.0 * self.tol.max(1e-15) + 1e-9 * near[0].abs().max(near[1].abs());
+        if (iv[0] - near[0]).hypot(iv[1] - near[1]) <= tol {
+            Some([iv[0], iv[1]])
+        } else if (vp[0] - near[0]).hypot(vp[1] - near[1]) <= tol {
+            Some([vp[0], vp[1]])
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn point_in_loop_idx(&self, l_idx: usize, p: V2) -> bool {
         let l = &self.loops[l_idx];
         let pad = self.tol.max(1e-15);
@@ -1902,8 +1937,8 @@ impl Complex {
             if let Some(Some(lbvh)) = self.bvh.loop_edge_bvhs.get(l_idx) {
                 let mut inside = false;
                 lbvh.query_ray_x(p, pad, |k| {
-                    let (e, fwd) = l.edges[k as usize];
-                    if crate::arrange::edge_crosses_ray_x(&self.edges[e as usize], &self.curves, fwd, p) {
+                    let (e, _) = l.edges[k as usize];
+                    if self.edge_crosses_ray_x(e, p) {
                         inside = !inside;
                     }
                 });
@@ -1911,17 +1946,15 @@ impl Complex {
             }
             if self.bvh.edges.item_boxes.len() == self.edges.len() {
                 let mut inside = false;
-                for &(e, fwd) in &l.edges {
-                    if self.bvh.edges.item_boxes[e as usize].overlaps_ray_x(p, pad)
-                        && crate::arrange::edge_crosses_ray_x(&self.edges[e as usize], &self.curves, fwd, p)
-                    {
+                for &(e, _) in &l.edges {
+                    if self.bvh.edges.item_boxes[e as usize].overlaps_ray_x(p, pad) && self.edge_crosses_ray_x(e, p) {
                         inside = !inside;
                     }
                 }
                 return inside;
             }
         }
-        crate::arrange::point_in_loop(l, &self.edges, &self.curves, p)
+        l.edges.iter().filter(|&&(e, _)| self.edge_crosses_ray_x(e, p)).count() % 2 == 1
     }
 
     /// Region containing `p` by testing the boundary loops (chord-flattened); agrees with `Evaluated::classify` away from the boundary.

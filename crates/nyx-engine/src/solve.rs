@@ -156,13 +156,15 @@ fn mesh_cache() -> &'static Mutex<BTreeMap<String, Weak<MeshedModel>>> {
 
 /// The key of a per-physics mesh: the hash of the canonical geometry, mesh settings and sizing (what a mesh depends on).
 pub(crate) fn physics_mesh_key(project: &Project, physics: &str, sizing: Option<&Sizing>) -> String {
+    let settings = project.mesh_for(physics);
+    let geom = crate::meshing::effective_geometry_for_mesh(project, settings);
     let v = if project.plc_assets.is_empty() {
-        serde_json::json!({ "geometry": project.geometry, "mesh": project.mesh_for(physics), "sizing": sizing })
+        serde_json::json!({ "geometry": geom.as_ref(), "mesh": settings, "sizing": sizing })
     } else {
         serde_json::json!({
-            "geometry": project.geometry,
+            "geometry": geom.as_ref(),
             "plc_assets": project.plc_assets,
-            "mesh": project.mesh_for(physics),
+            "mesh": settings,
             "sizing": sizing
         })
     };
@@ -354,6 +356,7 @@ fn solve_spec_with_inputs_opts(
     p.validate_prepared(spec, model.prepared())?;
     let mut ctx =
         build_solve_ctx_with_project(registry, model, p, spec, library, progress, done, chain_models, Some(project))?;
+    let lost_face_warnings = partial_condition_face_warnings(p, spec, model);
     ctx.prepared_mesh = Some(model.prepared().clone());
     ctx.compute_cell_fields = compute_cell_fields;
     for ex in extra_inputs {
@@ -459,6 +462,7 @@ fn solve_spec_with_inputs_opts(
     name_domains(&mut result, model);
     crate::material_warnings::finalize(&mut result, p, spec, &ctx, project.strict_material_range, pre_audit)?;
     append_mesh_warnings(&mut result, model);
+    pml_warnings.extend(lost_face_warnings);
     let (active_regions, pml_regions) = model_region_summary(model);
     if !pml_warnings.is_empty() || !active_regions.is_empty() || !pml_regions.is_empty() {
         let diag = result.diagnostics.get_or_insert_with(|| SolverDiagnostics {
@@ -504,6 +508,60 @@ fn mesh_warning_code(msg: &str) -> &'static str {
 }
 
 /// Forwards deduplicated `MeshReport` warnings from `model` into `result.diagnostics.warnings` at `Warning` severity.
+/// Boundary conditions whose selector resolves to some boundary labels that are not facets of the mesh the physics is
+/// solved on (M4: e.g. faces of regions left out by `active_domains`). The physics applies such a condition to the faces
+/// that remain, so the lost ones are named here instead of being dropped silently. A condition none of whose faces
+/// exist is refused by the physics itself.
+pub(crate) fn partial_condition_face_warnings(
+    p: &dyn nyx_physics::Physics,
+    spec: &ProblemSpec,
+    model: &MeshedModel,
+) -> Vec<DiagnosticWarning> {
+    let Ok(mixed) = model.try_mixed_mesh() else {
+        return Vec::new();
+    };
+    let known: std::collections::BTreeSet<i32> = mixed.facet_labels.iter().copied().collect();
+    if known.is_empty() {
+        return Vec::new();
+    }
+    let kinds = p.bc_kinds();
+    let names = model.boundary_name_map();
+    let mut out = Vec::new();
+    for bc in &spec.bcs {
+        let Some(d) = kinds.iter().find(|k| k.kind == bc.kind) else {
+            continue;
+        };
+        if d.applies != nyx_physics::Applies::Boundary {
+            continue;
+        }
+        let Ok(labels) = model.raw_boundaries(&bc.on) else {
+            continue;
+        };
+        let lost: Vec<i32> = labels.iter().copied().filter(|l| !known.contains(l)).collect();
+        if lost.is_empty() || lost.len() == labels.len() {
+            continue;
+        }
+        let lost_names: Vec<String> =
+            lost.iter().map(|l| names.get(l).map_or_else(|| format!("#{l}"), |n| format!("'{n}' (#{l})"))).collect();
+        let message = format!(
+            "condition '{}' on '{}' selects {} of its {} boundary face group(s) that are not in the mesh of '{}' and are ignored: {}",
+            bc.kind,
+            bc.on,
+            lost.len(),
+            labels.len(),
+            spec.physics,
+            lost_names.join(", ")
+        );
+        femcore::progress::note(format!("warning: {message}"));
+        out.push(DiagnosticWarning {
+            code: "condition_faces_not_in_mesh".into(),
+            severity: DiagnosticSeverity::Warning,
+            message,
+        });
+    }
+    out
+}
+
 pub(crate) fn append_mesh_warnings(result: &mut SolveResult, model: &MeshedModel) {
     let mesh_warnings = model.warnings();
     if mesh_warnings.is_empty() {
@@ -1170,7 +1228,7 @@ fn solve_coupled_multi_models_opts(
                     }
                 }
                 let empty_keys = BTreeSet::new();
-                crate::analyse::populate_optomechanics_options_from_specs(
+                if let Err(e) = crate::analyse::populate_optomechanics_options_from_specs(
                     registry,
                     Some(library),
                     em.as_ref(),
@@ -1182,7 +1240,11 @@ fn solve_coupled_multi_models_opts(
                     Some((heat_model.as_ref(), &temp_res)),
                     &empty_keys,
                     &mut opts,
-                );
+                ) {
+                    *captured_err.borrow_mut() = Some(e);
+                    gu.fill(f64::NAN);
+                    return;
+                }
                 let b_params = BrillouinHeatingParams {
                     pump_power_w: b_cfg.pump_power_w,
                     stokes_power_w: b_cfg.stokes_power_w,

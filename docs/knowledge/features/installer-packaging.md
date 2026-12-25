@@ -25,6 +25,7 @@ decisions:
 ## Invariants
 - Default `nyx-install` build has zero `-sys` / `wgpu` / `eframe` deps (`license_audit.rs`); optional `--features gui` builds `nyx-setup`.
 - `NYXINST1` 96-byte 8-byte-aligned PE trailer leaves Windows Authenticode certificates intact; macOS uses `.dmg` external receipts without mutating `_CodeSignature`.
+- An install that signs the macOS bundle (every bundle without a Developer ID signature) records the signed files in the manifest, so uninstall recognises and removes them; a program the user replaced is still kept unless `--force` is given.
 - Never calls `remove_dir_all` on install roots; refuses poison/symlink/overlapping roots; rolls back LIFO via `install-journal.jsonl`.
 
 ## Known Limits

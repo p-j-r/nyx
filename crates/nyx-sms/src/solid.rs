@@ -48,18 +48,34 @@ use nyx_physics::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 
+/// Refuses conditions none of whose boundary numbers are in the mesh, naming them. A condition that keeps some of its
+/// faces (e.g. the others belong to regions left out by `active_domains`) is applied to those, and the lost numbers are
+/// reported in the progress log instead of being dropped silently (M4).
 pub(crate) fn check_active_boundary_labels_groups(known_vec: &[i32], bcs: &[Bc]) -> Result<(), String> {
     let mut known: Vec<i32> = known_vec.to_vec();
     known.sort_unstable();
     known.dedup();
-    let mut bad = Vec::new();
+    let (mut bad, mut partial) = (Vec::new(), Vec::new());
     for b in bcs.iter().filter(|b| !b.kind.is_domain_condition()) {
-        if !b.labels.is_empty() && !b.labels.iter().any(|l| known.binary_search(l).is_ok()) {
-            bad.extend_from_slice(&b.labels);
+        let missing: Vec<i32> = b.labels.iter().copied().filter(|l| known.binary_search(l).is_err()).collect();
+        if missing.is_empty() {
+            continue;
+        }
+        if missing.len() == b.labels.len() {
+            bad.extend(missing);
+        } else {
+            partial.extend(missing);
         }
     }
     bad.sort_unstable();
     bad.dedup();
+    partial.sort_unstable();
+    partial.dedup();
+    if !partial.is_empty() {
+        femcore::progress::note(format!(
+            "warning: boundary number(s) {partial:?} of a condition are not in this mesh and are ignored; the condition is applied to its remaining faces"
+        ));
+    }
     if !bad.is_empty() {
         return Err(format!("boundary number(s) {bad:?} do not exist in this mesh (it has {known:?})"));
     }
@@ -122,35 +138,54 @@ fn axis_from_normal(n: [f64; 3], dim: usize) -> Result<usize, String> {
     }
 }
 
+/// What a symmetry check reports about the facet it rejects: boundary label, facet index, unit normal and centroid (`[x, 0, z]` on a 2D
+/// cross-section), so a wrong facet in a selection can be found in the mesh.
+fn facet_diag(lbl: i32, f: usize, n: [f64; 3], cen: [f64; 3]) -> String {
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    let u = if len > 0.0 { [n[0] / len, n[1] / len, n[2] / len] } else { n };
+    format!(
+        "boundary label {lbl}, facet {f}: normal ({:.6}, {:.6}, {:.6}), centroid ({:.6e}, {:.6e}, {:.6e})",
+        u[0], u[1], u[2], cen[0], cen[1], cen[2]
+    )
+}
+
 fn resolve_symmetry_bcs_with(
     dim: usize,
     bcs: &[Bc],
     n_facets: usize,
     facet_label: impl Fn(usize) -> i32,
-    mut facet_normal: impl FnMut(usize) -> [f64; 3],
+    mut facet_geom: impl FnMut(usize) -> ([f64; 3], [f64; 3]),
 ) -> Result<Vec<Bc>, String> {
+    let axis_names = ["x", "y", "z"];
     let mut out = Vec::with_capacity(bcs.len());
     for bc in bcs {
         match bc.kind {
             BcKind::Symmetry { parity } => {
                 for &lbl in &bc.labels {
-                    let mut axis: Option<usize> = None;
+                    // (axis, first facet with that axis, its normal and centroid)
+                    let mut axis: Option<(usize, usize, [f64; 3], [f64; 3])> = None;
                     for f in 0..n_facets {
                         if facet_label(f) != lbl {
                             continue;
                         }
-                        let ax = axis_from_normal(facet_normal(f), dim)?;
+                        let (n, cen) = facet_geom(f);
+                        let ax =
+                            axis_from_normal(n, dim).map_err(|e| format!("{e}: {}", facet_diag(lbl, f, n, cen)))?;
                         match axis {
-                            Some(prev) if prev != ax => {
-                                return Err(
-                                    "symmetry boundary must have a single axis-aligned normal (x, y, or z)".into()
-                                );
+                            Some((prev, f0, n0, c0)) if prev != ax => {
+                                return Err(format!(
+                                    "symmetry boundary must have a single axis-aligned normal (x, y, or z): {} is {}-normal, but {} is {}-normal",
+                                    facet_diag(lbl, f0, n0, c0),
+                                    axis_names[prev],
+                                    facet_diag(lbl, f, n, cen),
+                                    axis_names[ax]
+                                ));
                             }
-                            None => axis = Some(ax),
+                            None => axis = Some((ax, f, n, cen)),
                             _ => {}
                         }
                     }
-                    let ax = axis.ok_or_else(|| format!("symmetry boundary label {lbl} selects no facets"))?;
+                    let ax = axis.ok_or_else(|| format!("symmetry boundary label {lbl} selects no facets"))?.0;
                     let fixed = match parity {
                         SymmetryParity::Even => [ax == 0, ax == 1, ax == 2],
                         SymmetryParity::Odd => [ax != 0, ax != 1, ax != 2],
@@ -168,7 +203,7 @@ fn resolve_symmetry_bcs_with(
                             continue;
                         }
                         found = true;
-                        match axis_from_normal(facet_normal(f), dim) {
+                        match axis_from_normal(facet_geom(f).0, dim) {
                             Ok(ax) => match axis {
                                 Some(prev) if prev != ax => aligned = false,
                                 None => axis = Some(ax),
@@ -216,14 +251,17 @@ pub(crate) fn maybe_resolve_symmetry_simplex<'a>(
             if mesh.dim == 2 {
                 let p0 = mesh.point(fv[0] as usize);
                 let p1 = mesh.point(fv[1] as usize);
-                [-(p1[1] - p0[1]), 0.0, p1[0] - p0[0]]
+                ([-(p1[1] - p0[1]), 0.0, p1[0] - p0[0]], [0.5 * (p0[0] + p1[0]), 0.0, 0.5 * (p0[1] + p1[1])])
             } else {
                 let p0 = mesh.point(fv[0] as usize);
                 let p1 = mesh.point(fv[1] as usize);
                 let p2 = mesh.point(fv[2] as usize);
                 let a = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
                 let b = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-                [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+                (
+                    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]],
+                    [0, 1, 2].map(|k| (p0[k] + p1[k] + p2[k]) / 3.0),
+                )
             }
         },
     )?;
@@ -252,14 +290,21 @@ pub(crate) fn maybe_resolve_symmetry_mixed<'a>(
             if mixed.dim == 2 {
                 let p0 = mixed.point(fv[0] as usize);
                 let p1 = mixed.point(fv[1] as usize);
-                [-(p1[1] - p0[1]), 0.0, p1[0] - p0[0]]
+                ([-(p1[1] - p0[1]), 0.0, p1[0] - p0[0]], [0.5 * (p0[0] + p1[0]), 0.0, 0.5 * (p0[1] + p1[1])])
             } else {
                 let p0 = mixed.point3(fv[0] as usize);
                 let p1 = mixed.point3(fv[1] as usize);
                 let p2 = mixed.point3(fv[2] as usize);
                 let a = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
                 let b = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-                [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+                let mut cen = [0.0; 3];
+                for &v in fv.iter() {
+                    let p = mixed.point3(v as usize);
+                    for k in 0..3 {
+                        cen[k] += p[k] / fv.len() as f64;
+                    }
+                }
+                ([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]], cen)
             }
         },
     )?;
@@ -8244,4 +8289,38 @@ pub fn centroid_stress(mesh: &Discretisation, u: &[f64], c6: &[M6], plane: Plane
         });
     }
     out
+}
+
+#[cfg(test)]
+mod symmetry_diag_tests {
+    use super::*;
+
+    /// Two facets on one label: an x-normal wall facet and a horizontal facet (C3/C5: a wall label that leaked onto a floor).
+    #[test]
+    fn symmetry_rejection_names_label_facet_normal_and_centroid() {
+        let geom = |f: usize| -> ([f64; 3], [f64; 3]) {
+            match f {
+                0 => ([2.0, 0.0, 0.0], [0.0, 1e-7, 5e-8]),
+                1 => ([0.0, 0.0, -3.0], [2e-8, 0.0, 0.0]),
+                _ => ([0.0, 1.0, 0.0], [0.0; 3]),
+            }
+        };
+        let bcs = [Bc { labels: vec![7], kind: BcKind::Symmetry { parity: SymmetryParity::Even } }];
+        let label = |f: usize| if f < 2 { 7 } else { 3 };
+        let err = resolve_symmetry_bcs_with(3, &bcs, 3, label, geom).unwrap_err();
+        assert!(err.contains("single axis-aligned normal"), "{err}");
+        assert!(err.contains("boundary label 7, facet 0") && err.contains("boundary label 7, facet 1"), "{err}");
+        assert!(err.contains("normal (0.000000, 0.000000, -1.000000)"), "{err}");
+        assert!(err.contains("centroid (2.000000e-8"), "{err}");
+
+        // a tilted facet: rejected on its own, with its numbers
+        let tilted = |_f: usize| ([1.0, 0.1, 0.0], [5e-7, 1e-7, 2e-7]);
+        let err = resolve_symmetry_bcs_with(3, &bcs, 1, |_| 7, tilted).unwrap_err();
+        assert!(err.contains("must be axis-aligned") && err.contains("boundary label 7, facet 0"), "{err}");
+        assert!(err.contains("centroid (5.000000e-7, 1.000000e-7, 2.000000e-7)"), "{err}");
+
+        // a clean x wall resolves to a fixed u_x
+        let ok = resolve_symmetry_bcs_with(3, &bcs, 2, |_| 7, |_| ([-1.0, 0.0, 0.0], [0.0; 3])).unwrap();
+        assert!(matches!(ok[0].kind, BcKind::Fixed { fixed: [true, false, false], .. }));
+    }
 }

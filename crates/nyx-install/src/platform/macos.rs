@@ -198,6 +198,39 @@ pub fn ensure_bundle_metadata(app_root: &Path, version: &str) -> Result<Vec<Mani
     Ok(created)
 }
 
+/// Records of the files that signing `app` rewrote (the programs) or created (the signature), as they are now on disk. Without them the
+/// manifest keeps the digests from before signing, and uninstall takes every program for one the user has changed and leaves it.
+#[cfg(target_os = "macos")]
+fn signed_files(app: &Path, manifest: &InstallManifest) -> Result<Vec<ManifestFile>> {
+    let mut files: Vec<ManifestFile> = manifest
+        .files
+        .iter()
+        .filter(|f| f.base == FileBase::Bin)
+        .cloned()
+        .collect();
+    files.push(ManifestFile {
+        rel_path: "_CodeSignature/CodeResources".to_string(),
+        base: FileBase::Share,
+        role: FileRole::Asset,
+        size: 0,
+        blake3: String::new(),
+        mode: 0o644,
+    });
+    let mut signed = Vec::with_capacity(files.len());
+    for mut f in files {
+        let abs = match f.base {
+            FileBase::Bin => app.join("Contents/MacOS").join(&f.rel_path),
+            _ => app.join("Contents").join(&f.rel_path),
+        };
+        if abs.is_file() {
+            f.size = std::fs::metadata(&abs)?.len();
+            f.blake3 = file_blake3_hex(&abs)?;
+            signed.push(f);
+        }
+    }
+    Ok(signed)
+}
+
 #[cfg(target_os = "macos")]
 fn lsregister_bin() -> &'static str {
     "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
@@ -409,7 +442,8 @@ impl PlatformBackend for MacosBackend {
         #[allow(unused_mut)]
         let mut warnings = Vec::new();
         let app = Path::new(&manifest.install_root);
-        let added = ensure_bundle_metadata(app, &manifest.nyx_version)?;
+        #[allow(unused_mut)]
+        let mut changed = ensure_bundle_metadata(app, &manifest.nyx_version)?;
         #[cfg(target_os = "macos")]
         {
             let (has_sig, verify_ok, is_dev_id) = bundle_signature_state(app);
@@ -461,9 +495,10 @@ impl PlatformBackend for MacosBackend {
                         app.display()
                     )),
                 }
+                changed.extend(signed_files(app, manifest)?);
             }
         }
-        Ok((added, warnings))
+        Ok((changed, warnings))
     }
 
     fn prepare_uninstall_hook(

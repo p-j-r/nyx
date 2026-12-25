@@ -417,3 +417,31 @@ fn library_resilient_and_save_material_toml_work() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn wave4_packaging_and_ferroelectric_materials_evaluate_and_missing_notes_surface() {
+    let mut e = Engine::new();
+    for name in ["molybdenum", "tungsten", "ruthenium", "fr4", "mold_compound", "sac305_solder"] {
+        let desc = e.call("describe_material", &json!({ "name": name })).unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_eq!(desc["name"], name);
+        let ev = e
+            .call("evaluate_material", &json!({ "name": name, "temperature": 293.15, "frequency": 1.0e9 }))
+            .unwrap_or_else(|err| panic!("eval {name}: {err}"));
+        assert!(ev.is_object(), "{name}: {ev}");
+    }
+
+    let bto = e
+        .call("evaluate_material", &json!({ "name": "barium_titanate", "wavelength": 1.55e-6, "temperature": 298.15 }))
+        .unwrap();
+    assert!(bto["optical"].is_object(), "{bto}");
+    assert!(bto["piezoelectric"].is_object(), "{bto}");
+    assert!(bto["electro_optic"].is_object(), "{bto}");
+
+    let mut broken = Engine::new();
+    broken.library_notes.push("broken_custom.toml: expected unit for density".to_string());
+    let err_desc = broken.call("describe_material", &json!({ "name": "broken_custom" })).unwrap_err().to_string();
+    assert!(err_desc.contains("broken_custom.toml") && err_desc.contains("expected unit"), "{err_desc}");
+
+    let err_eval = broken.call("evaluate_material", &json!({ "name": "broken_custom" })).unwrap_err().to_string();
+    assert!(err_eval.contains("broken_custom.toml") && err_eval.contains("expected unit"), "{err_eval}");
+}

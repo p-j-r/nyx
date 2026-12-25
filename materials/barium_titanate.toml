@@ -1,0 +1,66 @@
+# Single-crystal tetragonal barium titanate (BaTiO3, point group 4mm): ferroelectric Pockels & piezoelectric oxide.
+format = 2
+name = "barium_titanate"
+description = "Single-crystal tetragonal barium titanate BaTiO3 (4mm, Zgonik 1994 EO r51=730 / r33=28 pm/V clamped, eps_clamped perp=2180 par=56, Wemple 1968 Sellmeier) — high-Pockels / cryogenic ferroelectric EO oxide."
+kind = "crystalline"
+point_group = "4mm"
+crystal_setting = "IEEE-1987"
+reference_temperature = "298.15 K"
+notes = "Tetragonal room-temperature phase (between 278 K and 393 K Curie point). Large orthogonal permittivity eps_perp^S >> eps_par^S and dominant shear Pockels coefficient r51 (r42); electro-optic dispersion is steeper near 633 nm than at 1550 nm."
+source = { cite = "APPROXIMATE single-crystal tetragonal BaTiO3 room-temperature electromechanical, electro-optic, and optical baseline (Zgonik et al. 1994 / Wemple et al. 1968)" }
+density = "6020 kg/m^3"
+
+[elastic]
+class = "tetragonal"
+unit = "GPa"
+c11 = 222.0
+c12 = 108.0
+c13 = 111.0
+c33 = 151.0
+c44 = 61.0
+c66 = 134.0
+source = { cite = "APPROXIMATE single-crystal tetragonal BaTiO3 constant-E stiffness C^E at 298 K (Zgonik et al., Phys. Rev. B 50, 5941, 1994 / Berlincourt & Jaffe 1958)" }
+
+[dielectric]
+eps_clamped = { perp = 2180.0, par = 56.0 }
+eps_free = { perp = 4380.0, par = 129.0 }
+source = { cite = "APPROXIMATE single-domain tetragonal BaTiO3 clamped and free relative permittivities at 298 K (Zgonik et al., Phys. Rev. B 50, 5941, 1994)" }
+
+[piezoelectric]
+form = "strain_charge"
+unit = "pC/N"
+d31 = -33.4
+d33 = 90.0
+d15 = 564.0
+source = { cite = "APPROXIMATE single-domain tetragonal BaTiO3 piezoelectric strain-charge coefficients at 298 K (Zgonik et al. 1994 / Berlincourt & Jaffe 1958)" }
+
+[electro_optic]
+wavelength = "633 nm"
+unit = "pm/V"
+source = { cite = "APPROXIMATE single-domain tetragonal BaTiO3 clamped and free linear Pockels coefficients at 633 nm (Zgonik et al., Phys. Rev. B 50, 5941, 1994)" }
+
+[electro_optic.clamped]
+r13 = 8.0
+r33 = 28.0
+r51 = 730.0
+
+[electro_optic.free]
+r13 = 19.5
+r33 = 105.0
+r51 = 1640.0
+
+[optical]
+wavelength_unit = "um"
+range = [0.42, 2.0]
+reference_temperature = "298.15 K"
+source = { cite = "APPROXIMATE single-crystal BaTiO3 uniaxial Sellmeier dispersion (Wemple, DiDomenico, Camlibel, J. Phys. Chem. Solids 29, 1797, 1968)" }
+
+[optical.ordinary]
+model = "sellmeier"
+B = [4.187]
+lambda0 = [0.223]
+
+[optical.extraordinary]
+model = "sellmeier"
+B = [4.064]
+lambda0 = [0.211]

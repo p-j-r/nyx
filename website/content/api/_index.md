@@ -6,7 +6,7 @@ template = "api.html"
 
 Every step in `nyx`—building geometry, importing GDSII layouts, meshing, running sweeps, quantising superconducting circuits, or exporting HDF5 files—calls one command registered in `Engine::catalog()` (`crates/nyx-engine`).
 
-The catalog currently defines **155 commands** (`b3:f4fdab528df0c454fb0684741f52d5e4`), each backed by a JSON Schema and a generated reference page in `docs/api/`. Because the desktop window, `*.nys` scripts (`nyx-script`), JSON command lists (`nyx run`), and the MCP server (`nyx-mcp`) all route through `Engine::call`, interactive GUI work replays identically in headless automation.
+The catalog currently defines **155 commands** (`b3:133109c35504b38346ce3d7af51c9c7b`), each backed by a JSON Schema and a generated reference page in `docs/api/`. Because the desktop window, `*.nys` scripts (`nyx-script`), JSON command lists (`nyx run`), and the MCP server (`nyx-mcp`) all route through `Engine::call`, interactive GUI work replays identically in headless automation.
 
 ## Inspecting the Catalog from the Terminal
 

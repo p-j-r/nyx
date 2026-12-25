@@ -345,6 +345,12 @@ impl Parser<'_> {
                     "bare identifier '{bare}' is not a valid selector; did you mean name({bare}) or tag({bare})?"
                 ));
             }
+            if word.eq_ignore_ascii_case("exterior") {
+                return bad(
+                    "bare identifier 'exterior' is not a valid selector (use 'outer' for exterior boundaries; valid terms: outer, name(...), tag(...), region(...), boundary(...), creases(...), interface(...), from(...), kind(...), radius(...), area(...), plane(...), normal(...), extreme(...), in_box(...), adjacent(...), sharp(...), id(...))"
+                        .to_string(),
+                );
+            }
             return bad(format!(
                 "bare identifier '{word}' is not a valid selector; did you mean region({word}), name({word}), or tag({word})?"
             ));
@@ -523,7 +529,12 @@ impl Parser<'_> {
                         .map_err(|_| GeomError(format!("id(...) needs an integer, found '{}'", args[0])))?,
                 )
             }
-            o => return bad(format!("unknown selector term '{o}'")),
+            o => {
+                let valid = "outer, name(...), tag(...), region(...), boundary(...), creases(...), interface(...), from(...), kind(...), radius(...), area(...), plane(...), normal(...), extreme(...), in_box(...), adjacent(...), sharp(...), id(...)";
+                let hint =
+                    if o.eq_ignore_ascii_case("exterior") { " (use 'outer' for exterior boundaries)" } else { "" };
+                return bad(format!("unknown selector term '{o}'{hint}; valid terms: {valid}"));
+            }
         })
     }
 }
@@ -2409,5 +2420,15 @@ mod tests {
         m2f.overlay(&[("rr2", rr2)]);
         let ev2f = m2f.eval(Tier::Complex).unwrap();
         assert!(ev2f.resolve(&Selector::parse("sharp(1)").unwrap()).unwrap().set.ids.is_empty());
+    }
+
+    #[test]
+    fn exterior_selector_errors_suggest_outer_and_list_valid_terms() {
+        let e1 = Selector::parse("exterior").unwrap_err().to_string();
+        assert!(e1.contains("'outer'") && e1.contains("name(...)"), "{e1}");
+        let e2 = Selector::parse("exterior(1)").unwrap_err().to_string();
+        assert!(e2.contains("'outer'") && e2.contains("outer, name(...)"), "{e2}");
+        let e3 = Selector::parse("bogus_term(1)").unwrap_err().to_string();
+        assert!(e3.contains("outer, name(...)"), "{e3}");
     }
 }

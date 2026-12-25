@@ -50,6 +50,9 @@ jobs:
     timeout-minutes: 180
     env:
       PROFILE_ARGS: ${{ github.event_name == 'pull_request' && '--profile ci' || '--release' }}
+      # Every test call below names the same packages and picks its tests by name. `cargo test -p <package>` would resolve the features of
+      # shared dependencies for that package alone, and compile faer, femcore and the solvers again for each new set.
+      CRATES: --workspace --exclude nyx
     strategy:
       fail-fast: false
       matrix:
@@ -217,43 +220,36 @@ jobs:
           cargo check ${PROFILE_ARGS} -p femcore -p nyx-ems -p nyx-engine -p nyx --features gpu
           cargo check ${PROFILE_ARGS} -p nyx-install --features gui
 
+      - name: Build the Tier 1 tests and the programs they start (nyx-script worker, nyx-worker, nyx-mcp, fake_mcp)
+        if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test ${PROFILE_ARGS} ${CRATES} --no-run --lib --test it --test linalg --test contracts --test contract --test layering
+          cargo build ${PROFILE_ARGS} ${CRATES} --example fake_mcp
+
       - name: Fast [profile.ci] solver canary (dfs/sms/ems closed forms)
         if: github.event_name == 'pull_request' && steps.changes.outputs.rust == 'true'
         shell: bash
         run: |
-          cargo test ${PROFILE_ARGS} -p nyx-dfs --test it -- vvuq_closed_forms::
-          cargo test ${PROFILE_ARGS} -p nyx-sms --test it -- vvuq_closed_forms::
-          cargo test ${PROFILE_ARGS} -p nyx-ems --test it -- closed_forms::
-
-      - name: Build nyx-script worker, nyx-worker & nyx-connect fake_mcp binaries
-        if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
-        shell: bash
-        run: |
-          cargo build ${PROFILE_ARGS} -p nyx-script -p nyx-engine --bins
-          cargo build ${PROFILE_ARGS} -p nyx-connect --example fake_mcp
+          cargo test ${PROFILE_ARGS} ${CRATES} --test it -- closed_forms::
 
       - name: Layering, contracts, API docs, path_guard, format, h5 & vvuq_report
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         shell: bash
         run: |
-          cargo test ${PROFILE_ARGS} -p nyx-engine --test layering --test contracts
-          cargo test ${PROFILE_ARGS} -p nyx-engine --test it -- geomdesc:: api_docs:: path_guard:: format:: vvuq_phase5_report:: h5::
-          cargo test ${PROFILE_ARGS} -p femcore --test contracts
-          cargo test ${PROFILE_ARGS} -p femcore --test it -- linalg_contract:: material_contract::
-          cargo test ${PROFILE_ARGS} -p geom -p nyx-physics -p nyx-dfs -p nyx-sms -p nyx-ems -p nyx-store -p nyx-mcp -p nyx-connect -p nyx-install --test contracts
-          cargo test ${PROFILE_ARGS} -p nyx-script --test contract
+          set -euo pipefail
+          cargo test ${PROFILE_ARGS} ${CRATES} --test layering --test contracts --test contract
+          cargo test ${PROFILE_ARGS} ${CRATES} --test it -- geomdesc:: api_docs:: path_guard:: format:: vvuq_phase5_report:: h5:: linalg_contract:: material_contract::
 
       - name: Engine RPC, worker pool, stub parity & live Python RPC integration tests
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          cargo test ${PROFILE_ARGS} -p femcore --lib -- symbolic_cache
-          cargo test ${PROFILE_ARGS} -p nyx-engine --lib -- slice_grid cooperative_cancel rpc_ parse_worker_args
-          cargo test ${PROFILE_ARGS} -p nyx-engine --test it -- worker:: fr40_optimize::
-          cargo test ${PROFILE_ARGS} -p nyx-engine --test it -- worker_crash::
-          cargo test ${PROFILE_ARGS} -p nyx-script --test it -- stub python_client_stub
-          cargo build ${PROFILE_ARGS} -p nyx-mcp --bin nyx-mcp
+          cargo test ${PROFILE_ARGS} ${CRATES} --lib -- symbolic_cache slice_grid cooperative_cancel rpc_ parse_worker_args material_fetch
+          cargo test ${PROFILE_ARGS} ${CRATES} --test it -- worker:: fr40_optimize:: stub
+          cargo test ${PROFILE_ARGS} ${CRATES} --test it -- worker_crash::
           NYX_REQUIRE_RPC_BIN=1 PYTHONPATH=python/src python -m unittest discover -s python/tests/integration -v
 
       - name: Website site-prep validation (--check)
@@ -264,18 +260,10 @@ jobs:
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         shell: bash
         run: |
+          set -euo pipefail
           python tools/vvuq_telemetry.py --dry-run
-          cargo test ${PROFILE_ARGS} -p nyx-analysis --test it -- circuit_vvuq:: macromodel_vf:: pce_sobol::
-          cargo test ${PROFILE_ARGS} -p nyx-engine --lib material_fetch
-          cargo test ${PROFILE_ARGS} -p geom --test it -- props:: gds:: fuzz_gds::
-          cargo test ${PROFILE_ARGS} -p nyx-sms --test it -- finite_guard:: prestressed_modal:: degenerate_subgradient:: piezo_adjoints::
-          cargo test ${PROFILE_ARGS} -p nyx-dfs --test it -- finite_guard:: heat_bdf2_order:: conduction_adjoint::
-          cargo test ${PROFILE_ARGS} -p nyx-ems --test it -- finite_guard:: degenerate_subgradient:: dispersive_qnm::
-          cargo test ${PROFILE_ARGS} -p nyx-storage --test it -- fuzz_nyx_storage::
-          cargo test ${PROFILE_ARGS} -p nyx-script --test it -- fuzz_script_trace::
-          cargo test ${PROFILE_ARGS} -p nyx-mcp --test it -- fuzz_mcp_framing::
-          cargo test ${PROFILE_ARGS} -p femcore --test linalg -- nleigs
-          cargo test ${PROFILE_ARGS} -p nyx-engine --test it -- fuzz_path_and_archive:: dwr_amr:: phase4_macromodel_pce::
+          cargo test ${PROFILE_ARGS} ${CRATES} --test linalg -- nleigs
+          cargo test ${PROFILE_ARGS} ${CRATES} --test it -- circuit_vvuq:: macromodel_vf:: pce_sobol:: props:: gds:: finite_guard:: prestressed_modal:: degenerate_subgradient:: piezo_adjoints:: heat_bdf2_order:: conduction_adjoint:: dispersive_qnm:: fuzz_nyx_storage:: fuzz_script_trace:: fuzz_mcp_framing:: fuzz_path_and_archive:: dwr_amr:: phase4_macromodel_pce::
 
   tier2_pr_merge:
     name: "Tier 2: Workspace & Parity (${{ matrix.os }}, ${{ matrix.shard }})"

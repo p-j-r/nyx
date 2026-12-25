@@ -529,7 +529,8 @@ impl Physics for Dfs {
                 "Newton cooling to an outside temperature (heat transfer).",
                 vec![
                     ParamDesc::number("h", "Heat transfer coefficient", "W/(m^2 K)", 10.0, ""),
-                    ParamDesc::number("t_ext", "Outside temperature", "K", 293.15, ""),
+                    ParamDesc::number("t_ext", "Outside temperature", "K", 293.15, "ambient temperature (alias: t_ambient)"),
+                    ParamDesc::number("t_ambient", "Ambient temperature", "K", 293.15, "optional alias for t_ext"),
                 ],
             ),
             b(

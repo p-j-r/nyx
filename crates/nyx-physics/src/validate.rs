@@ -123,6 +123,34 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
         }
         Ok(())
     };
+    let is_eo_coeff_key = |name: &str| -> bool {
+        p.id() == "ems"
+            && matches!(
+                name,
+                "r11"
+                    | "r_11"
+                    | "r13"
+                    | "r_13"
+                    | "r22"
+                    | "r_22"
+                    | "r33"
+                    | "r_33"
+                    | "r41"
+                    | "r_41"
+                    | "r42"
+                    | "r_42"
+                    | "r51"
+                    | "r_51"
+            )
+    };
+    let check_eo_si_range = |region: &str, name: &str, v: f64| -> Result<(), Error> {
+        if is_eo_coeff_key(name) && v.abs() > 1.0e-6 {
+            return Err(Error::invalid(format!(
+                "region '{region}': electro-optic coefficient '{name}' = {v} exceeds 1e-6 m/V; inline electro-optic coefficients must be in SI units (m/V, e.g. 30.9e-12 for 30.9 pm/V), not pm/V"
+            )));
+        }
+        Ok(())
+    };
     let validate_tensor_map = |region: &str,
                                map: &std::collections::BTreeMap<String, crate::spec::PropValue>|
      -> Result<(), Error> {
@@ -132,6 +160,19 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
             map.contains_key("gyrotropy") || map.contains_key("gyro_e"),
         )?;
         for (name, v) in map {
+            if name == "euler_deg" {
+                let PropValue::Diag(angles) = v else {
+                    return Err(Error::invalid(format!(
+                        "region '{region}': 'euler_deg' must be [alpha, beta, gamma] in degrees"
+                    )));
+                };
+                if angles.iter().any(|x| !x.is_finite()) {
+                    return Err(Error::invalid(format!(
+                        "region '{region}': 'euler_deg' must contain 3 finite numbers"
+                    )));
+                }
+                continue;
+            }
             let desc_kind = if is_aux_em_tensor(name) {
                 PropKind::Tensor
             } else if let Some(desc) = props.iter().find(|d| &d.name == name) {
@@ -158,6 +199,7 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
                             "region '{region}': property '{name}' is not a finite number"
                         )));
                     }
+                    check_eo_si_range(region, name, *x)?;
                     if matches!(name.as_str(), "loss_tangent" | "tan_delta") && *x < 0.0 {
                         return Err(Error::invalid(format!(
                             "region '{region}': property '{name}' must be non-negative, got {x}"
@@ -287,6 +329,7 @@ pub fn validate_spec(p: &dyn Physics, spec: &ProblemSpec) -> Result<(), Error> {
                             "region '{region}': property '{name}' is not a finite number"
                         )));
                     }
+                    check_eo_si_range(region, name, *v)?;
                     if matches!(name.as_str(), "loss_tangent" | "tan_delta") && *v < 0.0 {
                         return Err(Error::invalid(format!(
                             "region '{region}': property '{name}' must be non-negative, got {v}"
