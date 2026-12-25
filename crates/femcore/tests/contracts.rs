@@ -412,6 +412,107 @@ fn mesh_fmsh_round_trip_and_version() {
     assert!(fmsh::decode::<3>(&bytes).is_err());
 }
 
+#[test]
+fn mesh_cell_v2_model_matches_the_exemplar() {
+    use femcore::mesh::cells::CellType;
+    let shapes = [
+        CellType::Tri,
+        CellType::Quad,
+        CellType::Tet,
+        CellType::Prism,
+        CellType::Hex,
+    ];
+    let cell_types: Vec<Value> = shapes
+        .iter()
+        .map(|t| {
+            let order = match t {
+                CellType::Tri | CellType::Quad => "counter-clockwise",
+                CellType::Tet => "(v1 - v0, v2 - v0, v3 - v0) right-handed",
+                CellType::Prism => "base triangle 0..2, top triangle 3..5 above it, (0,1,2,3) right-handed",
+                CellType::Hex => "bottom quadrilateral 0..3 counter-clockwise seen from the top, top quadrilateral 4..7 above it",
+            };
+            json!({ "name": format!("{t:?}").to_lowercase(), "code": t.code(), "nodes": t.nv(), "dim": t.dim(), "node_order": order, "faces": t.faces().iter().map(|f| f.to_vec()).collect::<Vec<_>>() })
+        })
+        .collect();
+    let got = json!({
+        "model": "femcore::mesh::cells::CellMesh<D>, D = 2 or 3",
+        "arrays": ["points [D]", "types", "offsets", "conn", "label", "facet_offsets", "facet_conn", "facet_label"],
+        "label_base": { "domains": 1, "boundaries": 1, "exterior": 0 },
+        "boundary_facets": { "2d": "2 nodes", "3d": "3 nodes (triangle) or 4 nodes (quadrilateral, counter-clockwise)" },
+        "curved_nodes": "edge_nodes: Vec<(sorted vertex pair, position)> sorted by pair, empty by default; an edge not listed is straight, its mid-edge node is the midpoint (ADR 82, amends ADR 18)",
+        "quad_face_nodes": "Vec<(canonical_quad_face, position)> sorted by key, empty by default",
+        "qp_edges": "Vec<[u32; 2]> sorted vertex pairs for Barsoum quarter-point edges, empty by default",
+        "ho_geom": {
+            "type": "Option<HighOrderGeom<D>> (None for p <= 2)",
+            "max_order": "u8 in 1..=MAX_HP_ORDER (8)",
+            "edge_nodes": "Vec<([a, b], order, Vec<[f64; D]>)> sorted by [a, b] (a < b), order - 1 interior GLL nodes along a -> b",
+            "tri_face_nodes": "Vec<(sorted_tri_key, order, Vec<[f64; D]>)> sorted by key, (order - 1)(order - 2) / 2 Blyth-Pozrikidis GLL-barycentric interior nodes",
+            "quad_face_nodes": "Vec<(canonical_quad_face, order, Vec<[f64; D]>)> sorted by key, (order - 1)^2 tensor-product interior GLL nodes",
+            "cell_nodes": "Vec<(cell_id, order, Vec<[f64; D]>)> sorted by cell_id in cell_interior_ref_nodes order"
+        },
+        "cell_types": cell_types,
+        "file": {
+            "format": ".fmsh",
+            "version": 4,
+            "readable_versions": [2, 3, 4],
+            "write_policy": "v2 for straight meshes, v3 for order-2 curved/qp metadata (ho_geom empty), v4 when non-empty ho_geom is present"
+        },
+        "solver_view": {
+            "mixed": "MixedDiscretisation::from_cell_mesh(&CellMesh<D>) (native Tri/Quad/Tet/Prism/Hex, edges, faces, ho_geom, unknown numbering)",
+            "simplex_only": "SimplexMesh::from_cells(&CellMesh<D>) (strict pure Tri/Tet; refuses Quad/Prism/Hex and Quad4 facets)",
+            "vertices": "original ids unchanged, no split vertices added",
+            "labels": "copied"
+        }
+    });
+    check_exemplar_value("mesh_cells.v2.json", &got);
+}
+
+#[test]
+fn mesh_fmsh_v4_round_trip_and_version() {
+    use femcore::hp::geom::{edge_interior_nodes_01, quad_face_interior_nodes_01};
+    use femcore::mesh::cells::{CellMesh, CellType, HighOrderGeom};
+    use femcore::mesh::io::fmsh;
+    let mut m = CellMesh::<3>::new();
+    m.points = vec![
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+        [0.0, 1.0, 1.0],
+    ];
+    m.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+    m.push_facet(&[0, 3, 2, 1], 1);
+    let te = edge_interior_nodes_01(4);
+    let quv = quad_face_interior_nodes_01(4);
+    let mut ho = HighOrderGeom::<3>::default();
+    ho.edge_nodes.push((
+        [0, 1],
+        4,
+        te.iter().map(|&t| [t, 0.02 * t * (1.0 - t), 0.0]).collect(),
+    ));
+    ho.quad_face_nodes.push((
+        [0, 1, 2, 3],
+        4,
+        quv.iter()
+            .map(|&[u, v]| [u, v, -0.02 * u * (1.0 - u) * v * (1.0 - v)])
+            .collect(),
+    ));
+    m.set_ho_geom(ho);
+
+    let bytes = fmsh::encode(&m);
+    assert_eq!(&bytes[..4], b"FMSH");
+    assert_eq!(bytes[4], 4, "ho_geom meshes emit .fmsh version 4");
+    assert_eq!(bytes[5], 3);
+    let back = fmsh::decode::<3>(&bytes).unwrap();
+    assert_eq!(fmsh::encode(&back), bytes);
+    assert_eq!(back.ho_geom, m.ho_geom);
+    assert_eq!(back.canonical_digest(), m.canonical_digest());
+    assert_eq!(back.geom_order(), 4);
+}
+
 // ---------------------------------------------------------------------------------------------------------------- kernel_stages
 
 #[test]
@@ -786,6 +887,7 @@ fn mesh_request_and_report_match_their_exemplars_and_schemas() {
         pml_mode: PmlModeRequest::Structured,
         structured_pml: None,
         curved: false,
+        geom_order: None,
         gap_cells: None,
         z_coarsen: false,
         max_cells: None,

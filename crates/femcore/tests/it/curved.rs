@@ -317,6 +317,7 @@ fn sheet3d_circular_disk_curved_mid_edge_nodes_converge_area_and_stay_positive_j
         structured_pml: None,
         waves: None,
         curved: true,
+        geom_order: None,
         gap_cells: None,
         z_coarsen: false,
         max_cells: None,

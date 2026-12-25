@@ -6,6 +6,7 @@
 //! and global `C^0` DOF numbering (`MixedLagrangeDofMap`).
 
 use crate::fem::{assemble_parallel, quad_rule, quad_rule_collapsed};
+use crate::hp::geom::EntityGeomRef;
 use crate::linalg::csr::{Coo, RCsr as Csr};
 use crate::mesh::cells::CellType;
 use crate::mesh::mixed::{
@@ -847,6 +848,15 @@ pub fn transfinite_quad_center(c: [[f64; 3]; 4], m: [[f64; 3]; 4]) -> [f64; 3] {
     out
 }
 
+/// Hierarchical `hp::h1` geometry representation for a cell with geometric order `p >= 3`.
+#[derive(Clone, Debug)]
+pub struct HpGeomCell {
+    pub orders: crate::hp::CellOrders,
+    pub orient: crate::hp::CellOrientation,
+    pub coeffs: Vec<[f64; 3]>,
+    pub max_order: u8,
+}
+
 /// Straight or curved isoparametric geometry of one mixed cell (`Tri`, `Quad`, `Tet`, `Prism`, `Hex`).
 #[derive(Clone, Debug)]
 pub struct IsoparametricCell {
@@ -854,6 +864,8 @@ pub struct IsoparametricCell {
     pub geom_space: LagrangeSpace,
     pub curved: bool,
     pub nodes: Vec<[f64; 3]>,
+    /// Populated only when `cell_geom_order >= 3`; `None` preserves the exact `p = 1` / `p = 2` path.
+    pub ho: Option<HpGeomCell>,
 }
 
 /// Curved 8- or 9-node quadrilateral geometry alias.
@@ -864,12 +876,144 @@ pub type CurvedPrism = IsoparametricCell;
 pub type CurvedHex = IsoparametricCell;
 
 impl IsoparametricCell {
+    /// Geometric polynomial order of this cell (`1` straight, `2` quadratic, or `ho.max_order >= 3`).
+    #[inline]
+    pub fn geom_order(&self) -> usize {
+        if let Some(ref ho) = self.ho {
+            ho.max_order as usize
+        } else if self.curved {
+            2
+        } else {
+            1
+        }
+    }
+
     /// Extracts the exact geometric mapping of cell `ci` from `mesh` (`Order1` if straight;
-    /// `Order2Serendipity` if curved via `edge_nodes` only; `Order2Tensor` if curved `quad_face_nodes` are present).
+    /// `Order2Serendipity` if curved via `edge_nodes` only; `Order2Tensor` if curved `quad_face_nodes`
+    /// are present; `ho` via `hp::geom::project_cell_geom_to_h1_modes` when `cell_geom_order >= 3`).
     pub fn from_mesh(mesh: &MixedDiscretisation, ci: usize) -> Self {
         let cell_type = mesh.cell_type(ci);
         let vs = mesh.cell(ci);
-        let curved = mesh.cell_is_curved(ci);
+        let g_ord = mesh.cell_geom_order(ci);
+        if g_ord >= 3 {
+            let corners: Vec<[f64; 3]> = vs.iter().map(|&v| mesh.point3(v as usize)).collect();
+            let ho = mesh
+                .ho_geom
+                .as_ref()
+                .expect("ho_geom must be present when cell_geom_order >= 3");
+
+            let eids = mesh.cell_edge_ids(ci);
+            let mut leg_edge_buf: Vec<[f64; 3]> = Vec::new();
+            let mut edge_kind: Vec<Option<(u8, usize, usize)>> = Vec::with_capacity(eids.len());
+            for (k, &eid) in eids.iter().enumerate() {
+                if let Some((o, _)) = ho.edge_node(eid as usize) {
+                    edge_kind.push(Some((o, 0, k)));
+                } else if let Some(mid) = mesh.edge_node(eid as usize) {
+                    let idx = leg_edge_buf.len();
+                    leg_edge_buf.push(mid);
+                    edge_kind.push(Some((2, 1, idx)));
+                } else {
+                    edge_kind.push(None);
+                }
+            }
+            let edge_args: Vec<Option<EntityGeomRef<'_>>> = edge_kind
+                .iter()
+                .map(|entry| {
+                    entry.map(|(o, src, idx)| {
+                        if src == 0 {
+                            (o, ho.edge_node(eids[idx] as usize).unwrap().1)
+                        } else {
+                            (2, &leg_edge_buf[idx..idx + 1])
+                        }
+                    })
+                })
+                .collect();
+
+            let mut tri_args: Vec<Option<EntityGeomRef<'_>>> = Vec::new();
+            let mut leg_quad_buf: Vec<[f64; 3]> = Vec::new();
+            let mut quad_kind: Vec<Option<(u8, usize, usize)>> = Vec::new();
+            if mesh.dim == 3 {
+                for &tf in mesh.cell_tri_face_ids(ci) {
+                    tri_args.push(ho.tri_face_node(tf as usize));
+                }
+                let qf_ids = mesh.cell_quad_face_ids(ci);
+                for (k, &qf) in qf_ids.iter().enumerate() {
+                    if let Some((o, _)) = ho.quad_face_node(qf as usize) {
+                        quad_kind.push(Some((o, 0, k)));
+                    } else if let Some(center) = mesh.quad_face_node(qf as usize) {
+                        let idx = leg_quad_buf.len();
+                        leg_quad_buf.push(center);
+                        quad_kind.push(Some((2, 1, idx)));
+                    } else {
+                        quad_kind.push(None);
+                    }
+                }
+            } else if cell_type == CellType::Tri {
+                tri_args.push(ho.tri_face_node(ci));
+            } else if cell_type == CellType::Quad {
+                if let Some((o, _)) = ho.quad_face_node(ci) {
+                    quad_kind.push(Some((o, 0, ci)));
+                } else if let Some(center) = mesh.quad_face_node(ci) {
+                    leg_quad_buf.push(center);
+                    quad_kind.push(Some((2, 1, 0)));
+                } else {
+                    quad_kind.push(None);
+                }
+            }
+            let quad_args: Vec<Option<EntityGeomRef<'_>>> = if mesh.dim == 3 {
+                let qf_ids = mesh.cell_quad_face_ids(ci);
+                quad_kind
+                    .iter()
+                    .map(|entry| {
+                        entry.map(|(o, src, idx)| {
+                            if src == 0 {
+                                (o, ho.quad_face_node(qf_ids[idx] as usize).unwrap().1)
+                            } else {
+                                (2, &leg_quad_buf[idx..idx + 1])
+                            }
+                        })
+                    })
+                    .collect()
+            } else {
+                quad_kind
+                    .iter()
+                    .map(|entry| {
+                        entry.map(|(o, src, idx)| {
+                            if src == 0 {
+                                (o, ho.quad_face_node(idx).unwrap().1)
+                            } else {
+                                (2, &leg_quad_buf[idx..idx + 1])
+                            }
+                        })
+                    })
+                    .collect()
+            };
+
+            let explicit_cell = ho.cell_node(ci);
+            let (orders, orient, coeffs) = crate::hp::geom::project_cell_geom_to_h1_modes(
+                cell_type,
+                &corners,
+                vs,
+                &edge_args,
+                &tri_args,
+                &quad_args,
+                explicit_cell,
+            );
+            return Self {
+                cell_type,
+                geom_space: LagrangeSpace::Order2Tensor,
+                curved: true,
+                nodes: corners,
+                ho: Some(HpGeomCell {
+                    orders,
+                    orient,
+                    coeffs,
+                    max_order: g_ord,
+                }),
+            };
+        }
+
+        let curved = g_ord >= 2;
         if !curved {
             let nodes = vs.iter().map(|&v| mesh.point3(v as usize)).collect();
             return Self {
@@ -877,6 +1021,7 @@ impl IsoparametricCell {
                 geom_space: LagrangeSpace::Order1,
                 curved: false,
                 nodes,
+                ho: None,
             };
         }
 
@@ -987,6 +1132,7 @@ impl IsoparametricCell {
             geom_space,
             curved: true,
             nodes,
+            ho: None,
         }
     }
 
@@ -999,16 +1145,44 @@ impl IsoparametricCell {
         scratch_dn: &mut Vec<[f64; 3]>,
     ) -> JacobianEval {
         let dim = self.cell_type.dim();
-        lagrange_shape_into(self.cell_type, self.geom_space, xi, scratch_n, scratch_dn);
         let mut x = [0.0; 3];
         let mut j = [[0.0; 3]; 3];
-        for (a, p) in self.nodes.iter().enumerate() {
-            let na = scratch_n[a];
-            let dna = scratch_dn[a];
-            for i in 0..dim {
-                x[i] += na * p[i];
-                for k in 0..dim {
-                    j[i][k] += p[i] * dna[k];
+        if let Some(ref ho) = self.ho {
+            let n = ho.coeffs.len();
+            scratch_n.resize(n, 0.0);
+            scratch_dn.resize(n, [0.0; 3]);
+            let mut xi_arr = [0.0; 3];
+            for (k, &v) in xi.iter().enumerate().take(dim) {
+                xi_arr[k] = v;
+            }
+            crate::hp::h1::eval_h1_into(
+                self.cell_type,
+                &ho.orders,
+                &ho.orient,
+                xi_arr,
+                scratch_n,
+                scratch_dn,
+            );
+            for (a, p) in ho.coeffs.iter().enumerate() {
+                let na = scratch_n[a];
+                let dna = scratch_dn[a];
+                for i in 0..dim {
+                    x[i] += na * p[i];
+                    for k in 0..dim {
+                        j[i][k] += p[i] * dna[k];
+                    }
+                }
+            }
+        } else {
+            lagrange_shape_into(self.cell_type, self.geom_space, xi, scratch_n, scratch_dn);
+            for (a, p) in self.nodes.iter().enumerate() {
+                let na = scratch_n[a];
+                let dna = scratch_dn[a];
+                for i in 0..dim {
+                    x[i] += na * p[i];
+                    for k in 0..dim {
+                        j[i][k] += p[i] * dna[k];
+                    }
                 }
             }
         }
@@ -1076,15 +1250,25 @@ impl IsoparametricCell {
 
     /// Integrates the exact volume (3D) or area (2D) of this cell.
     pub fn measure(&self) -> f64 {
-        let deg = if self.curved { 6 } else { 2 };
-        let rule = quad_rule_mixed(self.cell_type, deg);
+        let g = self.geom_order();
         let mut n = Vec::new();
         let mut dn = Vec::new();
-        rule.pts
-            .iter()
-            .zip(&rule.w)
-            .map(|(xi, &w)| w * self.eval_into(xi, &mut n, &mut dn).det.abs())
-            .sum()
+        if g > 2 {
+            let rule = crate::hp::quad::hp_quad_rule(self.cell_type, (3 * g).max(8));
+            rule.pts
+                .iter()
+                .zip(&rule.w)
+                .map(|(xi, &w)| w * self.eval_into(xi, &mut n, &mut dn).det.abs())
+                .sum()
+        } else {
+            let deg = if self.curved { 6 } else { 2 };
+            let rule = quad_rule_mixed(self.cell_type, deg);
+            rule.pts
+                .iter()
+                .zip(&rule.w)
+                .map(|(xi, &w)| w * self.eval_into(xi, &mut n, &mut dn).det.abs())
+                .sum()
+        }
     }
 }
 
