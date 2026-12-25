@@ -463,7 +463,7 @@
           "unit": "W/(m^2 K)"
         },
         {
-          "doc": "",
+          "doc": "ambient temperature (alias: t_ambient)",
           "kind": {
             "default": 293.15,
             "max": null,
@@ -472,6 +472,19 @@
           },
           "label": "Outside temperature",
           "name": "t_ext",
+          "required": false,
+          "unit": "K"
+        },
+        {
+          "doc": "optional alias for t_ext",
+          "kind": {
+            "default": 293.15,
+            "max": null,
+            "min": null,
+            "type": "number"
+          },
+          "label": "Ambient temperature",
+          "name": "t_ambient",
           "required": false,
           "unit": "K"
         }
@@ -1930,9 +1943,14 @@
                       "description": "Heat transfer coefficient [W/(m^2 K)]",
                       "type": "number"
                     },
+                    "t_ambient": {
+                      "default": 293.15,
+                      "description": "Ambient temperature [K]. optional alias for t_ext",
+                      "type": "number"
+                    },
                     "t_ext": {
                       "default": 293.15,
-                      "description": "Outside temperature [K]",
+                      "description": "Outside temperature [K]. ambient temperature (alias: t_ambient)",
                       "type": "number"
                     }
                   },

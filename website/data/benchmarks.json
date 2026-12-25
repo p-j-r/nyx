@@ -580,7 +580,8 @@
       "citations": [
         "S. G. Johnson and J. D. Joannopoulos, Opt. Express 8, 173 (2001) — MIT Photonic-Bands (MPB)",
         "A. F. Oskooi et al., Comput. Phys. Commun. 181, 687 (2010) — MEEP",
-        "L. Chrostowski and M. Hochberg, Silicon Photonics Design: From Devices to Systems (Cambridge Univ. Press, 2015)"
+        "L. Chrostowski and M. Hochberg, Silicon Photonics Design: From Devices to Systems (Cambridge Univ. Press, 2015)",
+        "J. Chan, A. H. Safavi-Naeini, J. T. Hill, S. Meenehan and O. Painter, Appl. Phys. Lett. 101, 081115 (2012) — optomechanical crystal nanobeam"
       ],
       "methodology": "Cross-code validation of 2D/3D photonic eigenmodes, group index n_g, Floquet-Bloch Bragg band edges, 3D SWG dispersion, and radiative leaky grating decay alpha against archived MPB/Lumerical/analytical targets under ASME V&V 20.",
       "target_count": 5,
@@ -603,6 +604,83 @@
             "pitch_subwavelength_m": 2.4e-7,
             "wavelength_m": 1.55e-6
           }
+        },
+        "chan2012_mirror_cell": {
+          "c11_pa": 166000000000.0,
+          "c12_pa": 64000000000.0,
+          "c44_pa": 80000000000.0,
+          "hole_across_m": 3.66e-7,
+          "hole_along_m": 1.65e-7,
+          "mechanical_targets": [
+            {
+              "coverage_k": 2.0,
+              "description": "Mirror cell, symmetric mechanical gap over Gamma-X, lower edge",
+              "id": "chan2012_mechanical_gap_lower",
+              "quantity": "f_lower",
+              "reference_value": 3050000000.0,
+              "tol_abs": 0.0,
+              "tol_rel": 0.01,
+              "u_d": 30000000.0,
+              "u_input": 0.0,
+              "unit": "Hz"
+            },
+            {
+              "coverage_k": 2.0,
+              "description": "Mirror cell, symmetric mechanical gap over Gamma-X, upper edge",
+              "id": "chan2012_mechanical_gap_upper",
+              "quantity": "f_upper",
+              "reference_value": 5700000000.0,
+              "tol_abs": 0.0,
+              "tol_rel": 0.01,
+              "u_d": 30000000.0,
+              "u_input": 0.0,
+              "unit": "Hz"
+            },
+            {
+              "coverage_k": 2.0,
+              "description": "Mirror cell, breathing band at Gamma",
+              "id": "chan2012_breathing_gamma",
+              "quantity": "f_breathing",
+              "reference_value": 6100000000.0,
+              "tol_abs": 0.0,
+              "tol_rel": 0.01,
+              "u_d": 30000000.0,
+              "u_input": 0.0,
+              "unit": "Hz"
+            }
+          ],
+          "n_si": 3.4788,
+          "note": "Unit cell of the mirror region: a silicon beam with elliptical holes in air. Reference values are read off Fig. 1(c, e) of the paper, as listed in the validation record of phofo_sim (github.com/Photonic-Forces/phofo_sim); u_d is the reading error.",
+          "optical_targets": [
+            {
+              "coverage_k": 2.0,
+              "description": "Mirror cell, quasi-TE optical gap at X, lower edge",
+              "id": "chan2012_optical_gap_lower",
+              "quantity": "f_lower_X",
+              "reference_value": 174000000000000.0,
+              "tol_abs": 0.0,
+              "tol_rel": 0.01,
+              "u_d": 1000000000000.0,
+              "u_input": 0.0,
+              "unit": "Hz"
+            },
+            {
+              "coverage_k": 2.0,
+              "description": "Mirror cell, quasi-TE optical gap at X, upper edge",
+              "id": "chan2012_optical_gap_upper",
+              "quantity": "f_upper_X",
+              "reference_value": 207000000000000.0,
+              "tol_abs": 0.0,
+              "tol_rel": 0.01,
+              "u_d": 1000000000000.0,
+              "u_input": 0.0,
+              "unit": "Hz"
+            }
+          ],
+          "period_m": 4.36e-7,
+          "rho_kg_m3": 2329.0,
+          "thickness_m": 2.2e-7,
+          "width_m": 5.29e-7
         },
         "si_on_sapphire_450x230": {
           "h_si_m": 2.3e-7,

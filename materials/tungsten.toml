@@ -1,0 +1,28 @@
+# Tungsten (W): high-acoustic-impedance BAW Bragg mirror and interconnect refractory metal.
+format = 2
+name = "tungsten"
+description = "Polycrystalline tungsten (W) at 293 K (E=411 GPa, nu=0.28, rho=19250 kg/m^3, k=173 W/(m*K), sigma=1.89e7 S/m) — BAW SMR reflector and high-density interconnect metal."
+kind = "metal"
+point_group = "isotropic"
+reference_temperature = "293.15 K"
+source = { cite = "APPROXIMATE polycrystalline bulk tungsten elastic, thermal, and electrical baseline at 293 K (ASM Metals Handbook / Haynes CRC Handbook)" }
+density = "19250 kg/m^3"
+
+[elastic]
+unit = "GPa"
+E = 411.0
+nu = 0.28
+source = { cite = "APPROXIMATE polycrystalline tungsten VRH elastic moduli (Featherston & Neighbours / ASM Handbook: E ~ 411 GPa, nu ~ 0.28)" }
+
+[thermal]
+conductivity = 173.0
+conductivity_unit = "W/(m*K)"
+specific_heat = "132 J/(kg*K)"
+expansion = 4.5e-6
+expansion_unit = "1/K"
+source = { cite = "APPROXIMATE bulk tungsten thermophysical properties at 300 K (Touloukian / CRC Handbook)" }
+
+[electrical]
+conductivity = 1.89e7
+conductivity_unit = "S/m"
+source = { cite = "APPROXIMATE pure bulk tungsten DC electrical conductivity (~52.8 nOhm*m resistivity at 293 K)" }

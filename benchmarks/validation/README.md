@@ -25,6 +25,6 @@ and enforce the **explicit `AND` rule** with strict epistemic/aleatoric separati
 | `circuit_chitta2022.json` | cQED Circuit | Chitta et al. (2022) coupled superconducting circuit benchmark |
 | `cqed_palace_q3d_squadds.json` | cQED Cross-Code | AWS Palace (`spheres`/`cylinder`), Ansys Q3D / SQuADDS planar transmon & resonator circuits |
 | `cqed_scqubits_tls.json` | cQED Spectra & TLS | Frozen Python/spectral `scqubits` Fluxonium+resonator & Transmon spectra; Calusine (2018) / Woods (2019) / Place (2021) cryogenic $Q_{\text{TLS}}$ |
-| `photonics_benchmarks.json` | Photonics & Bloch | 450×230 nm Si-on-sapphire, Chrostowski (2015) / Lumerical/MPB SOI wires, Bragg stack, 3D SWG Bloch & leaky grating |
+| `photonics_benchmarks.json` | Photonics & Bloch | 450×230 nm Si-on-sapphire, Chrostowski (2015) / Lumerical/MPB SOI wires, Bragg stack, 3D SWG Bloch & leaky grating, Chan et al. (2012) optomechanical nanobeam cell |
 | `solid_mems_piezo_benchmarks.json` | MEMS, Anchor Loss, Piezo | Bindel & Govindjee (2005) / COMSOL PML disk anchor loss, Akhiezer viscoelastic $Q_m$, Tsubouchi (1985) AlN BAW FBAR |
 | `thermal_nafems_benchmarks.json` | Thermal & Thermomechanical | NAFEMS T1 (Hot-spot), T2 (Radiation), T3 (1D Transient), T4 (2D Convection), Timoshenko (1925) Si–sapphire bimorph |

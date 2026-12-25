@@ -38,6 +38,7 @@ pub mod fem_mixed;
 pub mod fieldexpr;
 pub mod fields;
 pub mod formula;
+pub mod hp;
 pub mod linalg;
 pub mod material;
 pub mod mesh;

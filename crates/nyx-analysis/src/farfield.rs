@@ -335,14 +335,40 @@ pub struct CellSampler<'a> {
 }
 
 impl<'a> CellSampler<'a> {
-    /// The sampler of solution `sel.solution` of `result`; `H` is optional (only the magnetic-current aperture and the
-    /// E-only overlap work without it).
+    /// The sampler of solution `sel.solution` of `result` on a 3D mesh; `H` is optional.
     pub fn new(mesh: &Mesh, result: &'a SolveResult, sel: &FieldSelection) -> Result<CellSampler<'a>, Error> {
+        Self::new_impl(mesh, result, sel, false)
+    }
+
+    /// Sampler permitting 2D cross-section/planar results (`modes`, 2D `fdtd`) for [`crate::overlap_beam_with_params`].
+    pub(crate) fn new_for_overlap(
+        mesh: &Mesh,
+        result: &'a SolveResult,
+        sel: &FieldSelection,
+    ) -> Result<CellSampler<'a>, Error> {
+        Self::new_impl(mesh, result, sel, true)
+    }
+
+    fn new_impl(
+        mesh: &Mesh,
+        result: &'a SolveResult,
+        sel: &FieldSelection,
+        allow_2d: bool,
+    ) -> Result<CellSampler<'a>, Error> {
         let basis_opt = (sel.solution == 0 && sel.e_names == ["Ex", "Ey", "Ez"])
             .then(|| result.extensions.as_ref().and_then(|ext| ext.eme_basis.as_ref()))
             .flatten();
-        if mesh.dim() != 3 && !(result.dim == 3 && basis_opt.is_some()) {
-            return Err(Error::Unsupported("the far-field and beam-overlap analyses need a 3D result".into()));
+        let dim_ok = if allow_2d {
+            matches!(mesh.dim(), 2 | 3) || (result.dim == 3 && basis_opt.is_some())
+        } else {
+            mesh.dim() == 3 || (result.dim == 3 && basis_opt.is_some())
+        };
+        if !dim_ok {
+            return Err(Error::Unsupported(if allow_2d {
+                "the beam-overlap analysis needs a 2D or 3D result".into()
+            } else {
+                "the far-field analysis needs a 3D result".into()
+            }));
         }
         let sol = result.solutions.get(sel.solution).ok_or_else(|| {
             Error::invalid(format!(
@@ -444,6 +470,20 @@ impl<'a> CellSampler<'a> {
     /// The names of the E and H fields used.
     pub fn field_names(&self) -> (Vec<String>, Vec<String>) {
         (self.e_names.to_vec(), self.h_names.clone())
+    }
+
+    pub(crate) fn eval_in_cell_with_scratch(
+        &self,
+        cell: usize,
+        xi: &[f64; 3],
+        nf: &mut Vec<f64>,
+        dxi: &mut Vec<[f64; 3]>,
+    ) -> (CVec3, CVec3) {
+        self.eval_with_scratch(cell, xi, nf, dxi)
+    }
+
+    pub(crate) fn scratch_cap(&self) -> usize {
+        self.scratch_nloc()
     }
 
     /// `(E, H)` in cell `cell` at reference coordinates `xi` (H is zero when the result carries none).
@@ -1635,7 +1675,7 @@ pub fn surface_from_params(
             let outside = FieldFrame::of(result).map(|f| f.outside).unwrap_or_default();
             if outside.is_empty() {
                 return Err(Error::invalid(
-                    "params.surface is needed (labels, domains, box or plane): the result states no absorbing domains",
+                    "params.surface is needed (no absorbing domains or radiation boundaries found; pass e.g. {\"kind\": \"box\", \"lo\": [x0,y0,z0], \"hi\": [x1,y1,z1]} or {\"kind\": \"labels\", \"labels\": [...]})",
                 ));
             }
             let inside: Vec<i32> = disc.domain_labels().into_iter().filter(|d| !outside.contains(d)).collect();
@@ -1644,14 +1684,30 @@ pub fn surface_from_params(
         Some(s) => s,
     };
     let kind = s.get("kind").and_then(Value::as_str).unwrap_or("");
+    if kind.is_empty() {
+        if let Some(bx) = s.get("box").filter(|v| !v.is_null()) {
+            return box_spec_from_value(bx);
+        }
+        if s.get("lo").or_else(|| s.get("min")).is_some() && s.get("hi").or_else(|| s.get("max")).is_some() {
+            return box_spec_from_value(s);
+        }
+        if s.get("labels").is_some_and(Value::is_array) {
+            return Ok(SurfaceSpec::Labels {
+                labels: i32_list(s, "labels")?,
+                inside_domains: i32_list(s, "inside_domains")?,
+            });
+        }
+    }
     match kind {
         "labels" => {
             Ok(SurfaceSpec::Labels { labels: i32_list(s, "labels")?, inside_domains: i32_list(s, "inside_domains")? })
         }
         "domains" => Ok(SurfaceSpec::Domains { inside: i32_list(s, "inside")? }),
         "box" => Ok(SurfaceSpec::Box {
-            lo: vec3_param(s, "lo")?.ok_or_else(|| Error::invalid("surface box needs lo"))?,
-            hi: vec3_param(s, "hi")?.ok_or_else(|| Error::invalid("surface box needs hi"))?,
+            lo: vec3_param(s, "lo")?.or(vec3_param(s, "min")?)
+                .ok_or_else(|| Error::invalid("surface box needs lo (or min)"))?,
+            hi: vec3_param(s, "hi")?.or(vec3_param(s, "max")?)
+                .ok_or_else(|| Error::invalid("surface box needs hi (or max)"))?,
             sampling: sampling_param(s)?,
             h: opt_f64(s, "h")?,
         }),
@@ -1664,7 +1720,9 @@ pub fn surface_from_params(
             sampling: sampling_param(s)?,
             h: opt_f64(s, "h")?,
         }),
-        _ => Err(Error::invalid(format!("surface kind '{kind}' is not one of labels, domains, box, plane"))),
+        _ => Err(Error::invalid(format!(
+            "surface kind '{kind}' is not one of labels, domains, box, plane (example: {{\"kind\": \"box\", \"lo\": [x0,y0,z0], \"hi\": [x1,y1,z1]}})"
+        ))),
     }
 }
 
@@ -1735,8 +1793,12 @@ fn box_spec_from_value(v: &Value) -> Result<SurfaceSpec, Error> {
     }
     if v.is_object() {
         return Ok(SurfaceSpec::Box {
-            lo: vec3_param(v, "lo")?.ok_or_else(|| Error::invalid("params.box needs lo"))?,
-            hi: vec3_param(v, "hi")?.ok_or_else(|| Error::invalid("params.box needs hi"))?,
+            lo: vec3_param(v, "lo")?
+                .or(vec3_param(v, "min")?)
+                .ok_or_else(|| Error::invalid("params.box needs lo (or min)"))?,
+            hi: vec3_param(v, "hi")?
+                .or(vec3_param(v, "max")?)
+                .ok_or_else(|| Error::invalid("params.box needs hi (or max)"))?,
             sampling: sampling_param(v)?,
             h: opt_f64(v, "h")?,
         });
@@ -2961,5 +3023,22 @@ mod tests {
         let d_max = hp_d.iter().map(|v| v.as_f64().unwrap()).fold(f64::NEG_INFINITY, f64::max);
         assert!((d_max - d_min).abs() < 0.02, "H-plane of x-dipole should be uniform, got [{d_min}, {d_max}]");
         assert!(cuts["phi_cut"]["phi_deg"].as_f64().unwrap() == 45.0);
+    }
+
+    #[test]
+    fn surface_from_params_accepts_box_and_min_max_sugar() {
+        let d = femcore::mesh::MixedDiscretisation::empty(3);
+        let r = SolveResult::default();
+        let s1 = surface_from_params(Some(&json!({ "box": [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0] })), &r, &d).unwrap();
+        assert!(matches!(s1, SurfaceSpec::Box { lo, hi, .. } if lo == [-1.0; 3] && hi == [1.0; 3]));
+        let s2 = surface_from_params(
+            Some(&json!({ "kind": "box", "min": [-0.5, -0.5, -0.5], "max": [0.5, 0.5, 0.5] })),
+            &r,
+            &d,
+        )
+        .unwrap();
+        assert!(matches!(s2, SurfaceSpec::Box { lo, hi, .. } if lo == [-0.5; 3] && hi == [0.5; 3]));
+        let s3 = surface_from_params(Some(&json!({ "labels": [2, 3] })), &r, &d).unwrap();
+        assert!(matches!(s3, SurfaceSpec::Labels { labels, .. } if labels == vec![2, 3]));
     }
 }

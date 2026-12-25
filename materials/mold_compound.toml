@@ -1,0 +1,29 @@
+# Silica-filled epoxy mold compound (EMC): microelectronic IC/chiplet encapsulation dielectric.
+format = 2
+name = "mold_compound"
+description = "Silica-filled epoxy mold compound EMC (E=20 GPa, nu=0.25, rho=1900 kg/m^3, k=0.85 W/(m*K), CTE=12 ppm/K, eps_r=3.8, tan_delta=0.01) — standard IC/chiplet package encapsulant."
+kind = "amorphous"
+point_group = "isotropic"
+reference_temperature = "293.15 K"
+source = { cite = "APPROXIMATE silica-filled epoxy mold compound (EMC) thermo-mechanical and GHz dielectric baseline (typical semiconductor packaging grade)" }
+density = "1900 kg/m^3"
+
+[elastic]
+unit = "GPa"
+E = 20.0
+nu = 0.25
+source = { cite = "APPROXIMATE glass/silica-filled epoxy mold compound flexural/tensile modulus (~18-24 GPa) and Poisson's ratio below Tg" }
+
+[thermal]
+conductivity = 0.85
+conductivity_unit = "W/(m*K)"
+specific_heat = "1000 J/(kg*K)"
+expansion = 1.2e-5
+expansion_unit = "1/K"
+source = { cite = "APPROXIMATE filled epoxy mold compound thermal conductivity (~0.7-1.0 W/(m*K)) and alpha-1 CTE (~10-14 ppm/K)" }
+
+[dielectric]
+eps_clamped = 3.8
+loss_tangent = 0.01
+loss_ref_freq = "1 GHz"
+source = { cite = "APPROXIMATE silica-filled epoxy mold compound GHz permittivity (~3.6-4.0) and loss tangent (~0.01) at 1 GHz" }
