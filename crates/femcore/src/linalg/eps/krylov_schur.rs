@@ -78,6 +78,46 @@ pub struct KrylovSchurSession<T: Scalar> {
     matvecs: usize,
     last_final_nv: usize,
     last_reason: EpsReason,
+    /// [`Self::run_loop`] may widen the basis: a non-Hermitian problem whose basis size the caller left to the solver.
+    auto_ncv: bool,
+    /// [`Self::run_loop`] did widen it. The converged pairs beyond `nev` that a wider basis yields are kept for a later
+    /// [`Self::expand`] and not returned, so the caller gets as many modes as it asked for.
+    widened: bool,
+    /// The last call ended because of [`blocked_by_null_space`]: its unconverged Ritz pairs are null vectors, not modes.
+    only_null_space_left: bool,
+}
+
+/// Restarts a call may take before a basis of default size is widened (see [`widened_ncv`]).
+const RESTARTS_BEFORE_WIDENING: usize = 5;
+/// Block steps per restart of a widened basis.
+const WIDENED_BLOCK_STEPS: usize = 10;
+
+/// Restarts without a newly converged eigenpair before [`blocked_by_null_space`] ends the iteration.
+const NULL_SPACE_STALL_RESTARTS: usize = 12;
+
+/// Whether the null space of `A` (`λ = 0`) is all that is left among the wanted Ritz values `active` (sorted, nearest first).
+///
+/// Curl-curl and waveguide pencils have thousands of eigenvalues `λ = 0` (gradient fields). Seen from the shift `σ` they all
+/// sit at `|θ| = 1/|σ|`, and the convergence test is relative to `|λ|`, so a computed one never passes: rounding alone leaves
+/// `ε·|σ|/|λ| > tol`. If fewer than `nev` eigenvalues are nearer to `σ` than zero is, the remaining restarts cannot help.
+/// A mode nearer than zero that is still converging keeps `|θ|` above the 1 % band and the iteration going; an eigenvalue
+/// that is merely small (above `1e-9·|σ|`) is not mistaken for zero.
+fn blocked_by_null_space(active: &[C64], sigma: C64, tol: f64) -> bool {
+    let s = sigma.norm();
+    let in_null_space = |th: &C64| {
+        let lam = (sigma + C64::ONE / *th).norm();
+        lam < 1e-9 * s && lam * tol < f64::EPSILON * s
+    };
+    s > 0.0 && active.iter().all(|th| th.norm() * s <= 1.01) && active.iter().any(in_null_space)
+}
+
+/// Basis size for a block iteration that is slow to converge.
+///
+/// The default size leaves room for only three or four block steps between restarts, whatever the block size: with
+/// `nev = b = 8` it is 32 columns, a Krylov polynomial of degree 4. That is enough for well-separated eigenvalues and cheap,
+/// but clustered ones (guided modes next to a PML continuum) then need hundreds of restarts or never converge.
+fn widened_ncv(nev: usize, b: usize, n: usize) -> usize {
+    (nev + WIDENED_BLOCK_STEPS * b).min(n.saturating_sub(b))
 }
 
 impl<T: Scalar + FaerScalar> KrylovSchurSession<T> {
@@ -157,16 +197,22 @@ impl<T: Scalar + FaerScalar> KrylovSchurSession<T> {
                 "problem too small for this nev/block size (n >= nev + block_size + 1 is needed); use a dense solver",
             ));
         }
-        if desired_ncv > self.ncv {
-            self.v.grow_cols(desired_ncv + self.b);
-            self.t = self.t.resized(desired_ncv + self.b, desired_ncv);
-            self.lam.resize(desired_ncv, C64::ZERO);
-            self.errs.resize(desired_ncv, f64::INFINITY);
-            self.work.ensure_max_k(desired_ncv + self.b);
-            self.ncv = desired_ncv;
-            self.opts.ncv = Some(desired_ncv);
-        }
+        self.auto_ncv = new_ncv.is_none() && self.auto_ncv;
+        self.grow_basis(desired_ncv);
         self.run_guarded(op, weight, additional_max_it.or(self.opts.max_it))
+    }
+
+    /// Makes room for `ncv` basis columns, keeping the decomposition; never shrinks.
+    fn grow_basis(&mut self, ncv: usize) {
+        if ncv > self.ncv {
+            self.v.grow_cols(ncv + self.b);
+            self.t = self.t.resized(ncv + self.b, ncv);
+            self.lam.resize(ncv, C64::ZERO);
+            self.errs.resize(ncv, f64::INFINITY);
+            self.work.ensure_max_k(ncv + self.b);
+            self.ncv = ncv;
+            self.opts.ncv = Some(ncv);
+        }
     }
 
     pub fn block_size(&self) -> usize {
@@ -340,6 +386,9 @@ impl<T: Scalar + FaerScalar> KrylovSchurSession<T> {
             matvecs,
             last_final_nv: 0,
             last_reason: EpsReason::Converged,
+            auto_ncv: opts.ncv.is_none() && opts.kind == Kind::General,
+            widened: false,
+            only_null_space_left: false,
         })
     }
 
@@ -353,13 +402,16 @@ impl<T: Scalar + FaerScalar> KrylovSchurSession<T> {
         A: LinearOperator<T> + ?Sized,
     {
         let t_start = Instant::now();
-        let (n, b, ncv, nev) = (self.n, self.b, self.ncv, self.opts.nev);
+        let (n, b, nev) = (self.n, self.b, self.opts.nev);
+        let mut ncv = self.ncv;
         let max_it = max_it_opt.unwrap_or_else(|| 100.max(2 * n / ncv));
         let mut tm = Timings::default();
         let mut history = Vec::new();
         let mut call_its = 0usize;
         let matvecs_before = self.matvecs;
         let mut stagnant_outlier_its = 0usize;
+        let mut null_space_its = 0usize;
+        self.only_null_space_left = false;
         let mut last_note = t_start;
         let final_nv;
         let reason;
@@ -492,8 +544,31 @@ impl<T: Scalar + FaerScalar> KrylovSchurSession<T> {
                 stagnant_outlier_its = 0;
             }
 
+            null_space_its = match self.opts.original_shift {
+                Some(sigma)
+                    if self.opts.kind == Kind::General
+                        && k == nconv_old
+                        && k < nev.min(nv)
+                        && blocked_by_null_space(
+                            &self.lam[k..nev.min(nv)],
+                            sigma,
+                            self.opts.tol,
+                        ) =>
+                {
+                    null_space_its + 1
+                }
+                _ => 0,
+            };
+
             let stop = if k >= nev {
                 Some(EpsReason::Converged)
+            } else if null_space_its >= NULL_SPACE_STALL_RESTARTS {
+                self.only_null_space_left = true;
+                crate::progress::note(format!(
+                    "Krylov-Schur stopped at restart {}: {k} eigenvalues are nearer to the target than the null space (eigenvalue 0) of the operator; {nev} were asked for",
+                    self.its
+                ));
+                Some(EpsReason::DivergedIts)
             } else if call_its >= max_it || stagnant_outlier_its >= 12 {
                 Some(EpsReason::DivergedIts)
             } else {
@@ -572,6 +647,11 @@ impl<T: Scalar + FaerScalar> KrylovSchurSession<T> {
                 reason = r;
                 break;
             }
+            if self.auto_ncv && b > 1 && call_its == RESTARTS_BEFORE_WIDENING {
+                self.grow_basis(widened_ncv(nev, b, n));
+                self.widened = self.ncv > ncv;
+                ncv = self.ncv;
+            }
         }
 
         self.last_final_nv = final_nv;
@@ -592,11 +672,12 @@ impl<T: Scalar + FaerScalar> KrylovSchurSession<T> {
         history: Vec<HistoryEntry>,
     ) -> EigenResult<T> {
         let t0 = Instant::now();
-        let n_out = if reason == EpsReason::DivergedIts {
-            self.nconv.max(self.opts.nev.min(final_nv))
-        } else {
-            self.nconv
-        };
+        let n_out =
+            if reason == EpsReason::DivergedIts && !(self.only_null_space_left && self.nconv > 0) {
+                self.nconv.max(self.opts.nev.min(final_nv))
+            } else {
+                self.nconv
+            };
         let mut idx: Vec<usize> = (0..n_out).collect();
         idx.sort_by(|&x, &y| {
             self.opts
@@ -604,7 +685,11 @@ impl<T: Scalar + FaerScalar> KrylovSchurSession<T> {
                 .key(self.lam[x])
                 .total_cmp(&self.opts.which.key(self.lam[y]))
         });
-        let mut vectors = Basis::<T>::new(self.n, n_out.max(1));
+        if self.widened {
+            idx.truncate(self.opts.nev);
+        }
+        let kept = idx.len();
+        let mut vectors = Basis::<T>::new(self.n, kept.max(1));
         if self.opts.kind == Kind::General && n_out > 0 {
             let tc = Dense::<C64>::from_fn(n_out, n_out, |i, j| {
                 if i <= j {
@@ -613,7 +698,7 @@ impl<T: Scalar + FaerScalar> KrylovSchurSession<T> {
                     C64::ZERO
                 }
             });
-            let mut y = Dense::<T>::zeros(n_out, n_out);
+            let mut y = Dense::<T>::zeros(n_out, kept);
             for (dst, &src) in idx.iter().enumerate() {
                 let col = triangular_eigenvector(&tc, n_out, src);
                 for (i, c) in col.iter().enumerate() {
@@ -621,8 +706,8 @@ impl<T: Scalar + FaerScalar> KrylovSchurSession<T> {
                 }
             }
             self.v
-                .mult_into(0, n_out, n_out, y.as_slice(), n_out, &mut vectors, 0);
-            for p in 0..n_out {
+                .mult_into(0, n_out, kept, y.as_slice(), n_out, &mut vectors, 0);
+            for p in 0..kept {
                 let nrm = norm2(vectors.col(p));
                 scale_real(1.0 / nrm, vectors.col_mut(p));
             }
@@ -637,7 +722,7 @@ impl<T: Scalar + FaerScalar> KrylovSchurSession<T> {
             values: idx.iter().map(|&i| self.lam[i]).collect(),
             errors: idx.iter().map(|&i| self.errs[i]).collect(),
             vectors,
-            nconv: self.nconv,
+            nconv: self.nconv.min(kept),
             ncv: self.ncv,
             iterations: call_its,
             matvecs: call_matvecs,

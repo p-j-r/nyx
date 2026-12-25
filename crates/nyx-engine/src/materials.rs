@@ -496,20 +496,71 @@ impl Engine {
             .collect::<Vec<_>>())
     }
 
+    /// Formats a missing-material error, appending any matching disk loader diagnostics from `self.library_notes`.
+    pub(crate) fn explain_missing_material(&self, name: &str, err: impl std::fmt::Display) -> Error {
+        self.enrich_missing_material_msg(Some(name), err.to_string())
+    }
+
+    /// Appends relevant `library_notes` to an existing `"not in the library"` error so failed TOML loads are visible.
+    pub(crate) fn enrich_missing_material_error(&self, err: Error) -> Error {
+        if self.library_notes.is_empty() {
+            return err;
+        }
+        let msg = err.to_string();
+        if !msg.contains("not in the library") {
+            return err;
+        }
+        self.enrich_missing_material_msg(None, msg)
+    }
+
+    fn enrich_missing_material_msg(&self, name: Option<&str>, msg: String) -> Error {
+        if self.library_notes.is_empty() {
+            return Error::invalid(msg);
+        }
+        let mut matched: Vec<&str> = Vec::new();
+        if let Some(raw_name) = name.map(str::trim).filter(|s| !s.is_empty()) {
+            let toml_name = format!("{raw_name}.toml");
+            for note in &self.library_notes {
+                if note.contains(raw_name) || note.contains(&toml_name) {
+                    matched.push(note.as_str());
+                }
+            }
+        } else {
+            for note in &self.library_notes {
+                let stem_hit = note
+                    .split(|c: char| c.is_whitespace() || matches!(c, ':' | '/' | '\\'))
+                    .filter_map(|seg| seg.strip_suffix(".toml"))
+                    .any(|stem| !stem.is_empty() && msg.contains(stem));
+                if stem_hit || msg.contains(note.as_str()) {
+                    matched.push(note.as_str());
+                }
+            }
+        }
+        if matched.is_empty() {
+            matched = self.library_notes.iter().map(String::as_str).collect();
+        }
+        let detail = matched.join("; ");
+        if msg.contains(&detail) {
+            return Error::invalid(msg);
+        }
+        Error::invalid(format!("{msg}; library load notes: {detail}"))
+    }
+
     pub fn list_materials(&self) -> Result<Value, Error> {
         let lib = self.library()?;
         Ok(self.material_rows(&lib))
     }
 
-    /// Lists all valid materials even when some project-embedded materials fail, returning any project-material errors alongside the rows.
+    /// Lists all valid materials even when some project-embedded materials fail, returning any project-material and disk-loader errors alongside the rows.
     pub fn list_materials_resilient(&self) -> (Value, Vec<String>) {
-        let (lib, errs) = self.library_resilient();
+        let (lib, mut errs) = self.library_resilient();
+        errs.extend(self.library_notes.iter().cloned());
         (self.material_rows(&lib), errs)
     }
 
     pub fn describe_material(&self, name: &str) -> Result<Value, Error> {
         let lib = self.library()?;
-        let m = lib.require(name).map_err(|e| Error::invalid(e.to_string()))?;
+        let m = lib.require(name).map_err(|e| self.explain_missing_material(name, e))?;
         Ok(describe(m))
     }
 
@@ -558,7 +609,7 @@ impl Engine {
     ) -> Result<Value, Error> {
         use femcore::material::{bcs_surface_impedance, FilmModel};
         let lib = self.library()?;
-        let m = lib.require(name).map_err(|e| Error::invalid(e.to_string()))?;
+        let m = lib.require(name).map_err(|e| self.explain_missing_material(name, e))?;
         let t_k = temperature_k.or(m.reference_temperature);
         let euler = euler_deg.unwrap_or([0.0; 3]);
 
@@ -816,7 +867,7 @@ impl Engine {
         let mat_name = args.get("material").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
         let mut sc = if let Some(name) = mat_name {
             let lib = self.library()?;
-            let m = lib.require(name).map_err(|e| Error::invalid(e.to_string()))?;
+            let m = lib.require(name).map_err(|e| self.explain_missing_material(name, e))?;
             m.superconducting
                 .clone()
                 .ok_or_else(|| Error::invalid(format!("material '{name}' has no [superconducting] block")))?
@@ -930,7 +981,7 @@ impl Engine {
     /// optional waveguide direction (`guide_along`, e.g. `"c_proj"`, `"a"`, `"[110]"`) to canonical Bunge Z-X-Z Euler angles.
     pub fn crystal_euler(&self, material: &str, cut: &str, guide_along: Option<&str>) -> Result<Value, Error> {
         let lib = self.library()?;
-        let spec = lib.require(material).map_err(|e| Error::invalid(e.to_string()))?;
+        let spec = lib.require(material).map_err(|e| self.explain_missing_material(material, e))?;
         let res = resolve_crystal_euler_with_spec(spec, cut, guide_along)?;
         let rot = femcore::material::rotation(res.euler_deg);
         Ok(json!({

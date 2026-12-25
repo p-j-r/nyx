@@ -411,8 +411,13 @@ pub fn nodal_relations(
                     if !done.insert(key) {
                         continue;
                     }
+                    let (lo, hi) = key;
                     let es = mesh.edge_index(a, b);
-                    let et = try_edge(mesh, m.map[&a], m.map[&b]).ok_or("an edge of the source boundary has no counterpart on the destination boundary (periodic meshing requires mesh size h <= period / 2)")?;
+                    let et = try_edge(mesh, m.map[&a], m.map[&b]).ok_or_else(|| {
+                        format!(
+                            "periodic face triangles differ between source and destination boundary: vertices matched, edge ({lo}, {hi}) has no mapped counterpart; surface triangulations are not congruent"
+                        )
+                    })?;
                     for k in 0..ncomp {
                         out.push((nv + et + k * n1, nv + es + k * n1, f));
                     }
@@ -453,15 +458,22 @@ impl Dsu {
             },
         )
     }
-    /// Enforces `x_dest = f * x_src` without checking cycles (legacy `Reduction::build`).
-    fn union(&mut self, dest: usize, src: usize, f: C) {
+    /// Enforces `x_dest = f * x_src`, returning `true` when an inconsistent cycle or zero ratio
+    /// algebraically forces the constraint class to zero (`(kd - f * ks) * x_root = 0` with `kd != f * ks`).
+    fn union_detecting_conflict(&mut self, dest: usize, src: usize, f: C) -> bool {
         let (rd, kd) = self.find(dest);
         let (rs, ks) = self.find(src);
         if rd == rs {
-            return;
+            let rhs = f * ks;
+            let tol = 1e-9 * kd.norm().max(rhs.norm()).max(1.0);
+            return (kd - rhs).norm() > tol;
+        }
+        if kd.norm() <= 1e-30 {
+            return true;
         }
         self.parent[rd] = rs;
         self.ratio[rd] = f * ks / kd;
+        false
     }
 
     /// Enforces `x_dest = f * x_src`, returning an error on inconsistent cycles.
@@ -510,11 +522,14 @@ impl Reduction {
             parent: (0..n).collect(),
             ratio: vec![c(1.0, 0.0); n],
         };
+        let mut conflict_fixed = Vec::new();
         for &(d, s, f) in relations {
-            dsu.union(d, s, f);
+            if dsu.union_detecting_conflict(d, s, f) {
+                conflict_fixed.push(d);
+            }
         }
         let mut dead_root = vec![false; n];
-        for &i in fixed {
+        for &i in fixed.iter().chain(conflict_fixed.iter()) {
             let (r, _) = dsu.find(i);
             dead_root[r] = true;
         }
@@ -1084,6 +1099,104 @@ mod tests {
         assert!(
             err_col.contains("non-bijective"),
             "unexpected error: {err_col}"
+        );
+    }
+
+    #[test]
+    fn reduction_build_zeros_inconsistent_cycle_while_preserving_consistent_cycle() {
+        // Floating conductor equipotential (x_1 = x_0, x_2 = x_0) crossing a non-zero-phase
+        // periodic boundary (x_2 = i * x_1) implies x_0 = x_1 = x_2 = 0, leaving independent
+        // interior node x_3 free.
+        let ph = phase_factor(std::f64::consts::FRAC_PI_2);
+        let rels_conflict = [(2, 1, ph), (1, 0, c(1.0, 0.0)), (2, 0, c(1.0, 0.0))];
+        let red_conflict = Reduction::build(4, &rels_conflict, &[]);
+        assert_eq!(red_conflict.roots, vec![3]);
+        let x_full = red_conflict.expand(&[c(2.0, -1.0)]);
+        assert_eq!(
+            x_full,
+            vec![c(0.0, 0.0), c(0.0, 0.0), c(0.0, 0.0), c(2.0, -1.0)]
+        );
+
+        // Zero-phase periodic boundary (f = 1) has a consistent cycle and keeps the conductor class free.
+        let rels_ok = [
+            (2, 1, c(1.0, 0.0)),
+            (1, 0, c(1.0, 0.0)),
+            (2, 0, c(1.0, 0.0)),
+        ];
+        let red_ok = Reduction::build(4, &rels_ok, &[]);
+        assert_eq!(red_ok.n_reduced(), 2);
+
+        // `try_build` continues to report an explicit error on inconsistent cycles.
+        assert!(Reduction::try_build(4, &rels_conflict, &[]).is_err());
+    }
+
+    #[test]
+    fn nodal_and_mixed_periodic_report_non_congruent_face_triangulation_when_vertices_match() {
+        use crate::edge_mixed::{
+            ned_mixed_periodic_prolongation, ned_mixed_periodic_relations, NedMixed,
+        };
+        use crate::mesh::cells::{CellMesh, CellType};
+        use crate::mesh::mixed::MixedDiscretisation;
+
+        // Unit cube [0, 1]^3 decomposed into 5 tetrahedra whose opposite x = 0 and x = 1 faces
+        // share matching 4 corner vertices yet carry opposite surface diagonals:
+        // x = 0 has diagonal (0, 3) [(0,0,0)-(0,1,1)], while x = 1 has diagonal (5, 6) [(1,1,0)-(1,0,1)].
+        let pts = [
+            [0.0, 0.0, 0.0], // 0
+            [0.0, 1.0, 0.0], // 1
+            [0.0, 0.0, 1.0], // 2
+            [0.0, 1.0, 1.0], // 3
+            [1.0, 0.0, 0.0], // 4
+            [1.0, 1.0, 0.0], // 5
+            [1.0, 0.0, 1.0], // 6
+            [1.0, 1.0, 1.0], // 7
+        ];
+        let tets = [
+            [0u32, 1, 3, 5],
+            [0, 2, 3, 6],
+            [0, 4, 5, 6],
+            [3, 5, 6, 7],
+            [0, 3, 5, 6],
+        ];
+        let mut cm = CellMesh::<3>::new();
+        cm.points = pts.to_vec();
+        for t in &tets {
+            cm.push_cell(CellType::Tet, t, 1);
+        }
+        // x = 0 boundary facets (label 10): diagonal (0, 3)
+        cm.push_facet(&[0, 3, 1], 10);
+        cm.push_facet(&[0, 2, 3], 10);
+        // x = 1 boundary facets (label 20): diagonal (5, 6)
+        cm.push_facet(&[4, 5, 6], 20);
+        cm.push_facet(&[5, 7, 6], 20);
+
+        let sm = SimplexMesh::from_cells(&cm).unwrap();
+        let p = Periodic {
+            source: vec![10],
+            dest: vec![20],
+            phase: 0.4,
+        };
+        let mt = match_vertices(&sm, &p).expect("all 4 wall vertices must match 1-to-1");
+        let err_nodal = nodal_relations(&sm, 2, 1, &mt, p.phase).unwrap_err();
+        assert!(
+            err_nodal.contains("periodic face triangles differ between source and destination boundary: vertices matched, edge (0, 3) has no mapped counterpart; surface triangulations are not congruent"),
+            "unexpected nodal_relations error: {err_nodal}"
+        );
+
+        let mixed = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let ned = NedMixed::new(&mixed, 1);
+        let err_ned =
+            ned_mixed_periodic_relations(&mixed, &ned, &[0, 1], &mt.map, p.phase).unwrap_err();
+        assert!(
+            err_ned.contains("periodic face triangles differ between source and destination boundary: vertices matched, edge (0, 3) has no mapped counterpart; surface triangulations are not congruent"),
+            "unexpected ned_mixed_periodic_relations error: {err_ned}"
+        );
+        let err_prol =
+            ned_mixed_periodic_prolongation(&mixed, &ned, &[(&[0, 1], &mt.map, p.phase)], &[])
+                .unwrap_err();
+        assert!(
+            err_prol.contains("periodic face triangles differ between source and destination boundary: vertices matched, edge (0, 3) has no mapped counterpart; surface triangulations are not congruent"),
+            "unexpected ned_mixed_periodic_prolongation error: {err_prol}"
         );
     }
 }

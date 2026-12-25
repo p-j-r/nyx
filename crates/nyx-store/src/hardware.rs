@@ -167,6 +167,7 @@ pub(crate) fn parse_linux_meminfo(text: &str) -> Option<(u64, u64)> {
 
 /// Given per-physical-core efficiency scores (`EfficiencyClass` on Windows or `cpu_capacity` on ARM),
 /// classifies `(is_hybrid, perf_cores, eff_cores)` using the relative maximum rather than a magic constant.
+#[cfg_attr(not(any(windows, target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn classify_efficiency_classes(classes: &[u32]) -> (bool, Option<usize>, Option<usize>) {
     if classes.is_empty() {
         return (false, None, None);

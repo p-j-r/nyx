@@ -49,6 +49,17 @@ pub trait Domain3: Sync {
     /// Boundary number (1-based) of the model face that a mesh facet with centroid `p` lies on, between the regions `a` and `b`
     /// (`None`: the void).
     fn boundary_label(&self, p: [f64; 3], a: Option<u32>, b: Option<u32>) -> i32;
+    /// Boundary number of the model face that the mesh facet `tri` lies on, between the regions `a` and `b`. Unlike
+    /// [`Domain3::boundary_label`] it may use the orientation of the facet, so that a facet never takes the label of a planar face it
+    /// is not parallel to (a floor facet next to a wall, C5). Default: `boundary_label` at the centroid.
+    fn boundary_label_tri(&self, tri: [[f64; 3]; 3], a: Option<u32>, b: Option<u32>) -> i32 {
+        let cen = [
+            (tri[0][0] + tri[1][0] + tri[2][0]) / 3.0,
+            (tri[0][1] + tri[1][1] + tri[2][1]) / 3.0,
+            (tri[0][2] + tri[1][2] + tri[2][2]) / 3.0,
+        ];
+        self.boundary_label(cen, a, b)
+    }
     /// The position of a new vertex on the mesh edge `pa`-`pb`, both of which lie on a model face, moved onto that face (`None` when the
     /// two ends lie on no common face).
     fn project_edge(&self, mid: [f64; 3], pa: [f64; 3], pb: [f64; 3]) -> Option<[f64; 3]>;
@@ -612,7 +623,29 @@ impl Surfaces<'_> {
         }
     }
     fn region(&self, p: [f64; 3]) -> i32 {
-        self.dom.region_at(p).map_or(-1, |r| r as i32)
+        if let Some(r) = self.dom.region_at(p) {
+            return r as i32;
+        }
+        // A point landing bit-exactly on a shared plane between two touching primitives can have
+        // `sdf3 == 0` in both and return `None` from strict-interior `classify`. Probe a tiny
+        // skew-symmetric pair `p +- eps * d`: on an internal interface both probes lie in solid
+        // regions, whereas in exterior void or on the outer solid boundary at least one is `None`.
+        let eps = 1e-11 * self.hmin;
+        let d = [
+            0.3292927799690708 * eps,
+            0.5488212999484513 * eps,
+            0.7683498199278318 * eps,
+        ];
+        if let Some(r_plus) = self.dom.region_at([p[0] + d[0], p[1] + d[1], p[2] + d[2]]) {
+            if self
+                .dom
+                .region_at([p[0] - d[0], p[1] - d[1], p[2] - d[2]])
+                .is_some()
+            {
+                return r_plus as i32;
+            }
+        }
+        -1
     }
     fn class(&self, s: usize, p: [f64; 3]) -> i8 {
         self.sign(s, self.region(p))
@@ -1765,16 +1798,11 @@ pub fn mesh_3d(dom: &dyn Domain3, spec: &Spec3d) -> Result<(CellMesh<3>, Report3
     let flabels: Vec<i32> = par_blocks(facets.len(), 512, |r| {
         r.map(|f| {
             let (tri, a, b) = &facets[f];
-            let (p0, p1, p2) = (
-                points[tri[0] as usize],
-                points[tri[1] as usize],
-                points[tri[2] as usize],
-            );
-            dom.boundary_label(
+            dom.boundary_label_tri(
                 [
-                    (p0[0] + p1[0] + p2[0]) / 3.0,
-                    (p0[1] + p1[1] + p2[1]) / 3.0,
-                    (p0[2] + p1[2] + p2[2]) / 3.0,
+                    points[tri[0] as usize],
+                    points[tri[1] as usize],
+                    points[tri[2] as usize],
                 ],
                 *a,
                 *b,

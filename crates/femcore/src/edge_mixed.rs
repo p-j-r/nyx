@@ -973,7 +973,10 @@ pub fn ned_mixed_periodic_relations(
                     .ok_or_else(|| format!("source vertex {bsrc} missing from periodic map"))?,
             );
             let et = mesh.edge_index(adst, bdst).ok_or_else(|| {
-                "an edge of the source periodic boundary has no counterpart on the destination boundary (periodic meshing requires mesh size h <= period / 2)".to_string()
+                format!(
+                    "periodic face triangles differ between source and destination boundary: vertices matched, edge ({}, {}) has no mapped counterpart; surface triangulations are not congruent",
+                    key.0, key.1
+                )
             })?;
             let src_fwd = ned.key_of(asrc) < ned.key_of(bsrc);
             let dst_fwd = ned.key_of(adst) < ned.key_of(bdst);
@@ -1074,7 +1077,8 @@ pub fn ned_mixed_periodic_prolongation(
             };
             for &(i, j) in le {
                 let (asrc, bsrc) = (fv[i], fv[j]);
-                if !done_edges.insert((asrc.min(bsrc), asrc.max(bsrc))) {
+                let ekey = (asrc.min(bsrc), asrc.max(bsrc));
+                if !done_edges.insert(ekey) {
                     continue;
                 }
                 let es = mesh.edge_index(asrc, bsrc).ok_or_else(|| {
@@ -1087,8 +1091,10 @@ pub fn ned_mixed_periodic_prolongation(
                         .ok_or_else(|| format!("vertex {bsrc} missing in vmap"))?,
                 );
                 let et = mesh.edge_index(adst, bdst).ok_or_else(|| {
-                    "an edge of the source periodic boundary has no counterpart on the destination boundary (periodic meshing requires mesh size h <= period / 2)"
-                        .to_string()
+                    format!(
+                        "periodic face triangles differ between source and destination boundary: vertices matched, edge ({}, {}) has no mapped counterpart; surface triangulations are not congruent",
+                        ekey.0, ekey.1
+                    )
                 })?;
                 let sgn = if (ned.key_of(asrc) < ned.key_of(bsrc))
                     == (ned.key_of(adst) < ned.key_of(bdst))

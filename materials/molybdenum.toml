@@ -1,0 +1,28 @@
+# Molybdenum (Mo): refractory BAW/FBAR electrode and RF MEMS structural metal.
+format = 2
+name = "molybdenum"
+description = "Polycrystalline molybdenum (Mo) at 293 K (E=329 GPa, nu=0.31, rho=10280 kg/m^3, k=138 W/(m*K), sigma=1.87e7 S/m) — standard BAW/FBAR electrode metal."
+kind = "metal"
+point_group = "isotropic"
+reference_temperature = "293.15 K"
+source = { cite = "APPROXIMATE polycrystalline bulk molybdenum elastic, thermal, and electrical baseline at 293 K (ASM Metals Handbook / Haynes CRC Handbook of Chemistry and Physics)" }
+density = "10280 kg/m^3"
+
+[elastic]
+unit = "GPa"
+E = 329.0
+nu = 0.31
+source = { cite = "APPROXIMATE polycrystalline molybdenum VRH elastic moduli (Ledbetter & Reed / ASM Metals Handbook: E ~ 329 GPa, nu ~ 0.31)" }
+
+[thermal]
+conductivity = 138.0
+conductivity_unit = "W/(m*K)"
+specific_heat = "251 J/(kg*K)"
+expansion = 4.8e-6
+expansion_unit = "1/K"
+source = { cite = "APPROXIMATE bulk molybdenum thermophysical properties at 300 K (Touloukian / CRC Handbook)" }
+
+[electrical]
+conductivity = 1.87e7
+conductivity_unit = "S/m"
+source = { cite = "APPROXIMATE annealed bulk molybdenum DC electrical conductivity (~53.4 nOhm*m resistivity at 293 K)" }
