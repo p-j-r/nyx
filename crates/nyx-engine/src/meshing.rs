@@ -1199,6 +1199,7 @@ pub(crate) fn build_mesh_request(
         structured_pml: s.structured_pml,
         waves,
         curved: s.curved,
+        geom_order: None,
         gap_cells: s.gap_cells,
         z_coarsen: s.z_coarsen,
         max_cells: s.max_cells,

@@ -7,9 +7,9 @@
 //! triangular faces (`D_3` permutations), quadrilateral faces (`D_4` dihedral symmetries), curved
 //! mid-edge and quad-face center geometry nodes in both 2D and 3D, and conformity verification.
 
-use crate::mesh::cells::{canonical_quad_face, CellMesh, CellType};
+use crate::mesh::cells::{canonical_quad_face, CellMesh, CellType, HighOrderGeom};
 use crate::mesh::SimplexMesh;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Boundary or interior sheet facet shapes supported in mixed meshes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -214,6 +214,97 @@ pub fn canonical_quad_by_keys<K: Ord + Copy, T: Copy>(keys: [K; 4], vals: [T; 4]
     (d, d4_apply(d, vals))
 }
 
+/// Entity-indexed arbitrary-order (`p > 2`) curved geometry nodes on a [`MixedDiscretisation`].
+///
+/// All vectors are sorted and deduplicated by entity ID (`ADR 11`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MixedHighOrderGeom {
+    pub max_order: u8,
+    /// `(edge_id, order, interior_nodes)` in canonical global edge direction (`a -> b`, `a < b`).
+    pub edge_nodes: Vec<(u32, u8, Vec<[f64; 3]>)>,
+    /// `(id, order, interior_nodes)` where `id` is `tri_face_id` in 3D or `Tri` `cell_id` in 2D.
+    pub tri_face_nodes: Vec<(u32, u8, Vec<[f64; 3]>)>,
+    /// `(id, order, interior_nodes)` where `id` is `quad_face_id` in 3D or `Quad` `cell_id` in 2D.
+    pub quad_face_nodes: Vec<(u32, u8, Vec<[f64; 3]>)>,
+    /// `(cell_id, order, interior_nodes)` in `cell_interior_ref_nodes` local cell order.
+    pub cell_nodes: Vec<(u32, u8, Vec<[f64; 3]>)>,
+}
+
+impl MixedHighOrderGeom {
+    /// Returns `true` when no high-order entity nodes are present.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.edge_nodes.is_empty()
+            && self.tri_face_nodes.is_empty()
+            && self.quad_face_nodes.is_empty()
+            && self.cell_nodes.is_empty()
+    }
+
+    /// Recomputes `max_order` across all stored entries (`0` if empty).
+    pub fn recompute_max_order(&mut self) {
+        let mut m = 0u8;
+        for (_, o, _) in &self.edge_nodes {
+            m = m.max(*o);
+        }
+        for (_, o, _) in &self.tri_face_nodes {
+            m = m.max(*o);
+        }
+        for (_, o, _) in &self.quad_face_nodes {
+            m = m.max(*o);
+        }
+        for (_, o, _) in &self.cell_nodes {
+            m = m.max(*o);
+        }
+        self.max_order = m;
+    }
+
+    /// Looks up `(order, interior_nodes)` for global edge `eid`.
+    #[inline]
+    pub fn edge_node(&self, eid: usize) -> Option<(u8, &[[f64; 3]])> {
+        self.edge_nodes
+            .binary_search_by_key(&(eid as u32), |x| x.0)
+            .ok()
+            .map(|i| (self.edge_nodes[i].1, self.edge_nodes[i].2.as_slice()))
+    }
+
+    /// Looks up `(order, interior_nodes)` for `tri_face_id` (3D) or `Tri` `cell_id` (2D).
+    #[inline]
+    pub fn tri_face_node(&self, id: usize) -> Option<(u8, &[[f64; 3]])> {
+        self.tri_face_nodes
+            .binary_search_by_key(&(id as u32), |x| x.0)
+            .ok()
+            .map(|i| {
+                (
+                    self.tri_face_nodes[i].1,
+                    self.tri_face_nodes[i].2.as_slice(),
+                )
+            })
+    }
+
+    /// Looks up `(order, interior_nodes)` for `quad_face_id` (3D) or `Quad` `cell_id` (2D).
+    #[inline]
+    pub fn quad_face_node(&self, id: usize) -> Option<(u8, &[[f64; 3]])> {
+        self.quad_face_nodes
+            .binary_search_by_key(&(id as u32), |x| x.0)
+            .ok()
+            .map(|i| {
+                (
+                    self.quad_face_nodes[i].1,
+                    self.quad_face_nodes[i].2.as_slice(),
+                )
+            })
+    }
+
+    /// Looks up `(order, interior_nodes)` for cell `cid`.
+    #[inline]
+    pub fn cell_node(&self, cid: usize) -> Option<(u8, &[[f64; 3]])> {
+        self.cell_nodes
+            .binary_search_by_key(&(cid as u32), |x| x.0)
+            .ok()
+            .map(|i| (self.cell_nodes[i].1, self.cell_nodes[i].2.as_slice()))
+    }
+}
+
 /// Native mixed-cell discretisation for 2D (`Tri` + `Quad`) and 3D (`Tet` + `Prism` + `Hex`) FEM assembly.
 #[derive(Clone, Debug)]
 pub struct MixedDiscretisation {
@@ -269,6 +360,8 @@ pub struct MixedDiscretisation {
     pub quad_face_nodes: Vec<(u32, [f64; 3])>,
     /// Sorted global edge IDs carrying Barsoum quarter-point singularity shifts.
     pub qp_edges: Vec<u32>,
+    /// Optional arbitrary-order (`p > 2`) curved geometry nodes (`None` for straight and quadratic meshes).
+    pub ho_geom: Option<MixedHighOrderGeom>,
 }
 
 impl MixedDiscretisation {
@@ -301,6 +394,7 @@ impl MixedDiscretisation {
             edge_nodes: Vec::new(),
             quad_face_nodes: Vec::new(),
             qp_edges: Vec::new(),
+            ho_geom: None,
         }
     }
 
@@ -601,6 +695,110 @@ impl MixedDiscretisation {
             quad_face_nodes.dedup_by_key(|x| x.0);
         }
 
+        let ho_geom = cm
+            .ho_geom
+            .as_ref()
+            .filter(|h| !h.is_empty())
+            .and_then(|src| {
+                let pad3 = |pts: &[[f64; D]]| -> Vec<[f64; 3]> {
+                    pts.iter()
+                        .map(|p| {
+                            let mut p3 = [0.0; 3];
+                            p3[..D].copy_from_slice(p);
+                            p3
+                        })
+                        .collect()
+                };
+
+                let mut ho_edges: Vec<(u32, u8, Vec<[f64; 3]>)> = src
+                    .edge_nodes
+                    .iter()
+                    .filter_map(|([a, b], ord, pts)| {
+                        let eid = edges.binary_search(&(*a.min(b), *a.max(b))).ok()? as u32;
+                        Some((eid, *ord, pad3(pts)))
+                    })
+                    .collect();
+                ho_edges.sort_by_key(|x| x.0);
+                ho_edges.dedup_by_key(|x| x.0);
+
+                let mut ho_tris: Vec<(u32, u8, Vec<[f64; 3]>)> = Vec::new();
+                if !src.tri_face_nodes.is_empty() {
+                    if D == 3 {
+                        for (t, ord, pts) in &src.tri_face_nodes {
+                            if let Ok(tf_id) = tri_faces.binary_search(&sorted_tri_face(*t)) {
+                                ho_tris.push((tf_id as u32, *ord, pad3(pts)));
+                            }
+                        }
+                    } else {
+                        let mut tri_cell_map: BTreeMap<[u32; 3], u32> = BTreeMap::new();
+                        for c in 0..nc {
+                            if cell_types[c] == CellType::Tri {
+                                let vs = &cell_conn
+                                    [cell_offsets[c] as usize..cell_offsets[c + 1] as usize];
+                                tri_cell_map
+                                    .insert(sorted_tri_face([vs[0], vs[1], vs[2]]), c as u32);
+                            }
+                        }
+                        for (t, ord, pts) in &src.tri_face_nodes {
+                            if let Some(&cid) = tri_cell_map.get(&sorted_tri_face(*t)) {
+                                ho_tris.push((cid, *ord, pad3(pts)));
+                            }
+                        }
+                    }
+                    ho_tris.sort_by_key(|x| x.0);
+                    ho_tris.dedup_by_key(|x| x.0);
+                }
+
+                let mut ho_quads: Vec<(u32, u8, Vec<[f64; 3]>)> = Vec::new();
+                if !src.quad_face_nodes.is_empty() {
+                    if D == 3 {
+                        for (q, ord, pts) in &src.quad_face_nodes {
+                            if let Ok(qf_id) = quad_faces.binary_search(&canonical_quad_face(*q)) {
+                                ho_quads.push((qf_id as u32, *ord, pad3(pts)));
+                            }
+                        }
+                    } else {
+                        let mut quad_cell_map: BTreeMap<[u32; 4], u32> = BTreeMap::new();
+                        for c in 0..nc {
+                            if cell_types[c] == CellType::Quad {
+                                let vs = &cell_conn
+                                    [cell_offsets[c] as usize..cell_offsets[c + 1] as usize];
+                                quad_cell_map.insert(
+                                    canonical_quad_face([vs[0], vs[1], vs[2], vs[3]]),
+                                    c as u32,
+                                );
+                            }
+                        }
+                        for (q, ord, pts) in &src.quad_face_nodes {
+                            if let Some(&cid) = quad_cell_map.get(&canonical_quad_face(*q)) {
+                                ho_quads.push((cid, *ord, pad3(pts)));
+                            }
+                        }
+                    }
+                    ho_quads.sort_by_key(|x| x.0);
+                    ho_quads.dedup_by_key(|x| x.0);
+                }
+
+                let mut ho_cells: Vec<(u32, u8, Vec<[f64; 3]>)> = src
+                    .cell_nodes
+                    .iter()
+                    .filter(|(cid, _, _)| (*cid as usize) < nc)
+                    .map(|(cid, ord, pts)| (*cid, *ord, pad3(pts)))
+                    .collect();
+                ho_cells.sort_by_key(|x| x.0);
+                ho_cells.dedup_by_key(|x| x.0);
+
+                let mut ho = MixedHighOrderGeom {
+                    max_order: 0,
+                    edge_nodes: ho_edges,
+                    tri_face_nodes: ho_tris,
+                    quad_face_nodes: ho_quads,
+                    cell_nodes: ho_cells,
+                };
+                ho.recompute_max_order();
+                (!ho.is_empty()).then_some(ho)
+            });
+
         Ok(MixedDiscretisation {
             dim: D,
             points,
@@ -628,6 +826,7 @@ impl MixedDiscretisation {
             edge_nodes,
             quad_face_nodes,
             qp_edges,
+            ho_geom,
         })
     }
 
@@ -881,38 +1080,83 @@ impl MixedDiscretisation {
         crate::fem_mixed::MixedLagrangeDofMap::new(self, space).dof_coordinates(self)
     }
 
-    /// Whether any edge or quad face in the mesh carries curved geometry nodes.
+    /// Whether any edge, face, or cell in the mesh carries curved geometry nodes.
     #[inline]
     pub fn has_curved(&self) -> bool {
-        !self.edge_nodes.is_empty() || !self.quad_face_nodes.is_empty()
+        !self.edge_nodes.is_empty()
+            || !self.quad_face_nodes.is_empty()
+            || self.ho_geom.as_ref().is_some_and(|h| !h.is_empty())
     }
 
-    /// Whether cell `c` has at least one curved edge or curved quad face.
-    pub fn cell_is_curved(&self, c: usize) -> bool {
+    /// Geometric polynomial order of cell `c` (`1` straight, `2` legacy quadratic, or max order
+    /// across any `ho_geom` entities incident on cell `c`).
+    pub fn cell_geom_order(&self, c: usize) -> u8 {
         if !self.has_curved() {
-            return false;
+            return 1;
         }
+        let mut ord = 1u8;
         if self
             .cell_edge_ids(c)
             .iter()
             .any(|&e| self.edge_node(e as usize).is_some())
         {
-            return true;
+            ord = 2;
         }
         if !self.quad_face_nodes.is_empty() {
             if self.dim == 2 {
                 if self.cell_types[c] == CellType::Quad && self.quad_face_node(c).is_some() {
-                    return true;
+                    ord = 2;
                 }
             } else if self
                 .cell_quad_face_ids(c)
                 .iter()
                 .any(|&qf| self.quad_face_node(qf as usize).is_some())
             {
-                return true;
+                ord = 2;
             }
         }
-        false
+        if let Some(ref ho) = self.ho_geom {
+            for &e in self.cell_edge_ids(c) {
+                if let Some((eo, _)) = ho.edge_node(e as usize) {
+                    ord = ord.max(eo);
+                }
+            }
+            if self.dim == 3 {
+                for &tf in self.cell_tri_face_ids(c) {
+                    if let Some((to, _)) = ho.tri_face_node(tf as usize) {
+                        ord = ord.max(to);
+                    }
+                }
+                for &qf in self.cell_quad_face_ids(c) {
+                    if let Some((qo, _)) = ho.quad_face_node(qf as usize) {
+                        ord = ord.max(qo);
+                    }
+                }
+            } else {
+                match self.cell_types[c] {
+                    CellType::Tri => {
+                        if let Some((to, _)) = ho.tri_face_node(c) {
+                            ord = ord.max(to);
+                        }
+                    }
+                    CellType::Quad => {
+                        if let Some((qo, _)) = ho.quad_face_node(c) {
+                            ord = ord.max(qo);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((co, _)) = ho.cell_node(c) {
+                ord = ord.max(co);
+            }
+        }
+        ord
+    }
+
+    /// Whether cell `c` has at least one curved edge, curved face, or high-order geometry entity.
+    pub fn cell_is_curved(&self, c: usize) -> bool {
+        self.cell_geom_order(c) >= 2
     }
 
     /// Whether edge `e` carries a Barsoum quarter-point singularity node.
@@ -1011,6 +1255,74 @@ impl MixedDiscretisation {
             qp.sort_unstable();
             qp.dedup();
             cm.qp_edges = qp;
+        }
+        if let Some(ref src) = self.ho_geom {
+            if !src.is_empty() {
+                let trunc = |pts: &[[f64; 3]]| -> Vec<[f64; D]> {
+                    pts.iter()
+                        .map(|p3| {
+                            let mut p = [0.0; D];
+                            p.copy_from_slice(&p3[..D]);
+                            p
+                        })
+                        .collect()
+                };
+                let ho = HighOrderGeom::<D> {
+                    edge_nodes: src
+                        .edge_nodes
+                        .iter()
+                        .filter_map(|(eid, ord, pts)| {
+                            self.edges
+                                .get(*eid as usize)
+                                .map(|&(a, b)| ([a, b], *ord, trunc(pts)))
+                        })
+                        .collect(),
+                    tri_face_nodes: src
+                        .tri_face_nodes
+                        .iter()
+                        .filter_map(|(id, ord, pts)| {
+                            if D == 3 {
+                                self.tri_faces
+                                    .get(*id as usize)
+                                    .map(|&t| (t, *ord, trunc(pts)))
+                            } else {
+                                let vs = self.cell(*id as usize);
+                                (vs.len() == 3).then(|| {
+                                    (sorted_tri_face([vs[0], vs[1], vs[2]]), *ord, trunc(pts))
+                                })
+                            }
+                        })
+                        .collect(),
+                    quad_face_nodes: src
+                        .quad_face_nodes
+                        .iter()
+                        .filter_map(|(id, ord, pts)| {
+                            if D == 3 {
+                                self.quad_faces
+                                    .get(*id as usize)
+                                    .map(|&q| (q, *ord, trunc(pts)))
+                            } else {
+                                let vs = self.cell(*id as usize);
+                                (vs.len() == 4).then(|| {
+                                    (
+                                        canonical_quad_face([vs[0], vs[1], vs[2], vs[3]]),
+                                        *ord,
+                                        trunc(pts),
+                                    )
+                                })
+                            }
+                        })
+                        .collect(),
+                    cell_nodes: src
+                        .cell_nodes
+                        .iter()
+                        .filter(|(cid, _, _)| (*cid as usize) < self.n_cells())
+                        .map(|(cid, ord, pts)| (*cid, *ord, trunc(pts)))
+                        .collect(),
+                    ..Default::default()
+                };
+                cm.set_ho_geom(ho);
+            }
         }
         Ok(cm)
     }
@@ -1253,6 +1565,28 @@ impl MixedDiscretisation {
                 return Err(format!("non-finite curved quad-face node on id {qid}"));
             }
         }
+        if let Some(ref ho) = self.ho_geom {
+            for (id, _, pts) in &ho.edge_nodes {
+                if pts.iter().flatten().any(|v| !v.is_finite()) {
+                    return Err(format!("non-finite high-order edge node on edge {id}"));
+                }
+            }
+            for (id, _, pts) in &ho.tri_face_nodes {
+                if pts.iter().flatten().any(|v| !v.is_finite()) {
+                    return Err(format!("non-finite high-order tri-face node on id {id}"));
+                }
+            }
+            for (id, _, pts) in &ho.quad_face_nodes {
+                if pts.iter().flatten().any(|v| !v.is_finite()) {
+                    return Err(format!("non-finite high-order quad-face node on id {id}"));
+                }
+            }
+            for (id, _, pts) in &ho.cell_nodes {
+                if pts.iter().flatten().any(|v| !v.is_finite()) {
+                    return Err(format!("non-finite high-order cell node on cell {id}"));
+                }
+            }
+        }
         self.validate_conforming()?;
         if self.dim == 2 {
             let cm = self.to_cell_mesh::<2>()?;
@@ -1493,5 +1827,88 @@ mod tests {
         cm3.push_facet(&[5, 9, 6], 3);
         let md3_int = MixedDiscretisation::from_cell_mesh(&cm3).unwrap();
         assert_eq!(md3_int.exterior_facets(), vec![true, true, false]);
+    }
+
+    #[test]
+    fn mixed_ho_geom_round_trips_2d_and_3d_and_mixed_order_isoparametric_cell() {
+        use crate::fem_mixed::IsoparametricCell;
+        use crate::hp::geom::{
+            edge_interior_nodes_01, quad_face_interior_nodes_01, tri_face_interior_bary,
+        };
+
+        // 2D Tri + Quad with p = 4 high-order geometry on the shared edge and face interiors.
+        let mut cm2 = CellMesh::<2>::new();
+        cm2.points = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [2.0, 0.0], [2.0, 1.0]];
+        cm2.push_cell(CellType::Tri, &[0, 1, 2], 1);
+        cm2.push_cell(CellType::Quad, &[1, 3, 4, 2], 2);
+        let te = edge_interior_nodes_01(4);
+        let tb = tri_face_interior_bary(4);
+        let quv = quad_face_interior_nodes_01(4);
+        let mut ho2 = HighOrderGeom::<2>::default();
+        ho2.edge_nodes.push((
+            [1, 2],
+            4,
+            te.iter()
+                .map(|&t| [1.0 + 0.04 * (std::f64::consts::PI * t).sin(), t])
+                .collect(),
+        ));
+        ho2.tri_face_nodes.push((
+            [0, 1, 2],
+            4,
+            tb.iter()
+                .map(|&l| [l[1] + l[2], l[2] + 0.01 * l[0]])
+                .collect(),
+        ));
+        ho2.quad_face_nodes.push((
+            [1, 3, 4, 2],
+            4,
+            quv.iter()
+                .map(|&[u, v]| [1.0 + u, v + 0.02 * u * (1.0 - u) * v * (1.0 - v)])
+                .collect(),
+        ));
+        cm2.set_ho_geom(ho2);
+        let md2 = MixedDiscretisation::from_cell_mesh(&cm2).unwrap();
+        assert_eq!(md2.cell_geom_order(0), 4);
+        assert_eq!(md2.cell_geom_order(1), 4);
+        assert!(md2.cell_is_curved(0) && md2.cell_is_curved(1));
+        assert_eq!(md2.to_cell_mesh::<2>().unwrap(), cm2);
+
+        // 3D mixed-order Hex (legacy order-2 edge + ho_geom order-4 edge + order-4 quad face).
+        let mut cm3 = CellMesh::<3>::new();
+        cm3.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        cm3.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm3.set_edge_nodes([([2, 3], [0.5, 1.03, 0.0])]);
+        let mut ho3 = HighOrderGeom::<3>::default();
+        ho3.edge_nodes.push((
+            [0, 1],
+            4,
+            te.iter()
+                .map(|&t| [t, -0.04 * t * (1.0 - t) * (1.0 + t), 0.0])
+                .collect(),
+        ));
+        cm3.set_ho_geom(ho3);
+        let md3 = MixedDiscretisation::from_cell_mesh(&cm3).unwrap();
+        assert_eq!(md3.cell_geom_order(0), 4);
+        assert_eq!(md3.to_cell_mesh::<3>().unwrap(), cm3);
+        let iso = IsoparametricCell::from_mesh(&md3, 0);
+        assert_eq!(iso.geom_order(), 4);
+        assert!(iso.ho.is_some());
+        // Verify legacy order-2 edge midpoint is reproduced to machine precision alongside order-4 edge.
+        let mid23 = iso.eval(&[0.0, 1.0, -1.0]).x;
+        assert!((mid23[1] - 1.03).abs() < 1e-13);
+        // Verify order-4 edge node at t = te[0] is reproduced to machine precision.
+        let pt01 = iso.eval(&[2.0 * te[0] - 1.0, -1.0, -1.0]).x;
+        let exp01 = -0.04 * te[0] * (1.0 - te[0]) * (1.0 + te[0]);
+        assert!((pt01[1] - exp01).abs() < 1e-13);
+        assert!(iso.measure() > 0.9 && iso.measure() < 1.1);
     }
 }

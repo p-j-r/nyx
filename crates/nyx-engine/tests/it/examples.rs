@@ -804,3 +804,109 @@ fn soi_fdtd_pulse_propagates_te0_wavepacket_with_physical_group_index() {
         "spectral n_g={ng_spec:.4} should agree with envelope n_g={ng_env:.4}"
     );
 }
+
+#[test]
+fn bundled_examples_have_zero_inverted_cells_with_curved_geometry() {
+    use femcore::mesh::Mesh;
+    use femcore::meshing::curve_ho::{curve_high_order_2d, curve_high_order_3d, validate_and_fix_high_order_mesh};
+    use femcore::meshing::geomdrive3::{GeomDomain3, Sizes3};
+    use std::time::Instant;
+
+    let dir = file("x").parent().unwrap().to_path_buf();
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            p.to_string_lossy().ends_with(".nyx.json").then_some(p)
+        })
+        .collect();
+    paths.sort();
+    assert!(paths.len() >= 17, "expected bundled examples, found {}", paths.len());
+
+    let t_total = Instant::now();
+    for p in &paths {
+        let name = p.file_name().unwrap().to_string_lossy();
+        let t0 = Instant::now();
+        let mut e = Engine::new();
+        e.call("project_open", &json!({ "path": p.to_str().unwrap() }))
+            .unwrap_or_else(|err| panic!("{name}: project_open failed: {err}"));
+        let mesh_reply = match e.call("mesh_build", &json!({})) {
+            Ok(v) => v,
+            Err(err) => {
+                let active = e.project().active.clone();
+                let is_fdtd_only =
+                    e.project().physics.len() == 1 && e.project().physics.iter().any(|ph| ph.study.kind == "fdtd");
+                if is_fdtd_only {
+                    eprintln!("  skip {name} (active={active:?}, FDTD grid-only): {err}");
+                    continue;
+                }
+                panic!("{name}: mesh_build failed: {err}");
+            }
+        };
+
+        let curved_json = mesh_reply.pointer("/report/curved").or_else(|| mesh_reply.get("curved"));
+        if let Some(cj) = curved_json.filter(|v| !v.is_null()) {
+            let inv = cj.get("inverted_cells").and_then(Value::as_u64).unwrap_or(0);
+            assert_eq!(inv, 0, "{name}: mesh_build reported inverted_cells={inv}: {cj}");
+            let min_sj = cj["min_scaled_jacobian"]
+                .as_f64()
+                .unwrap_or_else(|| panic!("{name}: missing min_scaled_jacobian in {cj}"));
+            assert!(min_sj > 0.0, "{name}: mesh_build reported non-positive min_scaled_jacobian={min_sj}: {cj}");
+        }
+
+        let mm = e.model().unwrap_or_else(|| panic!("{name}: Engine::model() missing after mesh_build"));
+        let ev = mm.evaluated();
+        let labels = mm.labels();
+        let h = e.project().mesh.h;
+
+        let ho_rep = match mm.mesh().as_ref() {
+            Mesh::D2(cm2) => {
+                let mut cm = cm2.clone();
+                if ev.list.dim == 2 {
+                    curve_high_order_2d(&mut cm, ev, labels, 3)
+                } else {
+                    validate_and_fix_high_order_mesh(&mut cm, 3, false)
+                }
+            }
+            Mesh::D3(cm3) => {
+                let mut cm = cm3.clone();
+                if ev.list.dim == 3 {
+                    if let Ok(dom) = GeomDomain3::new_with(ev, labels, h, &Sizes3::default()) {
+                        curve_high_order_3d(&mut cm, &dom, ev.complex3(), Some(labels), 3, false)
+                    } else {
+                        validate_and_fix_high_order_mesh(&mut cm, 3, false)
+                    }
+                } else {
+                    validate_and_fix_high_order_mesh(&mut cm, 3, false)
+                }
+            }
+        };
+
+        assert_eq!(
+            ho_rep.inverted_cells, 0,
+            "{name}: geom_order=3 curving/validation left {} inverted cells",
+            ho_rep.inverted_cells
+        );
+        if ho_rep.curved_cells > 0 {
+            assert!(
+                ho_rep.min_scaled_jacobian > 0.0,
+                "{name}: geom_order=3 min_scaled_jacobian={} <= 0",
+                ho_rep.min_scaled_jacobian
+            );
+        }
+        eprintln!(
+            "  {name:34} dim={} cells={:>6} ho_curved={:>5} down={:>3} inv={} min_sj={:.4} ({:.2}s)",
+            mm.mesh().dim(),
+            mm.mesh().n_cells(),
+            ho_rep.curved_cells,
+            ho_rep.downgraded_cells,
+            ho_rep.inverted_cells,
+            ho_rep.min_scaled_jacobian,
+            t0.elapsed().as_secs_f64()
+        );
+    }
+    eprintln!(
+        "bundled_examples_have_zero_inverted_cells_with_curved_geometry total={:.2}s",
+        t_total.elapsed().as_secs_f64()
+    );
+}

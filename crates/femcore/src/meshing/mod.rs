@@ -17,6 +17,7 @@ pub mod bvh3;
 pub mod cdt3d;
 pub mod curve2;
 pub mod curve3;
+pub mod curve_ho;
 pub mod geomdrive;
 pub mod geomdrive3;
 pub mod import_plc;
@@ -333,6 +334,76 @@ pub(crate) fn mesh_evaluated_with_pml_report(
     Ok((g, adapt, pml))
 }
 
+fn curve_meshed_2d(g: &mut MeshedGeom, opts: &GeomMeshOpts) -> Result<(), String> {
+    if !opts.curved {
+        return Ok(());
+    }
+    if let Some(p) = opts.geom_order.filter(|&p| p >= 3) {
+        let mut cm = match g.cells.take() {
+            Some(Mesh::D2(c)) => c,
+            _ => match Mesh::from_solver_mesh(&g.mesh)? {
+                Mesh::D2(c) => c,
+                Mesh::D3(_) => return Err("expected 2D cell mesh".into()),
+            },
+        };
+        let rep = crate::meshing::curve_ho::curve_high_order_2d(&mut cm, &g.eval, &g.labels, p);
+        g.warnings.extend(rep.warnings);
+        g.cells = Some(Mesh::D2(cm));
+    } else {
+        crate::meshing::curve2::curve_boundary_edges_2d(g);
+    }
+    Ok(())
+}
+
+fn curve_meshed_3d(g: &mut MeshedGeom, opts: &GeomMeshOpts, skip: Vec<bool>) -> Result<(), String> {
+    let dom = geomdrive3::GeomDomain3::new_with(
+        &g.eval,
+        &g.labels,
+        opts.h,
+        &Sizes3 {
+            region_h: vec![],
+            skip,
+        },
+    )?;
+    if let Some(p) = opts.geom_order.filter(|&p| p >= 3) {
+        let mut cm = match g.cells.take() {
+            Some(Mesh::D3(c)) => c,
+            _ => match Mesh::from_solver_mesh(&g.mesh)? {
+                Mesh::D3(c) => c,
+                Mesh::D2(_) => return Err("expected 3D cell mesh".into()),
+            },
+        };
+        let rep = crate::meshing::curve_ho::curve_high_order_3d(
+            &mut cm,
+            &dom,
+            g.eval.complex3(),
+            Some(&g.labels),
+            p,
+            true,
+        );
+        g.warnings.extend(rep.warnings);
+        if cm.types.iter().all(|&t| t == CellType::Tet) {
+            g.mesh = SimplexMesh::from_cells(&cm)?;
+        }
+        g.cells = Some(Mesh::D3(cm));
+    } else {
+        curve3::curve_solver_mesh_with_complex3(
+            &mut g.mesh,
+            &dom,
+            g.eval.complex3(),
+            Some(&g.labels),
+        );
+        if let Some(Mesh::D3(ref mut cm)) = g.cells {
+            for vi in 0..cm.points.len().min(g.mesh.n_points()) {
+                let p = g.mesh.point(vi);
+                cm.points[vi] = [p[0], p[1], p[2]];
+            }
+            cm.set_edge_nodes(g.mesh.edge_node_list());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn mesh_evaluated_with_reports(
     ev: Evaluated,
     plan: &MeshPlan,
@@ -356,9 +427,7 @@ pub(crate) fn mesh_evaluated_with_reports(
             (g, Some(r))
         }
     };
-    if plan.opts.curved {
-        crate::meshing::curve2::curve_boundary_edges_2d(&mut g);
-    }
+    curve_meshed_2d(&mut g, &plan.opts)?;
     if use_structured {
         let (g, pml_rep) = structured_pml_with_curved(g, plan.opts.curved)?;
         Ok((g, report, Some(pml_rep), None))
@@ -424,9 +493,7 @@ pub(crate) fn mesh_evaluated_native_inner_with_active_bl(
             (g, Some(r))
         }
     };
-    if plan.opts.curved {
-        crate::meshing::curve2::curve_boundary_edges_2d(&mut g);
-    }
+    curve_meshed_2d(&mut g, &plan.opts)?;
     if use_structured {
         let (labels, eval, warnings) = (g.labels.clone(), g.eval.clone(), g.warnings.clone());
         match structured_pml_native_with_curved(g, plan.opts.curved)? {
@@ -714,9 +781,7 @@ fn mesh_waves_2d_phys(
         }
     };
     let mut g = g;
-    if plan.opts.curved {
-        crate::meshing::curve2::curve_boundary_edges_2d(&mut g);
-    }
+    curve_meshed_2d(&mut g, &plan.opts)?;
     Ok((g, report, use_structured))
 }
 
@@ -1076,28 +1141,7 @@ fn mesh_3d_physical_interior(
                     }
                 };
                 if plan.opts.curved && !defer_curving {
-                    let dom = geomdrive3::GeomDomain3::new_with(
-                        &g.eval,
-                        &g.labels,
-                        plan.opts.h,
-                        &Sizes3 {
-                            region_h: vec![],
-                            skip,
-                        },
-                    )?;
-                    curve3::curve_solver_mesh_with_complex3(
-                        &mut g.mesh,
-                        &dom,
-                        g.eval.complex3(),
-                        Some(&g.labels),
-                    );
-                    if let Some(Mesh::D3(ref mut cm)) = g.cells {
-                        for vi in 0..cm.points.len().min(g.mesh.n_points()) {
-                            let p = g.mesh.point(vi);
-                            cm.points[vi] = [p[0], p[1], p[2]];
-                        }
-                        cm.set_edge_nodes(g.mesh.edge_node_list());
-                    }
+                    curve_meshed_3d(&mut g, &plan.opts, skip)?;
                 }
                 return Ok((g, report, use_structured));
             }
@@ -1168,28 +1212,7 @@ fn mesh_3d_physical_interior(
         g.warnings.push(w);
     }
     if curve_after_adapt && !defer_curving {
-        let dom = geomdrive3::GeomDomain3::new_with(
-            &g.eval,
-            &g.labels,
-            plan.opts.h,
-            &Sizes3 {
-                region_h: vec![],
-                skip,
-            },
-        )?;
-        curve3::curve_solver_mesh_with_complex3(
-            &mut g.mesh,
-            &dom,
-            g.eval.complex3(),
-            Some(&g.labels),
-        );
-        if let Some(Mesh::D3(ref mut cm)) = g.cells {
-            for vi in 0..cm.points.len().min(g.mesh.n_points()) {
-                let p = g.mesh.point(vi);
-                cm.points[vi] = [p[0], p[1], p[2]];
-            }
-            cm.set_edge_nodes(g.mesh.edge_node_list());
-        }
+        curve_meshed_3d(&mut g, &plan.opts, skip)?;
     }
     Ok((g, report, use_structured))
 }
@@ -1514,7 +1537,18 @@ fn apply_3d_bl_and_curve(
                 skip,
             },
         )?;
-        curve3::curve_cell_mesh_3d(cm, &dom, eval.complex3(), Some(labels));
+        if let Some(p) = plan.opts.geom_order.filter(|&p| p >= 3) {
+            let _ = crate::meshing::curve_ho::curve_high_order_3d(
+                cm,
+                &dom,
+                eval.complex3(),
+                Some(labels),
+                p,
+                false,
+            );
+        } else {
+            curve3::curve_cell_mesh_3d(cm, &dom, eval.complex3(), Some(labels));
+        }
     }
     Ok(Some(bl_rep))
 }

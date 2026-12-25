@@ -18,6 +18,7 @@ mod fuzz_import_plc;
 mod g2a1_circular_face_mesh;
 mod geom_meshes;
 mod hp_phase1_gate;
+mod hp_phase2_curved_gate;
 mod linalg_contract;
 mod material_bcs;
 mod material_contract;

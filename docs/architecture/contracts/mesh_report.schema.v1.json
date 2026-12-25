@@ -96,12 +96,32 @@
           "minimum": 0,
           "type": "integer"
         },
+        "downgraded_cells": {
+          "minimum": 0,
+          "type": "integer"
+        },
         "edges": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "geom_order": {
+          "maximum": 8,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "inverted_cells": {
           "minimum": 0,
           "type": "integer"
         },
         "min_scaled_jacobian": {
           "type": "number"
+        },
+        "refined_cells": {
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [

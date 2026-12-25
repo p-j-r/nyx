@@ -482,6 +482,7 @@ fn morrison_lewis_corner_exponents_and_babuska_grading_floor() {
         structured_pml: None,
         waves: None,
         curved: false,
+        geom_order: None,
         gap_cells: Some(2.0),
         z_coarsen: true,
         max_cells: None,

@@ -63,6 +63,17 @@ pub trait Domain3: Sync {
     /// The position of a new vertex on the mesh edge `pa`-`pb`, both of which lie on a model face, moved onto that face (`None` when the
     /// two ends lie on no common face).
     fn project_edge(&self, mid: [f64; 3], pa: [f64; 3], pb: [f64; 3]) -> Option<[f64; 3]>;
+    /// Projects an interior point `p` of a boundary/interface triangle `(v0, v1, v2)` onto the
+    /// exact common model face (`None` when no common face exists or projection fails).
+    fn project_face_point(
+        &self,
+        _p: [f64; 3],
+        _v0: [f64; 3],
+        _v1: [f64; 3],
+        _v2: [f64; 3],
+    ) -> Option<[f64; 3]> {
+        None
+    }
     /// Whether the edge `pa`-`pb` lies along a crease: both ends lie on two different model faces that are not both flat. Such an edge is
     /// left straight by `curve3` (ADR 82); the default says no.
     fn edge_on_crease(&self, _pa: [f64; 3], _pb: [f64; 3]) -> bool {
