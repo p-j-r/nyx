@@ -101,7 +101,7 @@ fn vertex_keys(mesh: &Discretisation, matches: &[femcore::periodic::Match]) -> V
 }
 
 /// Periodic Nedelec DOF relations between the two sides of a Floquet pair.
-fn ned_relations(
+pub(crate) fn ned_relations(
     mesh: &Discretisation,
     ned: &Ned3,
     m: &femcore::periodic::Match,
@@ -121,12 +121,18 @@ fn ned_relations(
             }
             let es = mesh.edge_index(vs[i], vs[j]);
             let et = mesh.edges().binary_search(&(vt[i].min(vt[j]), vt[i].max(vt[j]))).map_err(|_| {
-                "an edge of the source boundary has no counterpart on the destination boundary (periodic meshing requires mesh size h <= period / 2)".to_string()
+                format!(
+                    "periodic face triangles differ between source and destination boundary: vertices matched, edge ({}, {}) has no mapped counterpart; surface triangulations are not congruent",
+                    key.0, key.1
+                )
             })?;
+            let src_fwd = (ned.vkey[vs[i] as usize], vs[i]) < (ned.vkey[vs[j] as usize], vs[j]);
+            let dst_fwd = (ned.vkey[vt[i] as usize], vt[i]) < (ned.vkey[vt[j] as usize], vt[j]);
+            let edge_sign = if src_fwd == dst_fwd { 1.0 } else { -1.0 };
             if ned.order == 1 {
-                out.push((et, es, f));
+                out.push((et, es, f * edge_sign));
             } else {
-                out.push((2 * et, 2 * es, f));
+                out.push((2 * et, 2 * es, f * edge_sign));
                 out.push((2 * et + 1, 2 * es + 1, f));
             }
         }

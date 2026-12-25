@@ -1433,12 +1433,18 @@ pub(crate) fn ned_relations(
             }
             let es = mesh.edge_index(vs[i], vs[j]);
             let et = mesh.edges().binary_search(&(vt[i].min(vt[j]), vt[i].max(vt[j]))).map_err(|_| {
-                "an edge of the source boundary has no counterpart on the destination boundary (periodic meshing requires mesh size h <= period / 2)".to_string()
+                format!(
+                    "periodic face triangles differ between source and destination boundary: vertices matched, edge ({}, {}) has no mapped counterpart; surface triangulations are not congruent",
+                    key.0, key.1
+                )
             })?;
+            let src_fwd = (ned.vkey[vs[i] as usize], vs[i]) < (ned.vkey[vs[j] as usize], vs[j]);
+            let dst_fwd = (ned.vkey[vt[i] as usize], vt[i]) < (ned.vkey[vt[j] as usize], vt[j]);
+            let edge_sign = if src_fwd == dst_fwd { 1.0 } else { -1.0 };
             if ned.order == 1 {
-                out.push((et, es, f));
+                out.push((et, es, f * edge_sign));
             } else {
-                out.push((2 * et, 2 * es, f));
+                out.push((2 * et, 2 * es, f * edge_sign));
                 out.push((2 * et + 1, 2 * es + 1, f));
             }
         }
@@ -5497,5 +5503,44 @@ mod tests {
             !warns_sym.iter().any(|w| w.code == "surface_impedance_two_sided_asymmetric"),
             "unexpected asymmetric warning on symmetric interface: {warns_sym:?}"
         );
+    }
+
+    #[test]
+    fn ned_relations_reports_non_congruent_face_triangulation_when_vertices_match() {
+        let pts = vec![
+            0.0, 0.0, 0.0, // 0
+            0.0, 1.0, 0.0, // 1
+            0.0, 0.0, 1.0, // 2
+            0.0, 1.0, 1.0, // 3
+            1.0, 0.0, 0.0, // 4
+            1.0, 1.0, 0.0, // 5
+            1.0, 0.0, 1.0, // 6
+            1.0, 1.0, 1.0, // 7
+        ];
+        let cells = vec![
+            0, 1, 3, 5, //
+            0, 2, 3, 6, //
+            0, 4, 5, 6, //
+            3, 5, 6, 7, //
+            0, 3, 5, 6,
+        ];
+        let facets = vec![
+            0, 3, 1, // x=0
+            0, 2, 3, // x=0 (diagonal 0-3)
+            4, 5, 6, // x=1
+            5, 7, 6, // x=1 (diagonal 5-6)
+        ];
+        let mesh = Discretisation::new(3, pts, cells, vec![1; 5], facets, vec![10, 10, 20, 20]);
+        let per = femcore::props::Periodic { source: vec![10], dest: vec![20], phase: 0.5 };
+        let mt = femcore::periodic::match_vertices(&mesh, &per).expect("vertices match 1-to-1");
+        let vkey = vertex_keys(&mesh, std::slice::from_ref(&mt));
+        let ned = Ned3::new(&mesh, 1, vkey);
+        let err_cav = ned_relations(&mesh, &ned, &mt, per.phase).unwrap_err();
+        assert!(
+            err_cav.contains("periodic face triangles differ between source and destination boundary: vertices matched, edge (0, 3) has no mapped counterpart; surface triangulations are not congruent"),
+            "unexpected cavity ned_relations error: {err_cav}"
+        );
+        let err_drv = crate::driven::ned_relations(&mesh, &ned, &mt, per.phase).unwrap_err();
+        assert_eq!(err_cav, err_drv);
     }
 }
