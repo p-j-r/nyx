@@ -368,7 +368,7 @@ fn disk_anchor_loss() -> B {
     let mut b = B::new(
         "Disk on a post on a substrate: anchor loss of a body of revolution (axisymmetric solid eigenfrequencies, complex frequency and Q)",
         2,
-        um,
+        0.5 * um,
     );
     b.rect("substrate_box", [0.0, -zw - 0.5 * um], [xw, -0.5 * um]);
     b.rect("post_box", [0.0, -0.5 * um], [0.8 * um, 0.0]);
@@ -387,7 +387,7 @@ fn disk_anchor_loss() -> B {
             "regions": ["substrate"]
         }),
     );
-    b.c("add_size", json!({ "name": "size_disk", "sel": "region(disk) | region(post)", "h": 0.4 * um }));
+    b.c("add_size", json!({ "name": "size_disk", "sel": "region(disk) | region(post)", "h": 0.2 * um }));
     b.physics(
         "sms",
         "axisymmetric_eigenfrequency",

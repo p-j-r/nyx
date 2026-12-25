@@ -242,7 +242,7 @@ impl Physics for Ems {
             StudyDesc {
                 kind: "modes".into(),
                 name: "Waveguide modes".into(),
-                doc: "Guided modes of a 2D cross-section at a frequency, propagating along +y as exp(-j beta y); the result is the effective index (loss is n - j k). Supports cylindrical conformal bending (`bend_radius`), region-confined filtering (`guided_in`, `min_fraction`, `sort_by_neff`), effective-index windowing (`min_neff`, `max_neff`), and cutoff-aware guided filtering (`guided_only`, `cladding_domains`).".into(),
+                doc: "Guided modes of a 2D cross-section at a frequency under exp(+j omega t) time dependence, propagating along +y as exp(-j beta y); the eigenvalue [re, im] is n_eff = n - j k so passive loss or leakage decays with Im(n_eff) < 0 (e.g. [2.45, -1e-5] gives ~3.52 dB/cm at 1550 nm via 8.686 * k0 * (-Im(n_eff)) / 100). Supports cylindrical conformal bending (`bend_radius`), region-confined filtering (`guided_in`, `min_fraction`, `sort_by_neff`), effective-index windowing (`min_neff`, `max_neff`), and cutoff-aware guided filtering (`guided_only`, `cladding_domains`).".into(),
                 dims: Dims::Two,
                 params: vec![
                     ParamDesc::number("freq", "Frequency", "Hz", 1.934e14, "").required().range(Some(f64::MIN_POSITIVE), None),
@@ -285,7 +285,7 @@ impl Physics for Ems {
                         "guided_in",
                         "Guided region(s)",
                         "",
-                        "optional region name or comma-separated region list to filter guided modes by power fraction",
+                        "optional region name or comma-separated region list to filter guided modes by electric-energy fraction",
                     ),
                     ParamDesc::number(
                         "min_fraction",
@@ -1281,7 +1281,7 @@ impl Physics for Ems {
             BcDesc {
                 kind: "radiation".into(),
                 name: "First-order radiation absorbing boundary".into(),
-                doc: "First-order Silver-Müller / Sommerfeld absorbing boundary condition (n x (curl E) + i k_0 sqrt(eps_r/mu_r) E_t = 0) on an exterior radiation box face.".into(),
+                doc: "First-order Silver-Müller / Sommerfeld absorbing boundary condition (n x (curl E) + i k_0 sqrt(eps_r/mu_r) E_t = 0) on an exterior radiation box face. Best when placed >= lambda/4–lambda/2 from radiators and excited near normal incidence; use `add_absorbing_layer` + `add_pml_conditions` (`pml`) for grazing angles, compact boxes, or broadband sweeps.".into(),
                 applies: Applies::Boundary,
                 params: vec![],
             },

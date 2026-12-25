@@ -29,7 +29,7 @@ Here $S$ is the curl-curl stiffness block, $T\_e$ and $T\_m$ are edge mass block
 
 Take the standard `500 × 300 nm` silicon strip waveguide (`15_soi_wire`) at `1550 nm` on a lightweight `986`-triangle mesh:
 
-{{ <plate src="figures/soi_wire_modes.png" number="PLATE 01" alt="SOI wire waveguide TE0 and TM0 electric field gallery at 1550 nm" caption="Fundamental TE0 (left, neff = 2.671811, ng = 4.1969, 94.5% power in Si) and TM0 (right, neff = 2.333849, ng = 4.6294, 85.1% in Si) resolved on a 986-triangle P2 mesh." meta="15_soi_wire · 2,015 DOFs · 0.08 s" /> }}
+{{ <plate src="figures/soi_wire_modes.png" number="PLATE 01" alt="SOI wire waveguide TE0 and TM0 electric field gallery at 1550 nm" caption="Fundamental TE0 (left, neff = 2.671811, ng = 4.1969, 94.5% of the electric energy in Si; 87.6% Poynting power) and TM0 (right, neff = 2.333849, ng = 4.6294, 85.1% of the electric energy in Si; 83.9% Poynting power) resolved on a 986-triangle P2 mesh." meta="15_soi_wire · 2,015 DOFs · 0.08 s" /> }}
 
 Compared with Lumerical and MPB benchmarks (`2.67179` for `TE0`, `2.33374` for `TM0`), this coarse mesh matches within **`7.9 ppm`** on `TE0` and **`47 ppm`** on `TM0` in **`0.08 s`**:
 

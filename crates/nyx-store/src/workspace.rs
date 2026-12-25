@@ -91,7 +91,7 @@ impl Default for Settings {
             run_shared_scripts: "ask first".into(),
             run_at_once: 1,
             length_unit: "nm".into(),
-            frequency_unit: "THz".into(),
+            frequency_unit: "auto".into(),
             theme: "system".into(),
             assistant: false,
             assistant_level: "Ask before changing a setup".into(),
@@ -1126,6 +1126,7 @@ mod tests {
         let root = tmp("ws");
         let mut ws = Workspace::open(&root).unwrap();
         assert_eq!(ws.settings.hide_after_days, 3);
+        assert_eq!(ws.settings.frequency_unit, "auto");
         let a = WorkflowDir::create(&root, "First", "gui", &spec_json(5e-7, 4)).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let b = WorkflowDir::create(&root, "Second", "gui", &spec_json(6e-7, 4)).unwrap();
@@ -1149,6 +1150,7 @@ mod tests {
         let reopened = Workspace::open(&root).unwrap();
         assert_eq!(reopened.settings.zoom, 1.25);
         assert_eq!(reopened.settings.scale_mode, "auto");
+        assert_eq!(reopened.settings.frequency_unit, "auto");
         assert_eq!(reopened.settings.inspector_width, None);
         assert!(reopened.settings.check_updates);
         assert_eq!(reopened.settings.last_update_check_secs, None);

@@ -27,13 +27,13 @@ At every quadrature point, `pml_jacobian` computes the coordinate Jacobian $J\_s
 
 In `examples/11_anchor_loss.nyx.json`, a `20 mm × 300 mm` steel beam sits atop a `600 mm × 350 mm` substrate flanked on three sides by 5-layer Cartesian PML wings. Solving `4,832` `P2` DOFs takes **`0.086 s`** and cleanly separates high-$Q$ flexural modes from damped substrate modes:
 
-{{ <plate src="figures/anchor_loss_modes.png" number="PLATE 03" alt="Six elastic-PML eigenmodes of a beam anchored to a PML substrate" caption="First six modes of 11_anchor_loss (4,832 DOFs, 0.086 s): flexural beam resonances (modes 1, 2, and 6; Q = 14,444.6 down to 119.3) stand apart from strongly absorbed substrate modes 3–5 (Q = 1.46–1.61)." meta="11_anchor_loss · sms::eigenfrequency · 4,832 DOFs" /> }}
+{{ <plate src="figures/anchor_loss_modes.png" number="PLATE 03" alt="Six elastic-PML eigenmodes of a beam anchored to a PML substrate" caption="First six modes of 11_anchor_loss (4,832 DOFs, 0.086 s): flexural beam resonances (modes 1, 2, and 6; illustrative Q ≈ 1.44e4 down to ~119 on the shipped 0.2 m PML mesh) stand apart from strongly absorbed substrate modes 3–5 (Q ≈ 1.5–1.6)." meta="11_anchor_loss · sms::eigenfrequency · 4,832 DOFs" /> }}
 
 {% <solver_log cmd="nyx run render_site_figures.nys  # 11_anchor_loss"> %}
 sms: eigenfrequency, order=2, dim=2, dofs=4832, seconds=0.0858
   solver_kind: shift_invert_complex, converged: true, restarts: 9
   max_algebraic_residual: 6.254677404565312e-12
-  mode 1: 183.703 Hz + 6.359e-3i Hz   (Q = 14444.57, layer_frac = 2.714e-07, P_pml = 553.37 W)
+  mode 1: 183.703 Hz + 6.359e-3i Hz   (illustrative Q ~ 1.44e4, layer_frac = 2.714e-07, P_pml = 553.37 W)
   mode 2: 1132.207 Hz + 0.4566i Hz    (Q =  1239.95, layer_frac = 9.086e-05, P_pml = 251.08 kW)
   mode 3: 2286.157 Hz + 710.22i Hz    (Q =     1.61, layer_frac = 2.715e-01, P_pml = 36.66 GW)
   mode 4: 2410.962 Hz + 827.02i Hz    (Q =     1.46, layer_frac = 3.537e-01, P_pml = 105.59 GW)
@@ -43,6 +43,8 @@ sms: eigenfrequency, order=2, dim=2, dofs=4832, seconds=0.0858
 {% </solver_log> %}
 
 Notice how `layer_frac`—the fraction of strain energy inside the PML—acts as an automatic filter: genuine cantilever resonances keep `99.4%` to `99.9999%` of their energy in the beam and core substrate, while absorber modes (`3`, `4`, `5`) dump `27%` to `52%` of their energy into the PML with $Q < 2$.
+
+Note that `11_anchor_loss` is an **illustrative** demonstration of mode-type separation on a compact mesh (`Q ≈ 1.44 × 10⁴` for the `0.2 m`, 5-layer PML shipped in the specimen): at `184 Hz`, the shear wavelength in steel is `~17 m`—much larger than the `~1 m` domain and `0.2 m` absorber—so the numerical `Q` varies significantly with substrate size and PML thickness rather than representing an open-space asymptote. For a wavelength-resolved `Q` convergence study (`450 MHz` radial contour mode where $\lambda \ll L_{\text{sub}}$), see `17_disk_anchor_loss`.
 
 ## Taming Anisotropic Backward Waves & $r = 0$ Regularity
 

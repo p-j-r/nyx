@@ -419,7 +419,7 @@ Global cavity ringdown harmonic-inversion controls across `field_time_monitor` t
 
 ## 9. Complete 3D Silicon Wire Pulse Example (`examples/21_soi_fdtd_pulse.nyx.json`)
 
-The self-contained `.nys` script below builds a `500 nm × 300 nm` 3D silicon wire waveguide embedded in silica (`y in [0, 6 um]`), injects a `1550 nm` fundamental quasi-$\text{TE}_0$ Gaussian pulse at `y = 1.0 um` via `mode_source`, records $E_x(t)$ at `probe_1` (`y = 2.0 um`) and `probe_2` (`y = 4.5 um`), and extracts the waveguide group index $n_g = c_0 \Delta t / \Delta y \approx 4.2$:
+The self-contained `.nys` script below builds a `500 nm × 300 nm` 3D silicon wire waveguide embedded in silica (`y in [0, 6 um]`), injects a `1550 nm` fundamental quasi-$\text{TE}_0$ Gaussian pulse at `y = 1.0 um` via `mode_source`, records $E_x(t)$ at `probe_1` (`y = 2.0 um`) and `probe_2` (`y = 4.5 um`), and extracts the pulse group index $n_g = c_0 \Delta t / \Delta y$ (because FDTD evaluates the `"silicon"` and `"silica"` library entries at a single fixed reference wavelength $\lambda = 1.55\ \mu\text{m}$ without chromatic dispersion, grid refinement converges toward the fixed-index waveguide group index $n_g = 4.058$ rather than the dispersive $4.197$; the shipped `dl = 50 nm` mesh gives $\approx 4.20$ due to Yee numerical dispersion partially offsetting the missing material dispersion):
 
 ```python
 import json
@@ -528,3 +528,5 @@ t2 = centroid_time_s(p2)
 n_g = c0 * (t2 - t1) / (4.5e-6 - 2.0e-6)
 print(f"t1={t1*1e15:.2f} fs, t2={t2*1e15:.2f} fs, n_g={n_g:.3f}")
 ```
+
+> **Note on fixed-index materials and grid convergence.** In `ems::fdtd`, tabulated and Sellmeier library materials (`"silicon"`, `"silica"`) are evaluated once at the center wavelength (`@ lambda=1.5500 um` in the solver log) unless explicit ADE dispersive poles (`debye`, `lorentz`, `drude`) are configured. Compare FDTD pulse propagation against the fixed-index `ems::modes` benchmark (`n_g = 4.058`, vs `4.197` with full material dispersion); refining the Yee grid shifts the extracted `n_g` monotonically from `4.201` (`50 nm`) -> `4.129` (`35 nm`) -> `4.093` (`25 nm`) toward `4.058`.
