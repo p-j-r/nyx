@@ -2929,7 +2929,7 @@ impl<T: FaerScalar> ShiftedFactorization<T> {
             ),
             FillOrdering::Auto => {
                 let a = amd_sym().map_err(|_| SolverError::OutOfMemory)?;
-                if (avg_nnz_per_row < 35 && n < 20_000) || a.len_val() < 20 * n.max(1) {
+                if avg_nnz_per_row > 10 || n < 20_000 || a.len_val() < 20 * n.max(1) {
                     (a, FillOrdering::Amd)
                 } else {
                     let b = nd_sym(&make_nd_perm()).map_err(|_| SolverError::OutOfMemory)?;

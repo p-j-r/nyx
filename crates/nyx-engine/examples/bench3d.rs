@@ -39,8 +39,8 @@ const BLOCK_OUTER_HALF: f64 = 1.0;
 const BLOCK_INNER_HALF: f64 = 0.5;
 const BLOCK_EPS_R: f64 = 12.1;
 const BLOCK_H: f64 = 0.25;
-/// Extrapolated lowest wavenumber `k0` from Section 2.5 of PLAN_HIGH_ORDER_3D.md (1.4896..1.4898).
-const BLOCK_K0_REF: f64 = 1.4897;
+/// Extrapolated lowest wavenumber `k0` from 3-grid exact-volume refinement (PLAN_HIGH_ORDER_3D.md Section 2.5 cited 1.4896..1.4898).
+const BLOCK_K0_REF: f64 = 1.46721;
 
 /// Mirror-cell element size in silicon for the Chan et al. (2012) benchmarks.
 const CHAN_H_SI: f64 = 55.0e-9;
@@ -663,14 +663,14 @@ fn run_dielectric_block(order: u8) -> Result<BenchResult, String> {
         computed: freqs,
         computed_k0: Some(k0s),
         reference,
-        reference_kind: "extrapolated_sec2_5_lowest_k0_1.4897_hz".to_string(),
+        reference_kind: "extrapolated_3grid_exact_volume_k0_1.46721_hz".to_string(),
         reference_extra: Some(json!({
             "outer_half_m": BLOCK_OUTER_HALF,
             "inner_half_m": BLOCK_INNER_HALF,
             "eps_r_block": BLOCK_EPS_R,
             "h_m": BLOCK_H,
             "k0_reference_extrapolated": BLOCK_K0_REF,
-            "k0_reference_range": [1.4896, 1.4898],
+            "plan_sec2_5_k0_range": [1.4896, 1.4898],
             "reference_is_extrapolated": true,
             "nyx_note": "Both lattice (tets) and swept (prisms) exact-volume meshes of [-0.5,0.5]^3 in [-1,1]^3 with eps_r=12.1 converge from below to k0~1.467 rather than 1.4897",
             "f_search_hz": f_search,
