@@ -4,7 +4,8 @@
   "citations": [
     "S. G. Johnson and J. D. Joannopoulos, Opt. Express 8, 173 (2001) — MIT Photonic-Bands (MPB)",
     "A. F. Oskooi et al., Comput. Phys. Commun. 181, 687 (2010) — MEEP",
-    "L. Chrostowski and M. Hochberg, Silicon Photonics Design: From Devices to Systems (Cambridge Univ. Press, 2015)"
+    "L. Chrostowski and M. Hochberg, Silicon Photonics Design: From Devices to Systems (Cambridge Univ. Press, 2015)",
+    "J. Chan, A. H. Safavi-Naeini, J. T. Hill, S. Meenehan and O. Painter, Appl. Phys. Lett. 101, 081115 (2012) — optomechanical crystal nanobeam"
   ],
   "methodology": "Cross-code validation of 2D/3D photonic eigenmodes, group index n_g, Floquet-Bloch Bragg band edges, 3D SWG dispersion, and radiative leaky grating decay alpha against archived MPB/Lumerical/analytical targets under ASME V&V 20.",
   "si_on_sapphire_450x230": {
@@ -92,6 +93,83 @@
         }
       ]
     }
+  },
+  "chan2012_mirror_cell": {
+    "note": "Unit cell of the mirror region: a silicon beam with elliptical holes in air. Reference values are read off Fig. 1(c, e) of the paper, as listed in the validation record of phofo_sim (github.com/Photonic-Forces/phofo_sim); u_d is the reading error.",
+    "period_m": 436.0e-9,
+    "thickness_m": 220.0e-9,
+    "width_m": 529.0e-9,
+    "hole_along_m": 165.0e-9,
+    "hole_across_m": 366.0e-9,
+    "n_si": 3.4788,
+    "c11_pa": 166.0e9,
+    "c12_pa": 64.0e9,
+    "c44_pa": 80.0e9,
+    "rho_kg_m3": 2329.0,
+    "optical_targets": [
+      {
+        "id": "chan2012_optical_gap_lower",
+        "description": "Mirror cell, quasi-TE optical gap at X, lower edge",
+        "quantity": "f_lower_X",
+        "unit": "Hz",
+        "reference_value": 174.0e12,
+        "u_input": 0.0,
+        "u_d": 1.0e12,
+        "tol_rel": 0.01,
+        "tol_abs": 0.0,
+        "coverage_k": 2.0
+      },
+      {
+        "id": "chan2012_optical_gap_upper",
+        "description": "Mirror cell, quasi-TE optical gap at X, upper edge",
+        "quantity": "f_upper_X",
+        "unit": "Hz",
+        "reference_value": 207.0e12,
+        "u_input": 0.0,
+        "u_d": 1.0e12,
+        "tol_rel": 0.01,
+        "tol_abs": 0.0,
+        "coverage_k": 2.0
+      }
+    ],
+    "mechanical_targets": [
+      {
+        "id": "chan2012_mechanical_gap_lower",
+        "description": "Mirror cell, symmetric mechanical gap over Gamma-X, lower edge",
+        "quantity": "f_lower",
+        "unit": "Hz",
+        "reference_value": 3.05e9,
+        "u_input": 0.0,
+        "u_d": 0.03e9,
+        "tol_rel": 0.01,
+        "tol_abs": 0.0,
+        "coverage_k": 2.0
+      },
+      {
+        "id": "chan2012_mechanical_gap_upper",
+        "description": "Mirror cell, symmetric mechanical gap over Gamma-X, upper edge",
+        "quantity": "f_upper",
+        "unit": "Hz",
+        "reference_value": 5.70e9,
+        "u_input": 0.0,
+        "u_d": 0.03e9,
+        "tol_rel": 0.01,
+        "tol_abs": 0.0,
+        "coverage_k": 2.0
+      },
+      {
+        "id": "chan2012_breathing_gamma",
+        "description": "Mirror cell, breathing band at Gamma",
+        "quantity": "f_breathing",
+        "unit": "Hz",
+        "reference_value": 6.1e9,
+        "u_input": 0.0,
+        "u_d": 0.03e9,
+        "tol_rel": 0.01,
+        "tol_abs": 0.0,
+        "coverage_k": 2.0
+      }
+    ]
   },
   "bragg_and_swg_bloch": {
     "bragg_stack_n": [3.4641016151377544, 1.4142135623730951],
