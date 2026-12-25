@@ -1208,13 +1208,15 @@ pub fn run_install_or_upgrade(
             ai_hosts: vec![],
         };
 
-        let (extra_files, bundle_warn) = backend.finalize_bundle(&manifest, &plat_opts, paths)?;
-        for ef in extra_files {
-            if !manifest
+        let (changed_files, bundle_warn) = backend.finalize_bundle(&manifest, &plat_opts, paths)?;
+        for ef in changed_files {
+            if let Some(known) = manifest
                 .files
-                .iter()
-                .any(|f| f.base == ef.base && f.rel_path == ef.rel_path)
+                .iter_mut()
+                .find(|f| f.base == ef.base && f.rel_path == ef.rel_path)
             {
+                *known = ef;
+            } else {
                 let abs = file_abs_path(&manifest, &ef);
                 journal.record(JournalOp::CreatedFile {
                     path: abs.display().to_string(),
