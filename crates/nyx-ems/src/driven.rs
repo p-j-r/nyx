@@ -334,7 +334,7 @@ pub(crate) fn inv_sqrt_2z_c(z_wave: C) -> C {
 
 /// Unconjugated periodic reduction `P^T v` matching `reduce_real_vec` linearly for complex exterior port functionals.
 #[inline]
-fn reduce_complex_vec_t(red: &femcore::periodic::Reduction, v: &[C]) -> Vec<C> {
+pub(crate) fn reduce_complex_vec_t(red: &femcore::periodic::Reduction, v: &[C]) -> Vec<C> {
     let mut out = vec![c(0.0, 0.0); red.n_reduced()];
     for (i, &vi) in v.iter().enumerate() {
         let p = red.index_of[i];
@@ -514,7 +514,7 @@ fn equilibrate_interior_huygens(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn equilibrate_driven_system(
+pub(crate) fn equilibrate_driven_system(
     red: &femcore::periodic::Reduction,
     n_full: usize,
     nred: usize,
@@ -1542,7 +1542,10 @@ pub(crate) fn should_auto_select_ams_fgmres(
         && !mu_inv_cells.any(|t| !is_c3_real_part_spd(t))
 }
 
-fn collect_weak_contact_warnings(lumped_ports: &[AssembledLumpedPort], warnings: &mut Vec<DiagnosticWarning>) {
+pub(crate) fn collect_weak_contact_warnings(
+    lumped_ports: &[AssembledLumpedPort],
+    warnings: &mut Vec<DiagnosticWarning>,
+) {
     for lp in lumped_ports {
         let full_norm = lp.b_full.iter().map(|v| v * v).sum::<f64>().sqrt();
         let red_norm = lp.b_red.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -2923,7 +2926,7 @@ fn build_driven_solution(
 }
 
 /// Evaluates `(P_pml_watts, layer_fraction)` at `freq_hz` for unscaled reduced field `x_red`.
-fn compute_driven_pml_metrics(asm: &DrivenAssembly, freq_hz: f64, x_red: &[C]) -> (f64, f64) {
+pub(crate) fn compute_driven_pml_metrics(asm: &DrivenAssembly, freq_hz: f64, x_red: &[C]) -> (f64, f64) {
     let x_red = &x_red[..asm.nred.min(x_red.len())];
     if !asm.has_pml || x_red.is_empty() {
         return (0.0, 0.0);
@@ -2983,22 +2986,22 @@ impl Default for DrivenOptions {
     }
 }
 
-struct DrivenSweepCoreOut {
-    driven_data: DrivenPortData,
-    symbolic_count: usize,
-    backend_name: String,
-    rom_sweep_seconds: f64,
-    s21_min_db: f64,
-    f_res_hz: f64,
-    rep_freq_idx: usize,
-    rep_x_red: Vec<C>,
+pub(crate) struct DrivenSweepCoreOut {
+    pub(crate) driven_data: DrivenPortData,
+    pub(crate) symbolic_count: usize,
+    pub(crate) backend_name: String,
+    pub(crate) rom_sweep_seconds: f64,
+    pub(crate) s21_min_db: f64,
+    pub(crate) f_res_hz: f64,
+    pub(crate) rep_freq_idx: usize,
+    pub(crate) rep_x_red: Vec<C>,
     /// All port-driven frequency solutions `(freq_idx, x_red)` retained when `n_ports > 0 && n_exc == 0 && n_freq <= 8`.
-    port_fields: Vec<(usize, Vec<C>)>,
-    diag: crate::diag::EmsDiag,
+    pub(crate) port_fields: Vec<(usize, Vec<C>)>,
+    pub(crate) diag: crate::diag::EmsDiag,
     /// `exc_records[freq][excitation]` (FR-36).
-    exc_records: Vec<Vec<ExcitationRecord>>,
+    pub(crate) exc_records: Vec<Vec<ExcitationRecord>>,
     /// Passive multi-port `CircuitRom` extracted from the final `ImageProm` band when eligible.
-    circuit_rom: Option<CircuitRom>,
+    pub(crate) circuit_rom: Option<CircuitRom>,
 }
 
 fn symmetrize_flat(mat: &[f64], n: usize) -> Vec<f64> {
@@ -3227,14 +3230,14 @@ fn extract_driven_circuit_rom(asm: &DrivenAssembly, prom: &ImageProm<'_, DrivenA
 
 /// Outcome of one scattered-field excitation at one frequency (whole-structure powers, symmetry factor applied).
 #[derive(Clone, Debug)]
-struct ExcitationRecord {
-    p_abs: f64,
-    p_ext: f64,
-    p_sca_pml: f64,
-    intensity: Option<f64>,
-    p_dipole_bg: Option<f64>,
+pub(crate) struct ExcitationRecord {
+    pub(crate) p_abs: f64,
+    pub(crate) p_ext: f64,
+    pub(crate) p_sca_pml: f64,
+    pub(crate) intensity: Option<f64>,
+    pub(crate) p_dipole_bg: Option<f64>,
     /// Unscaled reduced scattered field, kept for the frequencies that emit fields.
-    x_red: Option<Vec<C>>,
+    pub(crate) x_red: Option<Vec<C>>,
 }
 
 /// Prepared excitations and their equilibrated reduced scattered-field right-hand sides `D P^H b_scat(omega)`.
@@ -3269,7 +3272,7 @@ fn excitation_rhs_hat(
 }
 
 /// Power absorbed by the PML from an (unscaled, reduced) field: `Im(x^H (K_pml - k0^2 M_pml) x) / (2 omega mu0)`.
-fn pml_absorbed_power(asm: &DrivenAssembly, omega: f64, x_red: &[C]) -> f64 {
+pub(crate) fn pml_absorbed_power(asm: &DrivenAssembly, omega: f64, x_red: &[C]) -> f64 {
     let x_red = &x_red[..asm.nred.min(x_red.len())];
     if !asm.has_pml || x_red.is_empty() {
         return 0.0;
@@ -3326,7 +3329,10 @@ fn excitation_records(
 }
 
 /// Maps requested `store_fields_at` frequencies (Hz) to deduplicated nearest indices in `freqs_hz`.
-fn resolve_store_field_indices(freqs_hz: &[f64], store_fields_at: &[f64]) -> (BTreeSet<usize>, Vec<DiagnosticWarning>) {
+pub(crate) fn resolve_store_field_indices(
+    freqs_hz: &[f64],
+    store_fields_at: &[f64],
+) -> (BTreeSet<usize>, Vec<DiagnosticWarning>) {
     let mut out = BTreeSet::new();
     let mut warnings = Vec::new();
     if freqs_hz.is_empty() || store_fields_at.is_empty() {
@@ -3355,7 +3361,7 @@ fn resolve_store_field_indices(freqs_hz: &[f64], store_fields_at: &[f64]) -> (BT
 
 /// Frequency indices whose excitation fields are emitted: explicit `store_fields_at` if non-empty,
 /// else all when `n_freq * n_exc <= 8`, else the one nearest midband.
-fn excitation_field_freqs(freqs_hz: &[f64], n_exc: usize, store_fields_at: &[f64]) -> BTreeSet<usize> {
+pub(crate) fn excitation_field_freqs(freqs_hz: &[f64], n_exc: usize, store_fields_at: &[f64]) -> BTreeSet<usize> {
     if n_exc == 0 || freqs_hz.is_empty() {
         return BTreeSet::new();
     }
@@ -3388,7 +3394,7 @@ fn zero_inactive_channels(asm: &DrivenAssembly, omega: f64, s_k: &mut [Vec<C>]) 
 /// Converts modal/physical power-wave scattering `s_k` (referenced to `z_phys_k`) to circuit reference
 /// impedances `z_circ_k` via `Y` when any port specifies a distinct `z0_ohm`, returning
 /// `(passivity, reciprocity, s_out, z_out, y_out, report)`.
-fn postprocess_port_matrices(
+pub(crate) fn postprocess_port_matrices(
     s_k: &[Vec<C>],
     z_phys_k: &[f64],
     z_circ_k: &[f64],
@@ -4315,7 +4321,7 @@ fn eval_driven_sweep_pass(
     })
 }
 
-fn run_driven_sweep_core(
+pub(crate) fn run_driven_sweep_core(
     mesh: Option<&Discretisation>,
     asm: &DrivenAssembly,
     opts: &DrivenOptions,
@@ -4389,7 +4395,7 @@ pub fn solve_driven(mesh: &Discretisation, problem: &Problem) -> Result<SolveRes
 }
 
 /// Like [`solve_driven`], with optional adaptive resonance-resolving frequency bisection.
-fn resolve_driven_port_fields(
+pub(crate) fn resolve_driven_port_fields(
     asm: &DrivenAssembly,
     out: &DrivenSweepCoreOut,
     freqs_out: &[f64],
@@ -4614,7 +4620,11 @@ pub fn solve_driven_with_options(
 
 /// JSON scalar `scattering` with per-excitation, per-frequency powers (W) and, for plane waves, cross-sections (m^2), plus
 /// single-frequency numeric scalars `<name>: sigma_ext (m^2)` etc. (FR-36).
-fn scattering_scalars(asm: &DrivenAssembly, freqs_hz: &[f64], recs: &[Vec<ExcitationRecord>]) -> Vec<(String, Scalar)> {
+pub(crate) fn scattering_scalars(
+    asm: &DrivenAssembly,
+    freqs_hz: &[f64],
+    recs: &[Vec<ExcitationRecord>],
+) -> Vec<(String, Scalar)> {
     if asm.excitations.is_empty() || recs.is_empty() {
         return Vec::new();
     }
@@ -4733,7 +4743,7 @@ fn diffraction_channels_scalar(asm: &DrivenAssembly) -> (String, Scalar) {
 
 /// JSON scalar `waveport_modes`: per-waveport modal diagnostics (`kind`, `n_eff`, `z0_ohm`, `z_wave_ohm`,
 /// `c_per_m`, `l_per_m`, `conductor_loops`, `facets`, `min_mode_overlap`, `max_eigen_residual`, axes).
-fn waveport_modes_scalar(asm: &DrivenAssembly) -> (String, Scalar) {
+pub(crate) fn waveport_modes_scalar(asm: &DrivenAssembly) -> (String, Scalar) {
     let omega_mid = PI * (asm.f_min + asm.f_max);
     let ports: Vec<serde_json::Value> = asm
         .waveports
@@ -4773,7 +4783,7 @@ fn waveport_modes_scalar(asm: &DrivenAssembly) -> (String, Scalar) {
     ("waveport_modes".into(), Scalar::Text(serde_json::json!({ "ports": ports }).to_string()))
 }
 
-fn waveport_log_lines(asm: &DrivenAssembly) -> Vec<String> {
+pub(crate) fn waveport_log_lines(asm: &DrivenAssembly) -> Vec<String> {
     asm.waveports
         .iter()
         .map(|wp| {
