@@ -501,10 +501,18 @@ fn estimate_target_cold_start(
                 let dofs = dim.saturating_mul(scalar_dofs);
                 let study = spec.study.kind.as_str();
                 let solver = target_str_param(spec, "solver").unwrap_or("auto");
+                let has_shift = spec.study.params.get("f_search").and_then(|v| v.as_f64()).is_some_and(|f| f > 0.0);
                 if dim <= 2 {
                     (dofs, format!("2D mechanics ({study})"), true, 2_000, 8_000)
-                } else if matches!(study, "modes" | "eigenfrequency") && dofs >= 80_000 && solver != "direct" {
-                    (dofs, "3D mechanical modes (amg_lobpcg iterative)".into(), false, 16_000, 40_000)
+                } else if matches!(study, "modes" | "eigenfrequency")
+                    && !has_shift
+                    && (matches!(solver, "amg_lobpcg" | "iterative") || (dofs >= 80_000 && solver != "direct"))
+                {
+                    if ord >= 3 {
+                        (dofs, "3D mechanical modes (p-MG + LOBPCG iterative)".into(), false, 7_000, 11_000)
+                    } else {
+                        (dofs, "3D mechanical modes (amg_lobpcg iterative)".into(), false, 16_000, 40_000)
+                    }
                 } else if study == "driven" {
                     (dofs, format!("3D driven mechanics ({solver}, complex sparse direct)"), true, 36_000, 80_000)
                 } else {
@@ -1197,7 +1205,45 @@ mod tests {
         assert_eq!(s8.bytes_per_dof_typical, 256_000);
         let s6_auto = est_for(6, true, None);
         assert!(!s6_auto.is_direct_lu);
-        assert_eq!(s6_auto.bytes_per_dof_typical, 40_000);
+        assert_eq!(s6_auto.bytes_per_dof_typical, 11_000);
+        assert!(
+            s6_auto.solver_path.contains("p-MG + LOBPCG"),
+            "expected p-MG + LOBPCG solver path, got {}",
+            s6_auto.solver_path
+        );
+        // ord <= 2 with >= 80k DOFs preserves the legacy amg_lobpcg estimate byte-for-byte.
+        let s2_auto_large = estimate_target_cold_start(
+            &nyx_physics::ProblemSpec::new("sms", 2, "eigenfrequency"),
+            3,
+            4_000,
+            20_000,
+            true,
+        );
+        assert!(s2_auto_large.dofs >= 80_000);
+        assert!(!s2_auto_large.is_direct_lu);
+        assert_eq!(s2_auto_large.bytes_per_dof_typical, 40_000);
+        assert_eq!(s2_auto_large.solver_path, "3D mechanical modes (amg_lobpcg iterative)");
+        // ord = 4 at ~1M DOFs (unshifted) uses p-MG + LOBPCG with <= 8 GB floor / <= 12 GB typical.
+        let s4_1m = estimate_target_cold_start(
+            &nyx_physics::ProblemSpec::new("sms", 4, "eigenfrequency"),
+            3,
+            5_500,
+            31_000,
+            true,
+        );
+        assert!(s4_1m.dofs >= 1_000_000, "expected >= 1M DOFs, got {}", s4_1m.dofs);
+        assert!(!s4_1m.is_direct_lu);
+        assert!(
+            s4_1m.conservative_bytes <= 8_000_000_000,
+            "expected <= 8 GB conservative, got {}",
+            s4_1m.conservative_bytes
+        );
+        assert!(s4_1m.typical_bytes <= 12_000_000_000, "expected <= 12 GB typical, got {}", s4_1m.typical_bytes);
+        // Interior shift-invert (f_search > 0) stays on the direct LU path.
+        let mut spec_s4_shift = nyx_physics::ProblemSpec::new("sms", 4, "eigenfrequency");
+        spec_s4_shift.study.params = json!({ "f_search": 3.0e9 });
+        let s4_shift = estimate_target_cold_start(&spec_s4_shift, 3, 5_500, 31_000, true);
+        assert!(s4_shift.is_direct_lu);
         let m4 = est_for(4, false, Some("direct"));
         assert_eq!(m4.dofs, 3 * (n_v + n_c * 2 * 64 / 3));
         assert!(m4.dofs > s4.dofs);

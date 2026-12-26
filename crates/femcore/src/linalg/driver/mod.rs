@@ -30,10 +30,12 @@ pub use direct::{
     DirectSolver,
 };
 pub use eigs::{
-    eigs_complex, eigs_complex_projected, eigs_complex_projected_mixed, eigs_general, eigs_near,
-    eigs_near_mixed, eigs_quadratic_complex, eigs_real_general_near, eigs_sym, eigs_sym_indefinite,
-    eigs_sym_indefinite_mixed, lobpcg_guarded, CEigPairs, ComplexEigsSession, EigenOptions, Pairs,
-    Projector, QuadraticComplexEigsSession, STALLED,
+    eigs_complex, eigs_complex_projected, eigs_complex_projected_mixed,
+    eigs_complex_projected_with_solver, eigs_general, eigs_near, eigs_near_mixed,
+    eigs_near_with_solver, eigs_quadratic_complex, eigs_real_general_near, eigs_sym,
+    eigs_sym_indefinite, eigs_sym_indefinite_mixed, eigs_sym_with_solver, lobpcg_guarded,
+    CEigPairs, ComplexEigsSession, EigenOptions, Pairs, Projector, QuadraticComplexEigsSession,
+    STALLED,
 };
 pub use p2_ams::{
     eigs_curl_curl_p2_jd, solve_curl_curl_p2_iterative, AmsP2, AmsP2Options, AmsP2Topology,
@@ -1210,5 +1212,101 @@ mod tests {
             1,
             "QEP 2nd nev expansion must perform zero extra LU factorizations"
         );
+    }
+
+    #[test]
+    fn eigs_with_solver_matches_default_and_detunes_on_singular_shift() {
+        use crate::linalg::direct::ShiftedFactorization;
+
+        // 1. Real symmetric 1D Laplacian (n = 300 > SMALL_DENSE_EIGS_MAX_N)
+        let n = 300usize;
+        let a = crate::linalg::csr::laplacian_1d(n);
+        let m = RCsr::identity(n);
+        let sigma = 0.25_f64;
+        let opts = EigOpts {
+            tol: 1e-10,
+            block: 0,
+            ..EigOpts::default()
+        };
+        let p_ref = eigs_sym(&a, &m, sigma, 4, &opts, None).unwrap();
+        let mut fac =
+            ShiftedFactorization::new(&a, Some(&m), Definiteness::PositiveDefinite).unwrap();
+        fac.recovery = crate::linalg::direct::SingularRecovery::Disabled;
+        let p_got =
+            eigs_sym_with_solver(&a, &m, sigma, 4, Symmetry::Hermitian, &opts, None, &mut fac)
+                .unwrap();
+        assert!(p_got.converged);
+        assert_eq!(p_got.values.len(), 4);
+        for (v_got, v_ref) in p_got.values.iter().zip(&p_ref.values) {
+            assert!((v_got - v_ref).abs() < 1e-9, "{v_got} vs {v_ref}");
+        }
+
+        // 2. Exact eigenvalue pole triggers detune recovery through `eigs_near_with_solver`.
+        let lam3 = 2.0 - 2.0 * (3.0 * std::f64::consts::PI / (n as f64 + 1.0)).cos();
+        struct ExactPoleSolver(ShiftedFactorization<f64>, f64);
+        impl ShiftedSolver<f64> for ExactPoleSolver {
+            fn dim(&self) -> usize {
+                self.0.dim()
+            }
+            fn set_shift(&mut self, sigma: f64) -> Result<(), crate::linalg::direct::SolverError> {
+                if (sigma - self.1).abs() <= 1e-12 * self.1 {
+                    return Err(crate::linalg::direct::SolverError::Singular);
+                }
+                self.0.set_shift(sigma)
+            }
+            fn solve_block_in_place(
+                &self,
+                rhs: &mut [f64],
+                nrhs: usize,
+            ) -> Result<(), crate::linalg::direct::SolverError> {
+                self.0.solve_block_in_place(rhs, nrhs)
+            }
+            fn stats(&self) -> FactorStats {
+                self.0.stats()
+            }
+            fn last_oom_detail(&self) -> Option<(usize, usize, usize)> {
+                self.0.last_oom_detail()
+            }
+        }
+        let mut inner = ShiftedFactorization::new(&a, Some(&m), Definiteness::General).unwrap();
+        inner.recovery = crate::linalg::direct::SingularRecovery::Disabled;
+        let mut pole_fac = ExactPoleSolver(inner, lam3);
+        let p_detune = eigs_near_with_solver(
+            &a,
+            &m,
+            lam3,
+            4,
+            Symmetry::Hermitian,
+            &EigenOptions::default(),
+            None,
+            None,
+            &mut pole_fac,
+        )
+        .unwrap();
+        assert!(p_detune.converged);
+        assert_eq!(p_detune.values.len(), 4);
+        assert!((p_detune.values[0].re - lam3).abs() < 1e-9);
+
+        // 3. Complex pencil via `eigs_complex_projected_with_solver`
+        let ac = CCsr::axpby(
+            C64::ONE,
+            &a.to_complex(),
+            C64::new(0.0, 0.04),
+            &CCsr::identity(n),
+        );
+        let bc = m.to_complex();
+        let sigma_c = C64::new(0.25, 0.04);
+        let c_ref = eigs_complex_projected(&ac, &bc, sigma_c, 4, 1e-9, 0, None).unwrap();
+        let mut cfac = ShiftedFactorization::new(&ac, Some(&bc), Definiteness::General).unwrap();
+        cfac.recovery = crate::linalg::direct::SingularRecovery::Disabled;
+        let c_got =
+            eigs_complex_projected_with_solver(&ac, &bc, sigma_c, 4, 1e-9, 0, None, &mut cfac)
+                .unwrap();
+        assert!(c_got.converged);
+        assert!(c_got.values.len() >= 4);
+        assert_eq!(c_got.values.len(), c_ref.values.len());
+        for (v_got, v_ref) in c_got.values.iter().take(4).zip(c_ref.values.iter().take(4)) {
+            assert!((v_got - v_ref).norm() < 1e-8, "{v_got} vs {v_ref}");
+        }
     }
 }
