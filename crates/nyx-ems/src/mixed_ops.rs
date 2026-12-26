@@ -1488,7 +1488,7 @@ pub(crate) fn eval_facet_basis_with_xi_mixed(
     Ok(((area, n_out, bnd_dofs, pts_x, weights, psi_q, curl_q), pts_xi_f))
 }
 
-fn facet_is_curved_mixed(mesh: &MixedDiscretisation, f: usize) -> bool {
+pub(crate) fn facet_is_curved_mixed(mesh: &MixedDiscretisation, f: usize) -> bool {
     if !mesh.has_curved() {
         return false;
     }
@@ -1505,7 +1505,7 @@ fn facet_is_curved_mixed(mesh: &MixedDiscretisation, f: usize) -> bool {
         && mesh.quad_face_index([fv[0], fv[1], fv[2], fv[3]]).is_some_and(|qf| mesh.quad_face_node(qf).is_some())
 }
 
-fn facet_tri_decomposition(fv: &[u32]) -> Vec<[u32; 3]> {
+pub(crate) fn facet_tri_decomposition(fv: &[u32]) -> Vec<[u32; 3]> {
     if fv.len() == 3 {
         vec![sorted3(fv[0], fv[1], fv[2])]
     } else {
@@ -2651,16 +2651,16 @@ pub(crate) fn assemble_radiation_abc_3d_mixed(
     Ok(coo.to_csr())
 }
 
-struct MixedPort2dCrossSection {
-    mixed2: MixedDiscretisation,
-    cell_3d: Vec<usize>,
-    cell_swapped: Vec<bool>,
-    ibc_2d: Vec<SurfaceImpedanceBc>,
-    conductor_loops: usize,
+pub(crate) struct MixedPort2dCrossSection {
+    pub(crate) mixed2: MixedDiscretisation,
+    pub(crate) cell_3d: Vec<usize>,
+    pub(crate) cell_swapped: Vec<bool>,
+    pub(crate) ibc_2d: Vec<SurfaceImpedanceBc>,
+    pub(crate) conductor_loops: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_mixed_2d_port_cross_section(
+pub(crate) fn build_mixed_2d_port_cross_section(
     mesh: &MixedDiscretisation,
     bc_name: &str,
     p_origin: [f64; 3],
@@ -4203,7 +4203,7 @@ fn eval_2d_port_mode_h_at(
     h2
 }
 
-fn fit_beta2_poly(fs: [f64; 3], b2: [f64; 3]) -> [f64; 3] {
+pub(crate) fn fit_beta2_poly(fs: [f64; 3], b2: [f64; 3]) -> [f64; 3] {
     let s = fs.map(|f| (2.0 * PI * f / C0).powi(2));
     if (s[2] - s[0]).abs() <= 1e-18 * s[1].max(1.0) {
         return [0.0, b2[1] / s[1].max(1e-30), 0.0];
@@ -4274,7 +4274,7 @@ fn sheet_geometry_mixed(
     Ok((n_hat, d_hat, w_hat, u_min, u_max, length_m, width_m))
 }
 
-fn partition_facet_components(mesh: &MixedDiscretisation, facets: &[usize]) -> Vec<Vec<usize>> {
+pub(crate) fn partition_facet_components(mesh: &MixedDiscretisation, facets: &[usize]) -> Vec<Vec<usize>> {
     let m = facets.len();
     if m == 0 {
         return Vec::new();
@@ -4308,7 +4308,7 @@ fn partition_facet_components(mesh: &MixedDiscretisation, facets: &[usize]) -> V
     groups.into_values().collect()
 }
 
-fn outer_product_sparse(b: &[f64]) -> RCsr {
+pub(crate) fn outer_product_sparse(b: &[f64]) -> RCsr {
     let n = b.len();
     let nz: Vec<(usize, f64)> = b.iter().copied().enumerate().filter(|&(_, v)| v.abs() > 0.0).collect();
     let mut coo = Coo::new(n, n);
