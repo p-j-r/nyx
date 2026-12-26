@@ -77,6 +77,7 @@ fn mesh_args(m: &MeshSettings) -> Value {
     put("singular_edges", json!(m.singular_edges), json!(d.singular_edges));
     put("quarter_point_xi", json!(m.quarter_point_xi), json!(d.quarter_point_xi));
     put("corner_grading", json!(m.corner_grading), json!(d.corner_grading));
+    put("edge_grading", json!(m.edge_grading), json!(d.edge_grading));
     put("adapt_goal", json!(m.adapt_goal), json!(d.adapt_goal));
     put("boundary_layers", json!(m.boundary_layers), json!(d.boundary_layers));
     put("first_layer", json!(m.first_layer), json!(d.first_layer));

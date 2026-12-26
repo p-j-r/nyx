@@ -246,6 +246,111 @@ impl HpOrderSpec {
     }
 }
 
+/// Computes conforming per-cell polynomial orders for edge- and material-graded `hp` meshes.
+///
+/// - **High-weight contrast (`w_max / w_min >= 1.35`, `max_order >= 3`):** every high-weight cell
+///   (`w_c >= 0.75 * w_max`) and its 1-ring vertex-adjacent interface halo (cells sharing at least
+///   one vertex with a high-weight cell) receives `max_order`, preventing `min(p_left, p_right)`
+///   order drops on sharp material edges and corners. Outer low-weight bulk cells
+///   (`w_max / w_c.max(1e-12) >= 1.35`) receive `(max_order - 1).max(2)`.
+/// - **Uniform weights (`w_max / w_min < 1.35`, `max_order >= 3`):** smooth bulk cells receive
+///   `max_order`, while tiny corner-adjacent cells (`diameter < 0.35 * median_diameter`) receive
+///   `(max_order - 1).max(2)`.
+/// - For `max_order <= 2`, returns uniform `max_order` across all cells.
+pub fn compute_hp_edge_graded_orders(
+    mesh: &MixedDiscretisation,
+    max_order: u8,
+    cell_index_weights: &[f64],
+) -> Vec<u8> {
+    assert!(
+        max_order >= 1 && (max_order as usize) <= MAX_HP_ORDER,
+        "hp order {max_order} out of supported range 1..={MAX_HP_ORDER}"
+    );
+    let nc = mesh.n_cells();
+    assert_eq!(
+        cell_index_weights.len(),
+        nc,
+        "cell_index_weights length must match mesh.n_cells()"
+    );
+    if nc == 0 {
+        return Vec::new();
+    }
+    if max_order <= 2 {
+        return vec![max_order; nc];
+    }
+
+    let p_low = (max_order - 1).max(2);
+    let w_max = cell_index_weights
+        .iter()
+        .copied()
+        .filter(|w| w.is_finite() && *w >= 0.0)
+        .fold(0.0_f64, f64::max);
+    let w_min = cell_index_weights
+        .iter()
+        .copied()
+        .filter(|w| w.is_finite() && *w >= 0.0)
+        .fold(f64::INFINITY, f64::min);
+
+    if w_max > 0.0 && (w_max / w_min.max(1e-12)) >= 1.35 {
+        let thresh = 0.75 * w_max;
+        let np = mesh.n_points();
+        let mut in_high_vert = vec![false; np];
+        for (c, &wc) in cell_index_weights.iter().enumerate() {
+            if wc >= thresh {
+                for &v in mesh.cell(c) {
+                    in_high_vert[v as usize] = true;
+                }
+            }
+        }
+        return (0..nc)
+            .map(|c| {
+                let wc = cell_index_weights[c];
+                let in_core_or_halo =
+                    wc >= thresh || mesh.cell(c).iter().any(|&v| in_high_vert[v as usize]);
+                if in_core_or_halo {
+                    max_order
+                } else if w_max / wc.max(1e-12) >= 1.35 {
+                    p_low
+                } else {
+                    max_order
+                }
+            })
+            .collect();
+    }
+
+    // Uniform-weight case: lower order on tiny corner-adjacent cells (< 0.35 * median diameter).
+    let dim = mesh.dim;
+    let mut diams = Vec::with_capacity(nc);
+    for c in 0..nc {
+        let ct = mesh.cell_type(c);
+        let vs = mesh.cell(c);
+        let mut d_max = 0.0_f64;
+        for &(a, b) in cell_local_edges(ct) {
+            let va = vs[a] as usize * dim;
+            let vb = vs[b] as usize * dim;
+            let mut s = 0.0_f64;
+            for k in 0..dim {
+                let dk = mesh.points[va + k] - mesh.points[vb + k];
+                s += dk * dk;
+            }
+            d_max = d_max.max(s.sqrt());
+        }
+        diams.push(d_max);
+    }
+    let mut sorted = diams.clone();
+    sorted.sort_by(f64::total_cmp);
+    let median = if nc % 2 == 1 {
+        sorted[nc / 2]
+    } else {
+        0.5 * (sorted[nc / 2 - 1] + sorted[nc / 2])
+    };
+    let cutoff = 0.35 * median;
+    diams
+        .into_iter()
+        .map(|d| if d < cutoff { p_low } else { max_order })
+        .collect()
+}
+
 /// Quadrature rule on a reference cell (`Tri`, `Quad`, `Tet`, `Prism`, `Hex`) of arbitrary polynomial degree.
 #[derive(Clone, Debug)]
 pub struct HpQuadRule {
@@ -468,5 +573,121 @@ mod tests {
             hcurl_entity_counts(CellType::Hex, &CellOrders::uniform(2)).total,
             54
         );
+    }
+
+    fn csr_inf_norm(m: &crate::linalg::csr::RCsr) -> f64 {
+        (0..m.nrows())
+            .map(|r| m.row(r).1.iter().map(|v| v.abs()).sum::<f64>())
+            .fold(0.0, f64::max)
+    }
+
+    fn build_graded_3x3x3_test_mesh(use_prism: bool) -> MixedDiscretisation {
+        use crate::mesh::cells::CellMesh;
+        // 5-interval symmetric grid around [-0.5, 0.5] dielectric core inside [-1, 1]^3.
+        let b = [-1.0, -0.575, -0.5, 0.5, 0.575, 1.0];
+        let n = b.len() - 1;
+        let idx =
+            |i: usize, j: usize, k: usize| -> u32 { ((k * (n + 1) + j) * (n + 1) + i) as u32 };
+        let mut cm = CellMesh::<3>::new();
+        for &z in &b {
+            for &y in &b {
+                for &x in &b {
+                    cm.points.push([x, y, z]);
+                }
+            }
+        }
+        for k in 0..n {
+            let zc = 0.5 * (b[k] + b[k + 1]);
+            for j in 0..n {
+                let yc = 0.5 * (b[j] + b[j + 1]);
+                for i in 0..n {
+                    let xc = 0.5 * (b[i] + b[i + 1]);
+                    let lbl = if xc.abs() < 0.5 && yc.abs() < 0.5 && zc.abs() < 0.5 {
+                        2
+                    } else {
+                        1
+                    };
+                    if use_prism {
+                        let (a0, b0, c0, d0) = (
+                            idx(i, j, k),
+                            idx(i + 1, j, k),
+                            idx(i + 1, j + 1, k),
+                            idx(i, j + 1, k),
+                        );
+                        let (a1, b1, c1, d1) = (
+                            idx(i, j, k + 1),
+                            idx(i + 1, j, k + 1),
+                            idx(i + 1, j + 1, k + 1),
+                            idx(i, j + 1, k + 1),
+                        );
+                        cm.push_cell(CellType::Prism, &[a0, b0, c0, a1, b1, c1], lbl);
+                        cm.push_cell(CellType::Prism, &[a0, c0, d0, a1, c1, d1], lbl);
+                    } else {
+                        cm.push_cell(
+                            CellType::Hex,
+                            &[
+                                idx(i, j, k),
+                                idx(i + 1, j, k),
+                                idx(i + 1, j + 1, k),
+                                idx(i, j + 1, k),
+                                idx(i, j, k + 1),
+                                idx(i + 1, j, k + 1),
+                                idx(i + 1, j + 1, k + 1),
+                                idx(i, j + 1, k + 1),
+                            ],
+                            lbl,
+                        );
+                    }
+                }
+            }
+        }
+        MixedDiscretisation::from_cell_mesh(&cm).unwrap()
+    }
+
+    #[test]
+    fn edge_graded_orders_exact_sequence_hex_and_prism() {
+        for use_prism in [false, true] {
+            let md = build_graded_3x3x3_test_mesh(use_prism);
+            let weights: Vec<f64> = md
+                .cell_labels
+                .iter()
+                .map(|&l| if l == 2 { 12.1_f64.sqrt() } else { 1.0 })
+                .collect();
+            for p_max in [3u8, 4] {
+                let orders = compute_hp_edge_graded_orders(&md, p_max, &weights);
+                let p_low = p_max - 1;
+                if !use_prism {
+                    // 1-ring halo around central 1x1x1 dielectric cell = 3^3 = 27 Hex cells at p_max;
+                    // outer 125 - 27 = 98 air cells at p_max - 1.
+                    assert_eq!(orders.iter().filter(|&&p| p == p_max).count(), 27);
+                    assert_eq!(orders.iter().filter(|&&p| p == p_low).count(), 98);
+                } else {
+                    assert!(orders.contains(&p_max) && orders.contains(&p_low));
+                }
+                let spec = HpOrderSpec::from_cell_orders(&md, orders);
+                let h1 = dofmap::HpDofMap::new(&md, HpSpace::H1, spec.clone());
+                let hc = dofmap::HpDofMap::new(&md, HpSpace::HCurl, spec);
+                let eps: Vec<f64> = md
+                    .cell_labels
+                    .iter()
+                    .map(|&l| if l == 2 { 12.1 } else { 1.0 })
+                    .collect();
+                let inv_mu = vec![1.0; md.n_cells()];
+                let (s, _) = assemble::assemble_hcurl_3d(&md, &hc, &inv_mu, &eps);
+                let g = dofmap::hp_gradient_matrix(&md, &h1, &hc).unwrap();
+                let sg = csr_inf_norm(&s.matmul(&g));
+                let s_sc = csr_inf_norm(&s).max(1.0);
+                assert!(
+                    sg < 1e-12 * s_sc,
+                    "prism={use_prism} p={p_max} ||S*G||/||S|| = {:e}",
+                    sg / s_sc
+                );
+            }
+            // Uniform weights branch lowers order on tiny corner-adjacent cells only.
+            let uni_w = vec![1.0; md.n_cells()];
+            let uni_ord = compute_hp_edge_graded_orders(&md, 4, &uni_w);
+            assert!(uni_ord.iter().all(|&p| p == 3 || p == 4));
+            assert!(uni_ord.contains(&4));
+        }
     }
 }
