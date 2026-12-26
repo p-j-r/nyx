@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn sanitize(s: &str) -> String {
-    s.replace(['\r', '\n'], " ").trim().to_string()
+    s.replace('\0', "").replace(['\r', '\n'], " ").trim().to_string()
 }
 
 fn watch_if_exists(p: &Path) {
@@ -126,13 +126,201 @@ fn resolve_ref(git_dir: &Path, common_dir: &Path, ref_rel: &str, depth: u8) -> O
         .or_else(|| (common_dir != git_dir).then(|| read_packed_ref(&git_dir.join("packed-refs"), ref_rel)).flatten())
 }
 
-fn resolve_git_commit(start: &Path) -> String {
+fn parse_json_str(bytes: &[u8], i: &mut usize) -> Option<String> {
+    if bytes.get(*i).copied() != Some(b'"') {
+        return None;
+    }
+    *i += 1;
+    let mut out = String::new();
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        *i += 1;
+        match b {
+            b'"' => return Some(out),
+            b'\\' => {
+                let esc = *bytes.get(*i)?;
+                *i += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex_slice = bytes.get(*i..*i + 4)?;
+                        *i += 4;
+                        let hex_str = std::str::from_utf8(hex_slice).ok()?;
+                        let code = u32::from_str_radix(hex_str, 16).ok()?;
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                    other => out.push(other as char),
+                }
+            }
+            _ => {
+                // Advance full UTF-8 sequence when non-ASCII bytes appear.
+                let start = *i - 1;
+                let s = std::str::from_utf8(&bytes[start..]).ok().or_else(|| {
+                    let mut end = (start + 1).min(bytes.len());
+                    while end <= bytes.len() && end - start <= 4 {
+                        if std::str::from_utf8(&bytes[start..end]).is_ok() {
+                            return std::str::from_utf8(&bytes[start..end]).ok();
+                        }
+                        end += 1;
+                    }
+                    None
+                })?;
+                let ch = s.chars().next()?;
+                out.push(ch);
+                *i = start + ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn skip_json_ws(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+fn skip_json_value(bytes: &[u8], i: &mut usize) -> Option<()> {
+    skip_json_ws(bytes, i);
+    match *bytes.get(*i)? {
+        b'"' => {
+            parse_json_str(bytes, i)?;
+            Some(())
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            while *i < bytes.len() {
+                match bytes[*i] {
+                    b'"' => {
+                        parse_json_str(bytes, i)?;
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        *i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        *i += 1;
+                        if depth == 0 {
+                            return Some(());
+                        }
+                    }
+                    _ => *i += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            while *i < bytes.len() && !matches!(bytes[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                *i += 1;
+            }
+            Some(())
+        }
+    }
+}
+
+/// Minimal zero-dependency top-level JSON string field extractor for `.wot-ws/shim-state.json`.
+fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    skip_json_ws(bytes, &mut i);
+    if bytes.get(i).copied() != Some(b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        skip_json_ws(bytes, &mut i);
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b'}' {
+            return None;
+        }
+        let field = parse_json_str(bytes, &mut i)?;
+        skip_json_ws(bytes, &mut i);
+        if bytes.get(i).copied() != Some(b':') {
+            return None;
+        }
+        i += 1;
+        skip_json_ws(bytes, &mut i);
+        if bytes.get(i).copied() == Some(b'"') {
+            let val = parse_json_str(bytes, &mut i)?;
+            if field == key {
+                return Some(val);
+            }
+        } else {
+            skip_json_value(bytes, &mut i)?;
+        }
+        skip_json_ws(bytes, &mut i);
+        match bytes.get(i).copied() {
+            Some(b',') => i += 1,
+            Some(b'}') => return None,
+            _ => return None,
+        }
+    }
+}
+
+fn find_dot_wot_ws(start: &Path) -> Option<PathBuf> {
+    start.ancestors().map(|dir| dir.join(".wot-ws")).find(|cand| cand.is_dir())
+}
+
+fn resolve_wot_rev(start: &Path) -> Option<String> {
+    println!("cargo:rerun-if-env-changed=NYX_BUILD_WOT_REV");
+    if let Ok(val) = env::var("NYX_BUILD_WOT_REV") {
+        let s = sanitize(&val);
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    println!("cargo:rerun-if-env-changed=WOT_REV");
+    if let Ok(val) = env::var("WOT_REV") {
+        let s = sanitize(&val);
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    let dot_wot_ws = find_dot_wot_ws(start)?;
+    // CRITICAL: Do NOT emit `cargo:rerun-if-changed` on `.wot-ws/shim-state.json`.
+    // `wot` rewrites `shim-state.json` whenever `porcelain` changes on unrelated working-copy edits,
+    // which would trigger spurious `nyx-engine` rebuilds on unrelated file changes.
+    // Watch the static `.wot-ws/workspace.toml` marker instead.
+    watch_if_exists(&dot_wot_ws.join("workspace.toml"));
+    let text = fs::read_to_string(dot_wot_ws.join("shim-state.json")).ok()?;
+    if let Some(short) = extract_json_string_field(&text, "short_rev") {
+        let s = sanitize(&short);
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    if let Some(rev40) = extract_json_string_field(&text, "rev_id_40") {
+        let s = sanitize(&rev40);
+        if !s.is_empty() {
+            let truncated: String = s.chars().take(8).collect();
+            return (!truncated.is_empty()).then_some(truncated);
+        }
+    }
+    None
+}
+
+fn resolve_git_commit(start: &Path, wot_rev: Option<&str>) -> String {
     println!("cargo:rerun-if-env-changed=NYX_BUILD_GIT_COMMIT");
     if let Ok(val) = env::var("NYX_BUILD_GIT_COMMIT") {
         let s = sanitize(&val);
         if !s.is_empty() {
             return s;
         }
+    }
+    if let Some(rev) = wot_rev {
+        return rev.to_string();
     }
 
     let Some((git_dir, dot_git_file)) = resolve_git_dir(start) else {
@@ -195,7 +383,8 @@ fn main() {
     let ws_root = manifest_path.join("../..").canonicalize().unwrap_or_else(|_| manifest_path.clone());
 
     let cargo_lock_hash = cargo_lock_blake3(&ws_root);
-    let git_commit = resolve_git_commit(&manifest_path);
+    let wot_rev = resolve_wot_rev(&manifest_path);
+    let git_commit = resolve_git_commit(&manifest_path, wot_rev.as_deref());
     let git_dirty = resolve_git_dirty();
 
     let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
@@ -205,6 +394,7 @@ fn main() {
 
     println!("cargo:rustc-env=NYX_BUILD_GIT_COMMIT={git_commit}");
     println!("cargo:rustc-env=NYX_BUILD_GIT_DIRTY={git_dirty}");
+    println!("cargo:rustc-env=NYX_BUILD_WOT_REV={}", wot_rev.as_deref().unwrap_or(""));
     println!("cargo:rustc-env=NYX_BUILD_RUSTC_VERSION={rustc_version}");
     println!("cargo:rustc-env=NYX_BUILD_TARGET={target}");
     println!("cargo:rustc-env=NYX_BUILD_PROFILE={profile}");

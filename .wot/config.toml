@@ -1,0 +1,36 @@
+[workspace]
+scratch_paths = [
+  "target/",
+  "tools/*/target/",
+  "formal/harnesses/*/target/",
+  "formal/verus/target/",
+  "website/site-prep/target/",
+  "formal/.lake/",
+  "formal/core/.lake/",
+  "formal/math/.lake/",
+  "formal/.vendor/",
+  "website/public/",
+  "runs/",
+  "dist/",
+  ".venv/",
+]
+keep_ignored = []
+protected_paths = [
+  "OWNERS",
+  ".wot/**",
+  "deny.toml",
+  "rust-toolchain.toml",
+  "formal/**",
+  "tools/vvuq_release_gate.py",
+  "tools/nyx-verify-gate/**",
+  ".github/workflows/**",
+]
+
+[access]
+auto_approve_if = "none"
+self_approve = true
+hardware_key_for_owner_actions = true
+
+[checks]
+landing_mode = "train"
+registry_allowlist = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,3 +1,5 @@
+# In zero-.git Wot workspaces using wot-git-shim, run Lake dependency fetches for `.lake/packages/`
+# with `WOT_REAL_GIT_BIN=/usr/bin/git` (or use a pre-populated `.lake/packages/` cache).
 name = "nyx-math"
 version = "0.1.0"
 defaultTargets = ["NyxMath", "NyxMathChallenge", "NyxMathSolution"]

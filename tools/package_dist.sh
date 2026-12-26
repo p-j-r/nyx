@@ -2,10 +2,45 @@
 # Builds the release programs of nyx and invokes `nyx-pack` to produce dist/<name>/ (split layout),
 # dist/<name>.zip, and the self-extracting installer dist/<name>-setup[.exe] with 96B NYXINST1 trailer (ADR 122).
 # Usage: bash tools/package_dist.sh [name]  (default: nyx-main-<short commit>).
-# Set CARGO_TARGET_DIR to a folder of your own when several jj workspaces build on one machine.
+# Set CARGO_TARGET_DIR to a folder of your own when several Wot or jj workspaces build on one machine.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-name="${1:-nyx-main-$(jj --ignore-working-copy log -r 'main' --no-graph -T 'commit_id.short(8)' 2>/dev/null || echo local)}"
+
+resolve_rev() {
+    local rev=""
+    if [ -n "${NYX_BUILD_WOT_REV:-}" ]; then
+        rev="${NYX_BUILD_WOT_REV}"
+    elif [ -n "${WOT_REV:-}" ]; then
+        rev="${WOT_REV}"
+    elif [ -f ".wot-ws/shim-state.json" ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            rev=$(python3 -c 'import json
+try:
+    with open(".wot-ws/shim-state.json", encoding="utf-8") as fh:
+        d = json.load(fh)
+    r = (d.get("short_rev") or "").strip() or (d.get("rev_id_40") or "").strip()[:8]
+    print(r, end="")
+except Exception:
+    pass' 2>/dev/null || true)
+        fi
+        if [ -z "$rev" ]; then
+            rev=$(sed -n 's/.*"short_rev"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' .wot-ws/shim-state.json | head -n 1 || true)
+            if [ -z "$rev" ]; then
+                rev=$(sed -n 's/.*"rev_id_40"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' .wot-ws/shim-state.json | head -n 1 | cut -c1-8 || true)
+            fi
+        fi
+    fi
+    if [ -z "$rev" ] && command -v jj >/dev/null 2>&1; then
+        rev=$(jj --ignore-working-copy log -r 'main' --no-graph -T 'commit_id.short(8)' 2>/dev/null || true)
+    fi
+    if [ -z "$rev" ] && command -v git >/dev/null 2>&1; then
+        rev=$(git rev-parse --short=8 HEAD 2>/dev/null || true)
+    fi
+    rev=$(printf '%s' "$rev" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-*//; s/-*$//')
+    printf '%s' "${rev:-local}"
+}
+
+name="${1:-nyx-main-$(resolve_rev)}"
 target="${CARGO_TARGET_DIR:-target}"
 
 # Verify supply-chain dependency bans on normal runtime dependencies (SEC-17).

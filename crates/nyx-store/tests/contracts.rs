@@ -134,6 +134,7 @@ fn store_run_record_exemplar_is_stable_and_old_lines_still_read() {
             target_triple: "x86_64-unknown-linux-gnu".into(),
             profile: "release".into(),
             cargo_lock_blake3: "b3:0000".into(),
+            wot_rev: None,
         }),
         runtime: Some(RuntimeProvenance {
             os: "linux".into(),

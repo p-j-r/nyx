@@ -69,7 +69,9 @@ CI is the record: `.github/workflows/vvuq-ci.yml` (Tier 1 on every pull request 
 
 ## Version control
 
-* The repository is `p-j-r/nyx` on GitHub; `main` is protected by CI, not by convention. Work on a branch (`<topic>`), open a pull request against `main`, and merge it when CI is green. Do not push to `main` directly.
-* Commit messages say what changed and why in one line, then details if needed. Do not leave work only in an uncommitted working tree.
-* Before a pull request: `cargo fmt --all -- --check`, `clippy`, `contracts` and `layering` tests (which also verify OKF links and crate DAG parity in `docs/knowledge/`). Update or add the relevant OKF Feature Card / Decision in `docs/knowledge/`.
+* **`wot` (`wotd` + `.wot-ws`) is the primary version control workflow; `github.com/p-j-r/nyx` (`main`) is a fast-forward Git mirror.** Daily workspaces are zero-`.git` Wot checkouts (`wot open nyx --local-full`, `wot --json st/diff/start/submit`), and AI agents operate under `WOT_AGENT_TOKEN` grants with `wot-git-shim` shadowing `git` on `PATH` (read-only metadata via `.wot-ws/shim-state.json`).
+* Protected paths (`OWNERS`, `.wot/**`, `deny.toml`, `rust-toolchain.toml`, `formal/**`, `tools/vvuq_release_gate.py`, `.github/workflows/**`) cannot be self-approved by agents; owner approval requires hardware-key authentication (`self_approve = true` for `p-j-r`).
+* In Git mirror checkouts or external contributor forks, work on a branch (`<topic>`) and open a pull request against `main`; do not push to `main` directly.
+* Commit/change descriptions say what changed and why in one line, then details if needed. Do not leave work only in an uncommitted working tree.
+* Before submitting (`wot submit` or opening a PR): `cargo fmt --all -- --check`, `clippy`, `contracts` and `layering` tests (which also verify OKF links and crate DAG parity in `docs/knowledge/`). Update or add the relevant OKF Feature Card / Decision in `docs/knowledge/`.
 * Where the code conflicts with a doc, the code and the ADRs are right: fix the doc. Where an instruction here conflicts with what you find, ask paul.

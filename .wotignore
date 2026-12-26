@@ -1,0 +1,63 @@
+# Build, packaging, and local test artifacts
+/target/
+**/target/
+/dist/
+/shots/
+/out/
+/runs/
+/release-out/
+/dmg-staging/
+*.nyxpack
+
+# Generated results & autosaved scratch runs
+*.h5
+*.hdf5
+*.xdmf
+temp_untitled_*
+/soi_modes.csv
+/soi_poincare.svg
+/bragg_*_poincare.svg
+
+# Nothing Python ships with the product; CI verification & Python RPC client stay tracked
+*.py
+!/tools/vvuq_telemetry.py
+!/tools/verify_tutorials_and_benchmarks.py
+!/tools/vvuq_release_gate.py
+!/tools/test_vvuq_release_gate.py
+!/python/pyproject.toml
+!/python/README.md
+!/python/src/nyx/*.py
+!/python/src/nyx/*.pyi
+!/python/src/nyx/py.typed
+!/python/tests/**/*.py
+
+# Python client build & bytecode caches
+/.venv/
+__pycache__/
+*.py[cod]
+/python/.pytest_cache/
+/python/build/
+/python/dist/
+/python/src/*.egg-info/
+*.tmp
+
+# Website build outputs & image caches
+/website/public/
+/website/site-prep/target/
+/website/static/processed_images/
+
+# Lean 4 & Verus build artifacts and vendored arm64-semantics cache
+/formal/.lake/
+/formal/**/.lake/
+/formal/.vendor/
+/formal/**/.GeneratedLean/
+/formal/harnesses/*/target/
+/formal/verus/target/
+
+# Editor & OS files, legacy jj workspaces
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+/.jj/
+/.jj-workspaces/

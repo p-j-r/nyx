@@ -31,10 +31,11 @@ cargo test --release --workspace
 
 > Note: Build `nyx-script` (`cargo build --release -p nyx-script`) and `nyx-worker` (`cargo build --release -p nyx-engine --bin nyx-worker`) before running integration suites that spawn workers.
 
-## Pull Request Process
+## Pull Request & Contribution Process
 
-- Target `main` via a feature branch and pull request.
-- Keep PRs focused and include tests for bug fixes and new physics/geometry features.
+- **Core contributors (Wot):** Work in a zero-`.git` Wot workspace (`wot open nyx --local-full`, `wot st`, `wot start`, `wot submit`), which automatically mirrors landed changes fast-forward to `github.com/p-j-r/nyx`.
+- **External contributors (GitHub mirror):** Fork `https://github.com/p-j-r/nyx`, target `main` via a feature branch and pull request (`git clone https://github.com/p-j-r/nyx.git`).
+- Keep changes focused and include tests for bug fixes and new physics/geometry features.
 - External PRs require maintainer approval and passing `Tier 1: PR Fast Gate` checks on Linux and Windows.
 
 ## Licensing of Contributions
