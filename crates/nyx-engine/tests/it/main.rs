@@ -40,6 +40,7 @@ mod hp_phase3_mechanics_gate;
 mod hp_phase4_optics_gate;
 mod hp_phase5_edge_grading_gate;
 mod hp_phase6_large_problems_gate;
+mod hp_phase7_auto_gate;
 mod hp_phase7_bloch_gate;
 mod hp_phase7_dfs_gate;
 mod hp_phase7_driven_gate;

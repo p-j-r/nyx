@@ -314,3 +314,23 @@ Keep the direct solver for cavities with a search frequency inside the spectrum.
 - **`LBLᵀ` threads:** a local build with only that setting changed. Frequencies agreed to about 15 digits.
 - **Different order 2 elements:** NGSolve's order 2 H(curl) space in the nanobeam runs is slightly richer than nyx's. nyx's own order 2 errors may therefore be a little larger than the table shows.
 - **Not measured:** high-order assembly in nyx, absorbing layers above order 2, Linux, Windows, and models above 80,000 unknowns in nyx.
+
+### Phase 7 Gate & 3D Default Order
+
+Measured with `target/release/examples/bench3d.exe` on Windows x86_64 (`--order auto` vs manual `2, 3, 4, 5, 6`), with unconditional non-certifying `error_budget.spatial_discretization` populated on every solve (`hp_modal_tail_estimate`, `apriori_mesh_order_estimate`, `hp_auto_two_order_comparison`, or `hp_auto_p_convergence`, leaving `validated.state == "exploratory"`):
+
+| Case | `target_error` | Best manual (`p`, time, err) | `auto` chosen `p` | `auto` `max_rel_error` | `auto` `est_rel_error` | `auto` time | Ratio (`auto / manual`) |
+|---|---|---|---|---|---|---|---|
+| `elastic_box_shift0` | `2.5e-5` | `p=3`, `46.609 s`, `3.856e-8` | `3` | `3.856e-8` | `9.916e-6` | `49.257 s` | `1.06x` |
+| `elastic_box_shift3ghz` | `2.5e-5` | `p=3`, `32.003 s`, `3.856e-8` | `3` | `3.856e-8` | `9.916e-6` | `33.487 s` | `1.05x` |
+| `chan2012_mechanics` | `3.0e-5` | `p=4`, `0.913 s`, `3.911e-3`* | `4` | `3.911e-3`* | `1.661e-5` | `1.283 s` | `1.41x` |
+| `chan2012_optics` | `2.0e-5` | `p=4`, `37.661 s`, `3.577e-3`* | `4` | `3.577e-3`* | `1.212e-5` | `45.150 s` | `1.20x` |
+| `metal_sphere` | `1.0e-6` | `p=4`, `3.085 s`, `4.369e-8` | `4` | `4.369e-8` | `9.549e-7` | `4.277 s` | `1.39x` |
+| `dielectric_sphere_q` | `2.0e-3` | `p=4`, `6.696 s`, `3.422e-4` | `4` | `3.422e-4` | `5.145e-4` | `9.804 s` | `1.46x` |
+| `dielectric_block_graded` | `1.0e-4` | `p=4`, `5.051 s`, `1.744e-5` (`p=5`: `14.681 s`, `5.545e-5`) | `5` | `5.545e-5` | `1.074e-5` | `19.716 s` | `1.34x` vs `p=5` (`3.90x` vs `p=4` due to 4th requested mode) |
+| `dielectric_block` (ungraded tet) | `1.0e-4` | `p=4` (`311k` DOFs, `26.666 s`, `3.293e-4`, ungraded limit) | `4` (cost guard) | `3.293e-4` (ungraded limit) | `1.747e-4` | `34.474 s` | `1.29x` vs `p=4` (swept `edge_grading: true` needed for `1e-4`) |
+
+\* `chan2012_mechanics` (`[6.07e9, 6.87e9]` Hz) and `chan2012_optics` (`[174e12, 207e12]` Hz) compare against 3-significant-digit rounded literature numbers; self-convergence residuals meet `target_error` at `p=4` (`est_rel_error = 1.661e-5` and `1.212e-5`).
+
+**3D default order decision:** Keep `order = 2` as the manual default (preserving zero regressions on all existing `order <= 2` solver paths, goldens, and `edge_grading: false` defaults) while exposing `order = "auto"` (with optional `target_error`) as the opt-in adaptive selector for 3D `hp`-capable studies.
+

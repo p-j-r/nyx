@@ -56,6 +56,36 @@ fn boolean(doc: &str) -> Value {
 fn expr_schema(doc: &str) -> Value {
     json!({ "type": ["string", "number", "object", "array"], "description": doc })
 }
+fn parse_order_arg(val: &Value) -> Result<(u8, bool), Error> {
+    match val {
+        Value::String(s) if s == "auto" => Ok((2, true)),
+        Value::String(s) => {
+            Err(Error::invalid(format!("invalid `order` string '{s}' (expected an integer in 1..=8 or \"auto\")")))
+        }
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                Ok((u.min(u8::MAX as u64) as u8, false))
+            } else if n.is_i64() {
+                Err(Error::invalid("`order` must be a positive integer (1..=8) or \"auto\""))
+            } else {
+                Err(Error::invalid("`order` must be an integer (1..=8) or \"auto\""))
+            }
+        }
+        _ => Err(Error::invalid("`order` must be an integer (1..=8) or \"auto\"")),
+    }
+}
+
+fn parse_target_error_arg(val: &Value) -> Result<Option<f64>, Error> {
+    match val {
+        Value::Null => Ok(None),
+        Value::Number(n) => match n.as_f64() {
+            Some(x) if x.is_finite() && x > 0.0 => Ok(Some(x)),
+            _ => Err(Error::invalid("`target_error` must be a finite positive number")),
+        },
+        _ => Err(Error::invalid("`target_error` must be a finite positive number")),
+    }
+}
+
 fn object(doc: &str) -> Value {
     json!({ "type": "object", "description": doc })
 }
@@ -728,9 +758,9 @@ impl Engine {
             cmd("list_physics", "List the physics of this build", "The physics compiled in, their studies, and which the project loads.", Read, schema(vec![], &[])),
             cmd("describe_physics", "Describe a physics", "Studies, conditions, properties, fields and couplings of one physics, and the JSON Schema of its problem.", Read, schema(vec![("physics", phys())], &["physics"])),
             cmd("add_physics", "Add a physics to the project", "Adds a problem for a physics (a project loads one to three). The study defaults to the first the physics lists. For `ems` `study = \"fdtd\"`, pass a JSON-encoded `FdtdStudyConfig` string in `study_params.config_json` (`grid`, `boundaries.faces`, `sources` with `kind`: `mode_source` | `plane_wave` | `gaussian_beam` | `tfsf` | `point_dipole` and `waveform.kind`: `gaussian_pulse` | `ricker` | `continuous_wave`, `monitors` with `kind`: `field_monitor` | `flux_monitor` | `mode_monitor` | `diffraction_monitor` | `field_time_monitor`, `run_time_s`, `dispersive_domains`, `resonance_finder`; see `docs/FDTD.md`).", Edit,
-                schema(vec![("physics", phys()), ("study", text("study kind (see describe_physics)")), ("study_params", object("study parameters")), ("order", int("element order, default 1"))], &["physics"])),
+                schema(vec![("physics", phys()), ("study", text("study kind (see describe_physics)")), ("study_params", object("study parameters")), ("order", json!({ "type": ["integer", "string"], "description": "element order (1..=8) or \"auto\" (automatic order/refinement selection), default 1" })), ("target_error", number("optional target relative error (> 0) for order = \"auto\""))], &["physics"])),
             cmd("set_study", "Set the study of a physics", "Sets the active study kind, parameters, and element order of a loaded physics. For `ems` `kind = \"fdtd\"`, pass a JSON-encoded `FdtdStudyConfig` string in `params.config_json` (top-level keys `run_time_s`, `max_steps`, `courant`, `shutoff_energy_ratio`, `grid`, `boundaries`, `sources`, `monitors`, `dispersive_domains`, `resonance_finder`, with `sources[].kind` in `mode_source` | `plane_wave` | `gaussian_beam` | `tfsf` | `point_dipole` and `monitors[].kind` in `field_monitor` | `flux_monitor` | `mode_monitor` | `diffraction_monitor` | `field_time_monitor`; see `docs/FDTD.md`).", Edit,
-                schema(vec![("physics", phys()), ("kind", text("study kind")), ("params", object("study parameters")), ("order", int("element order"))], &["physics", "kind"])),
+                schema(vec![("physics", phys()), ("kind", text("study kind")), ("params", object("study parameters")), ("order", json!({ "type": ["integer", "string"], "description": "element order (1..=8) or \"auto\" (omit to leave unchanged)" })), ("target_error", json!({ "type": ["number", "null"], "description": "optional target relative error (> 0) for order = \"auto\" (null clears)" }))], &["physics", "kind"])),
             cmd("set_material", "Assign a material to a region", "A material by name (library or project: list_materials), a named material placed at an angle (`{\"material\": \"sapphire\", \"euler_deg\": [0, 57.6, 0]}`, Bunge Z-X-Z angles in degrees), or a named crystal cut (`{\"material\": \"sapphire\", \"cut\": \"r-plane\", \"guide_along\": \"c_proj\"}`, mutually exclusive with `euler_deg` and resolved immediately via `crystal_euler`), or inline scalar/tensor properties by descriptor name (`{\"E\": 1.7e11, \"nu\": 0.28}`, diagonal `{\"eps_r\": [9.4, 9.4, 11.6]}`, symmetric 6-vector `{\"eps_r\": [xx, yy, zz, xy, xz, yz]}`, symmetric 3x3 matrix `{\"eps_r\": [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]}`, with optional `\"euler_deg\": [alpha, beta, gamma]` in degrees on inline tensor dicts, or loss/conductivity keys `{\"eps_r\": -37.0, \"eps_r_im\": 2.4}`, `loss_tangent`, `sigma`; inline electro-optic coefficients `r_ij` must be in SI `m/V`, e.g. `30.9e-12`). Under `exp(+j*omega*t)` (`eps* = eps_r - j*eps_r_im`), positive `eps_r_im` / `loss_tangent` represent passive absorption while negative `eps_r_im` is permitted for optical gain / QNM analytic continuation. In 2D waveguide cross-sections the wafer field frame is lateral `x`, normal `z`, propagation `+y` (left-handed): e.g. SOI `(001)/[110]` uses `[45, 0, 0]`; sapphire `r-plane` uses `[0, 57.6, 0]` (`guide_along: \"c_proj\"`, `eps_yz != 0`) or `[90, 57.6, 0]` (`guide_along: \"a\"`, `eps_xz != 0`), `c-plane` `[0, 0, 0]`, `a-plane` `[180, 90, 90]`/`[90, 90, 90]`, `m-plane` `[180, 90, 0]`/`[90, 90, 0]`; LiNbO3 `x-cut` `[90, 90, 90]` (`y-prop`), `y-cut` `[90, 90, 0]` (`x-prop`), `z-cut` `[0, 0, 0]`. Optical `[optical] dn_dT` is applied as a linear shift `dn_dT * (T - T_ref)`; photoelastic perturbations obey `Delta eps_r = -eps_r * (p : S) * eps_r`. Library materials with `[viscoelastic]` (e.g. `silicon`) yield finite intrinsic mechanical Q under `sms::eigenfrequency` unless `damping: \"off\"` is set, and `[residual_stress]` (e.g. `silicon_nitride`) activates with `prestress: true`.", Edit,
                 schema(vec![("physics", phys()), ("region", text("region name")), ("material", json!({ "oneOf": [{ "type": "string" }, { "type": "object" }], "description": "material name, { material, euler_deg }, { material, cut, guide_along? }, or inline scalar/tensor property map (scalar, [xx, yy, zz], [xx, yy, zz, xy, xz, yz], or symmetric 3x3 matrix, plus optional euler_deg)" }))], &["physics", "region", "material"])),
             cmd("add_condition", "Add a boundary or domain condition", "`on` is a selector over the geometry (`outer & plane(x = 0)`), a boundary name or a region name. Note: `dim=2` models lie in the `(x, z)` cross-section plane (`x` lateral, `z` normal, `plane(x = ...)` / `plane(z = ...)`, `in_box([x0, 0, z0], [x1, 0, z1])`, and 3-component loads/displacements use `[x, y, z]`). Formula parameters use `where(cond, a, b)` (C-style ternary `a ? b : c` is not supported).", Edit,
@@ -1540,7 +1570,21 @@ impl Engine {
             }
             "set_problem" => {
                 let id = get_str(args, "physics")?.to_string();
-                let spec: ProblemSpec = serde_json::from_value(args.get("problem").cloned().unwrap_or(Value::Null))
+                let mut problem_val = args.get("problem").cloned().unwrap_or(Value::Null);
+                if let Some(obj) = problem_val.as_object_mut() {
+                    if let Some(ov) = obj.get("order") {
+                        if ov.as_str() == Some("auto") {
+                            obj.insert("order".into(), json!(2));
+                            obj.insert("auto_order".into(), json!(true));
+                        } else if ov.is_string() || ov.is_boolean() {
+                            let _ = parse_order_arg(ov)?;
+                        }
+                    }
+                    if let Some(tv) = obj.get("target_error") {
+                        let _ = parse_target_error_arg(tv)?;
+                    }
+                }
+                let spec: ProblemSpec = serde_json::from_value(problem_val)
                     .map_err(|e| Error::invalid(format!("`problem` is not a problem: {e}")))?;
                 self.set_problem_typed(&id, spec)?;
                 ok()
@@ -1672,13 +1716,25 @@ impl Engine {
             "add_physics" => self.add_physics(args),
             "set_study" => {
                 let physics_id = get_str(args, "physics")?.to_string();
-                let (kind, order) = (get_str(args, "kind")?.to_string(), args.get("order").and_then(Value::as_u64));
+                let kind = get_str(args, "kind")?.to_string();
+                let order_upd = match args.get("order") {
+                    Some(v) => Some(parse_order_arg(v)?),
+                    None => None,
+                };
+                let target_error_upd = match args.get("target_error") {
+                    Some(v) => Some(parse_target_error_arg(v)?),
+                    None => None,
+                };
                 let mut params = args.get("params").cloned().unwrap_or(Value::Null);
                 normalize_study_sugar(&physics_id, &kind, &mut params)?;
                 let spec = self.project.need_spec(&physics_id)?;
                 spec.study = StudySpec { kind, params };
-                if let Some(o) = order {
-                    spec.order = o as u8;
+                if let Some((o, auto)) = order_upd {
+                    spec.order = o;
+                    spec.auto_order = auto;
+                }
+                if let Some(te) = target_error_upd {
+                    spec.target_error = te;
                 }
                 ok()
             }
@@ -2125,8 +2181,17 @@ impl Engine {
                 .map(|s| s.kind.clone())
                 .ok_or_else(|| Error::invalid(format!("{id} lists no study")))?,
         };
-        let order = args.get("order").and_then(Value::as_u64).unwrap_or(1) as u8;
+        let (order, auto_order) = match args.get("order") {
+            Some(v) => parse_order_arg(v)?,
+            None => (1, false),
+        };
+        let target_error = match args.get("target_error") {
+            Some(v) => parse_target_error_arg(v)?,
+            None => None,
+        };
         let mut spec = ProblemSpec::new(&id, order, &kind);
+        spec.auto_order = auto_order;
+        spec.target_error = target_error;
         let mut study_params = args.get("study_params").cloned().unwrap_or(Value::Null);
         normalize_study_sugar(&id, &kind, &mut study_params)?;
         spec.study.params = study_params;
@@ -2134,7 +2199,15 @@ impl Engine {
         if self.project.active.is_none() {
             self.project.active = Some(id.clone());
         }
-        Ok(json!({ "physics": id, "study": kind, "order": order }))
+        let mut reply = if auto_order {
+            json!({ "physics": id, "study": kind, "order": "auto" })
+        } else {
+            json!({ "physics": id, "study": kind, "order": order })
+        };
+        if let Some(te) = target_error {
+            reply["target_error"] = json!(te);
+        }
+        Ok(reply)
     }
 
     /// Refuses a region name that the overlay of the geometry does not have (names of absorbing pieces, with a dot, are not checked).
