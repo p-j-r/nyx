@@ -20,7 +20,7 @@ use crate::hp::h1::eval_h1_into;
 use crate::hp::hcurl::eval_hcurl_into;
 use crate::hp::quad::hp_quad_rule;
 use crate::hp::{h1_entity_counts, hcurl_entity_counts, CellOrders, CellOrientation, HpSpace};
-use crate::linalg::csr::{c, CCoo, CCsr, RCsr as Csr, C};
+use crate::linalg::csr::{c, CCoo, CCsr, Coo, RCsr as Csr, C};
 use crate::material::isotropic_stiffness;
 use crate::mesh::cells::CellType;
 use crate::mesh::mixed::{
@@ -131,11 +131,97 @@ struct QuadKey {
 fn quad_degree_for(max_order: usize, geom_order: usize) -> usize {
     if geom_order <= 1 {
         2 * max_order + 2
-    } else if geom_order == 2 {
-        2 * max_order + 6
     } else {
-        (2 * max_order + 2 * geom_order + 2).max(2 * max_order + 6)
+        2 * max_order + geom_order.min(4) + 2
     }
+}
+
+#[inline]
+fn hp_assembly_nparts(nc: usize, work_hint: usize) -> usize {
+    if work_hint >= 200_000 {
+        nc.div_ceil(16).clamp(1, 16)
+    } else if nc >= 2000 {
+        nc.div_ceil(2048).min(16)
+    } else {
+        1
+    }
+}
+
+fn hp_work_hint(slots: &[CellSlot], dof_map: &HpDofMap, scale: usize) -> usize {
+    let nc = slots.len();
+    let mut n_quad_cells = 0usize;
+    let mut max_nloc = 0usize;
+    for (c, slot) in slots.iter().enumerate() {
+        if matches!(slot, CellSlot::Quad(_)) {
+            n_quad_cells += 1;
+        }
+        max_nloc = max_nloc.max(dof_map.cell_dofs(c).len().saturating_mul(scale));
+    }
+    n_quad_cells
+        .saturating_mul(max_nloc.saturating_mul(max_nloc))
+        .saturating_add((nc - n_quad_cells).saturating_mul(max_nloc))
+}
+
+/// Deterministic work-aware parallel dual-matrix assembler for high-order real CSR outputs.
+/// Partition count depends purely on `(nc, work_hint)` (never on thread count) so ADR-11
+/// 0-ULP determinism across `NYX_THREADS` is preserved.
+fn assemble_pair_parallel_hp<F>(
+    nc: usize,
+    work_hint: usize,
+    nrows: usize,
+    ncols: usize,
+    f: F,
+) -> (Csr, Csr)
+where
+    F: Fn(std::ops::Range<usize>, &mut Coo, &mut Coo) + Sync,
+{
+    let nt = crate::par::threads_up_to(16);
+    let nparts = hp_assembly_nparts(nc, work_hint);
+    let chunk = nc.div_ceil(nparts).max(1);
+    let _stage = crate::progress::stage(format!(
+        "assembling paired hp element matrices ({nc} cells, {nparts} parts, {nt} threads)"
+    ));
+    let mut tl = std::time::Instant::now();
+    let build_part = |t: usize| -> (Csr, Csr) {
+        let (c0, c1) = ((t * chunk).min(nc), ((t + 1) * chunk).min(nc));
+        if c0 >= c1 {
+            return (Csr::zeros(nrows, ncols), Csr::zeros(nrows, ncols));
+        }
+        let sub = (c1 - c0).div_ceil(8).max(1024);
+        let mut acc: Option<(Csr, Csr)> = None;
+        let mut s0 = c0;
+        loop {
+            let s1 = (s0 + sub).min(c1);
+            let mut coo_a = Coo::new(nrows, ncols);
+            let mut coo_b = Coo::new(nrows, ncols);
+            f(s0..s1, &mut coo_a, &mut coo_b);
+            let part_a = coo_a.to_csr();
+            let part_b = coo_b.to_csr();
+            acc = Some(match acc {
+                None => (part_a, part_b),
+                Some((aa, bb)) => (aa.add_scaled(&part_a, 1.0), bb.add_scaled(&part_b, 1.0)),
+            });
+            if s1 >= c1 {
+                break;
+            }
+            s0 = s1;
+        }
+        acc.unwrap()
+    };
+    let parts: Vec<(Csr, Csr)> = crate::par::chunk_map(nparts, nt > 1 && nparts > 1, build_part);
+    crate::progress::lap_since(
+        &mut tl,
+        "    assembly: fused hp element loops and per-thread CSR",
+    );
+    let mut parts_a = Vec::with_capacity(parts.len());
+    let mut parts_b = Vec::with_capacity(parts.len());
+    for (pa, pb) in parts {
+        parts_a.push(pa);
+        parts_b.push(pb);
+    }
+    let out = (Csr::sum_all(parts_a), Csr::sum_all(parts_b));
+    crate::progress::lap_since(&mut tl, "    assembly: merge");
+    out
 }
 
 #[inline]
@@ -932,8 +1018,8 @@ pub fn assemble_h1_elastic_3d(
         crate::par::chunk_map(quad_keys.len(), quad_keys.len() > 1, |i| {
             H1QuadEval::compute(&quad_keys[i])
         });
-
-    assemble_pair_parallel(nc, n, n, |range, coo_k, coo_m| {
+    let work_hint = hp_work_hint(&slots, dof_map, 3);
+    assemble_pair_parallel_hp(nc, work_hint, n, n, |range, coo_k, coo_m| {
         let mut sn = Vec::new();
         let mut sdn = Vec::new();
         let mut det_w_buf: Vec<f64> = Vec::new();
@@ -1579,18 +1665,20 @@ fn push_complex_block(
     }
 }
 
-/// Deterministic parallel dual-matrix assembler for complex CSR outputs, matching
-/// [`assemble_pair_parallel`]'s fixed-partition and sub-range reduction order.
-fn assemble_pair_parallel_complex<F>(nc: usize, nrows: usize, ncols: usize, f: F) -> (CCsr, CCsr)
+/// Deterministic work-aware parallel dual-matrix assembler for complex CSR outputs, matching
+/// [`assemble_pair_parallel_hp`]'s fixed-partition and sub-range reduction order.
+fn assemble_pair_parallel_complex<F>(
+    nc: usize,
+    work_hint: usize,
+    nrows: usize,
+    ncols: usize,
+    f: F,
+) -> (CCsr, CCsr)
 where
     F: Fn(std::ops::Range<usize>, &mut CCoo, &mut CCoo) + Sync,
 {
     let nt = crate::par::threads_up_to(16);
-    let nparts = if nc < 2000 {
-        1
-    } else {
-        nc.div_ceil(2048).min(16)
-    };
+    let nparts = hp_assembly_nparts(nc, work_hint);
     let chunk = nc.div_ceil(nparts).max(1);
     let _stage = crate::progress::stage(format!(
         "assembling paired complex element matrices ({nc} cells, {nt} threads)"
@@ -1758,7 +1846,8 @@ pub fn assemble_hcurl_3d(
             HCurlQuadEval::compute(&quad_keys[i])
         });
 
-    assemble_pair_parallel(nc, n, n, |range, coo_s, coo_m| {
+    let work_hint = hp_work_hint(&slots, dof_map, 1);
+    assemble_pair_parallel_hp(nc, work_hint, n, n, |range, coo_s, coo_m| {
         let mut qs = HCurlQuadScratch::default();
         let mut se = Vec::new();
         let mut me = Vec::new();
@@ -1944,7 +2033,8 @@ pub fn assemble_hcurl_3d_real_aniso(
             HCurlQuadEval::compute(&quad_keys[i])
         });
 
-    assemble_pair_parallel(nc, n, n, |range, coo_s, coo_m| {
+    let work_hint = hp_work_hint(&slots, dof_map, 1);
+    assemble_pair_parallel_hp(nc, work_hint, n, n, |range, coo_s, coo_m| {
         let mut qs = HCurlQuadScratch::default();
         let mut se = Vec::new();
         let mut me = Vec::new();
@@ -2111,7 +2201,8 @@ where
             HCurlQuadEval::compute(&quad_keys[i])
         });
 
-    assemble_pair_parallel_complex(nc, n, n, |range, coo_s, coo_m| {
+    let work_hint = hp_work_hint(&slots, dof_map, 1);
+    assemble_pair_parallel_complex(nc, work_hint, n, n, |range, coo_s, coo_m| {
         let mut qs = HCurlQuadScratch::default();
         let mut imu_re_buf: Vec<[[f64; 3]; 3]> = Vec::new();
         let mut imu_im_buf: Vec<[[f64; 3]; 3]> = Vec::new();

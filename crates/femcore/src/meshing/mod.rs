@@ -1083,7 +1083,8 @@ fn mesh_3d_physical_interior(
     let mut skip = pml_skip_mask(&ev, use_structured);
     apply_active_domains_skip(&ev, &labels, active_domains, &mut use_structured, &mut skip);
     let has_bl = !bl3d::collect_boundary_layer_specs(&ev, &labels, &plan.opts, &skip).is_empty();
-    let defer_curving = has_bl && !use_structured;
+    let defer_curving = (has_bl && !use_structured)
+        || (use_structured && plan.opts.geom_order.is_some_and(|p| p >= 3));
     let mut eff_sz_opt: Option<PhysicsSizing> = None;
     let want = match waves {
         Some((sizing, sz)) => {
@@ -1644,10 +1645,21 @@ fn mesh_3d_plan_native_with_bl(
     let (mut g, report, use_structured) =
         mesh_3d_physical_interior(ev, plan, waves, active_domains)?;
     if use_structured {
-        let (labels, eval, warnings) = (g.labels.clone(), g.eval.clone(), g.warnings.clone());
+        let (labels, eval, mut warnings) = (g.labels.clone(), g.eval.clone(), g.warnings.clone());
         match pml_geom3::structured_pml_3d_native_with_curved(g, plan.opts.curved)? {
             pml_geom3::Native3::Unchanged(mut g_unch, rep) => {
                 let bl_rep = apply_3d_bl_to_meshed(&mut g_unch, plan, active_domains, true)?;
+                if bl_rep.is_none()
+                    && plan.opts.curved
+                    && plan.opts.geom_order.is_some_and(|p| p >= 3)
+                    && g_unch.cells.as_ref().is_none_or(|c| match c {
+                        Mesh::D3(cm) => cm.geom_order() < 3,
+                        _ => false,
+                    })
+                {
+                    let skip = pml_skip_mask(&g_unch.eval, true);
+                    curve_meshed_3d(&mut g_unch, &plan.opts, skip)?;
+                }
                 let m = g_unch.into_exchange_mesh()?;
                 Ok((
                     m,
@@ -1662,6 +1674,38 @@ fn mesh_3d_plan_native_with_bl(
             pml_geom3::Native3::Cells(mut cells, rep) => {
                 let bl_rep =
                     apply_3d_bl_and_curve(&mut cells, &eval, &labels, plan, active_domains, true)?;
+                if bl_rep.is_none() && plan.opts.curved {
+                    if let Some(p) = plan.opts.geom_order.filter(|&p| p >= 3) {
+                        let mut eff_structured = true;
+                        let mut skip = pml_skip_mask(&eval, eff_structured);
+                        apply_active_domains_skip(
+                            &eval,
+                            &labels,
+                            active_domains,
+                            &mut eff_structured,
+                            &mut skip,
+                        );
+                        let dom = geomdrive3::GeomDomain3::new_with(
+                            &eval,
+                            &labels,
+                            plan.opts.h,
+                            &Sizes3 {
+                                region_h: vec![],
+                                skip,
+                            },
+                        )?
+                        .with_max_dev_and_curved_ho(plan.opts.max_dev, true);
+                        let ho_rep = crate::meshing::curve_ho::curve_high_order_3d(
+                            &mut cells,
+                            &dom,
+                            eval.complex3(),
+                            Some(&labels),
+                            p,
+                            false,
+                        );
+                        warnings.extend(ho_rep.warnings);
+                    }
+                }
                 Ok((
                     Mesh::D3(cells),
                     labels,

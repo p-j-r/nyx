@@ -45,6 +45,17 @@ const BLOCK_K0_REF: f64 = 1.46721;
 /// Mirror-cell element size in silicon for the Chan et al. (2012) benchmarks.
 const CHAN_H_SI: f64 = 55.0e-9;
 
+/// Silicon dielectric sphere cavity with spherical PML (`l = 5 TE` Mie resonance, `Q ~ 4,668.5`).
+const DIEL_SPHERE_R_CORE: f64 = 0.025;
+const DIEL_SPHERE_R_AIR: f64 = 0.070;
+const DIEL_SPHERE_R_PML: f64 = 0.110;
+const DIEL_SPHERE_EPS_R: f64 = 12.1019;
+const DIEL_SPHERE_PML_STRENGTH: f64 = 5.0;
+const DIEL_SPHERE_PML_ORDER: f64 = 2.0;
+const DIEL_SPHERE_H: f64 = 0.010;
+const DIEL_SPHERE_L: usize = 5;
+const DIEL_SPHERE_N_MODES: usize = 8;
+
 /// NGSolve Section 2.3 reference frequencies (Hz) for Chan 2012 mechanics at Gamma: breathing & next mode.
 const CHAN_MECH_NGSOLVE_REF: [f64; 2] = [6.07e9, 6.87e9];
 
@@ -56,6 +67,8 @@ const ALL_CASES: [&str; 6] = [
     "metal_sphere",
     "dielectric_block",
 ];
+
+const OPT_IN_CASES: [&str; 1] = ["dielectric_sphere_q"];
 
 #[derive(Debug, Clone, Serialize)]
 struct Timings {
@@ -150,8 +163,10 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 println!(
                     "Usage: bench3d [--case <name>] [--order <1..=8>] [--h <m>] [--curved|--no-curved] [--phase <rad>] [--pretty]\n\n\
                      Cases: all, {}\n\
+                     Opt-in cases: {}\n\
                      Default: --case all --order 2",
-                    ALL_CASES.join(", ")
+                    ALL_CASES.join(", "),
+                    OPT_IN_CASES.join(", ")
                 );
                 std::process::exit(0);
             }
@@ -216,8 +231,12 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     if !(1..=8).contains(&order) {
         return Err(format!("unsupported --order {order} (expected 1..=8)"));
     }
-    if case != "all" && !ALL_CASES.contains(&case.as_str()) {
-        return Err(format!("unknown --case '{case}' (expected all or one of: {})", ALL_CASES.join(", ")));
+    if case != "all" && !ALL_CASES.contains(&case.as_str()) && !OPT_IN_CASES.contains(&case.as_str()) {
+        return Err(format!(
+            "unknown --case '{case}' (expected all or one of: {}, {})",
+            ALL_CASES.join(", "),
+            OPT_IN_CASES.join(", ")
+        ));
     }
     Ok(Cli { case, order, h_override, curved_override, phase_override, pretty })
 }
@@ -552,10 +571,12 @@ fn run_chan2012_optics(
     order: u8,
     h_override: Option<f64>,
     curved_override: Option<bool>,
+    phase_override: Option<f64>,
 ) -> Result<BenchResult, String> {
     let c = load_chan_section()?;
     let half_a = 0.5 * c.period_m;
     let h_si = h_override.unwrap_or(CHAN_H_SI);
+    let phase = phase_override.unwrap_or(PI);
     let mut e = chan_cell(&c, h_si, true, curved_override);
     cmd(
         &mut e,
@@ -569,7 +590,7 @@ fn run_chan2012_optics(
     cmd(
         &mut e,
         "add_condition",
-        json!({ "physics": "ems", "on": side(half_a), "kind": "periodic", "params": { "dest": side(-half_a), "phase": PI } }),
+        json!({ "physics": "ems", "on": side(half_a), "kind": "periodic", "params": { "dest": side(-half_a), "phase": phase } }),
     );
 
     let SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log } = mesh_and_solve(&mut e, "ems")?;
@@ -589,7 +610,7 @@ fn run_chan2012_optics(
         reference_kind: "photonics_benchmarks_json_optical_gap_edges_X_hz".to_string(),
         reference_extra: Some(json!({
             "h_si_m": h_si,
-            "phase_rad": PI,
+            "phase_rad": phase,
             "compared_mode_indices": [0, 1],
         })),
         rel_errors,
@@ -761,6 +782,396 @@ fn run_dielectric_block(
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+struct C64 {
+    re: f64,
+    im: f64,
+}
+
+impl C64 {
+    const fn new(re: f64, im: f64) -> Self {
+        Self { re, im }
+    }
+
+    fn abs(self) -> f64 {
+        self.re.hypot(self.im)
+    }
+
+    fn add(self, rhs: Self) -> Self {
+        Self::new(self.re + rhs.re, self.im + rhs.im)
+    }
+
+    fn sub(self, rhs: Self) -> Self {
+        Self::new(self.re - rhs.re, self.im - rhs.im)
+    }
+
+    fn mul(self, rhs: Self) -> Self {
+        Self::new(self.re * rhs.re - self.im * rhs.im, self.re * rhs.im + self.im * rhs.re)
+    }
+
+    fn div(self, rhs: Self) -> Self {
+        let d = rhs.re * rhs.re + rhs.im * rhs.im;
+        Self::new((self.re * rhs.re + self.im * rhs.im) / d, (self.im * rhs.re - self.re * rhs.im) / d)
+    }
+
+    fn scale(self, s: f64) -> Self {
+        Self::new(self.re * s, self.im * s)
+    }
+
+    fn exp(self) -> Self {
+        let er = self.re.exp();
+        Self::new(er * self.im.cos(), er * self.im.sin())
+    }
+}
+
+/// Spherical Bessel function `j_l(z)` via convergent power series (accurate for `|z| < 20`).
+fn spherical_bessel_j(l: usize, z: C64) -> C64 {
+    let mut denom = 1.0_f64;
+    for m in 0..l {
+        denom *= (2 * m + 3) as f64;
+    }
+    let mut term = C64::new(1.0 / denom, 0.0);
+    for _ in 0..l {
+        term = term.mul(z);
+    }
+    let mut sum = term;
+    let z2 = z.mul(z).scale(-0.5);
+    for k in 1..150 {
+        term = term.mul(z2).scale(1.0 / ((k * (2 * l + 2 * k + 1)) as f64));
+        sum = sum.add(term);
+        if term.abs() <= 1e-16 * sum.abs() {
+            break;
+        }
+    }
+    sum
+}
+
+/// Riccati-Bessel function `psi_l(z) = z j_l(z)` and its derivative `psi_l'(z)`.
+fn riccati_psi_and_deriv(l: usize, z: C64) -> (C64, C64) {
+    let jl = spherical_bessel_j(l, z);
+    let jlm1 = if l > 0 {
+        spherical_bessel_j(l - 1, z)
+    } else {
+        // cos(z) / z = (e^{iz} + e^{-iz}) / (2z)
+        let iz = C64::new(-z.im, z.re);
+        let miz = C64::new(z.im, -z.re);
+        iz.exp().add(miz.exp()).scale(0.5).div(z)
+    };
+    (z.mul(jl), z.mul(jlm1).sub(jl.scale(l as f64)))
+}
+
+/// Outgoing Riccati-Hankel function `xi_l^(1)(z) = z h_l^(1)(z)` and its derivative `xi_l^(1)'(z)`.
+fn riccati_xi1_and_deriv(l: usize, z: C64) -> (C64, C64) {
+    let e_iz = C64::new(-z.im, z.re).exp();
+    let inv_z = C64::new(1.0, 0.0).div(z);
+    let inv_z2 = inv_z.mul(inv_z);
+    let h0 = e_iz.mul(C64::new(0.0, -1.0)).mul(inv_z);
+    let mut h_prev = h0;
+    let mut h_curr = if l >= 1 { e_iz.mul(inv_z.scale(-1.0).sub(inv_z2.mul(C64::new(0.0, 1.0)))) } else { h0 };
+    if l >= 2 {
+        for n in 1..l {
+            let h_next = inv_z.scale((2 * n + 1) as f64).mul(h_curr).sub(h_prev);
+            h_prev = h_curr;
+            h_curr = h_next;
+        }
+    }
+    let hl = if l == 0 { h0 } else { h_curr };
+    let hlm1 = if l == 0 { e_iz.mul(inv_z) } else { h_prev };
+    (z.mul(hl), z.mul(hlm1).sub(hl.scale(l as f64)))
+}
+
+/// Analytical complex Mie `TE_{l}` root `x = k0 * r_core` via Newton iteration on
+/// `n * psi_l'(n x) * xi_l^(1)(x) - psi_l(n x) * xi_l^(1)'(x) = 0`.
+fn exact_mie_te_root(l: usize, eps_r: f64, x_init: f64) -> Result<(f64, f64, f64), String> {
+    let n = eps_r.sqrt();
+    let f = |z: C64| {
+        let (p, dp) = riccati_psi_and_deriv(l, z.scale(n));
+        let (h, dh) = riccati_xi1_and_deriv(l, z);
+        dp.scale(n).mul(h).sub(p.mul(dh))
+    };
+    let mut x = C64::new(x_init, -1e-3);
+    for _ in 0..50 {
+        let fx = f(x);
+        let eps = 1e-7 * (1.0 + x.abs());
+        let step = C64::new(eps, 0.0);
+        let dfx = f(x.add(step)).sub(f(x.sub(step))).scale(0.5 / eps);
+        let dx = fx.div(dfx);
+        let dx = if dx.abs() > 0.25 { dx.scale(0.25 / dx.abs()) } else { dx };
+        x = x.sub(dx);
+        if dx.abs() <= 1e-13 * x.abs() {
+            if f(x).abs() > 1e-8 || !x.re.is_finite() || !x.im.is_finite() || x.im == 0.0 {
+                return Err(format!("Mie TE_{l} root did not converge cleanly: {x:?}"));
+            }
+            let q = x.re / (2.0 * x.im.abs());
+            return Ok((x.re, x.im, q));
+        }
+    }
+    Err(format!("Mie TE_{l} Newton iteration exceeded 50 steps at x={x:?}"))
+}
+
+fn median_f64(values: &[f64]) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let m = sorted.len();
+    if m == 0 {
+        f64::NAN
+    } else if m % 2 == 1 {
+        sorted[m / 2]
+    } else {
+        0.5 * (sorted[m / 2 - 1] + sorted[m / 2])
+    }
+}
+
+fn exact_scalar_num(res: &nyx_physics::SolveResult, name: &str) -> Option<f64> {
+    res.scalars.iter().find(|(n, _)| n == name).and_then(|(_, v)| match v {
+        nyx_physics::Scalar::Num(x) => Some(*x),
+        nyx_physics::Scalar::Text(_) => None,
+    })
+}
+
+fn run_dielectric_sphere_q(
+    order: u8,
+    h_override: Option<f64>,
+    curved_override: Option<bool>,
+) -> Result<BenchResult, String> {
+    let (x_re, x_im, q_exact) = exact_mie_te_root(DIEL_SPHERE_L, DIEL_SPHERE_EPS_R, 2.33)?;
+    let f_exact = C0 * x_re / (2.0 * PI * DIEL_SPHERE_R_CORE);
+    let f_im_exact = C0 * x_im / (2.0 * PI * DIEL_SPHERE_R_CORE);
+    let h_core = h_override.unwrap_or(DIEL_SPHERE_H);
+    let h_outer = (2.0 * h_core).clamp(0.020, 0.032);
+    let curved = curved_override.unwrap_or(true);
+
+    let mut e = Engine::new();
+    cmd(&mut e, "project_new", json!({ "title": "Silicon dielectric sphere Mie Q (1/8 octant)", "dim": 3 }));
+    cmd(&mut e, "add_box", json!({ "name": "oct_box", "min": [0.0, 0.0, 0.0], "max": [0.12, 0.12, 0.12] }));
+    cmd(&mut e, "add_sphere", json!({ "name": "core_sph", "center": [0.0, 0.0, 0.0], "r": DIEL_SPHERE_R_CORE }));
+    cmd(&mut e, "add_sphere", json!({ "name": "air_sph", "center": [0.0, 0.0, 0.0], "r": DIEL_SPHERE_R_AIR }));
+    cmd(&mut e, "add_intersect", json!({ "name": "core_oct", "ids": ["core_sph", "oct_box"] }));
+    cmd(&mut e, "add_intersect", json!({ "name": "air_oct", "ids": ["air_sph", "oct_box"] }));
+    cmd(
+        &mut e,
+        "add_overlay",
+        json!({
+            "regions": [
+                { "name": "air", "input": "air_oct" },
+                { "name": "core", "input": "core_oct" }
+            ]
+        }),
+    );
+    cmd(
+        &mut e,
+        "add_absorbing_layer",
+        json!({
+            "name": "pml",
+            "coord": "Spherical",
+            "mode": "Outward",
+            "center": [0.0, 0.0, 0.0],
+            "thickness": DIEL_SPHERE_R_PML - DIEL_SPHERE_R_AIR,
+            "layers": 4,
+            "grading": DIEL_SPHERE_PML_ORDER,
+            "layer_grading": 1.0
+        }),
+    );
+    cmd(&mut e, "add_size", json!({ "sel": "region(core)", "h": h_core }));
+    cmd(&mut e, "set_mesh", json!({ "h": h_outer, "curved": curved, "adapt_scale": 1.0 }));
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "cavity",
+            "order": order,
+            "study_params": { "f_search": f_exact, "n_modes": DIEL_SPHERE_N_MODES }
+        }),
+    );
+    cmd(
+        &mut e,
+        "set_material",
+        json!({ "physics": "ems", "region": "core", "material": { "eps_r": DIEL_SPHERE_EPS_R, "mu_r": 1.0 } }),
+    );
+    cmd(
+        &mut e,
+        "set_material",
+        json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0, "mu_r": 1.0 } }),
+    );
+    for plane in ["outer & plane(x = 0)", "outer & plane(y = 0)"] {
+        cmd(&mut e, "add_condition", json!({ "physics": "ems", "on": plane, "kind": "pec", "params": {} }));
+    }
+    cmd(
+        &mut e,
+        "add_condition",
+        json!({ "physics": "ems", "on": "outer & plane(z = 0)", "kind": "pmc", "params": {} }),
+    );
+    cmd(
+        &mut e,
+        "add_pml_conditions",
+        json!({
+            "physics": "ems",
+            "strength": DIEL_SPHERE_PML_STRENGTH,
+            "auto_scale": false
+        }),
+    );
+
+    let t_mesh = Instant::now();
+    e.mesh_now().map_err(|err| format!("mesh_now failed: {err}"))?;
+    let mesh_secs = t_mesh.elapsed().as_secs_f64();
+
+    let model = e.model().ok_or("no model after mesh_now")?;
+    let cells = model.mesh().n_cells();
+    let curved_cells = model.report().and_then(|r| r.curved.as_ref()).map(|c| c.cells);
+    let mesh_warnings: Vec<String> = model.report().map(|r| r.warnings.clone()).unwrap_or_default();
+    let core_label = model.labels().domains.iter().find(|d| d.name == "core").map(|d| d.id).unwrap_or(3);
+    let (core_volume_m3, core_curved_cells, geom_order) = match model.mesh().as_ref() {
+        nyx_physics::Mesh::D3(cm) => {
+            let md = femcore::mesh::mixed::MixedDiscretisation::from_cell_mesh(cm)
+                .map_err(|err| format!("MixedDiscretisation::from_cell_mesh failed: {err}"))?;
+            let mut vol = 0.0_f64;
+            let mut c_curved = 0usize;
+            for ci in 0..md.n_cells() {
+                if md.cell_labels[ci] == core_label {
+                    if md.cell_is_curved(ci) {
+                        c_curved += 1;
+                    }
+                    vol += femcore::fem_mixed::IsoparametricCell::from_mesh(&md, ci).measure();
+                }
+            }
+            (vol, c_curved, cm.geom_order())
+        }
+        _ => (f64::NAN, 0, 1),
+    };
+    let core_volume_exact_m3 = (1.0 / 8.0) * (4.0 / 3.0) * PI * DIEL_SPHERE_R_CORE.powi(3);
+    let core_volume_rel_err = (core_volume_m3 - core_volume_exact_m3).abs() / core_volume_exact_m3;
+
+    let t_solve = Instant::now();
+    let job_id = e.start_solve(None).map_err(|err| format!("start_solve failed: {err}"))?;
+    e.wait(job_id).map_err(|err| format!("wait(solve) failed: {err}"))?;
+    let solve_secs = t_solve.elapsed().as_secs_f64();
+    let job_log = e.jobs().log(job_id);
+
+    let (res, _stale) = e.result("ems").ok_or("no result for physics 'ems'")?;
+    let dofs = res.dofs;
+    let solve_reported = res.seconds;
+    let solver_kind = res.diagnostics.as_ref().map(|d| d.solver_kind.clone());
+
+    let mut combined_log = res.log.clone();
+    for line in &job_log {
+        if !combined_log.contains(line) {
+            combined_log.push(line.clone());
+        }
+    }
+    let stages = parse_stage_timings(&combined_log);
+    let timings = Timings { mesh: mesh_secs, solve: solve_secs, solve_reported, total: mesh_secs + solve_secs, stages };
+
+    let mut freqs = Vec::with_capacity(res.solutions.len());
+    let mut mode_rows = Vec::with_capacity(res.solutions.len());
+    let mut te51_f = Vec::new();
+    let mut te51_q = Vec::new();
+    let mut suspicious_modes = Vec::new();
+    for (j, sol) in res.solutions.iter().enumerate() {
+        let f_re = sol.value.or_else(|| sol.eigenvalue.map(|ev| ev[0])).unwrap_or(f64::NAN);
+        let f_im = sol.eigenvalue.map(|ev| ev[1]).unwrap_or(0.0);
+        let q = exact_scalar_num(res, &format!("Q{}", j + 1)).unwrap_or_else(|| {
+            if f_im.abs() > 0.0 {
+                f_re / (2.0 * f_im.abs())
+            } else {
+                f64::INFINITY
+            }
+        });
+        let lf = exact_scalar_num(res, &format!("layer fraction {}", j + 1)).unwrap_or(f64::NAN);
+        let dom_core = exact_scalar_num(res, &format!("share in core {}", j + 1))
+            .or_else(|| exact_scalar_num(res, &format!("share in domain {core_label} {}", j + 1)))
+            .unwrap_or(f64::NAN);
+        let f_rel = (f_re - f_exact).abs() / f_exact;
+        // TE_{5,1} is isolated within ~1.5% above TM_{4,1} (x=2.2914, Q=898) and ~10% below TE_{3,1} (x=2.5611, Q=54).
+        let is_te51 = lf < 0.25 && f_rel < 0.008 && q > 2000.0;
+        if is_te51 {
+            te51_f.push(f_re);
+            te51_q.push(q);
+        } else if lf < 0.25 && (f_re < 0.7 * f_exact || f_re > 1.3 * f_exact) {
+            suspicious_modes.push(json!({ "index": j + 1, "f_re": f_re, "f_im": f_im, "q": q, "layer_fraction": lf }));
+        }
+        freqs.push(f_re);
+        mode_rows.push(json!({
+            "index": j + 1,
+            "f_re_hz": f_re,
+            "f_im_hz": f_im,
+            "f_rel_err": f_rel,
+            "q": q,
+            "q_rel_err": if q.is_finite() { (q - q_exact).abs() / q_exact } else { f64::INFINITY },
+            "layer_fraction": lf,
+            "share_core": dom_core,
+            "is_te51": is_te51,
+        }));
+    }
+    freqs.sort_by(f64::total_cmp);
+
+    let (f_med, q_med, f_rel_err, q_rel_err, q_min, q_max, q_rel_worst, f_rel_worst) = if !te51_q.is_empty() {
+        let f_m = median_f64(&te51_f);
+        let q_m = median_f64(&te51_q);
+        let q_lo = te51_q.iter().copied().fold(f64::INFINITY, f64::min);
+        let q_hi = te51_q.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let q_w = te51_q.iter().map(|&q| (q - q_exact).abs() / q_exact).fold(0.0_f64, f64::max);
+        let f_w = te51_f.iter().map(|&f| (f - f_exact).abs() / f_exact).fold(0.0_f64, f64::max);
+        (f_m, q_m, (f_m - f_exact).abs() / f_exact, (q_m - q_exact).abs() / q_exact, q_lo, q_hi, q_w, f_w)
+    } else {
+        (f64::NAN, f64::NAN, f64::INFINITY, f64::INFINITY, f64::NAN, f64::NAN, f64::INFINITY, f64::INFINITY)
+    };
+    let rel_errors = vec![f_rel_err, q_rel_err];
+    let max_rel_error = f_rel_err.max(q_rel_err);
+
+    Ok(BenchResult {
+        case: "dielectric_sphere_q".to_string(),
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        computed: freqs,
+        computed_k0: None,
+        reference: vec![f_exact, q_exact],
+        reference_kind: "analytical_mie_te51_complex_root_and_Q".to_string(),
+        reference_extra: Some(json!({
+            "r_core_m": DIEL_SPHERE_R_CORE,
+            "r_air_m": DIEL_SPHERE_R_AIR,
+            "r_pml_m": DIEL_SPHERE_R_PML,
+            "eps_r": DIEL_SPHERE_EPS_R,
+            "pml_strength": DIEL_SPHERE_PML_STRENGTH,
+            "pml_order": DIEL_SPHERE_PML_ORDER,
+            "h_core_m": h_core,
+            "h_outer_m": h_outer,
+            "symmetry": "octant_1_8_pec_xy_pmc_z",
+            "curved_requested": curved,
+            "geom_order": geom_order,
+            "core_curved_cells": core_curved_cells,
+            "core_volume_m3": core_volume_m3,
+            "core_volume_exact_m3": core_volume_exact_m3,
+            "core_volume_rel_err": core_volume_rel_err,
+            "k0_r_exact_re": x_re,
+            "k0_r_exact_im": x_im,
+            "f_exact_hz": f_exact,
+            "f_im_exact_hz": f_im_exact,
+            "q_exact": q_exact,
+            "te51_count": te51_q.len(),
+            "f_re_median_hz": f_med,
+            "q_median": q_med,
+            "q_min": q_min,
+            "q_max": q_max,
+            "f_rel_err_median": f_rel_err,
+            "f_rel_err_worst": f_rel_worst,
+            "q_rel_err_median": q_rel_err,
+            "q_rel_err_worst": q_rel_worst,
+            "suspicious_modes": suspicious_modes,
+            "mesh_warnings": mesh_warnings,
+            "modes": mode_rows,
+        })),
+        rel_errors,
+        max_rel_error,
+        timings_secs: timings,
+        peak_rss_bytes: nyx_engine::process::peak_memory().map(|(ws, _)| ws),
+        curved_cells,
+        log: combined_log,
+    })
+}
+
 fn run_case(name: &str, cli: &Cli) -> Result<BenchResult, String> {
     match name {
         "elastic_box_shift0" => run_elastic_box(name, cli.order, 0.0, cli.h_override, cli.curved_override),
@@ -768,9 +1179,10 @@ fn run_case(name: &str, cli: &Cli) -> Result<BenchResult, String> {
         "chan2012_mechanics" => {
             run_chan2012_mechanics(cli.order, cli.h_override, cli.curved_override, cli.phase_override)
         }
-        "chan2012_optics" => run_chan2012_optics(cli.order, cli.h_override, cli.curved_override),
+        "chan2012_optics" => run_chan2012_optics(cli.order, cli.h_override, cli.curved_override, cli.phase_override),
         "metal_sphere" => run_metal_sphere(cli.order, cli.h_override, cli.curved_override),
         "dielectric_block" => run_dielectric_block(cli.order, cli.h_override, cli.curved_override),
+        "dielectric_sphere_q" => run_dielectric_sphere_q(cli.order, cli.h_override, cli.curved_override),
         other => Err(format!("unknown case: {other}")),
     }
 }

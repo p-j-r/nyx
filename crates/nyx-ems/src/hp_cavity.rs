@@ -223,67 +223,112 @@ impl P2HCurlSampler {
             lagrange_ref_nodes(CellType::Hex, space),
         ];
         let mut map: HashMap<OrientKey, usize> = HashMap::new();
-        let mut tables = Vec::new();
+        let mut unique_keys = Vec::new();
         let mut cell_slots = Vec::with_capacity(mixed.n_cells());
         for ci in 0..mixed.n_cells() {
             let ct = mixed.cell_type(ci);
             let key = OrientKey::new(ct, hc_dm.cell_orientation(ci));
             let slot = *map.entry(key).or_insert_with(|| {
-                let orient = key.orientation();
-                let id = tables.len();
-                tables.push(RefHCurlTable::compute(ct, &ord, &orient, &ref_nodes[ct.code() as usize]));
+                let id = unique_keys.len();
+                unique_keys.push(key);
                 id
             });
             cell_slots.push(slot);
         }
+        let tables: Vec<RefHCurlTable> = femcore::par::chunk_map(unique_keys.len(), unique_keys.len() > 1, |i| {
+            let key = unique_keys[i];
+            let orient = key.orientation();
+            RefHCurlTable::compute(key.ct, &ord, &orient, &ref_nodes[key.ct.code() as usize])
+        });
         Self { cell_slots, tables, ref_nodes, space, stride }
     }
 
+    #[cfg(test)]
     fn sample_cell_nodes(&self, mixed: &MixedDiscretisation, hc_dm: &HpDofMap, x: &[C]) -> (Vec<[C; 3]>, Vec<[C; 3]>) {
-        let nc = mixed.n_cells();
-        let nan3 = [c(f64::NAN, f64::NAN); 3];
-        let mut e_out = vec![nan3; nc * self.stride];
-        let mut curl_out = vec![nan3; nc * self.stride];
-        let mut sn = Vec::new();
-        let mut sdn = Vec::new();
+        let mut out = self.sample_all_modes(mixed, hc_dm, std::slice::from_ref(&x.to_vec()));
+        out.pop().unwrap()
+    }
 
-        for ci in 0..nc {
-            let ct = mixed.cell_type(ci);
-            let iso = IsoparametricCell::from_mesh(mixed, ci);
-            let tab = &self.tables[self.cell_slots[ci]];
-            let cdofs = hc_dm.cell_dofs(ci);
-            let refs = &self.ref_nodes[ct.code() as usize];
-            debug_assert_eq!(refs.len(), tab.n_pts);
-            debug_assert_eq!(cdofs.len(), tab.nloc);
-            let base = ci * self.stride;
-            for (q, xi) in refs.iter().enumerate() {
-                let jac = iso.eval_into(xi, &mut sn, &mut sdn);
-                let jit = &jac.j_inv_t;
-                let jj = &jac.j;
-                let inv_det = 1.0 / jac.det;
-                let row = q * tab.nloc;
-                let mut e_ref = [c(0.0, 0.0); 3];
-                let mut c_ref = [c(0.0, 0.0); 3];
-                for (a, &gd) in cdofs.iter().enumerate() {
-                    let coef = x[gd];
-                    let wr = tab.vals[row + a];
-                    let cr = tab.curls[row + a];
-                    for k in 0..3 {
-                        e_ref[k] += coef * wr[k];
-                        c_ref[k] += coef * cr[k];
+    fn sample_all_modes(
+        &self,
+        mixed: &MixedDiscretisation,
+        hc_dm: &HpDofMap,
+        xs: &[Vec<C>],
+    ) -> Vec<(Vec<[C; 3]>, Vec<[C; 3]>)> {
+        let nc = mixed.n_cells();
+        let n_modes = xs.len();
+        let nan3 = [c(f64::NAN, f64::NAN); 3];
+        if n_modes == 0 {
+            return Vec::new();
+        }
+        let nparts = if nc < 64 { 1 } else { nc.div_ceil(32).clamp(1, 16) };
+        let chunk = nc.div_ceil(nparts).max(1);
+        let nt = femcore::par::threads_up_to(16);
+        let stride = self.stride;
+
+        let parts: Vec<(usize, Vec<(Vec<[C; 3]>, Vec<[C; 3]>)>)> =
+            femcore::par::chunk_map(nparts, nt > 1 && nparts > 1, |t| {
+                let c0 = (t * chunk).min(nc);
+                let c1 = ((t + 1) * chunk).min(nc);
+                let len = (c1 - c0) * stride;
+                let mut local: Vec<(Vec<[C; 3]>, Vec<[C; 3]>)> =
+                    (0..n_modes).map(|_| (vec![nan3; len], vec![nan3; len])).collect();
+                let mut sn = Vec::new();
+                let mut sdn = Vec::new();
+
+                for ci in c0..c1 {
+                    let ct = mixed.cell_type(ci);
+                    let iso = IsoparametricCell::from_mesh(mixed, ci);
+                    let tab = &self.tables[self.cell_slots[ci]];
+                    let cdofs = hc_dm.cell_dofs(ci);
+                    let refs = &self.ref_nodes[ct.code() as usize];
+                    debug_assert_eq!(refs.len(), tab.n_pts);
+                    debug_assert_eq!(cdofs.len(), tab.nloc);
+                    let base = (ci - c0) * stride;
+                    for (q, xi) in refs.iter().enumerate() {
+                        let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                        let jit = &jac.j_inv_t;
+                        let jj = &jac.j;
+                        let inv_det = 1.0 / jac.det;
+                        let row = q * tab.nloc;
+                        for (m, x) in xs.iter().enumerate() {
+                            let mut e_ref = [c(0.0, 0.0); 3];
+                            let mut c_ref = [c(0.0, 0.0); 3];
+                            for (a, &gd) in cdofs.iter().enumerate() {
+                                let coef = x[gd];
+                                let wr = tab.vals[row + a];
+                                let cr = tab.curls[row + a];
+                                for k in 0..3 {
+                                    e_ref[k] += coef * wr[k];
+                                    c_ref[k] += coef * cr[k];
+                                }
+                            }
+                            let mut eq = [c(0.0, 0.0); 3];
+                            let mut cq = [c(0.0, 0.0); 3];
+                            for k in 0..3 {
+                                eq[k] = e_ref[0] * jit[k][0] + e_ref[1] * jit[k][1] + e_ref[2] * jit[k][2];
+                                cq[k] = (c_ref[0] * jj[k][0] + c_ref[1] * jj[k][1] + c_ref[2] * jj[k][2]) * inv_det;
+                            }
+                            local[m].0[base + q] = eq;
+                            local[m].1[base + q] = cq;
+                        }
                     }
                 }
-                let mut eq = [c(0.0, 0.0); 3];
-                let mut cq = [c(0.0, 0.0); 3];
-                for k in 0..3 {
-                    eq[k] = e_ref[0] * jit[k][0] + e_ref[1] * jit[k][1] + e_ref[2] * jit[k][2];
-                    cq[k] = (c_ref[0] * jj[k][0] + c_ref[1] * jj[k][1] + c_ref[2] * jj[k][2]) * inv_det;
+                (c0, local)
+            });
+
+        let mut out: Vec<(Vec<[C; 3]>, Vec<[C; 3]>)> =
+            (0..n_modes).map(|_| (vec![nan3; nc * stride], vec![nan3; nc * stride])).collect();
+        for (c0, local) in parts {
+            let offset = c0 * stride;
+            for (m, (le, lc)) in local.into_iter().enumerate() {
+                if !le.is_empty() {
+                    out[m].0[offset..offset + le.len()].copy_from_slice(&le);
+                    out[m].1[offset..offset + lc.len()].copy_from_slice(&lc);
                 }
-                e_out[base + q] = eq;
-                curl_out[base + q] = cq;
             }
         }
-        (e_out, curl_out)
+        out
     }
 }
 
@@ -311,37 +356,40 @@ struct ModeHpMetrics {
 impl ModeMetricsHpEvaluator {
     fn new(mixed: &MixedDiscretisation, hc_dm: &HpDofMap, order: u8, pml_cells: &[bool]) -> Self {
         let ord = CellOrders::uniform(order);
+        let qdeg = (2 * (order as usize) + 2).min(16);
         let mut map: HashMap<(OrientKey, usize), usize> = HashMap::new();
-        let mut rules: HashMap<(CellType, usize), (Vec<[f64; 3]>, Vec<f64>)> = HashMap::new();
-        let mut tables = Vec::new();
+        let mut rule_map: HashMap<(CellType, usize), usize> = HashMap::new();
+        let mut unique_rules = Vec::new();
+        let mut unique_keys = Vec::new();
         let mut cell_slots = Vec::with_capacity(mixed.n_cells());
         for ci in 0..mixed.n_cells() {
             let ct = mixed.cell_type(ci);
-            let iso = IsoparametricCell::from_mesh(mixed, ci);
-            let g_ord = iso.geom_order();
-            let qdeg = if g_ord <= 1 {
-                2 * (order as usize) + 2
-            } else {
-                (2 * (order as usize) + 2 * g_ord + 2).max(2 * (order as usize) + 6)
-            }
-            .min(24);
             let key = (OrientKey::new(ct, hc_dm.cell_orientation(ci)), qdeg);
             let slot = *map.entry(key).or_insert_with(|| {
-                let (pts, w) = rules
-                    .entry((ct, qdeg))
-                    .or_insert_with(|| {
-                        let r = hp_quad_rule(ct, qdeg);
-                        (r.pts, r.w)
-                    })
-                    .clone();
-                let orient = key.0.orientation();
-                let ref_tab = RefHCurlTable::compute(ct, &ord, &orient, &pts);
-                let id = tables.len();
-                tables.push(QuadHCurlTable { pts, w, ref_tab });
+                let rule_id = *rule_map.entry((ct, qdeg)).or_insert_with(|| {
+                    let rid = unique_rules.len();
+                    unique_rules.push((ct, qdeg));
+                    rid
+                });
+                let id = unique_keys.len();
+                unique_keys.push((key.0, rule_id));
                 id
             });
             cell_slots.push(slot);
         }
+        let rules: Vec<(Vec<[f64; 3]>, Vec<f64>)> =
+            femcore::par::chunk_map(unique_rules.len(), unique_rules.len() > 1, |i| {
+                let (ct, qd) = unique_rules[i];
+                let r = hp_quad_rule(ct, qd);
+                (r.pts, r.w)
+            });
+        let tables: Vec<QuadHCurlTable> = femcore::par::chunk_map(unique_keys.len(), unique_keys.len() > 1, |i| {
+            let (okey, rule_id) = unique_keys[i];
+            let (pts, w) = rules[rule_id].clone();
+            let orient = okey.orientation();
+            let ref_tab = RefHCurlTable::compute(okey.ct, &ord, &orient, &pts);
+            QuadHCurlTable { pts, w, ref_tab }
+        });
         let mut domains: Vec<i32> =
             (0..mixed.n_cells()).filter(|&ci| !pml_cells[ci]).map(|ci| mixed.cell_labels[ci]).collect();
         domains.sort_unstable();
@@ -350,103 +398,165 @@ impl ModeMetricsHpEvaluator {
         Self { cell_slots, tables, domains, any_pml }
     }
 
-    fn eval_mode(
+    fn eval_all_modes(
         &self,
         mixed: &MixedDiscretisation,
         hc_dm: &HpDofMap,
-        x: &[C],
+        xs: &[Vec<C>],
         pml_cells: &[bool],
         eps_phys_re: &CellProp<[[f64; 3]; 3]>,
         mur_phys: &CellProp<f64>,
-    ) -> ModeHpMetrics {
-        let mut comp_e = [0.0_f64; 3];
-        let mut dom_e = vec![0.0_f64; self.domains.len()];
-        let mut u_e_phys = 0.0_f64;
-        let mut u_e_pml = 0.0_f64;
-        let mut u_k_phys = 0.0_f64;
-        let mut sn = Vec::new();
-        let mut sdn = Vec::new();
+    ) -> Vec<ModeHpMetrics> {
+        #[derive(Clone)]
+        struct ModeAcc {
+            comp_e: [f64; 3],
+            dom_e: Vec<f64>,
+            u_e_phys: f64,
+            u_e_pml: f64,
+            u_k_phys: f64,
+        }
 
-        for ci in 0..mixed.n_cells() {
-            let iso = IsoparametricCell::from_mesh(mixed, ci);
-            let qt = &self.tables[self.cell_slots[ci]];
-            let cdofs = hc_dm.cell_dofs(ci);
-            let is_pml = pml_cells[ci];
-            let d_idx = if is_pml {
-                usize::MAX
-            } else {
-                self.domains.binary_search(&mixed.cell_labels[ci]).unwrap_or(usize::MAX)
-            };
-            let er = eps_phys_re.get_cell(&mixed.cell_labels, ci);
-            let inv_mur = 1.0 / *mur_phys.get_cell(&mixed.cell_labels, ci);
+        let nc = mixed.n_cells();
+        let n_modes = xs.len();
+        if n_modes == 0 {
+            return Vec::new();
+        }
+        let ndom = self.domains.len();
+        let nparts = if nc < 64 { 1 } else { nc.div_ceil(32).clamp(1, 16) };
+        let chunk = nc.div_ceil(nparts).max(1);
+        let nt = femcore::par::threads_up_to(16);
 
-            for (q, (xi, &w_ref)) in qt.pts.iter().zip(&qt.w).enumerate() {
-                let jac = iso.eval_into(xi, &mut sn, &mut sdn);
-                let jit = &jac.j_inv_t;
-                let jj = &jac.j;
-                let inv_det = 1.0 / jac.det;
-                let wq = w_ref * jac.det.abs();
-                let row = q * qt.ref_tab.nloc;
+        let parts: Vec<Vec<ModeAcc>> = femcore::par::chunk_map(nparts, nt > 1 && nparts > 1, |t| {
+            let c0 = (t * chunk).min(nc);
+            let c1 = ((t + 1) * chunk).min(nc);
+            let mut accs =
+                vec![
+                    ModeAcc { comp_e: [0.0; 3], dom_e: vec![0.0; ndom], u_e_phys: 0.0, u_e_pml: 0.0, u_k_phys: 0.0 };
+                    n_modes
+                ];
+            let mut sn = Vec::new();
+            let mut sdn = Vec::new();
 
-                let mut e_ref = [c(0.0, 0.0); 3];
-                let mut c_ref = [c(0.0, 0.0); 3];
-                for (a, &gd) in cdofs.iter().enumerate() {
-                    let coef = x[gd];
-                    let wr = qt.ref_tab.vals[row + a];
-                    for k in 0..3 {
-                        e_ref[k] += coef * wr[k];
-                    }
-                    if !is_pml {
-                        let cr = qt.ref_tab.curls[row + a];
-                        for k in 0..3 {
-                            c_ref[k] += coef * cr[k];
+            for ci in c0..c1 {
+                let iso = IsoparametricCell::from_mesh(mixed, ci);
+                let qt = &self.tables[self.cell_slots[ci]];
+                let cdofs = hc_dm.cell_dofs(ci);
+                let is_pml = pml_cells[ci];
+                let d_idx = if is_pml {
+                    usize::MAX
+                } else {
+                    self.domains.binary_search(&mixed.cell_labels[ci]).unwrap_or(usize::MAX)
+                };
+                let er = eps_phys_re.get_cell(&mixed.cell_labels, ci);
+                let inv_mur = 1.0 / *mur_phys.get_cell(&mixed.cell_labels, ci);
+
+                for (q, (xi, &w_ref)) in qt.pts.iter().zip(&qt.w).enumerate() {
+                    let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                    let jit = &jac.j_inv_t;
+                    let jj = &jac.j;
+                    let inv_det = 1.0 / jac.det;
+                    let wq = w_ref * jac.det.abs();
+                    let row = q * qt.ref_tab.nloc;
+
+                    for (m, x) in xs.iter().enumerate() {
+                        let acc = &mut accs[m];
+                        let mut e_ref = [c(0.0, 0.0); 3];
+                        let mut c_ref = [c(0.0, 0.0); 3];
+                        for (a, &gd) in cdofs.iter().enumerate() {
+                            let coef = x[gd];
+                            let wr = qt.ref_tab.vals[row + a];
+                            for k in 0..3 {
+                                e_ref[k] += coef * wr[k];
+                            }
+                            if !is_pml {
+                                let cr = qt.ref_tab.curls[row + a];
+                                for k in 0..3 {
+                                    c_ref[k] += coef * cr[k];
+                                }
+                            }
+                        }
+                        let eq = [
+                            e_ref[0] * jit[0][0] + e_ref[1] * jit[0][1] + e_ref[2] * jit[0][2],
+                            e_ref[0] * jit[1][0] + e_ref[1] * jit[1][1] + e_ref[2] * jit[1][2],
+                            e_ref[0] * jit[2][0] + e_ref[1] * jit[2][1] + e_ref[2] * jit[2][2],
+                        ];
+                        let mut e_eps_e = 0.0_f64;
+                        for a in 0..3 {
+                            for b in 0..3 {
+                                e_eps_e += er[a][b] * (eq[a].conj() * eq[b]).re;
+                            }
+                        }
+                        if is_pml {
+                            acc.u_e_pml += e_eps_e * wq;
+                        } else {
+                            acc.u_e_phys += e_eps_e * wq;
+                            for k in 0..3 {
+                                acc.comp_e[k] += er[k][k].abs() * eq[k].norm_sqr() * wq;
+                            }
+                            if d_idx != usize::MAX {
+                                acc.dom_e[d_idx] += e_eps_e * wq;
+                            }
+                            let cq = [
+                                (c_ref[0] * jj[0][0] + c_ref[1] * jj[0][1] + c_ref[2] * jj[0][2]) * inv_det,
+                                (c_ref[0] * jj[1][0] + c_ref[1] * jj[1][1] + c_ref[2] * jj[1][2]) * inv_det,
+                                (c_ref[0] * jj[2][0] + c_ref[1] * jj[2][1] + c_ref[2] * jj[2][2]) * inv_det,
+                            ];
+                            acc.u_k_phys += inv_mur * (cq[0].norm_sqr() + cq[1].norm_sqr() + cq[2].norm_sqr()) * wq;
                         }
                     }
                 }
-                let eq = [
-                    e_ref[0] * jit[0][0] + e_ref[1] * jit[0][1] + e_ref[2] * jit[0][2],
-                    e_ref[0] * jit[1][0] + e_ref[1] * jit[1][1] + e_ref[2] * jit[1][2],
-                    e_ref[0] * jit[2][0] + e_ref[1] * jit[2][1] + e_ref[2] * jit[2][2],
-                ];
-                let mut e_eps_e = 0.0_f64;
-                for a in 0..3 {
-                    for b in 0..3 {
-                        e_eps_e += er[a][b] * (eq[a].conj() * eq[b]).re;
-                    }
+            }
+            accs
+        });
+
+        let mut merged =
+            vec![
+                ModeAcc { comp_e: [0.0; 3], dom_e: vec![0.0; ndom], u_e_phys: 0.0, u_e_pml: 0.0, u_k_phys: 0.0 };
+                n_modes
+            ];
+        for part in parts {
+            for (m, p) in part.into_iter().enumerate() {
+                let dst = &mut merged[m];
+                for k in 0..3 {
+                    dst.comp_e[k] += p.comp_e[k];
                 }
-                if is_pml {
-                    u_e_pml += e_eps_e * wq;
-                } else {
-                    u_e_phys += e_eps_e * wq;
-                    for k in 0..3 {
-                        comp_e[k] += er[k][k].abs() * eq[k].norm_sqr() * wq;
-                    }
-                    if d_idx != usize::MAX {
-                        dom_e[d_idx] += e_eps_e * wq;
-                    }
-                    let cq = [
-                        (c_ref[0] * jj[0][0] + c_ref[1] * jj[0][1] + c_ref[2] * jj[0][2]) * inv_det,
-                        (c_ref[0] * jj[1][0] + c_ref[1] * jj[1][1] + c_ref[2] * jj[1][2]) * inv_det,
-                        (c_ref[0] * jj[2][0] + c_ref[1] * jj[2][1] + c_ref[2] * jj[2][2]) * inv_det,
-                    ];
-                    u_k_phys += inv_mur * (cq[0].norm_sqr() + cq[1].norm_sqr() + cq[2].norm_sqr()) * wq;
+                for d in 0..ndom {
+                    dst.dom_e[d] += p.dom_e[d];
                 }
+                dst.u_e_phys += p.u_e_phys;
+                dst.u_e_pml += p.u_e_pml;
+                dst.u_k_phys += p.u_k_phys;
             }
         }
 
-        let comp_tot = comp_e[0] + comp_e[1] + comp_e[2];
-        let comp_shares =
-            if comp_tot > 0.0 { [comp_e[0] / comp_tot, comp_e[1] / comp_tot, comp_e[2] / comp_tot] } else { [0.0; 3] };
-        let dom_tot: f64 = dom_e.iter().sum();
-        let domain_shares = self
-            .domains
-            .iter()
-            .enumerate()
-            .map(|(d, &label)| (label, if dom_tot > 0.0 { dom_e[d] / dom_tot } else { 0.0 }))
-            .collect();
-        let u_all = u_e_phys + u_e_pml;
-        let layer_fraction = if self.any_pml && u_all > 0.0 { (u_e_pml / u_all).clamp(0.0, 1.0) } else { 0.0 };
-        ModeHpMetrics { u_e_phys, u_k_phys, comp_shares, domain_shares, layer_fraction }
+        merged
+            .into_iter()
+            .map(|acc| {
+                let comp_tot = acc.comp_e[0] + acc.comp_e[1] + acc.comp_e[2];
+                let comp_shares = if comp_tot > 0.0 {
+                    [acc.comp_e[0] / comp_tot, acc.comp_e[1] / comp_tot, acc.comp_e[2] / comp_tot]
+                } else {
+                    [0.0; 3]
+                };
+                let dom_tot: f64 = acc.dom_e.iter().sum();
+                let domain_shares = self
+                    .domains
+                    .iter()
+                    .enumerate()
+                    .map(|(d, &label)| (label, if dom_tot > 0.0 { acc.dom_e[d] / dom_tot } else { 0.0 }))
+                    .collect();
+                let u_all = acc.u_e_phys + acc.u_e_pml;
+                let layer_fraction =
+                    if self.any_pml && u_all > 0.0 { (acc.u_e_pml / u_all).clamp(0.0, 1.0) } else { 0.0 };
+                ModeHpMetrics {
+                    u_e_phys: acc.u_e_phys,
+                    u_k_phys: acc.u_k_phys,
+                    comp_shares,
+                    domain_shares,
+                    layer_fraction,
+                }
+            })
+            .collect()
     }
 }
 
@@ -1539,10 +1649,14 @@ pub fn solve_cavity_hp(_mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Prob
     let mut static_dc_modes: Vec<(usize, f64)> = Vec::new();
     let mut max_grad_leak = 0.0_f64;
 
-    for (j, &(f, i)) in solved.freqs.iter().enumerate() {
+    let xs: Vec<Vec<C>> = solved.freqs.iter().map(|&(_, i)| bc.hc_red.expand(&solved.vectors[i])).collect();
+    let sampled_all = sampler.sample_all_modes(mixed, &hc_dm, &xs);
+    let metrics_all = metrics_eval.eval_all_modes(mixed, &hc_dm, &xs, &pml_cells, &mats.eps_phys_re, &mats.mur_phys);
+
+    for (j, ((&(f, i), x), ((e, curl_e), m_metrics))) in
+        solved.freqs.iter().zip(xs).zip(sampled_all.into_iter().zip(metrics_all)).enumerate()
+    {
         max_grad_leak = max_grad_leak.max(solved.grad_leaks.get(i).copied().unwrap_or(0.0));
-        let x = bc.hc_red.expand(&solved.vectors[i]);
-        let (e, curl_e) = sampler.sample_cell_nodes(mixed, &hc_dm, &x);
 
         let big = e.iter().flat_map(|v| v.iter()).copied().filter(|z| z.is_finite()).fold(c(0.0, 0.0), |m, z| {
             if z.norm() > m.norm() {
@@ -1579,7 +1693,6 @@ pub fn solve_cavity_hp(_mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Prob
             Field::scalar("Re Ez", "a.u.", avg(rot_re(2))),
         ];
 
-        let m_metrics = metrics_eval.eval_mode(mixed, &hc_dm, &x, &pml_cells, &mats.eps_phys_re, &mats.mur_phys);
         if has_loss {
             let f_loss_hz = if f.re > 0.0 { f.re } else { f0 };
             let eps_im_sigma = if has_conductive_loss {
