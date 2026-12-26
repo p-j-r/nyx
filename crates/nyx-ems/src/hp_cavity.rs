@@ -80,8 +80,11 @@ pub fn check_ems_hp_spec(mesh_dim: usize, spec: &ProblemSpec) -> Result<(), Erro
             spec.order
         )));
     }
-    if spec.study.params.get("dispersive").and_then(serde_json::Value::as_bool) == Some(true) {
-        return Err(Error::Unsupported("ems dispersive QNM solver does not support order >= 3".into()));
+    let is_dispersive = spec.study.params.get("dispersive").and_then(serde_json::Value::as_bool) == Some(true);
+    if is_dispersive && study != "cavity" {
+        return Err(Error::Unsupported(format!(
+            "ems dispersive QNM solver at order >= 3 is only supported for study='cavity', not '{study}'"
+        )));
     }
     if study == "driven" {
         if let Some(solver) = spec.study.params.get("solver").and_then(serde_json::Value::as_str) {
@@ -122,6 +125,15 @@ pub fn check_ems_hp_spec(mesh_dim: usize, spec: &ProblemSpec) -> Result<(), Erro
                     spec.order, bc.kind
                 )));
             }
+            if is_dispersive
+                && study == "cavity"
+                && matches!(bc.kind.as_str(), "waveport" | "diffraction_port" | "floquet_port")
+            {
+                return Err(Error::Unsupported(format!(
+                    "ems high-order dispersive QNM (order {}) does not yet support '{}' boundary conditions",
+                    spec.order, bc.kind
+                )));
+            }
         }
     }
     Ok(())
@@ -157,9 +169,20 @@ pub fn check_ems_hp_problem(mesh_dim: usize, problem: &Problem) -> Result<(), Er
         ));
     }
     if problem.dispersive_qnm.is_some() {
-        return Err(Error::Unsupported("ems dispersive QNM solver does not support order >= 3".into()));
-    }
-    if !problem.domain_dispersions.is_empty() {
+        if !matches!(problem.study, Study::Cavity { .. }) {
+            return Err(Error::Unsupported(format!(
+                "ems dispersive QNM solver at order >= 3 is only supported for study='cavity', not '{study}'"
+            )));
+        }
+        if !problem.waveports.is_empty() {
+            return Err(Error::Unsupported("ems dispersive QNM at order >= 3 does not support waveport BCs".into()));
+        }
+        if !problem.diffraction_ports.is_empty() {
+            return Err(Error::Unsupported(
+                "ems dispersive QNM at order >= 3 does not support diffraction_port/floquet_port BCs".into(),
+            ));
+        }
+    } else if !problem.domain_dispersions.is_empty() {
         return Err(Error::Unsupported("ems domain_dispersions are not supported at order >= 3".into()));
     }
     if !problem.surface_impedance.is_empty() {
@@ -174,7 +197,11 @@ pub fn check_ems_hp_problem(mesh_dim: usize, problem: &Problem) -> Result<(), Er
     if !problem.lumped_elements.is_empty() {
         return Err(Error::Unsupported("ems lumped_elements are not supported at order >= 3".into()));
     }
-    if !problem.d_omega_eps.is_empty() {
+    if problem.dispersive_qnm.is_some() {
+        if problem.d_omega_eps.keys().any(|dom| !problem.domain_dispersions.contains_key(dom)) {
+            return Err(Error::Unsupported("ems dispersive d_omega_eps is not supported at order >= 3".into()));
+        }
+    } else if !problem.d_omega_eps.is_empty() {
         return Err(Error::Unsupported("ems dispersive d_omega_eps is not supported at order >= 3".into()));
     }
     if is_driven {
@@ -871,7 +898,7 @@ fn extract_reduced_grad_real(g_full: &Csr, hc_red: &Reduction, h1_red: &Reductio
     Csr::from_raw(hc_red.n_reduced(), h1_red.n_reduced(), indptr, indices, data)
 }
 
-fn extract_reduced_grad_complex(g_full: &Csr, hc_red: &Reduction, h1_red: &Reduction) -> CCsr {
+pub(crate) fn extract_reduced_grad_complex(g_full: &Csr, hc_red: &Reduction, h1_red: &Reduction) -> CCsr {
     let g_full_c = g_full.to_complex();
     let p_h1 = h1_red.prolong();
     let g_nodes = ccsr_mul(&g_full_c, &p_h1);
@@ -892,17 +919,58 @@ fn extract_reduced_grad_complex(g_full: &Csr, hc_red: &Reduction, h1_red: &Reduc
     CCsr::from_raw(hc_red.n_reduced(), h1_red.n_reduced(), indptr, indices, data)
 }
 
-struct HpCavityConstraints {
-    hc_red: Reduction,
-    h1_red: Reduction,
-    g_full: Csr,
-    pec_components: usize,
-    dc_seed_cols: Vec<Vec<C>>,
-    periodic_h1_rels: Vec<(usize, usize, C)>,
-    pec_sheet_normals: Vec<Option<[f64; 3]>>,
+pub(crate) struct HpCavityConstraints {
+    pub(crate) hc_red: Reduction,
+    pub(crate) h1_red: Reduction,
+    pub(crate) g_full: Csr,
+    pub(crate) pec_components: usize,
+    pub(crate) dc_seed_cols: Vec<Vec<C>>,
+    pub(crate) periodic_h1_rels: Vec<(usize, usize, C)>,
+    pub(crate) pec_sheet_normals: Vec<Option<[f64; 3]>>,
 }
 
-fn build_hp_cavity_constraints(
+pub(crate) fn build_hp_order_spec(
+    mixed: &MixedDiscretisation,
+    problem: &Problem,
+    order: u8,
+) -> Result<HpOrderSpec, String> {
+    if !problem.cell_orders.is_empty() {
+        if problem.cell_orders.len() != mixed.n_cells() {
+            return Err(format!(
+                "cell_orders length {} does not match mesh cell count {}",
+                problem.cell_orders.len(),
+                mixed.n_cells()
+            ));
+        }
+        for (ci, &p) in problem.cell_orders.iter().enumerate() {
+            if !(1..=MAX_EMS_HP_ORDER).contains(&p) {
+                return Err(format!("cell {ci} order {p} is outside supported hp range 1..={MAX_EMS_HP_ORDER}"));
+            }
+        }
+        Ok(HpOrderSpec::from_cell_orders(mixed, problem.cell_orders.clone()))
+    } else {
+        Ok(HpOrderSpec::uniform(mixed, order))
+    }
+}
+
+pub(crate) fn build_hp_periodic_matches_and_vkey(
+    mixed: &MixedDiscretisation,
+    problem: &Problem,
+) -> Result<(Vec<crate::mixed_ops::MixedPeriodicMatch>, Vec<u32>), String> {
+    let mut matches = Vec::with_capacity(problem.periodic.len());
+    for p in &problem.periodic {
+        matches.push(match_vertices_mixed(mixed, p)?);
+    }
+    let vkey = if matches.is_empty() {
+        (0..mixed.n_points() as u32).collect()
+    } else {
+        let vmap_refs: Vec<&HashMap<u32, u32>> = matches.iter().map(|m| &m.map).collect();
+        hp_periodic_vkey(mixed.n_points(), &vmap_refs)
+    };
+    Ok((matches, vkey))
+}
+
+pub(crate) fn build_hp_cavity_constraints(
     mixed: &MixedDiscretisation,
     hc_dm: &HpDofMap,
     h1_dm: &HpDofMap,
@@ -1688,16 +1756,7 @@ pub fn solve_cavity_hp(_mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Prob
         || mats.has_lossy_permittivity()
         || mats.eps_phys_im.any(|m| m.iter().flatten().any(|&v| v.abs() > 1e-15));
 
-    let mut matches = Vec::with_capacity(problem.periodic.len());
-    for p in &problem.periodic {
-        matches.push(match_vertices_mixed(mixed, p)?);
-    }
-    let vkey = if matches.is_empty() {
-        (0..mixed.n_points() as u32).collect()
-    } else {
-        let vmap_refs: Vec<&HashMap<u32, u32>> = matches.iter().map(|m| &m.map).collect();
-        hp_periodic_vkey(mixed.n_points(), &vmap_refs)
-    };
+    let (matches, vkey) = build_hp_periodic_matches_and_vkey(mixed, problem)?;
     let use_real_periodic = problem.periodic.iter().all(|p| p.phase.sin().abs() < 1e-12);
     let has_complex_mat = has_pml
         || has_loss
@@ -1707,23 +1766,7 @@ pub fn solve_cavity_hp(_mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Prob
     let is_real_solve = !has_complex_mat && use_real_periodic;
     let is_hermitian_bloch = !has_complex_mat && !use_real_periodic;
 
-    let ord_spec = if !problem.cell_orders.is_empty() {
-        if problem.cell_orders.len() != mixed.n_cells() {
-            return Err(format!(
-                "cell_orders length {} does not match mesh cell count {}",
-                problem.cell_orders.len(),
-                mixed.n_cells()
-            ));
-        }
-        for (ci, &p) in problem.cell_orders.iter().enumerate() {
-            if !(1..=MAX_EMS_HP_ORDER).contains(&p) {
-                return Err(format!("cell {ci} order {p} is outside supported hp range 1..={MAX_EMS_HP_ORDER}"));
-            }
-        }
-        HpOrderSpec::from_cell_orders(mixed, problem.cell_orders.clone())
-    } else {
-        HpOrderSpec::uniform(mixed, order)
-    };
+    let ord_spec = build_hp_order_spec(mixed, problem, order)?;
     let h1_dm = HpDofMap::with_vkey(mixed, HpSpace::H1, ord_spec.clone(), vkey.clone());
     let hc_dm = HpDofMap::with_vkey(mixed, HpSpace::HCurl, ord_spec, vkey.clone());
     let n = hc_dm.n_dofs;
