@@ -6,29 +6,45 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+read_wot_json_rev() {
+    local path="$1"
+    local short_key="$2"
+    local full_key="$3"
+    local full_len="$4"
+    local out=""
+    [ -f "$path" ] || return 0
+    if command -v python3 >/dev/null 2>&1; then
+        out=$(python3 -c 'import json, sys
+path, sk, fk, flen = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+try:
+    with open(path, encoding="utf-8") as fh:
+        d = json.load(fh)
+    r = str(d.get(sk) or "").strip() or str(d.get(fk) or "").strip()[:flen]
+    print(r, end="")
+except Exception:
+    pass' "$path" "$short_key" "$full_key" "$full_len" 2>/dev/null || true)
+    fi
+    if [ -z "$out" ]; then
+        out=$(sed -n "s/.*\"${short_key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$path" | head -n 1 || true)
+        if [ -z "$out" ]; then
+            out=$(sed -n "s/.*\"${full_key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$path" | head -n 1 | cut -c1-"$full_len" || true)
+        fi
+    fi
+    printf '%s' "$out"
+}
+
 resolve_rev() {
     local rev=""
     if [ -n "${NYX_BUILD_WOT_REV:-}" ]; then
         rev="${NYX_BUILD_WOT_REV}"
     elif [ -n "${WOT_REV:-}" ]; then
         rev="${WOT_REV}"
-    elif [ -f ".wot-ws/shim-state.json" ]; then
-        if command -v python3 >/dev/null 2>&1; then
-            rev=$(python3 -c 'import json
-try:
-    with open(".wot-ws/shim-state.json", encoding="utf-8") as fh:
-        d = json.load(fh)
-    r = (d.get("short_rev") or "").strip() or (d.get("rev_id_40") or "").strip()[:8]
-    print(r, end="")
-except Exception:
-    pass' 2>/dev/null || true)
-        fi
-        if [ -z "$rev" ]; then
-            rev=$(sed -n 's/.*"short_rev"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' .wot-ws/shim-state.json | head -n 1 || true)
-            if [ -z "$rev" ]; then
-                rev=$(sed -n 's/.*"rev_id_40"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' .wot-ws/shim-state.json | head -n 1 | cut -c1-8 || true)
-            fi
-        fi
+    fi
+    if [ -z "$rev" ]; then
+        rev=$(read_wot_json_rev ".wot-ws/base-rev" "short_base_rev" "base_rev" 12)
+    fi
+    if [ -z "$rev" ]; then
+        rev=$(read_wot_json_rev ".wot-ws/shim-state.json" "short_rev" "rev_id_40" 8)
     fi
     if [ -z "$rev" ] && command -v jj >/dev/null 2>&1; then
         rev=$(jj --ignore-working-copy log -r 'main' --no-graph -T 'commit_id.short(8)' 2>/dev/null || true)

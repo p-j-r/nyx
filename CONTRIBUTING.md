@@ -33,7 +33,7 @@ cargo test --release --workspace
 
 ## Pull Request & Contribution Process
 
-- **Core contributors (Wot):** Work in a zero-`.git` Wot workspace (`wot open nyx --local-full`, `wot st`, `wot start`, `wot submit`), which automatically mirrors landed changes fast-forward to `github.com/p-j-r/nyx`.
+- **Core contributors (Wot):** Work in a zero-`.git` Wot workspace (`wot open nyx --local-full`, `wot st`, `wot start`, `wot submit`), which automatically mirrors landed changes fast-forward to `github.com/p-j-r/nyx`. When running Lean/formal builds (`formal/scripts/verify.sh`) inside a Wot workspace where `wot-git-shim` shadows `git`, set `WOT_REAL_GIT_BIN` to your real `git` executable (`scratch_paths` in `.wot/config.toml` restricts passthrough to build/vendor directories such as `formal/.vendor/` and `formal/math/.lake/`).
 - **External contributors (GitHub mirror):** Fork `https://github.com/p-j-r/nyx`, target `main` via a feature branch and pull request (`git clone https://github.com/p-j-r/nyx.git`).
 - Keep changes focused and include tests for bug fixes and new physics/geometry features.
 - External PRs require maintainer approval and passing `Tier 1: PR Fast Gate` checks on Linux and Windows.

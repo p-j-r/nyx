@@ -129,16 +129,21 @@ def _wot_head(repo_root: pathlib.Path) -> str | None:
         val = os.environ.get(var, "").replace("\0", "").strip()
         if val:
             return val
-    shim_state = repo_root / ".wot-ws" / "shim-state.json"
-    if shim_state.is_file():
+    for filename, short_key, full_key, full_len in (
+        ("base-rev", "short_base_rev", "base_rev", 12),
+        ("shim-state.json", "short_rev", "rev_id_40", 12),
+    ):
+        marker = repo_root / ".wot-ws" / filename
+        if not marker.is_file():
+            continue
         try:
-            data = json.loads(shim_state.read_text(encoding="utf-8"))
-            short_rev = str(data.get("short_rev") or "").replace("\0", "").strip()
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            short_rev = str(data.get(short_key) or "").replace("\0", "").strip()
             if short_rev:
                 return short_rev
-            rev_id_40 = str(data.get("rev_id_40") or "").replace("\0", "").strip()
-            if rev_id_40:
-                return rev_id_40[:12]
+            full_rev = str(data.get(full_key) or "").replace("\0", "").strip()
+            if full_rev:
+                return full_rev[:full_len]
         except Exception:
             pass
     return None

@@ -2,9 +2,10 @@
 // Copyright (C) 2026 p-j-r
 //! Compile-time build metadata for `nyx-engine` provenance (`RunRecord`, `results.h5`, and `vvuq_report`).
 //!
-//! Emits `NYX_BUILD_GIT_COMMIT`, `NYX_BUILD_GIT_DIRTY`, `NYX_BUILD_RUSTC_VERSION`, `NYX_BUILD_TARGET`,
-//! `NYX_BUILD_PROFILE`, and `NYX_BUILD_CARGO_LOCK_BLAKE3` with existence-guarded `cargo:rerun-if-changed`
-//! directives and zero git subprocesses so missing or restricted VCS tools never cause failures or spurious rebuilds.
+//! Emits `NYX_BUILD_GIT_COMMIT`, `NYX_BUILD_GIT_DIRTY`, `NYX_BUILD_WOT_REV`, `NYX_BUILD_RUSTC_VERSION`,
+//! `NYX_BUILD_TARGET`, `NYX_BUILD_PROFILE`, and `NYX_BUILD_CARGO_LOCK_BLAKE3` with existence-guarded
+//! `cargo:rerun-if-changed` directives and zero git subprocesses so missing or restricted VCS tools never cause
+//! failures or spurious rebuilds.
 
 use std::env;
 use std::fs;
@@ -228,7 +229,7 @@ fn skip_json_value(bytes: &[u8], i: &mut usize) -> Option<()> {
     }
 }
 
-/// Minimal zero-dependency top-level JSON string field extractor for `.wot-ws/shim-state.json`.
+/// Minimal zero-dependency top-level JSON string field extractor for `.wot-ws/base-rev` and `.wot-ws/shim-state.json`.
 fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
     let bytes = json.as_bytes();
     let mut i = 0usize;
@@ -273,6 +274,24 @@ fn find_dot_wot_ws(start: &Path) -> Option<PathBuf> {
     start.ancestors().map(|dir| dir.join(".wot-ws")).find(|cand| cand.is_dir())
 }
 
+fn read_wot_rev_json(path: &Path, short_key: &str, full_key: &str, full_prefix_len: usize) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    if let Some(short) = extract_json_string_field(&text, short_key) {
+        let s = sanitize(&short);
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    if let Some(full) = extract_json_string_field(&text, full_key) {
+        let s = sanitize(&full);
+        if !s.is_empty() {
+            let truncated: String = s.chars().take(full_prefix_len).collect();
+            return (!truncated.is_empty()).then_some(truncated);
+        }
+    }
+    None
+}
+
 fn resolve_wot_rev(start: &Path) -> Option<String> {
     println!("cargo:rerun-if-env-changed=NYX_BUILD_WOT_REV");
     if let Ok(val) = env::var("NYX_BUILD_WOT_REV") {
@@ -292,23 +311,18 @@ fn resolve_wot_rev(start: &Path) -> Option<String> {
     // CRITICAL: Do NOT emit `cargo:rerun-if-changed` on `.wot-ws/shim-state.json`.
     // `wot` rewrites `shim-state.json` whenever `porcelain` changes on unrelated working-copy edits,
     // which would trigger spurious `nyx-engine` rebuilds on unrelated file changes.
-    // Watch the static `.wot-ws/workspace.toml` marker instead.
-    watch_if_exists(&dot_wot_ws.join("workspace.toml"));
-    let text = fs::read_to_string(dot_wot_ws.join("shim-state.json")).ok()?;
-    if let Some(short) = extract_json_string_field(&text, "short_rev") {
-        let s = sanitize(&short);
-        if !s.is_empty() {
-            return Some(s);
+    // Watch `.wot-ws/base-rev` (written atomically only when base revision metadata changes)
+    // when present, falling back to the static `.wot-ws/workspace.toml` marker otherwise.
+    let base_rev_path = dot_wot_ws.join("base-rev");
+    if base_rev_path.is_file() {
+        watch_if_exists(&base_rev_path);
+        if let Some(rev) = read_wot_rev_json(&base_rev_path, "short_base_rev", "base_rev", 12) {
+            return Some(rev);
         }
+    } else {
+        watch_if_exists(&dot_wot_ws.join("workspace.toml"));
     }
-    if let Some(rev40) = extract_json_string_field(&text, "rev_id_40") {
-        let s = sanitize(&rev40);
-        if !s.is_empty() {
-            let truncated: String = s.chars().take(8).collect();
-            return (!truncated.is_empty()).then_some(truncated);
-        }
-    }
-    None
+    read_wot_rev_json(&dot_wot_ws.join("shim-state.json"), "short_rev", "rev_id_40", 8)
 }
 
 fn resolve_git_commit(start: &Path, wot_rev: Option<&str>) -> String {
