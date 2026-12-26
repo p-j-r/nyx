@@ -471,6 +471,29 @@ pub struct EvaluatedTopologyParam {
 }
 
 impl EvaluatedTopologyParam {
+    fn build_from_filter(
+        filter: Arc<HelmholtzFilter>,
+        beta: f64,
+        eta: f64,
+        initial_density: Option<f64>,
+        densities: &[f64],
+    ) -> Result<Self, Error> {
+        let nc = filter.n_design_cells();
+        let rho_raw = if densities.is_empty() {
+            vec![initial_density.unwrap_or(0.5); nc]
+        } else if densities.len() == nc {
+            densities.to_vec()
+        } else {
+            return Err(Error::invalid(format!(
+                "TopologyDensity densities length ({}) does not match active design cell count ({nc})",
+                densities.len()
+            )));
+        };
+        let rho_tilde = filter.filter_densities(&rho_raw).map_err(Error::from_kernel)?;
+        let (rho_bar, d_rho_bar_d_tilde) = femcore::topology::heaviside_project(&rho_tilde, beta, eta);
+        Ok(Self { filter, rho_raw, rho_tilde, rho_bar, d_rho_bar_d_tilde })
+    }
+
     /// Evaluates `rho -> rho_tilde -> rho_bar` on `simplex`, reusing `cached_filter` when supplied.
     #[allow(clippy::too_many_arguments)]
     pub fn build(
@@ -489,20 +512,29 @@ impl EvaluatedTopologyParam {
                 Arc::new(HelmholtzFilter::new(simplex, filter_radius, Some(domain_labels)).map_err(Error::from_kernel)?)
             }
         };
-        let nc = filter.n_design_cells();
-        let rho_raw = if densities.is_empty() {
-            vec![initial_density.unwrap_or(0.5); nc]
-        } else if densities.len() == nc {
-            densities.to_vec()
-        } else {
-            return Err(Error::invalid(format!(
-                "TopologyDensity densities length ({}) does not match active design cell count ({nc})",
-                densities.len()
-            )));
+        Self::build_from_filter(filter, beta, eta, initial_density, densities)
+    }
+
+    /// Evaluates `rho -> rho_tilde -> rho_bar` on a native [`crate::MixedDiscretisation`], reusing
+    /// `cached_filter` when supplied.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_mixed(
+        mixed: &crate::MixedDiscretisation,
+        domain_labels: &[i32],
+        filter_radius: f64,
+        beta: f64,
+        eta: f64,
+        initial_density: Option<f64>,
+        densities: &[f64],
+        cached_filter: Option<&Arc<HelmholtzFilter>>,
+    ) -> Result<Self, Error> {
+        let filter = match cached_filter {
+            Some(f) => f.clone(),
+            None => Arc::new(
+                HelmholtzFilter::new_mixed(mixed, filter_radius, Some(domain_labels)).map_err(Error::from_kernel)?,
+            ),
         };
-        let rho_tilde = filter.filter_densities(&rho_raw).map_err(Error::from_kernel)?;
-        let (rho_bar, d_rho_bar_d_tilde) = femcore::topology::heaviside_project(&rho_tilde, beta, eta);
-        Ok(Self { filter, rho_raw, rho_tilde, rho_bar, d_rho_bar_d_tilde })
+        Self::build_from_filter(filter, beta, eta, initial_density, densities)
     }
 
     /// Pulls physical-density sensitivities `dJ / d(rho_bar)` back to raw design sensitivities `dJ / d(rho)`.

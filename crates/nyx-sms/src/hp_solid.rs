@@ -2026,6 +2026,170 @@ pub(crate) fn solve_solid_hp_static(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Sensitivity assembly helper (reused by `nyx-sms::sensitivity`)
+// ---------------------------------------------------------------------------
+
+pub(crate) struct SolidHpAssembly {
+    pub dof_map: HpDofMap,
+    pub k: Csr,
+    pub m: Option<Csr>,
+    pub f: Vec<f64>,
+    pub fixed: Vec<usize>,
+    pub fixed_vals: Vec<f64>,
+    pub red: Option<(Reduction, Vec<f64>)>,
+    pub base_c6: Vec<M6>,
+    pub base_rho: Vec<f64>,
+}
+
+pub(crate) fn assemble_solid_hp_for_sens(
+    mixed: &MixedDiscretisation,
+    spec: &Problem,
+    need_mass: bool,
+    k_scales: Option<&[(usize, f64)]>,
+    m_scales: Option<&[(usize, f64)]>,
+) -> Result<SolidHpAssembly, String> {
+    if mixed.dim != 3 {
+        return Err(format!("unsupported: solid hp sensitivity requires a 3D mesh, got {}D", mixed.dim));
+    }
+    if spec.plane == Plane::Generalized {
+        return Err("unsupported: plane = 'generalized' is only supported on 2D meshes".into());
+    }
+    let order = u8::try_from(spec.order).ok().filter(|&o| is_supported_hp_order(o)).ok_or_else(|| {
+        format!("unsupported: sms hp sensitivity supports orders 3..={MAX_SMS_HP_ORDER}, not {}", spec.order)
+    })?;
+    if spec.materials.has_pml() {
+        return Err("unsupported: PML is not supported at order > 2 yet".into());
+    }
+    if spec.uses_piezoelectric() {
+        return Err("unsupported: piezoelectric coupling must use the piezo hp sensitivity path".into());
+    }
+    if spec.prestress {
+        return Err("unsupported: linearized prestress is not supported at order > 2 yet".into());
+    }
+    if spec.has_infinite_elements() {
+        return Err("unsupported: infinite_element domains are not supported at order > 2 yet".into());
+    }
+    if spec.rigid_body_removal {
+        return Err("unsupported: rigid_body_removal is not supported at order > 2 yet".into());
+    }
+    if spec.bcs.iter().any(|b| matches!(b.kind, BcKind::LowReflecting | BcKind::Pinned)) {
+        return Err(
+            "unsupported: low-reflecting and pinned boundary conditions are not supported at order > 2 yet".into()
+        );
+    }
+    if need_mass {
+        let eta_s = crate::solid::problem_cell_loss_factors(spec, &mixed.cell_labels);
+        if crate::solid::has_any_loss(&eta_s) {
+            return Err("unsupported: structural loss factors are not supported at order > 2 yet".into());
+        }
+        let eta6_raw = crate::solid::problem_cell_viscosity(spec, &mixed.cell_labels)?;
+        if crate::solid::has_any_viscosity(&eta6_raw) {
+            return Err("unsupported: viscoelastic viscosity damping is not supported at order > 2 yet".into());
+        }
+        if !spec.periodic.is_empty() {
+            return Err(
+                "unsupported: 3D solid hp eigenfrequency sensitivity with periodic BCs is not supported yet".into()
+            );
+        }
+    }
+
+    crate::solid::mixed_check_boundary_labels(mixed, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;
+    if spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Roller)) {
+        return Err("unsupported: oblique roller constraints are not supported at order > 2 yet".into());
+    }
+
+    let matched = if !spec.periodic.is_empty() {
+        if spec.periodic.iter().any(|p| p.phase.sin().abs() >= 1e-12) {
+            return Err(
+                "unsupported: non-zero Floquet phase is not supported on static studies at order > 2 yet".into()
+            );
+        }
+        let mut out = Vec::with_capacity(spec.periodic.len());
+        for p in &spec.periodic {
+            out.push(crate::floquet::match_mixed_periodic_vertices(mixed, p)?);
+        }
+        out
+    } else {
+        Vec::new()
+    };
+
+    let dof_map = if !matched.is_empty() {
+        let vmap_refs: Vec<&HashMap<u32, u32>> = matched.iter().map(|(_, m)| m).collect();
+        let vkey = hp_periodic_vkey(mixed.n_points(), &vmap_refs);
+        HpDofMap::with_vkey(mixed, HpSpace::H1, HpOrderSpec::uniform(mixed, order), vkey)
+    } else {
+        HpDofMap::uniform(mixed, HpSpace::H1, order)
+    };
+    let n1 = dof_map.n_dofs;
+    let n = 3 * n1;
+    let base_c6 = crate::solid::problem_cell_stiffness(spec, &mixed.cell_labels)?;
+    let mut c_voigt = base_c6.clone();
+    if let Some(ks) = k_scales {
+        for &(c_idx, sc) in ks {
+            let mut m = [[0.0; 6]; 6];
+            for r in 0..6 {
+                for col in 0..6 {
+                    m[r][col] = sc * base_c6[c_idx][r][col];
+                }
+            }
+            c_voigt[c_idx] = m;
+        }
+    }
+    let base_rho = if need_mass {
+        crate::solid::mixed_cell_rho(&spec.materials, mixed, &spec.inactive)?
+    } else {
+        vec![0.0; mixed.n_cells()]
+    };
+    let mut rho = base_rho.clone();
+    if need_mass {
+        if let Some(ms) = m_scales {
+            for &(c_idx, sc) in ms {
+                rho[c_idx] = sc * base_rho[c_idx];
+            }
+        }
+    }
+
+    let (fixed, fixed_vals, has_bc_fixed) = if need_mass {
+        (collect_fixed_dofs_interleaved(mixed, &dof_map, spec), Vec::new(), true)
+    } else {
+        collect_fixed_dofs_and_values_interleaved(mixed, &dof_map, spec)
+    };
+    if !need_mass && !has_bc_fixed {
+        return Err("a static solid problem needs a fixed boundary (otherwise it floats freely)".into());
+    }
+
+    let (k, m_mat) = assemble_h1_elastic_3d(mixed, &dof_map, &c_voigt, &rho);
+    let mut f = vec![0.0; n];
+    if !need_mass {
+        let thermal = resolve_hp_thermal(mixed, &dof_map, spec)?;
+        add_load_bcs_hp(mixed, &dof_map, order, spec, &mut f)?;
+        if let Some(ref th) = thermal {
+            add_thermal_load_hp(mixed, &dof_map, order, &c_voigt, th, &spec.inactive, &mut f);
+        }
+    }
+
+    let red = if !need_mass && !spec.periodic.is_empty() {
+        let mut real_rels = Vec::new();
+        for (p, (src_facets, vmap)) in spec.periodic.iter().zip(&matched) {
+            let s_rels = hp_periodic_relations(mixed, &dof_map, src_facets, vmap, p.phase)?;
+            for (dst_s, src_s, factor) in s_rels {
+                for comp in 0..3 {
+                    real_rels.push((3 * dst_s + comp, 3 * src_s + comp, factor.re));
+                }
+            }
+        }
+        let fixed_pairs: Vec<(usize, f64)> = fixed.iter().zip(&fixed_vals).map(|(&i, &v)| (i, v)).collect();
+        Some(Reduction::try_build_real_with_values(n, &real_rels, &fixed_pairs)?)
+    } else {
+        None
+    };
+
+    Ok(SolidHpAssembly { dof_map, k, m: need_mass.then_some(m_mat), f, fixed, fixed_vals, red, base_c6, base_rho })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

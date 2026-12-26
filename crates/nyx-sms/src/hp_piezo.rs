@@ -37,18 +37,18 @@ use nyx_physics::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 
-struct HpPiezoConstraints {
-    n1: usize,
+pub(crate) struct HpPiezoConstraints {
+    pub(crate) n1: usize,
     n_u: usize,
     u_nodes: Vec<usize>,
     node_to_u: Vec<usize>,
-    n_mech: usize,
-    n_tot: usize,
-    red_all: Reduction,
-    red_u: Reduction,
-    g_all: Vec<f64>,
-    n_u_red: usize,
-    n_phi_red: usize,
+    pub(crate) n_mech: usize,
+    pub(crate) n_tot: usize,
+    pub(crate) red_all: Reduction,
+    pub(crate) red_u: Reduction,
+    pub(crate) g_all: Vec<f64>,
+    pub(crate) n_u_red: usize,
+    pub(crate) n_phi_red: usize,
     gauge_pins: Vec<usize>,
     electrodes: Vec<ElectrodeInfo>,
     conductor_domains: Vec<i32>,
@@ -1588,6 +1588,178 @@ pub fn solve_piezo_hp(_raw_mesh: &Mesh, mixed: &MixedDiscretisation, spec: &Prob
         }
         _ => unreachable!("study guarded above"),
     }
+}
+
+pub(crate) struct PiezoHpAssembly {
+    pub constraints: HpPiezoConstraints,
+    pub k_red: Csr,
+    pub m_uu_red: Option<Csr>,
+    pub f_full: Vec<f64>,
+    pub rhs_red: Vec<f64>,
+    pub n_u_red: usize,
+    pub n_tot_red: usize,
+}
+
+pub(crate) fn assemble_piezo_hp_for_sens(
+    mixed: &MixedDiscretisation,
+    spec: &Problem,
+    is_eigen: bool,
+) -> Result<PiezoHpAssembly, String> {
+    if mixed.dim != 3 {
+        return Err(format!("unsupported: piezoelectric hp sensitivity requires a 3D mesh, got {}D", mixed.dim));
+    }
+    let order = u8::try_from(spec.order).ok().filter(|&o| is_supported_hp_order(o)).ok_or_else(|| {
+        format!(
+            "unsupported: sms piezoelectric hp sensitivity supports orders 3..={MAX_SMS_HP_ORDER}, not {}",
+            spec.order
+        )
+    })?;
+    if spec.plane == Plane::Generalized {
+        return Err("unsupported: plane = 'generalized' is only supported on 2D meshes".into());
+    }
+    if spec.prestress {
+        return Err("unsupported: linearized prestress is not supported at order > 2 yet".into());
+    }
+    if spec.materials.has_pml() {
+        return Err("unsupported: PML is not supported at order > 2 yet".into());
+    }
+    if spec.has_infinite_elements() {
+        return Err("unsupported: infinite_element domains are not supported at order > 2 yet".into());
+    }
+    if spec.rigid_body_removal {
+        return Err("unsupported: rigid_body_removal is not supported at order > 2 yet".into());
+    }
+    if spec.bcs.iter().any(|b| matches!(b.kind, BcKind::LowReflecting | BcKind::Pinned)) {
+        return Err(
+            "unsupported: low-reflecting and pinned boundary conditions are not supported at order > 2 yet".into()
+        );
+    }
+    if spec
+        .bcs
+        .iter()
+        .any(|b| matches!(b.kind, BcKind::Terminal { .. } | BcKind::Conductor { role: ConductorRole::Terminal, .. }))
+    {
+        return Err("unsupported: terminal electrodes (driven study) are not supported at order > 2 yet".into());
+    }
+    if spec.periodic.iter().any(|p| p.phase.sin().abs() >= 1e-12) {
+        return Err(
+            "unsupported: non-zero Floquet phase is not supported on high-order piezoelectric studies yet".into()
+        );
+    }
+
+    crate::solid::mixed_check_boundary_labels(mixed, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;
+    if spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Roller)) {
+        return Err("unsupported: oblique roller constraints are not supported at order > 2 yet".into());
+    }
+    if !is_eigen {
+        let has_mech_fixed = spec.bcs.iter().any(|bc| match bc.kind {
+            BcKind::Fixed { fixed, .. } => fixed.iter().any(|&f| f),
+            BcKind::Symmetry { .. } | BcKind::Roller | BcKind::Pinned => true,
+            _ => false,
+        });
+        if !has_mech_fixed {
+            return Err("a static solid problem needs a fixed boundary (otherwise it floats freely)".into());
+        }
+    }
+
+    let (by_dom, mats) = resolve_piezo_mats_mixed(mixed, spec, is_eigen)?;
+    if is_eigen {
+        let has_loss = mats.iter().any(|m| m.mech_active && m.eta_s_eff > 0.0);
+        let has_visc = mats.iter().any(|m| m.mech_active && m.eta.iter().flatten().any(|&v| v != 0.0));
+        let has_diel_loss = mats.iter().any(|m| m.elec_active && m.eps_im.iter().flatten().any(|&v| v.abs() > 0.0));
+        if has_loss || has_visc || has_diel_loss {
+            return Err(
+                "unsupported: structural loss, viscoelastic viscosity, and dielectric loss are not supported for high-order piezoelectric eigenfrequency yet"
+                    .into(),
+            );
+        }
+    }
+
+    let matched = if !spec.periodic.is_empty() {
+        let mut out = Vec::with_capacity(spec.periodic.len());
+        for p in &spec.periodic {
+            out.push(crate::floquet::match_mixed_periodic_vertices(mixed, p)?);
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    let dof_map = if !matched.is_empty() {
+        let vmap_refs: Vec<&HashMap<u32, u32>> = matched.iter().map(|(_, m)| m).collect();
+        let vkey = hp_periodic_vkey(mixed.n_points(), &vmap_refs);
+        HpDofMap::with_vkey(mixed, HpSpace::H1, HpOrderSpec::uniform(mixed, order), vkey)
+    } else {
+        HpDofMap::uniform(mixed, HpSpace::H1, order)
+    };
+    let mut scalar_periodic_rels = Vec::new();
+    for (p, (src_facets, vmap)) in spec.periodic.iter().zip(&matched) {
+        let s_rels = hp_periodic_relations(mixed, &dof_map, src_facets, vmap, p.phase)?;
+        for (dst_s, src_s, factor) in s_rels {
+            scalar_periodic_rels.push((dst_s, src_s, factor.re));
+        }
+    }
+
+    let constraints = build_piezo_constraints_hp(mixed, &dof_map, spec, &mats, &scalar_periodic_rels)?;
+    let n1 = constraints.n1;
+    let n_mech = constraints.n_mech;
+    let n_tot = constraints.n_tot;
+    let n_u_red = constraints.n_u_red;
+    let n_tot_red = constraints.red_all.n_reduced();
+
+    let inactive_mech: Vec<i32> = by_dom.iter().filter(|(_, m)| !m.mech_active).map(|(&dom, _)| dom).collect();
+    let c_voigt: Vec<M6> = mats.iter().map(|m| m.c6).collect();
+    let e_mat: Vec<[[f64; 6]; 3]> = mats.iter().map(|m| m.e).collect();
+    let eps_s: Vec<M3> = mats.iter().map(|m| m.eps_re).collect();
+    let rho: Vec<f64> = mats.iter().map(|m| m.rho).collect();
+    let mech_active: Vec<bool> = mats.iter().map(|m| m.mech_active).collect();
+    let elec_active: Vec<bool> = mats.iter().map(|m| m.elec_active).collect();
+
+    let pm = assemble_h1_piezo_3d(mixed, &dof_map, &c_voigt, &e_mat, &eps_s, &rho, &mech_active, &elec_active);
+    let (k_full, m_uu_sub) = build_coupled_csr(&pm, &constraints, is_eigen);
+    drop(pm);
+    let k_red = congruence_real(&constraints.red_all, &k_full)?;
+    let m_uu_red = match m_uu_sub {
+        Some(m_sub) => Some(congruence_real(&constraints.red_u, &m_sub)?),
+        None => None,
+    };
+
+    let (f_full, rhs_red) = if is_eigen {
+        (Vec::new(), Vec::new())
+    } else {
+        let thermal = resolve_hp_thermal_with_inactive(mixed, &dof_map, spec, &inactive_mech)?;
+        let mut f_u_full = vec![0.0; 3 * n1];
+        add_load_bcs_hp_with_inactive(mixed, &dof_map, order, spec, &inactive_mech, &mut f_u_full)?;
+        let mut f_mech_elec = vec![0.0; n_tot];
+        f_mech_elec[..n_mech].copy_from_slice(&constraints.restrict_u_vec(&f_u_full));
+        add_surface_charge_hp(
+            mixed,
+            &dof_map,
+            order,
+            spec,
+            &constraints.conductor_domains,
+            &mut f_mech_elec[n_mech..],
+        )?;
+        for el in &constraints.electrodes {
+            if let (true, Some(q), Some(root)) = (el.is_floating, el.prescribed_charge, el.root_dof) {
+                if q != 0.0 {
+                    f_mech_elec[n_mech + root] -= q;
+                }
+            }
+        }
+        let mut f_th = vec![0.0; n_tot];
+        if let Some(ref th) = thermal {
+            let mut f_th_u_full = vec![0.0; 3 * n1];
+            add_thermal_load_hp(mixed, &dof_map, order, &c_voigt, th, &inactive_mech, &mut f_th_u_full);
+            f_th[..n_mech].copy_from_slice(&constraints.restrict_u_vec(&f_th_u_full));
+        }
+        let f_full: Vec<f64> = f_mech_elec.iter().zip(&f_th).map(|(&a, &b)| a + b).collect();
+        let rhs_red = constraints.red_all.lift_rhs(&k_full, &f_full, &constraints.g_all);
+        (f_full, rhs_red)
+    };
+
+    Ok(PiezoHpAssembly { constraints, k_red, m_uu_red, f_full, rhs_red, n_u_red, n_tot_red })
 }
 
 #[cfg(test)]
