@@ -12,6 +12,7 @@ pub mod cross_section;
 mod diag;
 pub mod dwr;
 pub mod floquet;
+pub mod hp_piezo;
 pub mod hp_solid;
 pub mod lrb;
 pub mod piezo;
@@ -954,9 +955,6 @@ pub fn run_prepared(
                 problem.study.kind()
             )));
         }
-        if problem.uses_piezoelectric() {
-            return Err(Error::Unsupported("piezoelectric coupling is not supported at order > 2 yet".into()));
-        }
     }
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
@@ -988,12 +986,16 @@ pub fn run_prepared(
         let use_mixed = !mixed.is_pure_simplex() || mixed.has_curved() || problem.has_infinite_elements();
         let map_err = |text: String| kernel_err_for_problem(problem, text);
         let res = if problem.order > 2 {
-            match problem.study {
-                Study::Eigenfrequency { .. } => {
-                    hp_solid::solve_solid_hp_eigenfrequency(mesh, &mixed, problem).map_err(map_err)?
+            if problem.uses_piezoelectric() {
+                hp_piezo::solve_piezo_hp(mesh, &mixed, problem).map_err(map_err)?
+            } else {
+                match problem.study {
+                    Study::Eigenfrequency { .. } => {
+                        hp_solid::solve_solid_hp_eigenfrequency(mesh, &mixed, problem).map_err(map_err)?
+                    }
+                    Study::Static => hp_solid::solve_solid_hp_static(mesh, &mixed, problem).map_err(map_err)?,
+                    _ => unreachable!("guarded above"),
                 }
-                Study::Static => hp_solid::solve_solid_hp_static(mesh, &mixed, problem).map_err(map_err)?,
-                _ => unreachable!("guarded above"),
             }
         } else if matches!(problem.study, Study::AxisymmetricStatic) {
             if mixed.dim != 2 {
