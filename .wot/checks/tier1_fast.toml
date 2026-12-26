@@ -7,9 +7,17 @@ inputs = [
   "deny.toml",
   "rust-toolchain.toml",
   "crates/**",
+  "materials/**",
+  "benchmarks/**",
+  "examples/**",
   "docs/knowledge/**",
-  "website/site-prep/**",
+  "docs/architecture/contracts/**",
+  "docs/scripting-samples/**",
+  "website/**",
   "tools/vvuq_ci.sh",
+  "tools/vvuq_telemetry.py",
+  "tools/vvuq_release_gate.py",
+  "tools/test_vvuq_release_gate.py",
 ]
 package_adapter = "cargo"
 outputs = []
