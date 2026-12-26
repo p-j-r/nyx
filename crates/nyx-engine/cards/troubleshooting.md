@@ -1,22 +1,22 @@
-An error is JSON with an "error" code and a message that says what to change.
+An error is JSON with an "error" code and a message naming what to fix.
 
-- invalid: the project or a command argument is wrong; the message names the region, condition or parameter and lists the valid choices. Fix that call; do not guess.
-- unsupported: the physics does not offer it (a study, a condition, a property), or a material is lossy for a real-mode solver. The message says what it does offer.
-- solver: the solver failed (singular system, no convergence). Check the boundary conditions (a static problem needs a fixed boundary), the mesh and the materials; the stage log of the run is in result_info (scalars) and in the run table.
-- non_finite: NaN or infinity in the geometry or a material. Look for a zero-size feature or a value written without its unit.
-- cancelled: a job was cancelled with job_cancel.
-- A region name that does not exist: call geometry_names; names are those of add_overlay, and a region with absorbing layers also has pieces (use region*).
-- A selector that selects nothing: use a boundary name from geometry_names, or check the coordinates in the selector.
-- "no mesh" or "stale": mesh_build or solve_run again after an edit; result_info marks a result stale when what it was made from changed (an edit of another physics does not stale it).
-- A material not found: list_materials. The error lists the names; add_material writes one of your own.
-- Before quoting a number: convergence_check {physics, factor, tolerance} solves again on a finer mesh and compares every eigenvalue and scalar; do not quote an index that is not converged.
-- Long solves: solve_run {wait:false} returns a job id; job_status shows the stage, the seconds in it (`stage_seconds`) and `cancel_requested`; job_wait collects it. The same holds for mesh_build, convergence_check, export_results and open_results with {wait:false}. A cancel is seen at the next check: a factorisation has to finish first, so `cancel_requested` can stay true for as long as that stage runs.
-- The server can be restarted by the host; open the stored workflow again with store_open {folder} (store_save returned the folder).
-- A long wait: one script, not many calls (each costs a model turn). wait_s is at most 90; the answer "running" carries the job (stage, seconds, estimate); script_wait continues, script_wait cancel stops a solve that is too large.
-- A mesh that is too large is found by solving it. mesh_build answers `cost`: aim at 2000 to 4000 cells for a 2D mode with order 2 (points_per_wavelength is 6 by default; h 200 to 250 nm and adapt_scale 0.85 to 1 are a start; both a high points_per_wavelength and a small adapt_scale multiply the cells). A crystal with off-diagonal permittivity (a tilted sapphire) or an absorbing layer runs the complex solver, about 4 times the work.
-- convergence_check {dry_run:true} builds both meshes and tells the cells and the expected seconds (null until this machine has solved a few); {max_cells, max_seconds} refuse the check before any solve. Factor 0.6 gives an adaptive 2D mesh 6 to 8 times the cells.
-- A lossless guide on a tilted crystal has an imaginary part of 1e-10 and Q of 1e10 that are rounding: convergence_check marks those rows `noise` and leaves them out of `converged`; do not quote that Q.
-- A script is refused when a loop variable is given different literal lists in turn: use a new name for each loop.
-- Driven ports: overlap sheets across `lumped_port` faces so vertices match (`pml_diagnostics` checks PML clearance).
-- 3D sheet antennas & absorbing boundaries: refine thin PEC/impedance strips (`add_size` with multiple elements across strip width) because coarse edge-current meshes shift half-wave resonances low (~5–7% on 1-element strips). Prefer `pml` (`add_absorbing_layer` + `add_pml_conditions`) over first-order `radiation` for grazing waves, broadband sweeps, or compact air boxes (`radiation` needs >= lambda/4–lambda/2 clearance and mostly normal incidence).
-- `nyx run FILE --progress --memory MB` streams stages to stderr and checks RAM before LU.
+- invalid: wrong project/argument; the message names the region, condition or parameter and valid choices — fix that call without guessing.
+- unsupported: study, condition, property or lossy material on a real solver is unavailable; alternatives are listed.
+- solver: singular or unconverged system; check BCs (static needs fixed), mesh, materials, `result_info` scalars and run log.
+- non_finite: NaN/inf in geometry or material; check zero-size features or missing units.
+- cancelled: stopped with job_cancel.
+- Missing region: call geometry_names (names from add_overlay; layered regions also have pieces via region*).
+- Empty selector: pick a name from geometry_names or check coordinates.
+- "no mesh" or "stale": run mesh_build or solve_run again after an edit (`result_info` marks stale per physics).
+- Missing material: list_materials shows built-ins; add_material adds your own.
+- Before quoting a number: convergence_check {physics, factor, tolerance} re-solves on a finer mesh and compares eigenvalues/scalars.
+- Async jobs: solve_run {wait:false} returns a job id; job_status reports `stage_seconds`/`cancel_requested`; job_wait collects it (same for mesh_build, convergence_check, export_results, open_results). Cancel applies after the current factorisation finishes.
+- Server restarts: reopen stored runs with store_open {folder} (`store_save` returns it).
+- Long waits: run one script, not many calls; keep `wait_s` <= 90; `"running"` carries job (`stage`, `seconds`, `estimate`), continue via `script_wait` or stop via `script_wait cancel`.
+- Oversized meshes: check `mesh_build` `cost`; target 2000–4000 cells in 2D order 2 (default points_per_wavelength 6, `h` 200–250 nm, `adapt_scale` 0.85–1; high PPW and small adapt_scale multiply cells). Tilted crystals (sapphire) or absorbing layers run complex solves (~4x work).
+- `convergence_check {dry_run:true}` previews cells/seconds; `{max_cells, max_seconds}` enforce budgets; factor 0.6 grows 2D adapted meshes ~6–8x.
+- Lossless tilted crystals produce roundoff Im ~ 1e-10 (Q ~ 1e10), flagged `noise` and omitted from `converged` by convergence_check; do not quote that Q.
+- Script loops: use a fresh variable name when iterating over a different literal list.
+- Driven ports: overlap sheets across `lumped_port` faces so vertices match (`pml_diagnostics` checks clearance).
+- 3D sheet antennas & open BCs: refine thin PEC/impedance strips (`add_size`, multiple elements across width; 1-element strips shift half-wave modes ~5–7% low). Prefer `pml` (`add_absorbing_layer` + `add_pml_conditions`) over `radiation` for grazing waves, broadband sweeps or compact boxes (`radiation` needs >= lambda/4–lambda/2 clearance and mostly normal incidence).
+- `nyx run FILE --progress --memory MB` streams stage progress to stderr and checks RAM before LU.

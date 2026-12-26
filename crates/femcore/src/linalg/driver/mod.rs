@@ -30,10 +30,10 @@ pub use direct::{
     DirectSolver,
 };
 pub use eigs::{
-    eigs_complex, eigs_complex_projected, eigs_complex_projected_mixed, eigs_general, eigs_near,
-    eigs_near_mixed, eigs_quadratic_complex, eigs_real_general_near, eigs_sym, eigs_sym_indefinite,
-    eigs_sym_indefinite_mixed, lobpcg_guarded, CEigPairs, ComplexEigsSession, EigenOptions, Pairs,
-    Projector, QuadraticComplexEigsSession, STALLED,
+    eigs_complex, eigs_complex_hermitian, eigs_complex_projected, eigs_complex_projected_mixed,
+    eigs_general, eigs_near, eigs_near_mixed, eigs_quadratic_complex, eigs_real_general_near,
+    eigs_sym, eigs_sym_indefinite, eigs_sym_indefinite_mixed, lobpcg_guarded, CEigPairs,
+    ComplexEigsSession, EigenOptions, Pairs, Projector, QuadraticComplexEigsSession, STALLED,
 };
 pub use p2_ams::{
     eigs_curl_curl_p2_jd, solve_curl_curl_p2_iterative, AmsP2, AmsP2Options, AmsP2Topology,

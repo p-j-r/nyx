@@ -488,3 +488,41 @@ fn axisymmetric_m8_residuals_within_1e10_do_not_warn_unconverged() {
         dg.warnings
     );
 }
+
+#[test]
+fn axisymmetric_thin_clamped_disk_prestress_tension_and_buckling_inertia() {
+    let mesh = Mesh::from_solver_mesh(&femcore::testkit::rect(1e-3, 8e-6, 16, 2)).unwrap();
+    let prog = femcore::progress::Progress::new();
+    let run_disk = |sigma0: f64| {
+        let mut p =
+            Problem::new(Study::AxisymmetricEigenfrequency { n_modes: 2, f_search: 0.0, azimuthal_order: 0 }, 2)
+                .with_prestress(true);
+        for (k, v) in [("E", 200e9), ("nu", 0.28), ("rho", 2330.0)] {
+            p.materials.set(1, k, v);
+        }
+        p.materials.aniso.insert(
+            1,
+            femcore::material::Anisotropy {
+                residual_stress: Some(femcore::material::Tensor::Diagonal { x: sigma0, y: sigma0, z: 0.0 }),
+                ..Default::default()
+            },
+        );
+        p.bcs.push(Bc { labels: vec![4], kind: BcKind::Fixed { fixed: [true; 3], values: [0.0; 3] } });
+        nyx_sms::run(&mesh, &p, &prog).unwrap()
+    };
+
+    let r_ten = run_disk(400e6);
+    assert_eq!(r_ten.scalar("negative_eigenvalues_inertia"), Some(0.0));
+    assert!(
+        !r_ten.diagnostics.as_ref().unwrap().warnings.iter().any(|w| w.code == "prestressed_buckling"),
+        "tensile thin disk must not flag buckling"
+    );
+
+    let r_cmp = run_disk(-400e6);
+    assert!(r_cmp.scalar("negative_eigenvalues_inertia").unwrap_or(0.0) >= 1.0);
+    assert!(r_cmp.scalar("lowest_omega_sq ((rad/s)^2)").unwrap_or(0.0) < 0.0);
+    assert!(
+        r_cmp.diagnostics.as_ref().unwrap().warnings.iter().any(|w| w.code == "prestressed_buckling"),
+        "buckled thin disk must flag prestressed_buckling"
+    );
+}
