@@ -269,6 +269,52 @@ struct ExtraCoupledInput<'a> {
     order: usize,
 }
 
+#[cfg(feature = "ems")]
+fn cell_index_weights_for_hp(mixed: &femcore::mesh::MixedDiscretisation, mats: &femcore::props::Materials) -> Vec<f64> {
+    let mut cache = BTreeMap::<i32, f64>::new();
+    (0..mixed.n_cells())
+        .map(|c| {
+            let d = mixed.cell_labels[c];
+            *cache.entry(d).or_insert_with(|| {
+                let eps_diag = match mats.aniso.get(&d).and_then(|a| a.permittivity.as_ref()) {
+                    Some(t) => {
+                        let m = femcore::material::tensor_global(t, mats.aniso[&d].euler_deg);
+                        m[0][0].abs().max(m[1][1].abs()).max(m[2][2].abs())
+                    }
+                    None => mats.get(d, "eps_r").unwrap_or(1.0).abs(),
+                };
+                let mu_r = mats.get(d, "mu_r").unwrap_or(1.0).abs();
+                (eps_diag * mu_r).sqrt()
+            })
+        })
+        .collect()
+}
+
+fn solve_prepared_maybe_hp_graded(
+    p: &dyn nyx_physics::Physics,
+    project: &Project,
+    model: &MeshedModel,
+    spec: &ProblemSpec,
+    ctx: &mut Ctx,
+) -> Result<SolveResult, Error> {
+    #[cfg(feature = "ems")]
+    if spec.physics == "ems"
+        && spec.study.kind == "cavity"
+        && spec.order >= 3
+        && project.mesh_for(&spec.physics).edge_grading
+    {
+        p.validate_prepared(spec, model.prepared())?;
+        let mut problem = nyx_ems::decode(spec, ctx)?;
+        problem.apply_transferred_inputs(model.mesh(), ctx)?;
+        let mixed = model.prepared().check_and_mixed()?;
+        let weights = cell_index_weights_for_hp(&mixed, &problem.materials);
+        problem.cell_orders = femcore::hp::compute_hp_edge_graded_orders(&mixed, spec.order, &weights);
+        return nyx_ems::run_prepared(model.prepared(), &problem, &ctx.progress);
+    }
+    let _ = project;
+    p.solve_prepared(model.prepared(), spec, ctx)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_spec_with_inputs_opts(
     registry: &Registry,
@@ -440,7 +486,7 @@ fn solve_spec_with_inputs_opts(
         }
     }
     let pre_audit = crate::material_warnings::preflight(p, spec, &ctx, project.strict_material_range)?;
-    let mut result = p.solve_prepared(model.prepared(), spec, &mut ctx).map_err(|e| {
+    let mut result = solve_prepared_maybe_hp_graded(p, project, model, spec, &mut ctx).map_err(|e| {
         let msg = e.to_string();
         if (msg.contains("do not exist in this mesh") || msg.contains("needs a fixed boundary"))
             && (project.has_own_mesh(&spec.physics) || project.mesh_for(&spec.physics).active_domains.is_some())

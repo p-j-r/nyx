@@ -889,6 +889,7 @@ impl Engine {
                     ("singular_edges", json!({ "type": ["string", "null"], "enum": ["none", "quarter_point", null], "description": "3D sheet stack: edge singularity enrichment on zero-thickness conductor rims (\"none\" or \"quarter_point\"); null uses study defaults" })),
                     ("quarter_point_xi", json!({ "type": ["number", "null"], "minimum": 0.25, "maximum": 0.5, "description": "3D sheet stack: Barsoum quarter-point mid-edge parameter xi_QP in [0.25, 0.50]; null uses 0.25" })),
                     ("corner_grading", boolean("3D sheet stack: radical Morrison-Lewis corner grading toward sharp 2D sheet corners, default false")),
+                    ("edge_grading", boolean("2D-to-3D swept meshes: geometric interface slab grading (conformal graded Quad/Hex on axis-aligned rectilinear multi-region cross-sections, corner-graded Tri/Prism fallback otherwise) paired with material+halo variable-order hp refinement for order >= 3 ems::cavity solves, default false")),
                     ("target_tol", json!({ "type": ["number", "null"], "exclusiveMinimum": 0, "description": "target relative discretization tolerance used to certify error bounds (e.g. Prager-Synge flux_bounds) before a convergence check; null uses default 1e-2" })),
                     ("adapt_passes", json!({ "type": ["integer", "null"], "minimum": 1, "description": "number of outer goal-oriented AMR passes for ems::cavity (Maxwell residual) and sms (Hessian estimator); null or 1 disables AMR" })),
                     ("adapt_rel_tol", json!({ "type": ["number", "null"], "exclusiveMinimum": 0, "description": "relative quantity-of-interest tolerance between consecutive ems::cavity / sms AMR passes; null uses 1e-3" })),
@@ -3522,6 +3523,9 @@ impl Engine {
                 "corner_grading" => {
                     s.corner_grading = v.as_bool().ok_or_else(|| Error::invalid("`corner_grading` is true or false"))?
                 }
+                "edge_grading" => {
+                    s.edge_grading = v.as_bool().ok_or_else(|| Error::invalid("`edge_grading` is true or false"))?
+                }
                 "target_tol" => {
                     s.target_tol = if v.is_null() {
                         None
@@ -3641,7 +3645,7 @@ impl Engine {
                 }
                 other => {
                     return Err(Error::invalid(format!(
-                        "set_mesh has no field '{other}' (h, adapt_scale, adapt_grade, adapt_max_cells, physics_sizing, points_per_wavelength, pml_mode, structured_pml, max_dev, curved, geom_order, gap_cells, z_coarsen, max_cells, dz_min, max_z_slabs, z_growth_ratio, max_steiner_multiplier, strict_mesh, singular_edges, quarter_point_xi, corner_grading, target_tol, adapt_passes, adapt_rel_tol, adapt_growth, retain_amr_data, adapt_goal, boundary_layers, first_layer, growth_ratio, sweep, sweep_axis, active_domains, exclude_domains, allow_inactive_materials, allow_inactive_holes, physics, own)"
+                        "set_mesh has no field '{other}' (h, adapt_scale, adapt_grade, adapt_max_cells, physics_sizing, points_per_wavelength, pml_mode, structured_pml, max_dev, curved, geom_order, gap_cells, z_coarsen, max_cells, dz_min, max_z_slabs, z_growth_ratio, max_steiner_multiplier, strict_mesh, singular_edges, quarter_point_xi, corner_grading, edge_grading, target_tol, adapt_passes, adapt_rel_tol, adapt_growth, retain_amr_data, adapt_goal, boundary_layers, first_layer, growth_ratio, sweep, sweep_axis, active_domains, exclude_domains, allow_inactive_materials, allow_inactive_holes, physics, own)"
                     )))
                 }
             }

@@ -41,6 +41,8 @@ const BLOCK_EPS_R: f64 = 12.1;
 const BLOCK_H: f64 = 0.25;
 /// Extrapolated lowest wavenumber `k0` from 3-grid exact-volume refinement (PLAN_HIGH_ORDER_3D.md Section 2.5 cited 1.4896..1.4898).
 const BLOCK_K0_REF: f64 = 1.46721;
+/// Phase 5 Step 1 converged octant-symmetry reference `k0` (`+/- ~1e-6`) for opt-in `dielectric_block_graded`.
+const BLOCK_GRADED_K0_REF: f64 = 1.4672957;
 
 /// Mirror-cell element size in silicon for the Chan et al. (2012) benchmarks.
 const CHAN_H_SI: f64 = 55.0e-9;
@@ -68,7 +70,7 @@ const ALL_CASES: [&str; 6] = [
     "dielectric_block",
 ];
 
-const OPT_IN_CASES: [&str; 1] = ["dielectric_sphere_q"];
+const OPT_IN_CASES: [&str; 2] = ["dielectric_sphere_q", "dielectric_block_graded"];
 
 #[derive(Debug, Clone, Serialize)]
 struct Timings {
@@ -782,6 +784,115 @@ fn run_dielectric_block(
     })
 }
 
+fn run_dielectric_block_graded(
+    order: u8,
+    h_override: Option<f64>,
+    curved_override: Option<bool>,
+) -> Result<BenchResult, String> {
+    let f_ref = C0 * BLOCK_GRADED_K0_REF / (2.0 * PI);
+    let f_search = 0.9 * f_ref;
+    let h = h_override.unwrap_or(0.85);
+
+    let mut e = Engine::new();
+    cmd(&mut e, "project_new", json!({ "title": "Dielectric block in PEC cavity (edge-graded swept hp)", "dim": 2 }));
+    cmd(
+        &mut e,
+        "add_rect",
+        json!({
+            "name": "outer_rect",
+            "min": [-BLOCK_OUTER_HALF, -BLOCK_OUTER_HALF],
+            "max": [BLOCK_OUTER_HALF, BLOCK_OUTER_HALF]
+        }),
+    );
+    cmd(
+        &mut e,
+        "add_rect",
+        json!({
+            "name": "diel_rect",
+            "min": [-BLOCK_INNER_HALF, -BLOCK_INNER_HALF],
+            "max": [BLOCK_INNER_HALF, BLOCK_INNER_HALF]
+        }),
+    );
+    cmd(
+        &mut e,
+        "add_overlay",
+        json!({
+            "regions": [
+                { "name": "air", "input": "outer_rect" },
+                { "name": "dielectric", "input": "diel_rect" }
+            ]
+        }),
+    );
+    let mut mesh_args = json!({
+        "h": h,
+        "edge_grading": true,
+        "sweep_axis": "Z",
+        "sweep": [
+            { "thickness": 0.5, "n": 2, "fill": "air" },
+            { "thickness": 1.0, "n": 3 },
+            { "thickness": 0.5, "n": 2, "fill": "air" }
+        ]
+    });
+    if let Some(curved) = curved_override {
+        mesh_args["curved"] = json!(curved);
+    }
+    cmd(&mut e, "set_mesh", mesh_args);
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "ems",
+            "study": "cavity",
+            "order": order,
+            "study_params": { "f_search": f_search, "n_modes": 4 }
+        }),
+    );
+    cmd(
+        &mut e,
+        "set_material",
+        json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0, "mu_r": 1.0 } }),
+    );
+    cmd(
+        &mut e,
+        "set_material",
+        json!({ "physics": "ems", "region": "dielectric", "material": { "eps_r": BLOCK_EPS_R, "mu_r": 1.0 } }),
+    );
+
+    let SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log } = mesh_and_solve(&mut e, "ems")?;
+    let k0s: Vec<f64> = freqs.iter().map(|f| 2.0 * PI * f / C0).collect();
+    let compared: Vec<f64> = freqs.iter().copied().take(1).collect();
+    let reference = vec![f_ref];
+    let (rel_errors, max_rel_error) = rel_error_stats(&compared, &reference);
+
+    Ok(BenchResult {
+        case: "dielectric_block_graded".to_string(),
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        computed: freqs,
+        computed_k0: Some(k0s),
+        reference,
+        reference_kind: "octant_hp_converged_k0_1.4672957_hz".to_string(),
+        reference_extra: Some(json!({
+            "outer_half_m": BLOCK_OUTER_HALF,
+            "inner_half_m": BLOCK_INNER_HALF,
+            "eps_r_block": BLOCK_EPS_R,
+            "h_m": h,
+            "edge_grading": true,
+            "k0_reference": BLOCK_GRADED_K0_REF,
+            "k0_uncertainty_abs": 1e-6,
+            "f_search_hz": f_search,
+        })),
+        rel_errors,
+        max_rel_error,
+        timings_secs: timings,
+        peak_rss_bytes: nyx_engine::process::peak_memory().map(|(ws, _)| ws),
+        curved_cells,
+        log,
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 struct C64 {
     re: f64,
@@ -1182,6 +1293,7 @@ fn run_case(name: &str, cli: &Cli) -> Result<BenchResult, String> {
         "chan2012_optics" => run_chan2012_optics(cli.order, cli.h_override, cli.curved_override, cli.phase_override),
         "metal_sphere" => run_metal_sphere(cli.order, cli.h_override, cli.curved_override),
         "dielectric_block" => run_dielectric_block(cli.order, cli.h_override, cli.curved_override),
+        "dielectric_block_graded" => run_dielectric_block_graded(cli.order, cli.h_override, cli.curved_override),
         "dielectric_sphere_q" => run_dielectric_sphere_q(cli.order, cli.h_override, cli.curved_override),
         other => Err(format!("unknown case: {other}")),
     }
