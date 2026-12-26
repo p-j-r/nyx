@@ -59,23 +59,24 @@ pub fn is_supported_hp_order(order: u8) -> bool {
 const UNSUPPORTED_HP_BCS: [&str; 6] =
     ["surface_impedance", "sheet_2d", "lumped_jj", "lumped_port", "lumped_element", "radiation"];
 
-/// Validates a [`ProblemSpec`] targeting the high-order (`p = 3..=8`) 3D `ems` `Cavity` kernel.
+/// Validates a [`ProblemSpec`] targeting the high-order (`p = 3..=8`) 3D `ems` `Cavity` or `Bloch` kernel.
 pub fn check_ems_hp_spec(mesh_dim: usize, spec: &ProblemSpec) -> Result<(), Error> {
-    if spec.study.kind != "cavity" {
+    let study = spec.study.kind.as_str();
+    if !matches!(study, "cavity" | "bloch") {
         return Err(Error::Unsupported(format!(
-            "ems high-order elements (order {}) are only supported for study='cavity', not '{}'",
-            spec.order, spec.study.kind
+            "ems high-order elements (order {}) are only supported for study='cavity' or 'bloch', not '{study}'",
+            spec.order
         )));
     }
     if !is_supported_hp_order(spec.order) {
         return Err(Error::Unsupported(format!(
-            "ems cavity supports element orders 1..={MAX_EMS_HP_ORDER}, not {}",
+            "ems {study} supports element orders 1..={MAX_EMS_HP_ORDER}, not {}",
             spec.order
         )));
     }
     if mesh_dim != 3 {
         return Err(Error::Unsupported(format!(
-            "ems high-order cavity (order {}) requires a 3D mesh, got {mesh_dim}D",
+            "ems high-order {study} (order {}) requires a 3D mesh, got {mesh_dim}D",
             spec.order
         )));
     }
@@ -90,7 +91,7 @@ pub fn check_ems_hp_spec(mesh_dim: usize, spec: &ProblemSpec) -> Result<(), Erro
     for bc in &spec.bcs {
         if UNSUPPORTED_HP_BCS.contains(&bc.kind.as_str()) {
             return Err(Error::Unsupported(format!(
-                "ems high-order cavity (order {}) does not yet support '{}' boundary conditions",
+                "ems high-order {study} (order {}) does not yet support '{}' boundary conditions",
                 spec.order, bc.kind
             )));
         }
@@ -98,21 +99,21 @@ pub fn check_ems_hp_spec(mesh_dim: usize, spec: &ProblemSpec) -> Result<(), Erro
     Ok(())
 }
 
-/// Validates a typed [`Problem`] targeting the high-order (`p = 3..=8`) 3D `ems` `Cavity` kernel.
+/// Validates a typed [`Problem`] targeting the high-order (`p = 3..=8`) 3D `ems` `Cavity` or `Bloch` kernel.
 pub fn check_ems_hp_problem(mesh_dim: usize, problem: &Problem) -> Result<(), Error> {
-    if !matches!(problem.study, Study::Cavity { .. }) {
+    let study = problem.study.kind();
+    if !matches!(problem.study, Study::Cavity { .. } | Study::Bloch { .. }) {
         return Err(Error::Unsupported(format!(
-            "ems high-order elements (order {}) are only supported for study='cavity', not '{}'",
-            problem.order,
-            problem.study.kind()
+            "ems high-order elements (order {}) are only supported for study='cavity' or 'bloch', not '{study}'",
+            problem.order
         )));
     }
     let order = u8::try_from(problem.order).ok().filter(|&o| is_supported_hp_order(o)).ok_or_else(|| {
-        Error::Unsupported(format!("ems cavity supports element orders 1..={MAX_EMS_HP_ORDER}, not {}", problem.order))
+        Error::Unsupported(format!("ems {study} supports element orders 1..={MAX_EMS_HP_ORDER}, not {}", problem.order))
     })?;
     if mesh_dim != 3 {
         return Err(Error::Unsupported(format!(
-            "ems high-order cavity (order {order}) requires a 3D mesh, got {mesh_dim}D"
+            "ems high-order {study} (order {order}) requires a 3D mesh, got {mesh_dim}D"
         )));
     }
     if problem.cavity_solver == "ams_jd" {
@@ -150,21 +151,21 @@ pub fn check_ems_hp_problem(mesh_dim: usize, problem: &Problem) -> Result<(), Er
     Ok(())
 }
 
-fn lap(t: &mut Instant, what: &str) {
+pub(crate) fn lap(t: &mut Instant, what: &str) {
     femcore::progress::lap(what, t.elapsed().as_secs_f64());
     *t = Instant::now();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct OrientKey {
-    ct: CellType,
+pub(crate) struct OrientKey {
+    pub(crate) ct: CellType,
     edge_signs: [i8; 12],
     tri_perms: [u8; 4],
     quad_dihedrals: [u8; 6],
 }
 
 impl OrientKey {
-    fn new(ct: CellType, orient: &CellOrientation) -> Self {
+    pub(crate) fn new(ct: CellType, orient: &CellOrientation) -> Self {
         let ne = cell_local_edges(ct).len();
         let ntf = cell_local_tri_faces(ct).len();
         let nqf = cell_local_quad_faces(ct).len();
@@ -177,14 +178,14 @@ impl OrientKey {
         Self { ct, edge_signs, tri_perms, quad_dihedrals }
     }
 
-    fn orientation(&self) -> CellOrientation {
+    pub(crate) fn orientation(&self) -> CellOrientation {
         CellOrientation { edge_signs: self.edge_signs, tri_perms: self.tri_perms, quad_dihedrals: self.quad_dihedrals }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct CellOrdersKey {
-    ct: CellType,
+pub(crate) struct CellOrdersKey {
+    pub(crate) ct: CellType,
     edges: [u8; 12],
     tri_faces: [u8; 4],
     quad_faces: [u8; 6],
@@ -192,7 +193,7 @@ struct CellOrdersKey {
 }
 
 impl CellOrdersKey {
-    fn new(ct: CellType, ord: &CellOrders) -> Self {
+    pub(crate) fn new(ct: CellType, ord: &CellOrders) -> Self {
         let ne = cell_local_edges(ct).len();
         let ntf = cell_local_tri_faces(ct).len();
         let nqf = cell_local_quad_faces(ct).len();
@@ -205,11 +206,11 @@ impl CellOrdersKey {
         Self { ct, edges, tri_faces, quad_faces, cell: ord.cell }
     }
 
-    fn orders(&self) -> CellOrders {
+    pub(crate) fn orders(&self) -> CellOrders {
         CellOrders { edges: self.edges, tri_faces: self.tri_faces, quad_faces: self.quad_faces, cell: self.cell }
     }
 
-    fn max_order(&self) -> u8 {
+    pub(crate) fn max_order(&self) -> u8 {
         let ne = cell_local_edges(self.ct).len();
         let ntf = cell_local_tri_faces(self.ct).len();
         let nqf = cell_local_quad_faces(self.ct).len();
@@ -222,16 +223,16 @@ impl CellOrdersKey {
     }
 }
 
-struct RefHCurlTable {
-    n_pts: usize,
-    nloc: usize,
+pub(crate) struct RefHCurlTable {
+    pub(crate) n_pts: usize,
+    pub(crate) nloc: usize,
     /// Row-major `[pt * nloc + local_dof]`.
-    vals: Vec<[f64; 3]>,
-    curls: Vec<[f64; 3]>,
+    pub(crate) vals: Vec<[f64; 3]>,
+    pub(crate) curls: Vec<[f64; 3]>,
 }
 
 impl RefHCurlTable {
-    fn compute(ct: CellType, ord: &CellOrders, orient: &CellOrientation, pts: &[[f64; 3]]) -> Self {
+    pub(crate) fn compute(ct: CellType, ord: &CellOrders, orient: &CellOrientation, pts: &[[f64; 3]]) -> Self {
         let nloc = hcurl_entity_counts(ct, ord).total;
         let n_pts = pts.len();
         let mut vals = vec![[0.0; 3]; n_pts * nloc];
@@ -244,16 +245,16 @@ impl RefHCurlTable {
     }
 }
 
-struct P2HCurlSampler {
+pub(crate) struct P2HCurlSampler {
     cell_slots: Vec<usize>,
     tables: Vec<RefHCurlTable>,
-    ref_nodes: [Vec<[f64; 3]>; 5],
-    space: LagrangeSpace,
-    stride: usize,
+    pub(crate) ref_nodes: [Vec<[f64; 3]>; 5],
+    pub(crate) space: LagrangeSpace,
+    pub(crate) stride: usize,
 }
 
 impl P2HCurlSampler {
-    fn new(mixed: &MixedDiscretisation, hc_dm: &HpDofMap) -> Self {
+    pub(crate) fn new(mixed: &MixedDiscretisation, hc_dm: &HpDofMap) -> Self {
         let space = LagrangeSpace::Order2Serendipity;
         let stride = mixed.max_lagrange_nloc(space);
         let ref_nodes: [Vec<[f64; 3]>; 5] = [
@@ -292,7 +293,7 @@ impl P2HCurlSampler {
         out.pop().unwrap()
     }
 
-    fn sample_all_modes(
+    pub(crate) fn sample_all_modes(
         &self,
         mixed: &MixedDiscretisation,
         hc_dm: &HpDofMap,
@@ -375,10 +376,55 @@ impl P2HCurlSampler {
     }
 }
 
-struct QuadHCurlTable {
-    pts: Vec<[f64; 3]>,
-    w: Vec<f64>,
-    ref_tab: RefHCurlTable,
+pub(crate) struct QuadHCurlTable {
+    pub(crate) pts: Vec<[f64; 3]>,
+    pub(crate) w: Vec<f64>,
+    pub(crate) ref_tab: RefHCurlTable,
+}
+
+pub(crate) fn build_quad_hcurl_tables(
+    mixed: &MixedDiscretisation,
+    hc_dm: &HpDofMap,
+) -> (Vec<usize>, Vec<QuadHCurlTable>) {
+    let mut map: HashMap<(OrientKey, CellOrdersKey, usize), usize> = HashMap::new();
+    let mut rule_map: HashMap<(CellType, usize), usize> = HashMap::new();
+    let mut unique_rules = Vec::new();
+    let mut unique_keys = Vec::new();
+    let mut cell_slots = Vec::with_capacity(mixed.n_cells());
+    for ci in 0..mixed.n_cells() {
+        let ct = mixed.cell_type(ci);
+        let ord = hc_dm.cell_orders(mixed, ci);
+        let ord_key = CellOrdersKey::new(ct, &ord);
+        let qdeg = (2 * (ord_key.max_order() as usize) + 2).min(16);
+        let okey = OrientKey::new(ct, hc_dm.cell_orientation(ci));
+        let key = (okey, ord_key, qdeg);
+        let slot = *map.entry(key).or_insert_with(|| {
+            let rule_id = *rule_map.entry((ct, qdeg)).or_insert_with(|| {
+                let rid = unique_rules.len();
+                unique_rules.push((ct, qdeg));
+                rid
+            });
+            let id = unique_keys.len();
+            unique_keys.push((okey, ord_key, rule_id));
+            id
+        });
+        cell_slots.push(slot);
+    }
+    let rules: Vec<(Vec<[f64; 3]>, Vec<f64>)> =
+        femcore::par::chunk_map(unique_rules.len(), unique_rules.len() > 1, |i| {
+            let (ct, qd) = unique_rules[i];
+            let r = hp_quad_rule(ct, qd);
+            (r.pts, r.w)
+        });
+    let tables: Vec<QuadHCurlTable> = femcore::par::chunk_map(unique_keys.len(), unique_keys.len() > 1, |i| {
+        let (okey, ord_key, rule_id) = unique_keys[i];
+        let (pts, w) = rules[rule_id].clone();
+        let orient = okey.orientation();
+        let ord = ord_key.orders();
+        let ref_tab = RefHCurlTable::compute(okey.ct, &ord, &orient, &pts);
+        QuadHCurlTable { pts, w, ref_tab }
+    });
+    (cell_slots, tables)
 }
 
 struct ModeMetricsHpEvaluator {
@@ -398,44 +444,7 @@ struct ModeHpMetrics {
 
 impl ModeMetricsHpEvaluator {
     fn new(mixed: &MixedDiscretisation, hc_dm: &HpDofMap, pml_cells: &[bool]) -> Self {
-        let mut map: HashMap<(OrientKey, CellOrdersKey, usize), usize> = HashMap::new();
-        let mut rule_map: HashMap<(CellType, usize), usize> = HashMap::new();
-        let mut unique_rules = Vec::new();
-        let mut unique_keys = Vec::new();
-        let mut cell_slots = Vec::with_capacity(mixed.n_cells());
-        for ci in 0..mixed.n_cells() {
-            let ct = mixed.cell_type(ci);
-            let ord = hc_dm.cell_orders(mixed, ci);
-            let ord_key = CellOrdersKey::new(ct, &ord);
-            let qdeg = (2 * (ord_key.max_order() as usize) + 2).min(16);
-            let okey = OrientKey::new(ct, hc_dm.cell_orientation(ci));
-            let key = (okey, ord_key, qdeg);
-            let slot = *map.entry(key).or_insert_with(|| {
-                let rule_id = *rule_map.entry((ct, qdeg)).or_insert_with(|| {
-                    let rid = unique_rules.len();
-                    unique_rules.push((ct, qdeg));
-                    rid
-                });
-                let id = unique_keys.len();
-                unique_keys.push((okey, ord_key, rule_id));
-                id
-            });
-            cell_slots.push(slot);
-        }
-        let rules: Vec<(Vec<[f64; 3]>, Vec<f64>)> =
-            femcore::par::chunk_map(unique_rules.len(), unique_rules.len() > 1, |i| {
-                let (ct, qd) = unique_rules[i];
-                let r = hp_quad_rule(ct, qd);
-                (r.pts, r.w)
-            });
-        let tables: Vec<QuadHCurlTable> = femcore::par::chunk_map(unique_keys.len(), unique_keys.len() > 1, |i| {
-            let (okey, ord_key, rule_id) = unique_keys[i];
-            let (pts, w) = rules[rule_id].clone();
-            let orient = okey.orientation();
-            let ord = ord_key.orders();
-            let ref_tab = RefHCurlTable::compute(okey.ct, &ord, &orient, &pts);
-            QuadHCurlTable { pts, w, ref_tab }
-        });
+        let (cell_slots, tables) = build_quad_hcurl_tables(mixed, hc_dm);
         let mut domains: Vec<i32> =
             (0..mixed.n_cells()).filter(|&ci| !pml_cells[ci]).map(|ci| mixed.cell_labels[ci]).collect();
         domains.sort_unstable();
