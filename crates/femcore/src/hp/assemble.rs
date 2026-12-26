@@ -4099,6 +4099,576 @@ where
     })
 }
 
+// ---------------------------------------------------------------------------
+// Elementwise bilinear contraction helpers (adjoint & topology sensitivities)
+// ---------------------------------------------------------------------------
+
+/// Builds per-cell quadrature slots keyed by masked `(RefKey, q_deg)` for `cells`.
+fn plan_subset_quad_cache(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    cells: &[usize],
+) -> (Vec<usize>, Vec<QuadKey>) {
+    let mut slots = Vec::with_capacity(cells.len());
+    let mut quad_map: HashMap<QuadKey, usize> = HashMap::new();
+    let mut quad_keys = Vec::new();
+    for &c in cells {
+        let ct = mesh.cell_type(c);
+        let ord = dof_map.cell_orders(mesh, c);
+        let orient = dof_map.cell_orientation(c);
+        let ref_key = RefKey::new(ct, &ord, orient);
+        let iso = IsoparametricCell::from_mesh(mesh, c);
+        let q_deg = quad_degree_for(ref_key.max_order(), iso.geom_order());
+        let qk = QuadKey { ref_key, q_deg };
+        let idx = *quad_map.entry(qk).or_insert_with(|| {
+            let id = quad_keys.len();
+            quad_keys.push(qk);
+            id
+        });
+        slots.push(idx);
+    }
+    (slots, quad_keys)
+}
+
+/// Evaluates elementwise scalar gradient contractions `\int_{\Omega_c} (\nabla u) \cdot (\nabla v) \, dV`
+/// for each cell `c` in `cells`, supporting mixed cell shapes, straight/curved geometries, and
+/// uniform or variable [`CellOrders`].
+pub fn hp_cell_scalar_grad_dots(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    u: &[f64],
+    v: &[f64],
+    cells: &[usize],
+) -> Vec<f64> {
+    assert_eq!(
+        dof_map.space,
+        HpSpace::H1,
+        "hp_cell_scalar_grad_dots requires H1 dofmap"
+    );
+    assert_eq!(u.len(), dof_map.n_dofs);
+    assert_eq!(v.len(), dof_map.n_dofs);
+    let dim = mesh.dim;
+    let (slots, quad_keys) = plan_subset_quad_cache(mesh, dof_map, cells);
+    let quad_cache: Vec<H1QuadEval> =
+        crate::par::chunk_map(quad_keys.len(), quad_keys.len() > 1, |i| {
+            H1QuadEval::compute(&quad_keys[i])
+        });
+    let indices: Vec<usize> = (0..cells.len()).collect();
+    const CHUNK: usize = 256;
+    crate::par::map_chunks(&indices, CHUNK, |slice| {
+        let mut out = Vec::with_capacity(slice.len());
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        for &pos in slice {
+            let c = cells[pos];
+            let qe = &quad_cache[slots[pos]];
+            let iso = IsoparametricCell::from_mesh(mesh, c);
+            let dofs = dof_map.cell_dofs(c);
+            let nloc = dofs.len();
+            let mut acc = 0.0;
+            for (q, (xi, &wq)) in qe.pts.iter().zip(&qe.w).enumerate() {
+                let jac = iso.eval_into(&xi[..dim], &mut sn, &mut sdn);
+                let base = q * nloc;
+                let mut gu_ref = [0.0; 3];
+                let mut gv_ref = [0.0; 3];
+                for (a, &gd) in dofs.iter().enumerate() {
+                    let ua = u[gd];
+                    let va = v[gd];
+                    let ga = qe.grads[base + a];
+                    for k in 0..dim {
+                        gu_ref[k] += ua * ga[k];
+                        gv_ref[k] += va * ga[k];
+                    }
+                }
+                let gu = jac.map_grad(gu_ref);
+                let gv = jac.map_grad(gv_ref);
+                let mut dot = 0.0;
+                for k in 0..dim {
+                    dot += gu[k] * gv[k];
+                }
+                acc += wq * jac.det.abs() * dot;
+            }
+            out.push(acc);
+        }
+        out
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Evaluates elementwise scalar integrals `\int_{\Omega_c} u \, dV` for each cell `c` in `cells`.
+pub fn hp_cell_scalar_int(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    u: &[f64],
+    cells: &[usize],
+) -> Vec<f64> {
+    assert_eq!(
+        dof_map.space,
+        HpSpace::H1,
+        "hp_cell_scalar_int requires H1 dofmap"
+    );
+    assert_eq!(u.len(), dof_map.n_dofs);
+    let dim = mesh.dim;
+    let (slots, quad_keys) = plan_subset_quad_cache(mesh, dof_map, cells);
+    let quad_cache: Vec<H1QuadEval> =
+        crate::par::chunk_map(quad_keys.len(), quad_keys.len() > 1, |i| {
+            H1QuadEval::compute(&quad_keys[i])
+        });
+    let indices: Vec<usize> = (0..cells.len()).collect();
+    const CHUNK: usize = 256;
+    crate::par::map_chunks(&indices, CHUNK, |slice| {
+        let mut out = Vec::with_capacity(slice.len());
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        for &pos in slice {
+            let c = cells[pos];
+            let qe = &quad_cache[slots[pos]];
+            let iso = IsoparametricCell::from_mesh(mesh, c);
+            let dofs = dof_map.cell_dofs(c);
+            let nloc = dofs.len();
+            let mut acc = 0.0;
+            for (q, (xi, &wq)) in qe.pts.iter().zip(&qe.w).enumerate() {
+                let jac = iso.eval_into(&xi[..dim], &mut sn, &mut sdn);
+                let vals_q = &qe.vals[q * nloc..(q + 1) * nloc];
+                let mut uq = 0.0;
+                for (a, &gd) in dofs.iter().enumerate() {
+                    uq += u[gd] * vals_q[a];
+                }
+                acc += wq * jac.det.abs() * uq;
+            }
+            out.push(acc);
+        }
+        out
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Evaluates elementwise 3D elastic strain-energy contractions
+/// `\int_{\Omega_c} \varepsilon(u)^T C_c \varepsilon(v) \, dV` for interleaved displacement
+/// vectors `u`, `v` (length `3 * dof_map.n_dofs`), matching [`assemble_h1_elastic_3d`].
+pub fn hp_cell_elastic_strain_dots(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    c_voigt: &[[[f64; 6]; 6]],
+    u: &[f64],
+    v: &[f64],
+    cells: &[usize],
+) -> Vec<f64> {
+    assert_eq!(
+        mesh.dim, 3,
+        "hp_cell_elastic_strain_dots requires a 3D mesh"
+    );
+    assert_eq!(
+        dof_map.space,
+        HpSpace::H1,
+        "hp_cell_elastic_strain_dots requires H1 dofmap"
+    );
+    assert_eq!(c_voigt.len(), mesh.n_cells());
+    assert_eq!(u.len(), 3 * dof_map.n_dofs);
+    assert_eq!(v.len(), 3 * dof_map.n_dofs);
+    let (slots, quad_keys) = plan_subset_quad_cache(mesh, dof_map, cells);
+    let quad_cache: Vec<H1QuadEval> =
+        crate::par::chunk_map(quad_keys.len(), quad_keys.len() > 1, |i| {
+            H1QuadEval::compute(&quad_keys[i])
+        });
+    let indices: Vec<usize> = (0..cells.len()).collect();
+    const CHUNK: usize = 256;
+    crate::par::map_chunks(&indices, CHUNK, |slice| {
+        let mut out = Vec::with_capacity(slice.len());
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        for &pos in slice {
+            let c = cells[pos];
+            let cv = &c_voigt[c];
+            let qe = &quad_cache[slots[pos]];
+            let iso = IsoparametricCell::from_mesh(mesh, c);
+            let dofs = dof_map.cell_dofs(c);
+            let nloc = dofs.len();
+            let mut acc = 0.0;
+            for (q, (xi, &wq)) in qe.pts.iter().zip(&qe.w).enumerate() {
+                let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                let base = q * nloc;
+                let mut du = [[0.0; 3]; 3];
+                let mut dv = [[0.0; 3]; 3];
+                for (a, &gd) in dofs.iter().enumerate() {
+                    let ga = jac.map_grad(qe.grads[base + a]);
+                    let b0 = 3 * gd;
+                    for i in 0..3 {
+                        let ui = u[b0 + i];
+                        let vi = v[b0 + i];
+                        for k in 0..3 {
+                            du[i][k] += ui * ga[k];
+                            dv[i][k] += vi * ga[k];
+                        }
+                    }
+                }
+                let eu = [
+                    du[0][0],
+                    du[1][1],
+                    du[2][2],
+                    du[0][1] + du[1][0],
+                    du[1][2] + du[2][1],
+                    du[0][2] + du[2][0],
+                ];
+                let ev = [
+                    dv[0][0],
+                    dv[1][1],
+                    dv[2][2],
+                    dv[0][1] + dv[1][0],
+                    dv[1][2] + dv[2][1],
+                    dv[0][2] + dv[2][0],
+                ];
+                let mut dot_q = 0.0;
+                for s in 0..6 {
+                    let mut row = 0.0;
+                    for t in 0..6 {
+                        row += cv[s][t] * ev[t];
+                    }
+                    dot_q += eu[s] * row;
+                }
+                acc += wq * jac.det.abs() * dot_q;
+            }
+            out.push(acc);
+        }
+        out
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Evaluates elementwise 3D vector mass contractions `\int_{\Omega_c} \rho_c (u \cdot v) \, dV`
+/// for interleaved displacement vectors `u`, `v` (length `3 * dof_map.n_dofs`).
+pub fn hp_cell_vector_mass_dots(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    rho: &[f64],
+    u: &[f64],
+    v: &[f64],
+    cells: &[usize],
+) -> Vec<f64> {
+    assert_eq!(mesh.dim, 3, "hp_cell_vector_mass_dots requires a 3D mesh");
+    assert_eq!(
+        dof_map.space,
+        HpSpace::H1,
+        "hp_cell_vector_mass_dots requires H1 dofmap"
+    );
+    assert_eq!(rho.len(), mesh.n_cells());
+    assert_eq!(u.len(), 3 * dof_map.n_dofs);
+    assert_eq!(v.len(), 3 * dof_map.n_dofs);
+    let (slots, quad_keys) = plan_subset_quad_cache(mesh, dof_map, cells);
+    let quad_cache: Vec<H1MassQuadEval> =
+        crate::par::chunk_map(quad_keys.len(), quad_keys.len() > 1, |i| {
+            H1MassQuadEval::compute(&quad_keys[i])
+        });
+    let indices: Vec<usize> = (0..cells.len()).collect();
+    const CHUNK: usize = 256;
+    crate::par::map_chunks(&indices, CHUNK, |slice| {
+        let mut out = Vec::with_capacity(slice.len());
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        for &pos in slice {
+            let c = cells[pos];
+            let rc = rho[c];
+            if rc == 0.0 {
+                out.push(0.0);
+                continue;
+            }
+            let qe = &quad_cache[slots[pos]];
+            let iso = IsoparametricCell::from_mesh(mesh, c);
+            let dofs = dof_map.cell_dofs(c);
+            let nloc = dofs.len();
+            let mut acc = 0.0;
+            for (q, (xi, &wq)) in qe.pts.iter().zip(&qe.w).enumerate() {
+                let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                let vals_q = &qe.vals[q * nloc..(q + 1) * nloc];
+                let mut uq = [0.0; 3];
+                let mut vq = [0.0; 3];
+                for (a, &gd) in dofs.iter().enumerate() {
+                    let na = vals_q[a];
+                    let b0 = 3 * gd;
+                    for i in 0..3 {
+                        uq[i] += na * u[b0 + i];
+                        vq[i] += na * v[b0 + i];
+                    }
+                }
+                acc += wq * jac.det.abs() * (uq[0] * vq[0] + uq[1] * vq[1] + uq[2] * vq[2]);
+            }
+            out.push(rc * acc);
+        }
+        out
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Evaluates elementwise complex 3D elastic strain and mass contractions
+/// `(\int_{\Omega_c} \varepsilon(y)^H C_c \varepsilon(x) \, dV, \int_{\Omega_c} \rho_c (y^H x) \, dV)`
+/// for interleaved complex displacement vectors `y`, `x` (length `3 * dof_map.n_dofs`).
+pub fn hp_cell_elastic_complex_dots(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    c_voigt: &[[[f64; 6]; 6]],
+    rho: &[f64],
+    y: &[C],
+    x: &[C],
+    cells: &[usize],
+) -> Vec<(C, C)> {
+    assert_eq!(
+        mesh.dim, 3,
+        "hp_cell_elastic_complex_dots requires a 3D mesh"
+    );
+    assert_eq!(
+        dof_map.space,
+        HpSpace::H1,
+        "hp_cell_elastic_complex_dots requires H1 dofmap"
+    );
+    assert_eq!(c_voigt.len(), mesh.n_cells());
+    assert_eq!(rho.len(), mesh.n_cells());
+    assert_eq!(y.len(), 3 * dof_map.n_dofs);
+    assert_eq!(x.len(), 3 * dof_map.n_dofs);
+    let (slots, quad_keys) = plan_subset_quad_cache(mesh, dof_map, cells);
+    let quad_cache: Vec<H1QuadEval> =
+        crate::par::chunk_map(quad_keys.len(), quad_keys.len() > 1, |i| {
+            H1QuadEval::compute(&quad_keys[i])
+        });
+    let indices: Vec<usize> = (0..cells.len()).collect();
+    const CHUNK: usize = 256;
+    crate::par::map_chunks(&indices, CHUNK, |slice| {
+        let mut out = Vec::with_capacity(slice.len());
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        for &pos in slice {
+            let c_idx = cells[pos];
+            let cv = &c_voigt[c_idx];
+            let rc = rho[c_idx];
+            let qe = &quad_cache[slots[pos]];
+            let iso = IsoparametricCell::from_mesh(mesh, c_idx);
+            let dofs = dof_map.cell_dofs(c_idx);
+            let nloc = dofs.len();
+            let mut k_acc = c(0.0, 0.0);
+            let mut m_acc = c(0.0, 0.0);
+            for (q, (xi, &wq)) in qe.pts.iter().zip(&qe.w).enumerate() {
+                let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                let det_w = wq * jac.det.abs();
+                let base = q * nloc;
+                let vals_q = &qe.vals[base..base + nloc];
+                let mut dy = [[c(0.0, 0.0); 3]; 3];
+                let mut dx = [[c(0.0, 0.0); 3]; 3];
+                let mut yq = [c(0.0, 0.0); 3];
+                let mut xq = [c(0.0, 0.0); 3];
+                for (a, &gd) in dofs.iter().enumerate() {
+                    let ga = jac.map_grad(qe.grads[base + a]);
+                    let na = vals_q[a];
+                    let b0 = 3 * gd;
+                    for i in 0..3 {
+                        let yi = y[b0 + i];
+                        let xi_v = x[b0 + i];
+                        yq[i] += yi * na;
+                        xq[i] += xi_v * na;
+                        for k in 0..3 {
+                            dy[i][k] += yi * ga[k];
+                            dx[i][k] += xi_v * ga[k];
+                        }
+                    }
+                }
+                let ey = [
+                    dy[0][0],
+                    dy[1][1],
+                    dy[2][2],
+                    dy[0][1] + dy[1][0],
+                    dy[1][2] + dy[2][1],
+                    dy[0][2] + dy[2][0],
+                ];
+                let ex = [
+                    dx[0][0],
+                    dx[1][1],
+                    dx[2][2],
+                    dx[0][1] + dx[1][0],
+                    dx[1][2] + dx[2][1],
+                    dx[0][2] + dx[2][0],
+                ];
+                let mut kq = c(0.0, 0.0);
+                for s in 0..6 {
+                    let mut row = c(0.0, 0.0);
+                    for t in 0..6 {
+                        row += ex[t] * cv[s][t];
+                    }
+                    kq += ey[s].conj() * row;
+                }
+                k_acc += kq * det_w;
+                let mq = yq[0].conj() * xq[0] + yq[1].conj() * xq[1] + yq[2].conj() * xq[2];
+                m_acc += mq * det_w;
+            }
+            out.push((k_acc, m_acc * rc));
+        }
+        out
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Evaluates elementwise 3D `H(curl)` curl-curl contractions
+/// `\int_{\Omega_c} (\nabla \times y)^* \cdot (\nabla \times x) \, dV` when `conj_first` is `true`,
+/// or the unconjugated bilinear form `\int_{\Omega_c} (\nabla \times y) \cdot (\nabla \times x) \, dV`
+/// when `conj_first` is `false`.
+pub fn hp_cell_hcurl_curl_dots(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    y: &[C],
+    x: &[C],
+    conj_first: bool,
+    cells: &[usize],
+) -> Vec<C> {
+    assert_eq!(mesh.dim, 3, "hp_cell_hcurl_curl_dots requires a 3D mesh");
+    assert_eq!(
+        dof_map.space,
+        HpSpace::HCurl,
+        "hp_cell_hcurl_curl_dots requires HCurl dofmap"
+    );
+    assert_eq!(y.len(), dof_map.n_dofs);
+    assert_eq!(x.len(), dof_map.n_dofs);
+    let (slots, quad_keys) = plan_subset_quad_cache(mesh, dof_map, cells);
+    let quad_cache: Vec<HCurlQuadEval> =
+        crate::par::chunk_map(quad_keys.len(), quad_keys.len() > 1, |i| {
+            HCurlQuadEval::compute(&quad_keys[i])
+        });
+    let indices: Vec<usize> = (0..cells.len()).collect();
+    const CHUNK: usize = 256;
+    crate::par::map_chunks(&indices, CHUNK, |slice| {
+        let mut out = Vec::with_capacity(slice.len());
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        for &pos in slice {
+            let c_idx = cells[pos];
+            let qe = &quad_cache[slots[pos]];
+            let iso = IsoparametricCell::from_mesh(mesh, c_idx);
+            let dofs = dof_map.cell_dofs(c_idx);
+            let nloc = dofs.len();
+            let mut acc = c(0.0, 0.0);
+            for (q, (xi, &wq)) in qe.pts.iter().zip(&qe.w).enumerate() {
+                let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                let inv_det = 1.0 / jac.det;
+                let base = q * nloc;
+                let mut cy_ref = [c(0.0, 0.0); 3];
+                let mut cx_ref = [c(0.0, 0.0); 3];
+                for (a, &gd) in dofs.iter().enumerate() {
+                    let ya = y[gd];
+                    let xa = x[gd];
+                    let cr = qe.curls[base + a];
+                    for k in 0..3 {
+                        cy_ref[k] += ya * cr[k];
+                        cx_ref[k] += xa * cr[k];
+                    }
+                }
+                let mut cy = [c(0.0, 0.0); 3];
+                let mut cx = [c(0.0, 0.0); 3];
+                for r in 0..3 {
+                    let mut sy = c(0.0, 0.0);
+                    let mut sx = c(0.0, 0.0);
+                    for k in 0..3 {
+                        let jr = jac.j[r][k] * inv_det;
+                        sy += cy_ref[k] * jr;
+                        sx += cx_ref[k] * jr;
+                    }
+                    cy[r] = sy;
+                    cx[r] = sx;
+                }
+                let dot = if conj_first {
+                    cy[0].conj() * cx[0] + cy[1].conj() * cx[1] + cy[2].conj() * cx[2]
+                } else {
+                    cy[0] * cx[0] + cy[1] * cx[1] + cy[2] * cx[2]
+                };
+                acc += dot * (wq * jac.det.abs());
+            }
+            out.push(acc);
+        }
+        out
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Evaluates elementwise 3D `H(curl)` mass contractions
+/// `\int_{\Omega_c} y^* \cdot x \, dV` when `conj_first` is `true`, or the unconjugated bilinear
+/// form `\int_{\Omega_c} y \cdot x \, dV` when `conj_first` is `false`.
+pub fn hp_cell_hcurl_mass_dots(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    y: &[C],
+    x: &[C],
+    conj_first: bool,
+    cells: &[usize],
+) -> Vec<C> {
+    assert_eq!(mesh.dim, 3, "hp_cell_hcurl_mass_dots requires a 3D mesh");
+    assert_eq!(
+        dof_map.space,
+        HpSpace::HCurl,
+        "hp_cell_hcurl_mass_dots requires HCurl dofmap"
+    );
+    assert_eq!(y.len(), dof_map.n_dofs);
+    assert_eq!(x.len(), dof_map.n_dofs);
+    let (slots, quad_keys) = plan_subset_quad_cache(mesh, dof_map, cells);
+    let quad_cache: Vec<HCurlQuadEval> =
+        crate::par::chunk_map(quad_keys.len(), quad_keys.len() > 1, |i| {
+            HCurlQuadEval::compute(&quad_keys[i])
+        });
+    let indices: Vec<usize> = (0..cells.len()).collect();
+    const CHUNK: usize = 256;
+    crate::par::map_chunks(&indices, CHUNK, |slice| {
+        let mut out = Vec::with_capacity(slice.len());
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        for &pos in slice {
+            let c_idx = cells[pos];
+            let qe = &quad_cache[slots[pos]];
+            let iso = IsoparametricCell::from_mesh(mesh, c_idx);
+            let dofs = dof_map.cell_dofs(c_idx);
+            let nloc = dofs.len();
+            let mut acc = c(0.0, 0.0);
+            for (q, (xi, &wq)) in qe.pts.iter().zip(&qe.w).enumerate() {
+                let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                let base = q * nloc;
+                let mut ey_ref = [c(0.0, 0.0); 3];
+                let mut ex_ref = [c(0.0, 0.0); 3];
+                for (a, &gd) in dofs.iter().enumerate() {
+                    let ya = y[gd];
+                    let xa = x[gd];
+                    let wr = qe.vals[base + a];
+                    for k in 0..3 {
+                        ey_ref[k] += ya * wr[k];
+                        ex_ref[k] += xa * wr[k];
+                    }
+                }
+                let mut ey = [c(0.0, 0.0); 3];
+                let mut ex = [c(0.0, 0.0); 3];
+                for r in 0..3 {
+                    let mut sy = c(0.0, 0.0);
+                    let mut sx = c(0.0, 0.0);
+                    for k in 0..3 {
+                        let m = jac.j_inv_t[r][k];
+                        sy += ey_ref[k] * m;
+                        sx += ex_ref[k] * m;
+                    }
+                    ey[r] = sy;
+                    ex[r] = sx;
+                }
+                let dot = if conj_first {
+                    ey[0].conj() * ex[0] + ey[1].conj() * ex[1] + ey[2].conj() * ex[2]
+                } else {
+                    ey[0] * ex[0] + ey[1] * ex[1] + ey[2] * ex[2]
+                };
+                acc += dot * (wq * jac.det.abs());
+            }
+            out.push(acc);
+        }
+        out
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5611,5 +6181,182 @@ mod tests {
         assert!(cond.m_uu.nnz() > 0);
         assert_eq!(cond.k_up.nnz(), 0);
         assert_eq!(cond.k_pp.nnz(), 0);
+    }
+
+    #[test]
+    fn cell_contraction_helpers_match_assembled_quadforms() {
+        let mut cm = crate::mesh::cells::CellMesh::<3>::new();
+        cm.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [2.1, 0.1, 0.0],
+            [2.0, 0.0, 1.1],
+            [1.4, 0.4, 2.0],
+        ];
+        cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 2);
+        cm.push_cell(CellType::Tet, &[5, 9, 6, 10], 3);
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let nc = md.n_cells();
+        let all_cells: Vec<usize> = (0..nc).collect();
+
+        // Scalar H1 grad dot & scalar integral
+        for p in [3u8, 4] {
+            let dm = HpDofMap::uniform(&md, HpSpace::H1, p);
+            let n = dm.n_dofs;
+            let k_val = [1.3, 2.7, 0.8];
+            let k_ten: Vec<[[f64; 3]; 3]> = k_val
+                .iter()
+                .map(|&v| [[v, 0.0, 0.0], [0.0, v, 0.0], [0.0, 0.0, v]])
+                .collect();
+            let (k_sc, m_sc) = assemble_h1_scalar_aniso(&md, &dm, &k_ten, &[1.0; 3]);
+            let u: Vec<f64> = (0..n).map(|i| ((i * 7 + 3) as f64 * 0.17).sin()).collect();
+            let v: Vec<f64> = (0..n).map(|i| ((i * 11 + 5) as f64 * 0.13).cos()).collect();
+            // In hierarchical H1, the constant function 1 has 1.0 on vertex DOFs and 0.0 on bubbles.
+            let mut ones = vec![0.0; n];
+            ones[..dm.n_vertices].fill(1.0);
+
+            let kv = k_sc.matvec(&v);
+            let ref_ukv: f64 = u.iter().zip(&kv).map(|(a, b)| a * b).sum();
+            let dots = hp_cell_scalar_grad_dots(&md, &dm, &u, &v, &all_cells);
+            let got_ukv: f64 = dots.iter().zip(&k_val).map(|(d, k)| d * k).sum();
+            let rel_s = (got_ukv - ref_ukv).abs() / ref_ukv.abs().max(1.0);
+            assert!(rel_s < 1e-13, "p={p} scalar grad rel={rel_s:e}");
+
+            let mo = m_sc.matvec(&ones);
+            let ref_int: f64 = u.iter().zip(&mo).map(|(a, b)| a * b).sum();
+            let got_int: f64 = hp_cell_scalar_int(&md, &dm, &u, &all_cells).iter().sum();
+            let rel_i = (got_int - ref_int).abs() / ref_int.abs().max(1.0);
+            assert!(rel_i < 1e-13, "p={p} scalar int rel={rel_i:e}");
+
+            // Elastic 3D real & complex strain/mass
+            let c_voigt: Vec<[[f64; 6]; 6]> = [
+                isotropic_voigt_3d(70e9, 0.33),
+                isotropic_voigt_3d(130e9, 0.28),
+                isotropic_voigt_3d(200e9, 0.25),
+            ]
+            .to_vec();
+            let rho = [2700.0, 2330.0, 7800.0];
+            let (k_el, m_el) = assemble_h1_elastic_3d(&md, &dm, &c_voigt, &rho);
+            let nu = 3 * n;
+            let uu: Vec<f64> = (0..nu).map(|i| ((i * 5 + 1) as f64 * 0.11).sin()).collect();
+            let vv: Vec<f64> = (0..nu)
+                .map(|i| ((i * 13 + 2) as f64 * 0.09).cos())
+                .collect();
+            let ref_el_k: f64 = uu.iter().zip(k_el.matvec(&vv)).map(|(a, b)| a * b).sum();
+            let got_el_k: f64 =
+                hp_cell_elastic_strain_dots(&md, &dm, &c_voigt, &uu, &vv, &all_cells)
+                    .iter()
+                    .sum();
+            let rel_ek = (got_el_k - ref_el_k).abs() / ref_el_k.abs().max(1.0);
+            assert!(rel_ek < 1e-13, "p={p} elastic K rel={rel_ek:e}");
+
+            let ref_el_m: f64 = uu.iter().zip(m_el.matvec(&vv)).map(|(a, b)| a * b).sum();
+            let got_el_m: f64 = hp_cell_vector_mass_dots(&md, &dm, &rho, &uu, &vv, &all_cells)
+                .iter()
+                .sum();
+            let rel_em = (got_el_m - ref_el_m).abs() / ref_el_m.abs().max(1.0);
+            assert!(rel_em < 1e-13, "p={p} elastic M rel={rel_em:e}");
+
+            let yc: Vec<C> = (0..nu)
+                .map(|i| c((i as f64 * 0.19).sin(), (i as f64 * 0.07).cos()))
+                .collect();
+            let xc: Vec<C> = (0..nu)
+                .map(|i| c((i as f64 * 0.23).cos(), -(i as f64 * 0.13).sin()))
+                .collect();
+            let ref_ck: C = yc
+                .iter()
+                .zip(k_el.to_complex().matvec(&xc))
+                .map(|(&a, b)| a.conj() * b)
+                .sum();
+            let ref_cm: C = yc
+                .iter()
+                .zip(m_el.to_complex().matvec(&xc))
+                .map(|(&a, b)| a.conj() * b)
+                .sum();
+            let cdots =
+                hp_cell_elastic_complex_dots(&md, &dm, &c_voigt, &rho, &yc, &xc, &all_cells);
+            let got_ck: C = cdots.iter().map(|z| z.0).sum();
+            let got_cm: C = cdots.iter().map(|z| z.1).sum();
+            assert!((got_ck - ref_ck).norm() / ref_ck.norm().max(1.0) < 1e-13);
+            assert!((got_cm - ref_cm).norm() / ref_cm.norm().max(1.0) < 1e-13);
+
+            // H(curl) complex curl-curl & mass (conjugated & unconjugated)
+            let hdm = HpDofMap::uniform(&md, HpSpace::HCurl, p);
+            let nh = hdm.n_dofs;
+            let one_c = [
+                [c(1.0, 0.0), c(0.0, 0.0), c(0.0, 0.0)],
+                [c(0.0, 0.0), c(1.0, 0.0), c(0.0, 0.0)],
+                [c(0.0, 0.0), c(0.0, 0.0), c(1.0, 0.0)],
+            ];
+            let (s_hc, m_hc) =
+                assemble_hcurl_3d_complex(&md, &hdm, &[false; 3], 0, |_, _| (one_c, one_c));
+            let hy: Vec<C> = (0..nh)
+                .map(|i| c((i as f64 * 0.21).sin(), (i as f64 * 0.31).cos()))
+                .collect();
+            let hx: Vec<C> = (0..nh)
+                .map(|i| c((i as f64 * 0.17).cos(), (i as f64 * 0.29).sin()))
+                .collect();
+            let sx = s_hc.matvec(&hx);
+            let mx = m_hc.matvec(&hx);
+            let ref_sh: C = hy.iter().zip(&sx).map(|(&a, &b)| a.conj() * b).sum();
+            let ref_su: C = hy.iter().zip(&sx).map(|(&a, &b)| a * b).sum();
+            let ref_mh: C = hy.iter().zip(&mx).map(|(&a, &b)| a.conj() * b).sum();
+            let ref_mu: C = hy.iter().zip(&mx).map(|(&a, &b)| a * b).sum();
+
+            let got_sh: C = hp_cell_hcurl_curl_dots(&md, &hdm, &hy, &hx, true, &all_cells)
+                .into_iter()
+                .sum();
+            let got_su: C = hp_cell_hcurl_curl_dots(&md, &hdm, &hy, &hx, false, &all_cells)
+                .into_iter()
+                .sum();
+            let got_mh: C = hp_cell_hcurl_mass_dots(&md, &hdm, &hy, &hx, true, &all_cells)
+                .into_iter()
+                .sum();
+            let got_mu: C = hp_cell_hcurl_mass_dots(&md, &hdm, &hy, &hx, false, &all_cells)
+                .into_iter()
+                .sum();
+            assert!((got_sh - ref_sh).norm() / ref_sh.norm().max(1.0) < 1e-13);
+            assert!((got_su - ref_su).norm() / ref_su.norm().max(1.0) < 1e-13);
+            assert!((got_mh - ref_mh).norm() / ref_mh.norm().max(1.0) < 1e-13);
+            assert!((got_mu - ref_mu).norm() / ref_mu.norm().max(1.0) < 1e-13);
+        }
+
+        // Curved single-cell Tet check
+        let md_c = single_cell_mesh(CellType::Tet, false, true);
+        let hdm_c = HpDofMap::uniform(&md_c, HpSpace::HCurl, 3);
+        let nh_c = hdm_c.n_dofs;
+        let one_c = [
+            [c(1.0, 0.0), c(0.0, 0.0), c(0.0, 0.0)],
+            [c(0.0, 0.0), c(1.0, 0.0), c(0.0, 0.0)],
+            [c(0.0, 0.0), c(0.0, 0.0), c(1.0, 0.0)],
+        ];
+        let (sc, mc) = assemble_hcurl_3d_complex(&md_c, &hdm_c, &[false], 0, |_, _| (one_c, one_c));
+        let hy: Vec<C> = (0..nh_c)
+            .map(|i| c((i as f64 * 0.27).sin(), -(i as f64 * 0.14).cos()))
+            .collect();
+        let hx: Vec<C> = (0..nh_c)
+            .map(|i| c((i as f64 * 0.11).cos(), (i as f64 * 0.23).sin()))
+            .collect();
+        let ref_sh: C = hy
+            .iter()
+            .zip(sc.matvec(&hx))
+            .map(|(&a, b)| a.conj() * b)
+            .sum();
+        let ref_mh: C = hy
+            .iter()
+            .zip(mc.matvec(&hx))
+            .map(|(&a, b)| a.conj() * b)
+            .sum();
+        let got_sh: C = hp_cell_hcurl_curl_dots(&md_c, &hdm_c, &hy, &hx, true, &[0])[0];
+        let got_mh: C = hp_cell_hcurl_mass_dots(&md_c, &hdm_c, &hy, &hx, true, &[0])[0];
+        assert!((got_sh - ref_sh).norm() / ref_sh.norm().max(1.0) < 1e-13);
+        assert!((got_mh - ref_mh).norm() / ref_mh.norm().max(1.0) < 1e-13);
     }
 }

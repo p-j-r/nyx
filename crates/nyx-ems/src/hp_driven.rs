@@ -2695,6 +2695,291 @@ pub fn solve_driven_hp(_mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Prob
     })
 }
 
+pub(crate) struct DrivenHpAssembly {
+    pub hc_dm: HpDofMap,
+    pub asm: DrivenAssembly,
+}
+
+pub(crate) fn assemble_driven_hp_for_sens(
+    mixed: &MixedDiscretisation,
+    problem: &Problem,
+    eps_overrides: &[(usize, C)],
+) -> Result<DrivenHpAssembly, String> {
+    check_ems_hp_problem(mixed.dim, problem).map_err(|e| e.to_string())?;
+    if mixed.dim != 3 {
+        return Err("the driven study of EM waves needs a 3D mesh".into());
+    }
+    let Study::Driven {
+        f_min: study_f_min,
+        f_max: study_f_max,
+        n_points: study_n_points,
+        freqs_hz,
+        prom_tol,
+        max_hdm_solves,
+        strict_prom_tol,
+        seed_freqs_hz,
+        store_fields_at,
+        solver,
+        blr_tol,
+        sweep_mode,
+        aaa_tol,
+    } = problem.study.clone()
+    else {
+        return Err("assemble_driven_hp_for_sens requires a Driven study".into());
+    };
+    if !problem.excitations.is_empty() {
+        return Err("unsupported: scattered-field excitation sensitivity is not yet supported at order >= 3".into());
+    }
+    let (f_min, f_max, n_points) = if let Some(fs) = freqs_hz.as_ref().filter(|v| !v.is_empty()) {
+        (fs[0], fs[fs.len() - 1], fs.len())
+    } else {
+        (study_f_min, study_f_max, study_n_points)
+    };
+    if problem.lumped_ports.is_empty() && problem.waveports.is_empty() {
+        return Err("driven sensitivity requires at least one 'lumped_port' or 'waveport' boundary condition".into());
+    }
+    validate_port_contacts_3d_mixed(mixed, problem)?;
+
+    let order = problem.order as u8;
+    let mats = MixedCellMaterials::from_problem(mixed, problem)?;
+    if mats.is_non_symmetric && solver == "lblt" {
+        return Err(
+            "driven solver 'lblt' cannot be used with non-symmetric or gyrotropic material tensors (A != A^T); use 'auto' or 'direct'"
+                .into(),
+        );
+    }
+    let f0 = 0.5 * (f_min + f_max);
+
+    let mut matches = Vec::with_capacity(problem.periodic.len());
+    for p in &problem.periodic {
+        matches.push(match_vertices_mixed(mixed, p)?);
+    }
+    let vkey = vertex_keys_mixed(mixed, &matches);
+    let hc_dm = HpDofMap::with_vkey(mixed, HpSpace::HCurl, HpOrderSpec::uniform(mixed, order), vkey);
+    let n = hc_dm.n_dofs;
+    let nc = mixed.n_cells();
+
+    let periodic_labels: Vec<i32> =
+        problem.periodic.iter().flat_map(|p| p.source.iter().chain(p.dest.iter()).copied()).collect();
+    let lp_labels: Vec<i32> = problem.lumped_ports.iter().flat_map(|b| b.labels.iter().copied()).collect();
+    let wp_labels: Vec<i32> = problem.waveports.iter().flat_map(|b| b.labels.iter().copied()).collect();
+    let (sym_pec, sym_pmc) = symmetry_facet_flags_mixed(mixed, problem.symmetry)?;
+
+    let mut fixed_set = BTreeSet::new();
+    for f in 0..mixed.n_facets() {
+        let label = mixed.facet_labels[f];
+        let is_ext_pec = mixed.exterior_facets[f]
+            && !periodic_labels.contains(&label)
+            && (sym_pec[f]
+                || (!problem.pmc.contains(&label)
+                    && !sym_pmc[f]
+                    && !lp_labels.contains(&label)
+                    && !wp_labels.contains(&label)
+                    && !problem.radiation.contains(&label)));
+        let is_int_pec = problem.pec.contains(&label);
+        if is_ext_pec || is_int_pec {
+            fixed_set.extend(hc_dm.facet_dofs(mixed, f));
+        }
+    }
+    let fixed: Vec<usize> = fixed_set.into_iter().collect();
+
+    let mut relations = Vec::new();
+    for (p, mt) in problem.periodic.iter().zip(&matches) {
+        relations.extend(hp_periodic_relations(mixed, &hc_dm, &mt.src_facets, &mt.map, p.phase)?);
+    }
+    let red = Reduction::build(n, &relations, &fixed);
+    let pmat = red.prolong();
+    let nred = red.n_reduced();
+    if nred == 0 {
+        return Err("driven study has no free degrees of freedom after PEC constraints".into());
+    }
+
+    let pml_table = EmPmlTable::from_mixed(mixed, &problem.materials, f0, false, false);
+    if !pml_table.inactive_domains.is_empty() {
+        return Err(format!(
+            "pml domain(s) {:?} have no active absorbing directions (set x/y/z or coord='spherical'/'cylindrical')",
+            pml_table.inactive_domains
+        ));
+    }
+    let pml_cells = pml_table.pml_cells_mask();
+    let has_pml = pml_table.has_any();
+
+    let mut eps0_cells: Vec<C3> = (0..nc).map(|ci| *mats.eps_0.get_cell(&mixed.cell_labels, ci)).collect();
+    for &(ci, z) in eps_overrides {
+        eps0_cells[ci] = [[z, c(0.0, 0.0), c(0.0, 0.0)], [c(0.0, 0.0), z, c(0.0, 0.0)], [c(0.0, 0.0), c(0.0, 0.0), z]];
+    }
+    let mu_inv0_cells: Vec<C3> = (0..nc).map(|ci| *mats.mu_inv_0.get_cell(&mixed.cell_labels, ci)).collect();
+    let zero_c3 = [[c(0.0, 0.0); 3]; 3];
+    let zero_m3 = [[0.0_f64; 3]; 3];
+
+    let (k_tot_full, m_tot_full, pre_pml) = if has_pml {
+        let (k_all, m_all) = assemble_hcurl_3d_complex(mixed, &hc_dm, &pml_cells, 4, |ci, x| {
+            if pml_cells[ci] {
+                let (e_t, m_t) = pml_table.eval_3d(ci, eps0_cells[ci], mu_inv0_cells[ci], x);
+                (m_t, e_t)
+            } else {
+                (mu_inv0_cells[ci], eps0_cells[ci])
+            }
+        });
+        let (k_pml, m_pml) = assemble_hcurl_3d_complex(mixed, &hc_dm, &pml_cells, 4, |ci, x| {
+            if pml_cells[ci] {
+                let (e_t, m_t) = pml_table.eval_3d(ci, eps0_cells[ci], mu_inv0_cells[ci], x);
+                (m_t, e_t)
+            } else {
+                (zero_c3, zero_c3)
+            }
+        });
+        let zeros_m3 = vec![zero_m3; nc];
+        let eps_phys_cells: Vec<[[f64; 3]; 3]> = (0..nc)
+            .map(|ci| if pml_cells[ci] { zero_m3 } else { *mats.eps_phys_re.get_cell(&mixed.cell_labels, ci) })
+            .collect();
+        let eps_pml_u_cells: Vec<[[f64; 3]; 3]> = (0..nc)
+            .map(|ci| if pml_cells[ci] { *mats.eps_phys_re.get_cell(&mixed.cell_labels, ci) } else { zero_m3 })
+            .collect();
+        let (_, m_phys) = assemble_hcurl_3d_real_aniso(mixed, &hc_dm, &zeros_m3, &eps_phys_cells);
+        let (_, m_pml_u) = assemble_hcurl_3d_real_aniso(mixed, &hc_dm, &zeros_m3, &eps_pml_u_cells);
+        (k_all, m_all, Some((k_pml, m_pml, m_phys.to_complex(), m_pml_u.to_complex())))
+    } else {
+        let (k_all, m_all) =
+            assemble_hcurl_3d_complex(mixed, &hc_dm, &pml_cells, 0, |ci, _x| (mu_inv0_cells[ci], eps0_cells[ci]));
+        (k_all, m_all, None)
+    };
+
+    let mut lumped_ports = assemble_lumped_ports_3d_hp(mixed, &hc_dm, &problem.pec, &problem.lumped_ports)?;
+    let c_rad_full = assemble_radiation_abc_3d_hp(mixed, &hc_dm, &problem.pec, &problem.radiation, &mats)?;
+    let mut waveports =
+        assemble_waveports_3d_hp(mixed, &hc_dm, problem, &mats, has_pml.then_some(&pml_table), f_min, f_max)?;
+
+    let mut c_tot_r_full = RCsr::zeros(n, n);
+    for lp in &mut lumped_ports {
+        lp.b_red = reduce_real_vec(&red, &lp.b_full);
+        if lp.c_port_full.nnz() > 0 {
+            c_tot_r_full = c_tot_r_full.add_scaled(&lp.c_port_full, 1.0);
+        }
+    }
+    if c_rad_full.nnz() > 0 {
+        c_tot_r_full = c_tot_r_full.add_scaled(&c_rad_full, 1.0);
+    }
+    let c_sigma_full = assemble_sigma_damp_hp(mixed, &hc_dm, &problem.materials, &pml_cells);
+    if c_sigma_full.nnz() > 0 {
+        c_tot_r_full = c_tot_r_full.add_scaled(&c_sigma_full, 1.0);
+    }
+    let sigma_phys = domain_sigma_prop(&mixed.cell_labels, &problem.materials);
+    let has_conductive_loss = problem.materials.has_conductive_loss();
+
+    for wp in &mut waveports {
+        if let Some(ref b_c_full) = wp.b_complex_full {
+            wp.b_complex_red = Some(reduce_complex_vec_t(&red, b_c_full));
+        } else {
+            wp.b_red = reduce_real_vec(&red, &wp.b_full);
+        }
+    }
+
+    let k_tot_red = femcore::periodic::congruence(&pmat, &k_tot_full);
+    let m_tot_red = femcore::periodic::congruence(&pmat, &m_tot_full);
+    let c_tot_red = if c_tot_r_full.nnz() > 0 {
+        femcore::periodic::congruence(&pmat, &c_tot_r_full.to_complex())
+    } else {
+        CCsr::zeros(nred, nred)
+    };
+    let (k_pml_red, m_pml_red, m_phys_red, m_pml_phys_red) = if let Some((kp, mp, m_ph, m_pm_u)) = pre_pml {
+        (
+            femcore::periodic::congruence(&pmat, &kp),
+            femcore::periodic::congruence(&pmat, &mp),
+            femcore::periodic::congruence(&pmat, &m_ph).real_part(),
+            femcore::periodic::congruence(&pmat, &m_pm_u).real_part(),
+        )
+    } else {
+        (CCsr::zeros(0, 0), CCsr::zeros(0, 0), RCsr::zeros(0, 0), RCsr::zeros(0, 0))
+    };
+
+    let (n_aux, d_ruiz, terms_hat, ports, _) = equilibrate_driven_system(
+        &red,
+        n,
+        nred,
+        f0,
+        &k_tot_red,
+        &c_tot_red,
+        &m_tot_red,
+        &lumped_ports,
+        &waveports,
+        &[],
+        false,
+        true,
+    );
+    drop((k_tot_full, m_tot_full, c_tot_r_full, k_tot_red, m_tot_red, c_tot_red));
+
+    let has_loss = problem.has_loss() || mats.has_lossy_permittivity();
+    let asm = DrivenAssembly {
+        order: order as usize,
+        n,
+        nred,
+        n_aux,
+        ned: crate::cavity::Ned3::empty(order as usize),
+        red,
+        f_min,
+        f_max,
+        n_points,
+        freqs_hz: freqs_hz.clone(),
+        prom_tol,
+        max_hdm_solves,
+        strict_prom_tol,
+        seed_freqs_hz,
+        store_fields_at,
+        solver,
+        auto_ams_fallback: false,
+        init_warnings: Vec::new(),
+        ams_max_it_override: None,
+        blr_tol,
+        sweep_mode,
+        aaa_tol,
+        d_ruiz,
+        terms_hat,
+        ams_data: None,
+        ports,
+        lumped_ports,
+        lumped_elements: Vec::new(),
+        lumped_port_sources: problem.lumped_port_sources.clone(),
+        has_radiation: !problem.radiation.is_empty(),
+        waveports,
+        jj_ports: Vec::new(),
+        cell_sheet: vec![None; nc],
+        mu_inv: mats.mu_inv_0,
+        mur_phys: mats.mur_phys,
+        eps_phys_im: mats.eps_phys_im,
+        sigma_phys,
+        has_conductive_loss,
+        pml_cells,
+        pec_labels: problem.pec.clone(),
+        surface_impedance: Vec::new(),
+        sheet_2d: Vec::new(),
+        imported_potential: None,
+        temperature_field: None,
+        has_loss,
+        has_sheets: false,
+        has_non_symmetric_sheets: false,
+        has_pml,
+        is_non_symmetric: mats.is_non_symmetric,
+        k_pml_red,
+        m_pml_red,
+        m_phys_red,
+        m_pml_phys_red,
+        eps_cells: mats.eps_0,
+        excitations: Vec::new(),
+        floquet_ports: Vec::new(),
+        floquet_terms: Vec::new(),
+        symmetry_factor: problem.symmetry.power_factor(),
+        dispersive_sheet2d: None,
+        dispersive_ibc_terms: Vec::new(),
+        domain_dispersions: BTreeMap::new(),
+        dispersive_domain_terms: Vec::new(),
+        freq_dep_lumped_terms: Vec::new(),
+        has_tabulated_sparam: false,
+        has_freq_dep_lumped: false,
+    };
+    Ok(DrivenHpAssembly { hc_dm, asm })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

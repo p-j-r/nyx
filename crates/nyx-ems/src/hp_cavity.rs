@@ -1297,9 +1297,9 @@ fn rigal_gaches_complex(kc: &CCsr, mc: &CCsr, values: &[C], vectors: &[Vec<C>]) 
 
 struct HpProjUnwind(String);
 
-struct HpEigenOutput {
-    freqs: Vec<(C, usize)>,
-    vectors: Vec<Vec<C>>,
+pub(crate) struct HpEigenOutput {
+    pub freqs: Vec<(C, usize)>,
+    pub vectors: Vec<Vec<C>>,
     residuals: Vec<f64>,
     grad_leaks: Vec<f64>,
     solver_kind: &'static str,
@@ -1309,7 +1309,7 @@ struct HpEigenOutput {
     condense_log: Option<String>,
 }
 
-enum HpOperator {
+pub(crate) enum HpOperator {
     Real { kr: Csr, mr: Csr, gr: Csr, gt: Csr, s_solver: Option<DirectSolver<f64>> },
     Complex { kc: CCsr, mc: CCsr, g_red: CCsr, g_h: CCsr, s_solver: Option<DirectSolver<C>>, hermitian: bool },
 }
@@ -1634,7 +1634,7 @@ fn solve_hp_eigen_pass(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn solve_hp_modes(
+pub(crate) fn solve_hp_modes(
     op: &HpOperator,
     dc_seed_cols: &[Vec<C>],
     interior_blocks: &[Vec<usize>],
@@ -2285,6 +2285,216 @@ pub fn solve_cavity_hp(_mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Prob
         diagnostics: Some(diagnostics),
         error_budget: Some(error_budget),
         extensions: Some(SolveExtensions { hp_modes: Some(hp_modes), ..Default::default() }),
+    })
+}
+
+pub(crate) struct CavityHpAssembly {
+    pub hc_dm: HpDofMap,
+    pub bc: HpCavityConstraints,
+    pub op: HpOperator,
+    pub kc: CCsr,
+    pub mc: CCsr,
+    pub interior_blocks: Vec<Vec<usize>>,
+    pub f0: f64,
+    pub sigma: f64,
+    pub n_modes: usize,
+    pub nred: usize,
+    pub is_hermitian: bool,
+    pub is_symmetric: bool,
+    pub is_non_symmetric: bool,
+}
+
+pub(crate) fn assemble_cavity_hp_for_sens(
+    mixed: &MixedDiscretisation,
+    problem: &Problem,
+    eps_overrides: &[(usize, C)],
+) -> Result<CavityHpAssembly, String> {
+    check_ems_hp_problem(mixed.dim, problem).map_err(|e| e.to_string())?;
+    if problem.dispersive_qnm.is_some() {
+        return Err("unsupported: dispersive QNM sensitivity is not yet supported at order >= 3".into());
+    }
+    let order = problem.order as u8;
+    let Study::Cavity { n_modes, f_search } = problem.study else {
+        return Err("unsupported: assemble_cavity_hp_for_sens requires Study::Cavity".into());
+    };
+
+    let mats = MixedCellMaterials::from_problem(mixed, problem)?;
+    let (lo, hi) = mixed.bbox();
+    let size = (0..3).map(|a| hi[a] - lo[a]).fold(0.0, f64::max).max(1e-300);
+    let f0 = if f_search > 0.0 { f_search } else { C0 / (2.0 * size) };
+    let sigma = (2.0 * PI * f0 / C0).powi(2);
+
+    let pml_table = EmPmlTable::from_mixed(mixed, &problem.materials, f0, true, false);
+    if !pml_table.inactive_domains.is_empty() {
+        return Err(format!(
+            "pml domain(s) {:?} have no active absorbing directions (set x/y/z or coord='spherical'/'cylindrical')",
+            pml_table.inactive_domains
+        ));
+    }
+    let pml_cells = pml_table.pml_cells_mask();
+    let has_pml = pml_table.has_any();
+    let sigma_phys = domain_sigma_prop(&mixed.cell_labels, &problem.materials);
+    let has_conductive_loss = problem.materials.has_conductive_loss();
+    let has_override_im = eps_overrides.iter().any(|(_, z)| z.im.abs() > 1e-15);
+    let has_loss = problem.has_loss()
+        || has_override_im
+        || mats.has_lossy_permittivity()
+        || mats.eps_phys_im.any(|m| m.iter().flatten().any(|&v| v.abs() > 1e-15));
+
+    let (matches, vkey) = build_hp_periodic_matches_and_vkey(mixed, problem)?;
+    let use_real_periodic = problem.periodic.iter().all(|p| p.phase.sin().abs() < 1e-12);
+    let has_complex_mat = has_pml
+        || has_loss
+        || mats.is_non_symmetric
+        || mats.eps_0.any(|m| m.iter().flatten().any(|z| z.im.abs() > 1e-15))
+        || mats.mu_inv_0.any(|m| m.iter().flatten().any(|z| z.im.abs() > 1e-15));
+    let is_real_solve = !has_complex_mat && use_real_periodic;
+    let is_hermitian_bloch = !has_complex_mat && !use_real_periodic;
+
+    let ord_spec = build_hp_order_spec(mixed, problem, order)?;
+    let h1_dm = HpDofMap::with_vkey(mixed, HpSpace::H1, ord_spec.clone(), vkey.clone());
+    let hc_dm = HpDofMap::with_vkey(mixed, HpSpace::HCurl, ord_spec, vkey);
+
+    let bc = build_hp_cavity_constraints(mixed, &hc_dm, &h1_dm, &matches, problem, use_real_periodic)?;
+    let nred = bc.hc_red.n_reduced();
+    if n_modes < 1 || n_modes + 1 >= nred {
+        return Err("number of modes must be between 1 and the number of free dofs".into());
+    }
+
+    let nc = mixed.n_cells();
+    let (op, kc, mc) = if is_real_solve {
+        let mut inv_mu_scalar = Vec::with_capacity(nc);
+        let mut eps_scalar = Vec::with_capacity(nc);
+        let mut eps_override_map: HashMap<usize, f64> = HashMap::new();
+        for &(ci, z) in eps_overrides {
+            eps_override_map.insert(ci, z.re);
+        }
+        let mut all_iso = true;
+        for ci in 0..nc {
+            let mui = mats.mu_inv_0.get_cell(&mixed.cell_labels, ci);
+            let er_mat = match eps_override_map.get(&ci) {
+                Some(&v) => [[v, 0.0, 0.0], [0.0, v, 0.0], [0.0, 0.0, v]],
+                None => *mats.eps_phys_re.get_cell(&mixed.cell_labels, ci),
+            };
+            let mui_r = [
+                [mui[0][0].re, mui[0][1].re, mui[0][2].re],
+                [mui[1][0].re, mui[1][1].re, mui[1][2].re],
+                [mui[2][0].re, mui[2][1].re, mui[2][2].re],
+            ];
+            match (is_scalar_real_m3(&mui_r), is_scalar_real_m3(&er_mat)) {
+                (Some(ms), Some(es)) if all_iso => {
+                    inv_mu_scalar.push(ms);
+                    eps_scalar.push(es);
+                }
+                _ => {
+                    all_iso = false;
+                }
+            }
+        }
+        let (k_full, m_full) = if all_iso {
+            assemble_hcurl_3d(mixed, &hc_dm, &inv_mu_scalar, &eps_scalar)
+        } else {
+            let inv_mu_t: Vec<[[f64; 3]; 3]> = (0..nc)
+                .map(|ci| {
+                    let mui = mats.mu_inv_0.get_cell(&mixed.cell_labels, ci);
+                    [
+                        [mui[0][0].re, mui[0][1].re, mui[0][2].re],
+                        [mui[1][0].re, mui[1][1].re, mui[1][2].re],
+                        [mui[2][0].re, mui[2][1].re, mui[2][2].re],
+                    ]
+                })
+                .collect();
+            let eps_t: Vec<[[f64; 3]; 3]> = (0..nc)
+                .map(|ci| match eps_override_map.get(&ci) {
+                    Some(&v) => [[v, 0.0, 0.0], [0.0, v, 0.0], [0.0, 0.0, v]],
+                    None => *mats.eps_phys_re.get_cell(&mixed.cell_labels, ci),
+                })
+                .collect();
+            assemble_hcurl_3d_real_aniso(mixed, &hc_dm, &inv_mu_t, &eps_t)
+        };
+        let kr = congruence_real(&bc.hc_red, &k_full)?;
+        let mr = congruence_real(&bc.hc_red, &m_full)?;
+        drop((k_full, m_full));
+        let gr = extract_reduced_grad_real(&bc.g_full, &bc.hc_red, &bc.h1_red);
+        let gt = gr.transpose();
+        let s_solver = if gr.ncols() > 0 {
+            let s_mat = spmm(&gt, &spmm(&mr, &gr));
+            Some(DirectSolver::new(&s_mat, true)?)
+        } else {
+            None
+        };
+        let kc = kr.to_complex();
+        let mc = mr.to_complex();
+        (HpOperator::Real { kr, mr, gr, gt, s_solver }, kc, mc)
+    } else {
+        let omega_eps0 = (2.0 * PI * f0.max(1.0) * EPS0).max(1e-300);
+        let mut eps0_cells: Vec<C3> = (0..nc)
+            .map(|ci| {
+                let mut e0 = *mats.eps_0.get_cell(&mixed.cell_labels, ci);
+                if has_conductive_loss && !pml_cells[ci] {
+                    let sig = sigma_phys.get_cell(&mixed.cell_labels, ci);
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            e0[a][b] -= c(0.0, sig[a][b] / omega_eps0);
+                        }
+                    }
+                }
+                e0
+            })
+            .collect();
+        for &(ci, z) in eps_overrides {
+            eps0_cells[ci] =
+                [[z, c(0.0, 0.0), c(0.0, 0.0)], [c(0.0, 0.0), z, c(0.0, 0.0)], [c(0.0, 0.0), c(0.0, 0.0), z]];
+        }
+        let mu_inv0_cells: Vec<C3> = (0..nc).map(|ci| *mats.mu_inv_0.get_cell(&mixed.cell_labels, ci)).collect();
+        let (k_full, m_full) = if has_pml {
+            assemble_hcurl_3d_complex(mixed, &hc_dm, &pml_cells, 4, |ci, x| {
+                let (e_t, m_t) = pml_table.eval_3d(ci, eps0_cells[ci], mu_inv0_cells[ci], x);
+                (m_t, e_t)
+            })
+        } else {
+            assemble_hcurl_3d_complex(mixed, &hc_dm, &pml_cells, 0, |ci, _x| (mu_inv0_cells[ci], eps0_cells[ci]))
+        };
+        let kc = congruence_fast(&bc.hc_red, &k_full);
+        let mc = congruence_fast(&bc.hc_red, &m_full);
+        drop((k_full, m_full));
+        let g_red = extract_reduced_grad_complex(&bc.g_full, &bc.hc_red, &bc.h1_red);
+        let g_h = ccsr_adjoint(&g_red);
+        let s_solver = if g_red.ncols() > 0 {
+            let s_c = ccsr_mul(&g_h, &ccsr_mul(&mc, &g_red));
+            Some(DirectSolver::new(&s_c, is_hermitian_bloch)?)
+        } else {
+            None
+        };
+        let kc_copy = kc.clone();
+        let mc_copy = mc.clone();
+        (HpOperator::Complex { kc, mc, g_red, g_h, s_solver, hermitian: is_hermitian_bloch }, kc_copy, mc_copy)
+    };
+
+    let use_mixed_fp32 = problem.cavity_solver == "mixed_fp32";
+    let max_cell_order = hc_dm.spec.cell_orders.iter().copied().max().unwrap_or(order);
+    let interior_blocks = if max_cell_order >= 5 && !use_mixed_fp32 && std::env::var_os("NYX_NO_CONDENSE").is_none() {
+        collect_cell_interior_blocks_from_reduction(&hc_dm, 1, &bc.hc_red)
+    } else {
+        Vec::new()
+    };
+    let is_hermitian = is_real_solve || is_hermitian_bloch;
+    let is_symmetric = is_real_solve || (!mats.is_non_symmetric && use_real_periodic);
+
+    Ok(CavityHpAssembly {
+        hc_dm,
+        bc,
+        op,
+        kc,
+        mc,
+        interior_blocks,
+        f0,
+        sigma,
+        n_modes,
+        nred,
+        is_hermitian,
+        is_symmetric,
+        is_non_symmetric: mats.is_non_symmetric,
     })
 }
 
