@@ -9,9 +9,10 @@ Sets the active study kind, parameters, and element order of a loaded physics. F
 | Argument | Type | Required | Default | What it is |
 |---|---|---|---|---|
 | `kind` | text | yes |  | study kind |
-| `order` | integer | no |  | element order |
+| `order` | integer or text | no |  | element order (1..=8) or "auto" (omit to leave unchanged) |
 | `params` | object | no |  | study parameters |
 | `physics` | text: `dfs`, `ems`, `sms` | yes |  | the three-letter code of the physics |
+| `target_error` | number or null | no |  | optional target relative error (> 0) for order = "auto" (null clears) |
 
 Lengths are in metres and every unit is SI unless the argument says otherwise.
 

@@ -937,6 +937,11 @@ impl Engine {
         if spec.physics != id {
             return Err(Error::invalid(format!("the problem is for '{}', not '{id}'", spec.physics)));
         }
+        if let Some(te) = spec.target_error {
+            if !(te.is_finite() && te > 0.0) {
+                return Err(Error::invalid("`target_error` must be a finite positive number"));
+            }
+        }
         let resolved = crate::project::resolve_spec_param_exprs(&self.project.geometry, &spec)?;
         nyx_physics::validate_spec(p, &resolved)?;
         match self.project.spec_mut(id) {

@@ -282,6 +282,12 @@ pub struct ProblemSpec {
     /// opt-in to bypass the pre-solve error when active wave physics PML domains lack absorbing BCs
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_orphan_pml: bool,
+    /// opt-in automatic polynomial order and refinement controller (`order = "auto"`, default `false`)
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_order: bool,
+    /// optional target relative error (> 0) used when `auto_order` is enabled
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_error: Option<f64>,
 }
 
 impl Default for ProblemSpec {
@@ -299,6 +305,8 @@ impl Default for ProblemSpec {
             allow_inactive_holes: false,
             auto_pml: false,
             allow_orphan_pml: false,
+            auto_order: false,
+            target_error: None,
         }
     }
 }

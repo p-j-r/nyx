@@ -1,6 +1,6 @@
 {
   "command_count": 155,
-  "catalog_hash": "b3:46649c3cd8d6d621c36016b949fb7d0c",
+  "catalog_hash": "b3:56bbd782dc07a541448f8e3a782a79df",
   "categories": [
     "Analyses & Fields",
     "Discovery & Reference",
@@ -1516,14 +1516,14 @@
       "access": "edit",
       "summary": "Add a physics to the project",
       "description": "Adds a problem for a physics (a project loads one to three). The study defaults to the first the physics lists. For `ems` `study = \"fdtd\"`, pass a JSON-encoded `FdtdStudyConfig` string in `study_params.config_json` (`grid`, `boundaries.faces`, `sources` with `kind`: `mode_source` | `plane_wave` | `gaussian_beam` | `tfsf` | `point_dipole` and `waveform.kind`: `gaussian_pulse` | `ricker` | `continuous_wave`, `monitors` with `kind`: `field_monitor` | `flux_monitor` | `mode_monitor` | `diffraction_monitor` | `field_time_monitor`, `run_time_s`, `dispersive_domains`, `resonance_finder`; see `docs/FDTD.md`).",
-      "signature": "add_physics(physics: text: `dfs`, `ems`, `sms`, [order: integer], [study: text], [study_params: object])",
+      "signature": "add_physics(physics: text: `dfs`, `ems`, `sms`, [order: integer or text], [study: text], [study_params: object], [target_error: number])",
       "arguments": [
         {
           "name": "order",
-          "type": "integer",
+          "type": "integer or text",
           "required": false,
           "default": null,
-          "description": "element order, default 1"
+          "description": "element order (1..=8) or \"auto\" (automatic order/refinement selection), default 1"
         },
         {
           "name": "physics",
@@ -1545,6 +1545,13 @@
           "required": false,
           "default": null,
           "description": "study parameters"
+        },
+        {
+          "name": "target_error",
+          "type": "number",
+          "required": false,
+          "default": null,
+          "description": "optional target relative error (> 0) for order = \"auto\""
         }
       ],
       "example": "{\"cmd\":\"add_physics\",\"args\":{\"physics\":\"dfs\"}}",
@@ -7875,7 +7882,7 @@
       "access": "edit",
       "summary": "Set the study of a physics",
       "description": "Sets the active study kind, parameters, and element order of a loaded physics. For `ems` `kind = \"fdtd\"`, pass a JSON-encoded `FdtdStudyConfig` string in `params.config_json` (top-level keys `run_time_s`, `max_steps`, `courant`, `shutoff_energy_ratio`, `grid`, `boundaries`, `sources`, `monitors`, `dispersive_domains`, `resonance_finder`, with `sources[].kind` in `mode_source` | `plane_wave` | `gaussian_beam` | `tfsf` | `point_dipole` and `monitors[].kind` in `field_monitor` | `flux_monitor` | `mode_monitor` | `diffraction_monitor` | `field_time_monitor`; see `docs/FDTD.md`).",
-      "signature": "set_study(kind: text, physics: text: `dfs`, `ems`, `sms`, [order: integer], [params: object])",
+      "signature": "set_study(kind: text, physics: text: `dfs`, `ems`, `sms`, [order: integer or text], [params: object], [target_error: number or null])",
       "arguments": [
         {
           "name": "kind",
@@ -7886,10 +7893,10 @@
         },
         {
           "name": "order",
-          "type": "integer",
+          "type": "integer or text",
           "required": false,
           "default": null,
-          "description": "element order"
+          "description": "element order (1..=8) or \"auto\" (omit to leave unchanged)"
         },
         {
           "name": "params",
@@ -7904,6 +7911,13 @@
           "required": true,
           "default": null,
           "description": "the three-letter code of the physics"
+        },
+        {
+          "name": "target_error",
+          "type": "number or null",
+          "required": false,
+          "default": null,
+          "description": "optional target relative error (> 0) for order = \"auto\" (null clears)"
         }
       ],
       "example": "{\"cmd\":\"set_study\",\"args\":{\"kind\":\"<kind>\",\"physics\":\"dfs\"}}",
