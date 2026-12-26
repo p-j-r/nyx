@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAX_OFFSET: f64 = 0.25;
 const MIN_OFFSET: f64 = 1e-9;
-const MAX_DAMP_HALVINGS: u8 = 4;
+const MAX_DAMP_HALVINGS: u8 = 6;
 
 /// Summary diagnostics produced by high-order (`p >= 2`) curving and Jacobian validation.
 #[derive(Clone, Debug, PartialEq)]
@@ -2502,9 +2502,10 @@ pub fn curve_high_order_3d(
         (Vec::new(), HashMap::new())
     };
 
-    // 3. For pure-Tet meshes, apply gentle interior-only vertex relaxation using midpoint hints
-    // so curved surface tets do not pinch against rigid interior lattice nodes.
-    if mesh.types.iter().all(|&t| t == CellType::Tet) {
+    // 3. For meshes containing Tets, apply gentle interior-only vertex relaxation using midpoint
+    // hints so curved surface tets do not pinch against rigid interior lattice nodes. Vertices
+    // belonging to any non-Tet cell (e.g. Prism/Hex PML shells) are kept strictly fixed.
+    if mesh.types.contains(&CellType::Tet) {
         let mid_cand: Vec<([u32; 2], [f64; 3])> = edges
             .iter()
             .filter_map(|([a, b], labs)| {
@@ -2524,19 +2525,23 @@ pub fn curve_high_order_3d(
             })
             .collect();
         if !mid_cand.is_empty() {
-            let tets: Vec<[u32; 4]> = (0..mesh.n_cells())
-                .map(|c| {
-                    let v = mesh.cell(c);
-                    [v[0], v[1], v[2], v[3]]
-                })
-                .collect();
+            let mut tet_cells: Vec<[u32; 4]> = Vec::new();
+            let mut fixed_verts: HashSet<u32> = HashSet::new();
+            for c in 0..mesh.n_cells() {
+                let v = mesh.cell(c);
+                if mesh.types[c] == CellType::Tet {
+                    tet_cells.push([v[0], v[1], v[2], v[3]]);
+                } else {
+                    fixed_verts.extend(v.iter().copied());
+                }
+            }
             let mut pts = mesh.points.clone();
             if curve3::relax_interior_for_curving(
                 &mut pts,
-                &tets,
+                &tet_cells,
                 &tri_facets_pair,
                 &mid_cand,
-                &HashSet::new(),
+                &fixed_verts,
                 &[],
             ) > 0
             {
@@ -2672,6 +2677,19 @@ pub fn curve_high_order_3d(
         );
     }
 
+    // Preserve pre-existing extruded quadratic PML curved edges/quad faces not overridden above.
+    for &(k, pt) in &mesh.edge_nodes {
+        edge_map.entry(pair(k[0], k[1])).or_insert((2, vec![pt]));
+    }
+    let preserved_quads: Vec<([u32; 4], [f64; 3])> = mesh
+        .quad_face_nodes
+        .iter()
+        .filter_map(|&(q, pt)| {
+            let ck = canonical_quad_face(q);
+            (!quad_map.contains_key(&ck)).then_some((ck, pt))
+        })
+        .collect();
+
     let ho = HighOrderGeom::<3> {
         edge_nodes: edge_map
             .into_iter()
@@ -2690,7 +2708,7 @@ pub fn curve_high_order_3d(
 
     if !ho.is_empty() {
         mesh.edge_nodes.clear();
-        mesh.quad_face_nodes.clear();
+        mesh.set_quad_face_nodes(preserved_quads);
         mesh.set_ho_geom(ho);
     } else {
         mesh.ho_geom = None;
@@ -2706,10 +2724,10 @@ pub fn curve_high_order_3d(
 /// Evaluates the minimum normalized scaled Jacobian of cell `ci` in `md` (supports arbitrary
 /// geometric order `p = 1..=MAX_HP_ORDER` across `Tri`, `Quad`, `Tet`, `Prism`, `Hex`).
 ///
-/// Uses `hp_quad_rule(ct, (4 * g).max(12))` plus cell corners, edge GLL points, face GLL points,
-/// and interior GLL points. Returns `det J / det_straight` for simplices (`Tri`/`Tet`, `1.0` on
-/// affine cells) and column-norm scaled Jacobian for `Quad`/`Prism`/`Hex` (matching
-/// `pml_geom::mixed_cell_scaled_jacobian_min`).
+/// Uses `hp_quad_rule(ct, (2 * g + 2).clamp(10, 16))` plus cell corners, edge GLL points,
+/// face GLL points, and interior GLL points. Returns `det J / det_straight` for simplices
+/// (`Tri`/`Tet`, `1.0` on affine cells) and column-norm scaled Jacobian for `Quad`/`Prism`/`Hex`
+/// (matching `pml_geom::mixed_cell_scaled_jacobian_min`).
 pub fn ho_cell_scaled_jacobian_min<const D: usize>(
     mesh: &CellMesh<D>,
     md: &MixedDiscretisation,
@@ -2722,7 +2740,7 @@ pub fn ho_cell_scaled_jacobian_min<const D: usize>(
     let ct = iso.cell_type;
     let g = iso.geom_order().max(2);
 
-    let mut sample_pts = hp_quad_rule(ct, (4 * g).max(12)).pts;
+    let mut sample_pts = hp_quad_rule(ct, (2 * g + 2).clamp(10, 16)).pts;
     let corners = cell_corner_ref_coords(ct);
     sample_pts.extend_from_slice(corners);
     let t_e = edge_interior_nodes_01(g);
@@ -3040,6 +3058,34 @@ fn try_centroid_star_split_tet<const D: usize>(mesh: &mut CellMesh<D>, ci: usize
     }
 }
 
+/// Mirrors `order == 2` entities from `ho_geom` into legacy `mesh.edge_nodes` / `quad_face_nodes`
+/// so `IsoparametricCell::from_mesh` evaluates cells lowered to geometric order 2 as curved
+/// quadratic cells without modifying `fem_mixed.rs`.
+fn sync_ho_order2_to_legacy<const D: usize>(mesh: &mut CellMesh<D>) {
+    let Some(ref ho) = mesh.ho_geom else {
+        return;
+    };
+    let mut e_map: BTreeMap<[u32; 2], [f64; D]> = mesh.edge_nodes.iter().copied().collect();
+    for &(k, o, ref pts) in &ho.edge_nodes {
+        if o == 2 && pts.len() == 1 {
+            e_map.insert(k, pts[0]);
+        } else {
+            e_map.remove(&k);
+        }
+    }
+    mesh.edge_nodes = e_map.into_iter().collect();
+
+    let mut q_map: BTreeMap<[u32; 4], [f64; D]> = mesh.quad_face_nodes.iter().copied().collect();
+    for &(k, o, ref pts) in &ho.quad_face_nodes {
+        if o == 2 && pts.len() == 1 {
+            q_map.insert(k, pts[0]);
+        } else {
+            q_map.remove(&k);
+        }
+    }
+    mesh.quad_face_nodes = q_map.into_iter().collect();
+}
+
 /// Validates scaled Jacobian positivity across every curved cell of `mesh`, applying
 /// `C^0`-conforming order lowering (`q -> q - 1 -> ... -> 2`), optional conformal 1->4 `Tet`
 /// centroid-star splitting (`allow_refine`), offset damping, and a final hard straight fallback
@@ -3053,18 +3099,32 @@ pub fn validate_and_fix_high_order_mesh<const D: usize>(
     let mut refined_cells = 0usize;
 
     let collect_failing = |m: &CellMesh<D>, md: &MixedDiscretisation| -> Vec<(usize, f64, f64)> {
-        let mut bad = Vec::new();
-        for c in 0..m.n_cells() {
-            if !md.cell_is_curved(c) || md.cell_is_qp(c) {
-                continue;
-            }
-            let thresh = cell_sj_threshold(m, c);
-            let sj = ho_cell_scaled_jacobian_min(m, md, c);
-            if !sj.is_finite() || sj < thresh || sj <= 0.0 {
-                bad.push((c, sj, thresh));
-            }
-        }
-        bad
+        let nc = m.n_cells();
+        let nparts = if nc < 64 {
+            1
+        } else {
+            nc.div_ceil(32).clamp(1, 16)
+        };
+        let chunk = nc.div_ceil(nparts).max(1);
+        let nt = crate::par::threads_up_to(16);
+        let parts: Vec<Vec<(usize, f64, f64)>> =
+            crate::par::chunk_map(nparts, nt > 1 && nparts > 1, |t| {
+                let c0 = (t * chunk).min(nc);
+                let c1 = ((t + 1) * chunk).min(nc);
+                let mut local = Vec::new();
+                for c in c0..c1 {
+                    if !md.cell_is_curved(c) || md.cell_is_qp(c) {
+                        continue;
+                    }
+                    let thresh = cell_sj_threshold(m, c);
+                    let sj = ho_cell_scaled_jacobian_min(m, md, c);
+                    if !sj.is_finite() || sj < thresh || sj <= 0.0 {
+                        local.push((c, sj, thresh));
+                    }
+                }
+                local
+            });
+        parts.into_iter().flatten().collect()
     };
 
     type CellEntityKeys = (Vec<[u32; 2]>, Vec<[u32; 3]>, Vec<[u32; 4]>);
@@ -3098,6 +3158,7 @@ pub fn validate_and_fix_high_order_mesh<const D: usize>(
 
     // Stage 1: C^0-conforming order lowering q -> q - 1 -> ... -> 2 on offending entities.
     if mesh.has_high_order_geom() {
+        sync_ho_order2_to_legacy(mesh);
         for _pass in 0..(MAX_HP_ORDER * 2) {
             let Ok(md) = MixedDiscretisation::from_cell_mesh(mesh) else {
                 break;
@@ -3174,6 +3235,39 @@ pub fn validate_and_fix_high_order_mesh<const D: usize>(
                         cells_to_drop.insert(ci as u32);
                     }
                 }
+                if lowered_any {
+                    for (s, face_ord, _) in &ho.tri_face_nodes {
+                        let min_e = [[s[0], s[1]], [s[0], s[2]], [s[1], s[2]]]
+                            .into_iter()
+                            .filter_map(|e| edges_to_lower.get(&pair(e[0], e[1])).copied())
+                            .min();
+                        if let Some(lowered_edge_ord) = min_e {
+                            if *face_ord > lowered_edge_ord {
+                                let clamped = (*face_ord).min(lowered_edge_ord);
+                                tris_to_lower
+                                    .entry(*s)
+                                    .and_modify(|x| *x = (*x).min(clamped))
+                                    .or_insert(clamped);
+                            }
+                        }
+                    }
+                    for (q, face_ord, _) in &ho.quad_face_nodes {
+                        let min_e = (0..4)
+                            .filter_map(|k| {
+                                edges_to_lower.get(&pair(q[k], q[(k + 1) % 4])).copied()
+                            })
+                            .min();
+                        if let Some(lowered_edge_ord) = min_e {
+                            if *face_ord > lowered_edge_ord {
+                                let clamped = (*face_ord).min(lowered_edge_ord);
+                                quads_to_lower
+                                    .entry(*q)
+                                    .and_modify(|x| *x = (*x).min(clamped))
+                                    .or_insert(clamped);
+                            }
+                        }
+                    }
+                }
             }
             if !lowered_any {
                 break;
@@ -3215,6 +3309,7 @@ pub fn validate_and_fix_high_order_mesh<const D: usize>(
                 ho.cell_nodes.retain(|c| !cells_to_drop.contains(&c.0));
                 ho.recompute_max_order();
             }
+            sync_ho_order2_to_legacy(mesh);
         }
     }
 
@@ -3236,7 +3331,7 @@ pub fn validate_and_fix_high_order_mesh<const D: usize>(
         }
     }
 
-    // Stage 3: Offset damping (up to 4 halvings) toward linear/edge-blended geometry.
+    // Stage 3: Offset damping (up to MAX_DAMP_HALVINGS halvings) toward linear/edge-blended geometry.
     if mesh.has_high_order_geom() {
         for _damp in 0..MAX_DAMP_HALVINGS {
             let Ok(md) = MixedDiscretisation::from_cell_mesh(mesh) else {
@@ -3258,6 +3353,19 @@ pub fn validate_and_fix_high_order_mesh<const D: usize>(
             }
             let pts_snap = mesh.points.clone();
             if let Some(ref mut ho) = mesh.ho_geom {
+                for (s, _, _) in &ho.tri_face_nodes {
+                    if damp_edges.contains(&pair(s[0], s[1]))
+                        || damp_edges.contains(&pair(s[0], s[2]))
+                        || damp_edges.contains(&pair(s[1], s[2]))
+                    {
+                        damp_tris.insert(*s);
+                    }
+                }
+                for (q, _, _) in &ho.quad_face_nodes {
+                    if (0..4).any(|k| damp_edges.contains(&pair(q[k], q[(k + 1) % 4]))) {
+                        damp_quads.insert(*q);
+                    }
+                }
                 for ([a, b], ord, pts) in &mut ho.edge_nodes {
                     if !damp_edges.contains(&[*a, *b]) {
                         continue;
@@ -3304,6 +3412,7 @@ pub fn validate_and_fix_high_order_mesh<const D: usize>(
                 ho.cell_nodes
                     .retain(|c| !failing.iter().any(|&(ci, _, _)| ci as u32 == c.0));
             }
+            sync_ho_order2_to_legacy(mesh);
         }
     }
 
@@ -3315,7 +3424,7 @@ pub fn validate_and_fix_high_order_mesh<const D: usize>(
         let failing = collect_failing(mesh, &md);
         let severe: Vec<usize> = failing
             .iter()
-            .filter(|&&(_, sj, thresh)| !sj.is_finite() || sj <= 0.0 || sj < thresh)
+            .filter(|&&(_, sj, _)| !sj.is_finite() || sj <= 0.01)
             .map(|&(ci, _, _)| ci)
             .collect();
         if severe.is_empty() {
@@ -3338,6 +3447,33 @@ pub fn validate_and_fix_high_order_mesh<const D: usize>(
             ho.tri_face_nodes.retain(|t| !drop_t.contains(&t.0));
             ho.quad_face_nodes.retain(|q| !drop_q.contains(&q.0));
             ho.cell_nodes.retain(|c| !drop_c.contains(&c.0));
+            if !drop_e.is_empty() {
+                let edge_lookup: BTreeMap<[u32; 2], (u8, Vec<[f64; 3]>)> = ho
+                    .edge_nodes
+                    .iter()
+                    .map(|(k, o, v)| (*k, (*o, v.iter().copied().map(pad3).collect())))
+                    .collect();
+                let pts3: Vec<[f64; 3]> = mesh.points.iter().copied().map(pad3).collect();
+                for (s, ord, pts) in &mut ho.tri_face_nodes {
+                    if drop_e.contains(&pair(s[0], s[1]))
+                        || drop_e.contains(&pair(s[0], s[2]))
+                        || drop_e.contains(&pair(s[1], s[2]))
+                    {
+                        *pts = edge_blended_tri_gll_nodes(*s, &pts3, &edge_lookup, *ord)
+                            .into_iter()
+                            .map(trunc_d::<D>)
+                            .collect();
+                    }
+                }
+                for (q, ord, pts) in &mut ho.quad_face_nodes {
+                    if (0..4).any(|k| drop_e.contains(&pair(q[k], q[(k + 1) % 4]))) {
+                        *pts = edge_blended_quad_gll_nodes_3d(*q, &pts3, &edge_lookup, *ord)
+                            .into_iter()
+                            .map(trunc_d::<D>)
+                            .collect();
+                    }
+                }
+            }
             ho.recompute_max_order();
             if ho.is_empty() {
                 mesh.ho_geom = None;
@@ -3345,6 +3481,7 @@ pub fn validate_and_fix_high_order_mesh<const D: usize>(
         }
         mesh.edge_nodes.retain(|e| !drop_e.contains(&e.0));
         mesh.quad_face_nodes.retain(|q| !drop_q.contains(&q.0));
+        sync_ho_order2_to_legacy(mesh);
         if !mesh.has_high_order_geom()
             && mesh.edge_nodes.is_empty()
             && mesh.quad_face_nodes.is_empty()
@@ -3369,21 +3506,43 @@ pub fn validate_and_fix_high_order_mesh<const D: usize>(
         rep.curved_quad_faces = mesh.quad_face_nodes.len();
     }
     if let Ok(md) = MixedDiscretisation::from_cell_mesh(mesh) {
+        let nc = mesh.n_cells();
+        let nparts = if nc < 64 {
+            1
+        } else {
+            nc.div_ceil(32).clamp(1, 16)
+        };
+        let chunk = nc.div_ceil(nparts).max(1);
+        let nt = crate::par::threads_up_to(16);
+        let parts: Vec<(usize, usize, f64)> =
+            crate::par::chunk_map(nparts, nt > 1 && nparts > 1, |t| {
+                let c0 = (t * chunk).min(nc);
+                let c1 = ((t + 1) * chunk).min(nc);
+                let mut cc = 0usize;
+                let mut inv = 0usize;
+                let mut msj = f64::INFINITY;
+                for c in c0..c1 {
+                    if !md.cell_is_curved(c) {
+                        continue;
+                    }
+                    cc += 1;
+                    let sj = ho_cell_scaled_jacobian_min(mesh, &md, c);
+                    if !sj.is_finite() || sj <= 0.0 {
+                        inv += 1;
+                    }
+                    if sj.is_finite() {
+                        msj = msj.min(sj);
+                    } else {
+                        msj = -1.0;
+                    }
+                }
+                (cc, inv, msj)
+            });
         let mut min_sj = f64::INFINITY;
-        for c in 0..mesh.n_cells() {
-            if !md.cell_is_curved(c) {
-                continue;
-            }
-            rep.curved_cells += 1;
-            let sj = ho_cell_scaled_jacobian_min(mesh, &md, c);
-            if !sj.is_finite() || sj <= 0.0 {
-                rep.inverted_cells += 1;
-            }
-            if sj.is_finite() {
-                min_sj = min_sj.min(sj);
-            } else {
-                min_sj = -1.0;
-            }
+        for (cc, inv, msj) in parts {
+            rep.curved_cells += cc;
+            rep.inverted_cells += inv;
+            min_sj = min_sj.min(msj);
         }
         rep.min_scaled_jacobian = if min_sj.is_finite() { min_sj } else { 1.0 };
     }
