@@ -52,7 +52,7 @@ pub fn is_supported_hp_order(order: u8) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct OrientKey {
+pub(crate) struct OrientKey {
     ct: CellType,
     edge_signs: [i8; 12],
     tri_perms: [u8; 4],
@@ -60,7 +60,7 @@ struct OrientKey {
 }
 
 impl OrientKey {
-    fn new(ct: CellType, orient: &CellOrientation) -> Self {
+    pub(crate) fn new(ct: CellType, orient: &CellOrientation) -> Self {
         let ne = cell_local_edges(ct).len();
         let ntf = cell_local_tri_faces(ct).len();
         let nqf = cell_local_quad_faces(ct).len();
@@ -73,34 +73,34 @@ impl OrientKey {
         Self { ct, edge_signs, tri_perms, quad_dihedrals }
     }
 
-    fn orientation(&self) -> CellOrientation {
+    pub(crate) fn orientation(&self) -> CellOrientation {
         CellOrientation { edge_signs: self.edge_signs, tri_perms: self.tri_perms, quad_dihedrals: self.quad_dihedrals }
     }
 }
 
-struct P2EvalTable {
-    n_p2: usize,
-    nloc_hp: usize,
+pub(crate) struct P2EvalTable {
+    pub(crate) n_p2: usize,
+    pub(crate) nloc_hp: usize,
     /// Row-major `[p2_node * nloc_hp + hp_local_dof]`.
-    vals: Vec<f64>,
+    pub(crate) vals: Vec<f64>,
     /// Row-major `[p2_node * nloc_hp + hp_local_dof]`, populated only when requested for statics.
-    grads: Vec<[f64; 3]>,
+    pub(crate) grads: Vec<[f64; 3]>,
 }
 
-struct P2PlotSampler {
-    cell_slots: Vec<usize>,
-    tables: Vec<P2EvalTable>,
-    p2_dm: MixedLagrangeDofMap,
-    stride: usize,
-    active_cell: Vec<bool>,
+pub(crate) struct P2PlotSampler {
+    pub(crate) cell_slots: Vec<usize>,
+    pub(crate) tables: Vec<P2EvalTable>,
+    pub(crate) p2_dm: MixedLagrangeDofMap,
+    pub(crate) stride: usize,
+    pub(crate) active_cell: Vec<bool>,
 }
 
 impl P2PlotSampler {
-    fn new(mixed: &MixedDiscretisation, hp_dm: &HpDofMap, order: u8, inactive: &[i32]) -> Self {
+    pub(crate) fn new(mixed: &MixedDiscretisation, hp_dm: &HpDofMap, order: u8, inactive: &[i32]) -> Self {
         Self::new_inner(mixed, hp_dm, order, inactive, false)
     }
 
-    fn new_with_grads(mixed: &MixedDiscretisation, hp_dm: &HpDofMap, order: u8, inactive: &[i32]) -> Self {
+    pub(crate) fn new_with_grads(mixed: &MixedDiscretisation, hp_dm: &HpDofMap, order: u8, inactive: &[i32]) -> Self {
         Self::new_inner(mixed, hp_dm, order, inactive, true)
     }
 
@@ -147,7 +147,7 @@ impl P2PlotSampler {
         Self { cell_slots, tables, p2_dm, stride, active_cell }
     }
 
-    fn avg_to_p2_nodal(&self, cell_arr: &[f64]) -> Vec<f64> {
+    pub(crate) fn avg_to_p2_nodal(&self, cell_arr: &[f64]) -> Vec<f64> {
         let p2_n1 = self.p2_dm.n_dofs;
         let nc = self.cell_slots.len();
         let mut sum_act = vec![0.0; p2_n1];
@@ -549,7 +549,7 @@ impl P2PlotSampler {
     }
 }
 
-fn push_interleaved_shares_real(
+pub(crate) fn push_interleaved_shares_real(
     m1_l2: &Csr,
     n1: usize,
     u_hp: &[f64],
@@ -684,17 +684,17 @@ fn collect_fixed_dofs_and_values_interleaved(
     (fixed, fixed_vals, has_bc_fixed)
 }
 
-enum HpTempField {
+pub(crate) enum HpTempField {
     Uniform(f64),
     PerCell(Vec<f64>),
     NodalHp(Vec<f64>),
     NodalP2 { values: Vec<f64>, p2_dm: MixedLagrangeDofMap },
 }
 
-struct HpThermal {
-    alpha: Vec<M3>,
-    field: HpTempField,
-    t_ref: f64,
+pub(crate) struct HpThermal {
+    pub(crate) alpha: Vec<M3>,
+    pub(crate) field: HpTempField,
+    pub(crate) t_ref: f64,
 }
 
 fn resolve_hp_thermal(
@@ -702,15 +702,20 @@ fn resolve_hp_thermal(
     dof_map: &HpDofMap,
     spec: &Problem,
 ) -> Result<Option<HpThermal>, String> {
+    resolve_hp_thermal_with_inactive(mixed, dof_map, spec, &spec.inactive)
+}
+
+pub(crate) fn resolve_hp_thermal_with_inactive(
+    mixed: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    spec: &Problem,
+    inactive: &[i32],
+) -> Result<Option<HpThermal>, String> {
     let Some(th) = &spec.thermal else {
         return Ok(None);
     };
-    let alpha: Vec<M3> = spec.materials.cell_tensor_skipping_labels(
-        &mixed.cell_labels,
-        TensorKind::Expansion,
-        Some(0.0),
-        &spec.inactive,
-    )?;
+    let alpha: Vec<M3> =
+        spec.materials.cell_tensor_skipping_labels(&mixed.cell_labels, TensorKind::Expansion, Some(0.0), inactive)?;
     let nc = mixed.n_cells();
     let nv = mixed.n_points();
     let field = match &th.source {
@@ -754,7 +759,7 @@ fn resolve_hp_thermal(
     Ok(Some(HpThermal { alpha, field, t_ref: th.t_ref }))
 }
 
-fn build_facet_parent_cell_map(
+pub(crate) fn build_facet_parent_cell_map(
     mixed: &MixedDiscretisation,
     inactive: &[i32],
 ) -> (HashMap<[u32; 3], usize>, HashMap<[u32; 4], usize>) {
@@ -776,7 +781,7 @@ fn build_facet_parent_cell_map(
     (tri_map, quad_map)
 }
 
-fn facet_ref_point_and_tangents(
+pub(crate) fn facet_ref_point_and_tangents(
     mixed: &MixedDiscretisation,
     parent_c: usize,
     ft: FacetType,
@@ -832,10 +837,21 @@ fn add_load_bcs_hp(
     spec: &Problem,
     f: &mut [f64],
 ) -> Result<(), String> {
+    add_load_bcs_hp_with_inactive(mixed, dof_map, order, spec, &spec.inactive, f)
+}
+
+pub(crate) fn add_load_bcs_hp_with_inactive(
+    mixed: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    order: u8,
+    spec: &Problem,
+    inactive: &[i32],
+    f: &mut [f64],
+) -> Result<(), String> {
     if !spec.bcs.iter().any(|b| b.kind.is_load()) {
         return Ok(());
     }
-    let (tri_map, quad_map) = build_facet_parent_cell_map(mixed, &spec.inactive);
+    let (tri_map, quad_map) = build_facet_parent_cell_map(mixed, inactive);
     let mut sn = Vec::new();
     let mut sdn = Vec::new();
     let mut vals = Vec::new();
@@ -927,7 +943,7 @@ struct ThermalQuadEval {
     grads: Vec<[f64; 3]>,
 }
 
-fn add_thermal_load_hp(
+pub(crate) fn add_thermal_load_hp(
     mixed: &MixedDiscretisation,
     dof_map: &HpDofMap,
     order: u8,
@@ -2412,9 +2428,6 @@ mod tests {
         let mut p_stat_rbr = p_stat.clone();
         p_stat_rbr.rigid_body_removal = true;
         assert!(matches!(run_prepared(&prep3, &p_stat_rbr, &Progress::new()), Err(Error::Unsupported(_))));
-        let mut p_stat_piezo = p_stat.clone();
-        p_stat_piezo.piezoelectric = crate::problem::PiezoMode::On;
-        assert!(matches!(run_prepared(&prep3, &p_stat_piezo, &Progress::new()), Err(Error::Unsupported(_))));
         let mut p_stat_pml = p_stat.clone();
         p_stat_pml.materials.pml.insert(1, Pml::auto_cartesian(PmlDir::Off, PmlDir::Off, PmlDir::Plus));
         assert!(matches!(run_prepared(&prep3, &p_stat_pml, &Progress::new()), Err(Error::Unsupported(_))));
