@@ -14,6 +14,10 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
 /// One finished worker run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Row {
@@ -26,6 +30,9 @@ pub struct Row {
     pub peak_working_set: u64,
     pub peak_commit: u64,
     pub seconds: f64,
+    /// highest polynomial order of the solved chain (`0` when absent in legacy history rows)
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub order: u8,
 }
 
 /// An estimate with its basis.
@@ -66,13 +73,36 @@ fn fit(points: &[(f64, f64)]) -> Option<(f64, f64)> {
     Some((my - p * mx, p))
 }
 
+/// Selects history rows for `chain` / `dim`, preferring exact `order == target_order` rows
+/// when `target_order >= 3` and at least two distinct sizes exist at that order.
+fn select_rows_for_order<'a>(rows: &'a [Row], chain: &str, dim: u8, target_order: u8) -> Vec<&'a Row> {
+    let base: Vec<&Row> =
+        rows.iter().filter(|r| r.chain == chain && r.dim == dim && r.cells > 0 && r.peak_working_set > 0).collect();
+    if target_order >= 3 {
+        let exact: Vec<&Row> = base.iter().copied().filter(|r| r.order == target_order).collect();
+        if exact.len() >= 2 {
+            let (lo, hi) = exact
+                .iter()
+                .fold((f64::INFINITY, 0.0_f64), |(lo, hi), r| (lo.min(r.cells as f64), hi.max(r.cells as f64)));
+            if lo > 0.0 && hi / lo >= 1.4 {
+                return exact;
+            }
+        }
+    }
+    base
+}
+
 /// The estimate for a solve of `chain` in `dim` dimensions on `cells` cells from `rows`, or `None` when the rows do not support one.
 pub fn estimate(rows: &[Row], chain: &str, dim: u8, cells: u64) -> Option<Estimate> {
+    estimate_for_order(rows, chain, dim, cells, 0)
+}
+
+/// Like [`estimate`], preferring history rows matching `target_order` when `target_order >= 3` before falling back to other orders on the same chain.
+pub fn estimate_for_order(rows: &[Row], chain: &str, dim: u8, cells: u64, target_order: u8) -> Option<Estimate> {
     if cells == 0 {
         return None;
     }
-    let same: Vec<&Row> =
-        rows.iter().filter(|r| r.chain == chain && r.dim == dim && r.cells > 0 && r.peak_working_set > 0).collect();
+    let same = select_rows_for_order(rows, chain, dim, target_order);
     let mem: Vec<(f64, f64)> = same.iter().map(|r| (r.cells as f64, r.peak_working_set as f64)).collect();
     let (_, p) = fit(&mem)?;
     // a fit through noise can have a silly exponent; memory of a sparse solver follows physical dimension bounds
@@ -108,10 +138,21 @@ pub fn estimate(rows: &[Row], chain: &str, dim: u8, cells: u64) -> Option<Estima
 /// Uses `max_observed_peak_ws * 1.25` (`extrapolated: false`) so `shared_queue` can unlock multi-slot concurrency
 /// immediately after the first scout solve completes, without changing [`estimate`]'s two-size power-law rule.
 pub fn estimate_same_band(rows: &[Row], chain: &str, dim: u8, cells: u64) -> Option<Estimate> {
+    estimate_same_band_for_order(rows, chain, dim, cells, 0)
+}
+
+/// Like [`estimate_same_band`], preferring history rows matching `target_order` when `target_order >= 3`.
+pub fn estimate_same_band_for_order(
+    rows: &[Row],
+    chain: &str,
+    dim: u8,
+    cells: u64,
+    target_order: u8,
+) -> Option<Estimate> {
     if cells == 0 {
         return None;
     }
-    let matches: Vec<&Row> = rows
+    let base: Vec<&Row> = rows
         .iter()
         .filter(|r| {
             r.chain == chain
@@ -121,9 +162,19 @@ pub fn estimate_same_band(rows: &[Row], chain: &str, dim: u8, cells: u64) -> Opt
                 && (0.85..=1.25).contains(&(r.cells as f64 / cells as f64))
         })
         .collect();
-    if matches.is_empty() {
+    if base.is_empty() {
         return None;
     }
+    let matches: Vec<&Row> = if target_order >= 3 {
+        let exact: Vec<&Row> = base.iter().copied().filter(|r| r.order == target_order).collect();
+        if !exact.is_empty() {
+            exact
+        } else {
+            base
+        }
+    } else {
+        base
+    };
     let max_ws = matches.iter().map(|r| r.peak_working_set).max()?;
     let pos_secs: Vec<f64> = matches.iter().filter(|r| r.seconds > 0.0).map(|r| r.seconds).collect();
     let seconds = if pos_secs.is_empty() { None } else { Some(pos_secs.iter().sum::<f64>() / pos_secs.len() as f64) };
@@ -139,7 +190,29 @@ pub fn estimate_same_band(rows: &[Row], chain: &str, dim: u8, cells: u64) -> Opt
 
 /// Power-law estimate first, falling back to tight same-band lookup for queue admission.
 pub fn estimate_for_queue(rows: &[Row], chain: &str, dim: u8, cells: u64) -> Option<Estimate> {
-    estimate(rows, chain, dim, cells).or_else(|| estimate_same_band(rows, chain, dim, cells))
+    estimate_for_queue_for_order(rows, chain, dim, cells, 0)
+}
+
+/// Like [`estimate_for_queue`], preferring exact `target_order` rows (power-law or same-band) when `target_order >= 3`.
+pub fn estimate_for_queue_for_order(
+    rows: &[Row],
+    chain: &str,
+    dim: u8,
+    cells: u64,
+    target_order: u8,
+) -> Option<Estimate> {
+    if target_order >= 3 {
+        let exact_only: Vec<Row> = rows.iter().filter(|r| r.order == target_order).cloned().collect();
+        if !exact_only.is_empty() {
+            if let Some(est) = estimate_for_order(&exact_only, chain, dim, cells, target_order)
+                .or_else(|| estimate_same_band_for_order(&exact_only, chain, dim, cells, target_order))
+            {
+                return Some(est);
+            }
+        }
+    }
+    estimate_for_order(rows, chain, dim, cells, target_order)
+        .or_else(|| estimate_same_band_for_order(rows, chain, dim, cells, target_order))
 }
 
 /// What the writer thread of a history is asked to do.
@@ -268,12 +341,20 @@ impl History {
         estimate(&self.rows.lock().expect("history"), chain, dim, cells)
     }
 
+    pub fn estimate_for_order(&self, chain: &str, dim: u8, cells: u64, target_order: u8) -> Option<Estimate> {
+        estimate_for_order(&self.rows.lock().expect("history"), chain, dim, cells, target_order)
+    }
+
     pub fn estimate_same_band(&self, chain: &str, dim: u8, cells: u64) -> Option<Estimate> {
         estimate_same_band(&self.rows.lock().expect("history"), chain, dim, cells)
     }
 
     pub fn estimate_for_queue(&self, chain: &str, dim: u8, cells: u64) -> Option<Estimate> {
         estimate_for_queue(&self.rows.lock().expect("history"), chain, dim, cells)
+    }
+
+    pub fn estimate_for_queue_for_order(&self, chain: &str, dim: u8, cells: u64, target_order: u8) -> Option<Estimate> {
+        estimate_for_queue_for_order(&self.rows.lock().expect("history"), chain, dim, cells, target_order)
     }
 }
 
@@ -370,7 +451,7 @@ fn estimate_target_cold_start(
     n_c: usize,
     is_simplex: bool,
 ) -> ColdStartEstimate {
-    let ord = (spec.order.max(1) as usize).clamp(1, 6);
+    let ord = (spec.order.max(1) as usize).clamp(1, 8);
     let scalar_dofs = if ord <= 1 {
         n_v
     } else if ord == 2 {
@@ -385,8 +466,20 @@ fn estimate_target_cold_start(
         } else {
             n_v.saturating_add(n_c.saturating_mul(3))
         }
+    } else if dim <= 2 {
+        let p2 = ord.saturating_mul(ord);
+        if is_simplex {
+            n_v.saturating_add(n_c.saturating_mul(p2) / 2)
+        } else {
+            n_v.saturating_add(n_c.saturating_mul(p2))
+        }
     } else {
-        n_v.saturating_add(ord.saturating_mul(ord).saturating_mul(n_c))
+        let p3 = ord.saturating_mul(ord).saturating_mul(ord);
+        if is_simplex {
+            n_v.saturating_add(n_c.saturating_mul(p3) / 6)
+        } else {
+            n_v.saturating_add(n_c.saturating_mul(2).saturating_mul(p3) / 3)
+        }
     };
 
     let (dofs, solver_path, is_direct_lu, conservative_per_dof, typical_per_dof): (usize, String, bool, u64, u64) =
@@ -517,6 +610,12 @@ fn estimate_target_cold_start(
             _ => (scalar_dofs, format!("{dim}D {} ({})", spec.physics, spec.study.kind), true, 8_000, 32_000),
         };
 
+    let (mut conservative_per_dof, mut typical_per_dof) = (conservative_per_dof, typical_per_dof);
+    if dim >= 3 && is_direct_lu && ord >= 3 {
+        let scale = ord as f64 / 2.0;
+        conservative_per_dof = ((conservative_per_dof as f64) * scale).round() as u64;
+        typical_per_dof = ((typical_per_dof as f64) * scale).round() as u64;
+    }
     let d_u64 = (dofs as u64).max(1);
     ColdStartEstimate {
         dofs,
@@ -777,6 +876,11 @@ pub fn admit_cold_start(
     Ok(())
 }
 
+/// Highest polynomial order among `targets` on `project` (`0` when none match).
+pub fn chain_order_for_project(project: &crate::project::Project, targets: &[String]) -> u8 {
+    targets.iter().filter_map(|t| project.spec(t).map(|s| s.order)).max().unwrap_or(0)
+}
+
 /// The chain's key: codes sorted and joined.
 pub fn chain_key(targets: &[String]) -> String {
     let mut t: Vec<&str> = targets.iter().map(String::as_str).collect();
@@ -859,6 +963,7 @@ mod tests {
             peak_working_set: (gb * 1e9) as u64,
             peak_commit: (gb * 1.3e9) as u64,
             seconds: gb * 3.0,
+            order: 0,
         }
     }
 
@@ -1049,5 +1154,62 @@ mod tests {
             !err.contains("ams_fgmres") && !err.contains("blr"),
             "cavity refusal must never recommend rejected solvers: {err}"
         );
+    }
+
+    #[test]
+    fn phase3_hp_order_dof_ram_scaling_serde_and_history_preference() {
+        // 1. Backward-compatible serde: legacy JSON without `order` deserializes to 0, and order=0 omits key.
+        let legacy_json = r#"{"chain":"sms","dim":3,"cells":1000,"dofs":9000,"peak_working_set":100000000,"peak_commit":130000000,"seconds":1.5}"#;
+        let legacy: Row = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.order, 0);
+        let re_ser = serde_json::to_value(&legacy).unwrap();
+        assert!(re_ser.get("order").is_none(), "order=0 must be omitted on serialize: {re_ser}");
+        let p4_row = Row { order: 4, ..legacy.clone() };
+        assert_eq!(serde_json::to_value(&p4_row).unwrap()["order"], json!(4));
+
+        // 2. Analytical DOF and direct-LU RAM scaling for 3D sms p = 2, 4, 6, 8 (simplex and non-simplex).
+        let (n_v, n_c) = (200usize, 1_000usize);
+        let est_for = |order: u8, is_simplex: bool, solver: Option<&str>| {
+            let mut spec = nyx_physics::ProblemSpec::new("sms", order, "eigenfrequency");
+            if let Some(sv) = solver {
+                spec.study.params = json!({ "solver": sv });
+            }
+            estimate_target_cold_start(&spec, 3, n_v, n_c, is_simplex)
+        };
+        let s2 = est_for(2, true, Some("direct"));
+        let s4 = est_for(4, true, Some("direct"));
+        let s6 = est_for(6, true, Some("direct"));
+        let s8 = est_for(8, true, Some("direct"));
+        assert_eq!(s2.dofs, 3 * (n_v + n_c * 7 / 5));
+        assert_eq!(s4.dofs, 3 * (n_v + n_c * 64 / 6));
+        assert_eq!(s6.dofs, 3 * (n_v + n_c * 216 / 6));
+        assert_eq!(s8.dofs, 3 * (n_v + n_c * 512 / 6));
+        assert!(s2.is_direct_lu && s4.is_direct_lu && s6.is_direct_lu && s8.is_direct_lu);
+        assert_eq!(s2.bytes_per_dof_typical, 64_000);
+        assert_eq!(s4.bytes_per_dof_typical, 128_000);
+        assert_eq!(s6.bytes_per_dof_typical, 192_000);
+        assert_eq!(s8.bytes_per_dof_typical, 256_000);
+        let s6_auto = est_for(6, true, None);
+        assert!(!s6_auto.is_direct_lu);
+        assert_eq!(s6_auto.bytes_per_dof_typical, 40_000);
+        let m4 = est_for(4, false, Some("direct"));
+        assert_eq!(m4.dofs, 3 * (n_v + n_c * 2 * 64 / 3));
+        assert!(m4.dofs > s4.dofs);
+
+        // 3. Matching-order history preference for order >= 3 with clean fallback to other orders.
+        let rows = [
+            Row { chain: "sms".into(), order: 2, ..row(1_000, 0.2) },
+            Row { chain: "sms".into(), order: 2, ..row(4_000, 1.0) },
+            Row { chain: "sms".into(), order: 4, ..row(1_000, 2.0) },
+            Row { chain: "sms".into(), order: 4, ..row(4_000, 10.0) },
+        ];
+        let est_p4 = estimate_for_order(&rows, "sms", 3, 2_000, 4).unwrap();
+        assert_eq!(est_p4.runs, 2);
+        assert!(est_p4.bytes > 3_000_000_000, "p=4 should fit p=4 rows, got {} B", est_p4.bytes);
+        // No p=6 rows exist -> falls back to all rows on chain "sms".
+        let est_p6_fb = estimate_for_order(&rows, "sms", 3, 2_000, 6).unwrap();
+        assert_eq!(est_p6_fb.runs, 4);
+        // Legacy caller (target_order=0) uses all rows on chain "sms".
+        assert_eq!(estimate(&rows, "sms", 3, 2_000).unwrap().runs, 4);
     }
 }

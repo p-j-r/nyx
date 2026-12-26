@@ -651,10 +651,10 @@ class Session:
 
         z0: waveguide base z elevation in metres (spans [z0, z0 + h]), default 0.0"""
         ...
-    def set_mesh(self, *, active_domains: Any = ..., adapt_goal: Any = ..., adapt_grade: Any = ..., adapt_growth: Any = ..., adapt_max_cells: Any = ..., adapt_passes: Any = ..., adapt_rel_tol: Any = ..., adapt_scale: Any = ..., allow_inactive_holes: Any = ..., allow_inactive_materials: Any = ..., boundary_layers: Any = ..., corner_grading: Any = ..., curved: Any = ..., dz_min: Any = ..., exclude_domains: Any = ..., first_layer: Any = ..., gap_cells: Any = ..., growth_ratio: Any = ..., h: Any = ..., max_cells: Any = ..., max_dev: Any = ..., max_steiner_multiplier: Any = ..., max_z_slabs: Any = ..., own: Any = ..., physics: Any = ..., physics_sizing: Any = ..., pml_mode: Any = ..., points_per_wavelength: Any = ..., quarter_point_xi: Any = ..., retain_amr_data: Any = ..., singular_edges: Any = ..., strict_mesh: Any = ..., structured_pml: Any = ..., sweep: Any = ..., sweep_axis: Any = ..., target_tol: Any = ..., z_coarsen: Any = ..., z_growth_ratio: Any = ...) -> Any:
+    def set_mesh(self, *, active_domains: Any = ..., adapt_goal: Any = ..., adapt_grade: Any = ..., adapt_growth: Any = ..., adapt_max_cells: Any = ..., adapt_passes: Any = ..., adapt_rel_tol: Any = ..., adapt_scale: Any = ..., allow_inactive_holes: Any = ..., allow_inactive_materials: Any = ..., boundary_layers: Any = ..., corner_grading: Any = ..., curved: Any = ..., dz_min: Any = ..., exclude_domains: Any = ..., first_layer: Any = ..., gap_cells: Any = ..., geom_order: Any = ..., growth_ratio: Any = ..., h: Any = ..., max_cells: Any = ..., max_dev: Any = ..., max_steiner_multiplier: Any = ..., max_z_slabs: Any = ..., own: Any = ..., physics: Any = ..., physics_sizing: Any = ..., pml_mode: Any = ..., points_per_wavelength: Any = ..., quarter_point_xi: Any = ..., retain_amr_data: Any = ..., singular_edges: Any = ..., strict_mesh: Any = ..., structured_pml: Any = ..., sweep: Any = ..., sweep_axis: Any = ..., target_tol: Any = ..., z_coarsen: Any = ..., z_growth_ratio: Any = ...) -> Any:
         """Set the mesh settings
 
-        Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `boundary_layers`, `first_layer`, `growth_ratio`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default "Y") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `curved: true`, quadratic isoparametric geometry is applied to 2D curved arcs (`Circle`, `Ellipse`, `RoundedRect`, `Polygon`), 2D-to-3D swept cross-sections, 3D curved surfaces (`ems::cavity`, `dfs`, `sheet3d`), and fitted sheet arc rims. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing), and `active_domains` keeps only some regions of a mesh.
+        Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `geom_order`, `boundary_layers`, `first_layer`, `growth_ratio`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default "Y") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `physics_sizing: true`, default points per wavelength scale with physics order as `ppw = 12 / p` (12 at p=1, 6 at p=2, 4 at p=3, 3 at p=4, 2 at p=6, 1.5 at p=8). With `curved: true`, quadratic isoparametric geometry is applied for order `<= 2`, and high-order curving (`geom_order` in `3..=8`, auto-matched to the highest active physics order `>= 3` when `geom_order` is null) enforces at least 1 curved cell per 45 degrees of arc across 2D curved edges, 3D curved faces/edges, and native `Prism`/`Hex` swept extrusions. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing), and `active_domains` keeps only some regions of a mesh.
 
         active_domains: mesh only these regions (names or name* patterns); the other cells are dropped and the region names are kept, so fields still pair by region name across meshes; null meshes every region
 
@@ -680,7 +680,7 @@ class Session:
 
         corner_grading: 3D sheet stack: radical Morrison-Lewis corner grading toward sharp 2D sheet corners, default false
 
-        curved: curved (quadratic) isoparametric geometry for 2D curved arcs, 2D-to-3D swept cross-sections, 3D curved surfaces (ems::cavity, dfs, sheet3d), and fitted sheet arc rims, default false
+        curved: curved (quadratic or high-order isoparametric) geometry for 2D curved arcs, 2D-to-3D swept cross-sections, 3D curved surfaces (ems::cavity, dfs, sheet3d), and fitted sheet arc rims, default false
 
         dz_min: 3D sheet stack: floor on initial vertical z-slab thickness near sheet planes in metres; null disables the floor
 
@@ -689,6 +689,8 @@ class Session:
         first_layer: 3D boundary-layer inflation: global first prism layer thickness in metres (> 0); null defaults to h / 20 when boundary_layers is set
 
         gap_cells: 3D sheet stack: target minimum number of 2D triangles across narrow coplanar gaps between conductor sheets (positive number, e.g. 2.5); null disables automatic gap clamping
+
+        geom_order: high-order geometric polynomial order (1..=8) when curved is true; null auto-matches the highest active physics order >= 3 (otherwise keeps legacy order <= 2 curving)
 
         growth_ratio: 3D boundary-layer inflation: global layer thickness growth ratio (>= 1.0); null defaults to 1.2
 
@@ -706,11 +708,11 @@ class Session:
 
         physics: edit the settings this physics is meshed with on its own (per-physics meshing; it starts from the project mesh settings); fields of physics on different meshes are transferred by region name
 
-        physics_sizing: size the elements from the waves of the physics (points per wavelength)
+        physics_sizing: size the elements from the waves of the physics (points per wavelength: default 12 / p)
 
         pml_mode: how absorbing layers are meshed: "auto" (default, structured native Quad/Prism/Hex layers when PML regions exist), "structured", or "inline" (legacy unstructured simplices)
 
-        points_per_wavelength: points per shortest wavelength when physics_sizing is on; null: 12 for order 1, 6 for order 2
+        points_per_wavelength: points per shortest wavelength when physics_sizing is on; null: 12 / p (12 for p=1, 6 for p=2, 4 for p=3, 3 for p=4, 2 for p=6, 1.5 for p=8)
 
         quarter_point_xi: 3D sheet stack: Barsoum quarter-point mid-edge parameter xi_QP in [0.25, 0.50]; null uses 0.25
 

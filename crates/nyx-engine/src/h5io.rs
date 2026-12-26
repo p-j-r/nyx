@@ -6,7 +6,7 @@ use crate::provenance::{resolved_nyx_factor_threads, resolved_nyx_threads, Mater
 use crate::validated::Check;
 use femcore::fem_mixed::{LagrangeSpace, MixedLagrangeDofMap};
 use femcore::fields::{mixed_lagrange_space_for_stride, node_average_mixed};
-use femcore::mesh::cells::{canonical_quad_face, CellMesh, CellType};
+use femcore::mesh::cells::{canonical_quad_face, sorted_tri_key, CellMesh, CellType, HighOrderGeom};
 use femcore::mesh::{MixedDiscretisation, SimplexMesh};
 use nyx_physics::{
     CellField, EmeFieldBasis, Field, NumericalErrorBudget, Scalar, Solution, SolveResult, SolverDiagnostics,
@@ -142,6 +142,7 @@ fn empty_mesh_view(dim: usize) -> MeshView<'static> {
         facet_offsets: &[],
         quad_face_node_keys: &[],
         quad_face_node_points: &[],
+        ho_geom_json: None,
     }
 }
 
@@ -170,7 +171,17 @@ fn mesh_to_view<'a>(m: &'a SimplexMesh, save: bool, curved: &'a CurvedEdges) -> 
         facet_offsets: &[],
         quad_face_node_keys: &[],
         quad_face_node_points: &[],
+        ho_geom_json: None,
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HoGeomDto {
+    max_order: u8,
+    edge_nodes: Vec<([u32; 2], u8, Vec<[f64; 3]>)>,
+    tri_face_nodes: Vec<([u32; 3], u8, Vec<[f64; 3]>)>,
+    quad_face_nodes: Vec<([u32; 4], u8, Vec<[f64; 3]>)>,
+    cell_nodes: Vec<(u32, u8, Vec<[f64; 3]>)>,
 }
 
 /// Converts a [`MixedDiscretisation`] into a transportable [`MeshData`] record, preserving
@@ -203,9 +214,55 @@ pub fn mesh_data_from_mixed(m: &MixedDiscretisation) -> MeshData {
         }
     }
 
+    let ho_geom_json = m.ho_geom.as_ref().filter(|h| !h.is_empty()).and_then(|src| {
+        let dto = HoGeomDto {
+            max_order: src.max_order,
+            edge_nodes: src
+                .edge_nodes
+                .iter()
+                .filter_map(|(eid, ord, pts)| m.edges.get(*eid as usize).map(|&(a, b)| ([a, b], *ord, pts.clone())))
+                .collect(),
+            tri_face_nodes: src
+                .tri_face_nodes
+                .iter()
+                .filter_map(|(id, ord, pts)| {
+                    if m.dim == 3 {
+                        m.tri_faces.get(*id as usize).map(|&t| (t, *ord, pts.clone()))
+                    } else {
+                        let vs = m.cell(*id as usize);
+                        (vs.len() == 3).then(|| (sorted_tri_key([vs[0], vs[1], vs[2]]), *ord, pts.clone()))
+                    }
+                })
+                .collect(),
+            quad_face_nodes: src
+                .quad_face_nodes
+                .iter()
+                .filter_map(|(id, ord, pts)| {
+                    if m.dim == 3 {
+                        m.quad_faces.get(*id as usize).map(|&q| (q, *ord, pts.clone()))
+                    } else {
+                        let vs = m.cell(*id as usize);
+                        (vs.len() == 4).then(|| (canonical_quad_face([vs[0], vs[1], vs[2], vs[3]]), *ord, pts.clone()))
+                    }
+                })
+                .collect(),
+            cell_nodes: src
+                .cell_nodes
+                .iter()
+                .filter(|(cid, _, _)| (*cid as usize) < m.n_cells())
+                .map(|(cid, ord, pts)| (*cid, *ord, pts.clone()))
+                .collect(),
+        };
+        let is_empty = dto.edge_nodes.is_empty()
+            && dto.tri_face_nodes.is_empty()
+            && dto.quad_face_nodes.is_empty()
+            && dto.cell_nodes.is_empty();
+        (!is_empty).then(|| serde_json::to_string(&dto).expect("HoGeomDto serialization failed"))
+    });
+
     let n_c = m.n_cells();
     let n_f = m.n_facets();
-    let pure_simplex = m.is_pure_simplex() && quad_face_node_keys.is_empty();
+    let pure_simplex = m.is_pure_simplex() && quad_face_node_keys.is_empty() && ho_geom_json.is_none();
     let cell_types = if pure_simplex {
         Vec::new()
     } else {
@@ -250,6 +307,7 @@ pub fn mesh_data_from_mixed(m: &MixedDiscretisation) -> MeshData {
         facet_offsets: if pure_simplex { Vec::new() } else { m.facet_offsets.clone() },
         quad_face_node_keys,
         quad_face_node_points,
+        ho_geom_json,
     }
 }
 
@@ -307,6 +365,26 @@ fn build_mixed_cell_mesh<const D: usize>(d: &MeshData) -> Result<CellMesh<D>, St
         qp.sort_unstable();
         qp.dedup();
         cm.qp_edges = qp;
+    }
+    if let Some(ref json) = d.ho_geom_json {
+        let dto: HoGeomDto = serde_json::from_str(json).map_err(|e| format!("mixed MeshData ho_geom_json: {e}"))?;
+        let trunc = |pts: Vec<[f64; 3]>| -> Vec<[f64; D]> {
+            pts.into_iter()
+                .map(|p3| {
+                    let mut p = [0.0; D];
+                    p.copy_from_slice(&p3[..D]);
+                    p
+                })
+                .collect()
+        };
+        let ho = HighOrderGeom::<D> {
+            max_order: dto.max_order,
+            edge_nodes: dto.edge_nodes.into_iter().map(|(k, o, pts)| (k, o, trunc(pts))).collect(),
+            tri_face_nodes: dto.tri_face_nodes.into_iter().map(|(k, o, pts)| (k, o, trunc(pts))).collect(),
+            quad_face_nodes: dto.quad_face_nodes.into_iter().map(|(k, o, pts)| (k, o, trunc(pts))).collect(),
+            cell_nodes: dto.cell_nodes.into_iter().map(|(k, o, pts)| (k, o, trunc(pts))).collect(),
+        };
+        cm.set_ho_geom(ho);
     }
     Ok(cm)
 }
@@ -878,11 +956,12 @@ impl PreparedPhysicsMeta {
                 for (orig_index, f) in s.fields.iter().enumerate() {
                     let cands = candidate_kinds_for_field(&r.physics, &f.name);
                     let mut matched = None;
+                    let sample_ord = r.field_sample_order() as u8;
                     if !cands.is_empty() && f.components.len() <= 1 {
                         for &kind in cands {
                             if let Some(raw) = reconstruct_derived_nodal_unscaled(
                                 phys_mesh,
-                                r.order,
+                                sample_ord,
                                 &s.cell_fields,
                                 kind,
                                 rot_re,
@@ -1464,7 +1543,7 @@ pub(crate) fn filter_results_for_persistence(
                     for f in &mut sol.fields {
                         let n_comp = f.components.len().max(1);
                         let n_vals = f.values.len() / n_comp;
-                        let ord = f.sample_order.unwrap_or(res.order.max(1));
+                        let ord = f.sample_order.unwrap_or_else(|| res.field_sample_order() as u8);
                         let k_ord1 = kept_ord1.get_or_insert_with(|| build_kept_dof(LagrangeSpace::Order1));
                         let kept_dofs: &[bool] = if n_vals == k_ord1.len() {
                             k_ord1.as_slice()
@@ -1595,10 +1674,17 @@ pub fn read_results_with_budget(path: &Path, budget: ReadBudgetConfig) -> Result
                         if !gauge.omitted.is_empty() && !cell_fields.is_empty() {
                             let mut omitted = gauge.omitted.clone();
                             omitted.sort_by_key(|o| o.orig_index);
+                            let sample_ord = fields
+                                .iter()
+                                .find_map(|f| f.sample_order)
+                                .or_else(|| cell_fields.iter().find_map(|cf| cf.sample_order))
+                                .or(r.field_sample_order)
+                                .map(|o| o.clamp(1, 2))
+                                .unwrap_or_else(|| r.order.clamp(1, 2));
                             for o in omitted {
                                 if let Some(mut values) = reconstruct_derived_nodal_unscaled(
                                     pm,
-                                    r.order,
+                                    sample_ord,
                                     &cell_fields,
                                     &o.kind,
                                     gauge.rot_re,
@@ -1864,4 +1950,149 @@ pub fn repack_h5_lossless(path: &Path) -> Result<(u64, u64), String> {
         return Err(format!("{}: {e}", path.display()));
     }
     Ok((before, after))
+}
+
+#[cfg(all(test, feature = "hdf5"))]
+mod tests {
+    use super::*;
+    use nyx_physics::{HpFieldSpace, HpModalData, HpModalSolution, SolveExtensions};
+
+    #[test]
+    fn order4_p2_sampled_and_hp_modes_round_trip_h5() {
+        let mut cm = CellMesh::<3>::new();
+        cm.points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
+        cm.push_cell(CellType::Tet, &[0, 1, 2, 3], 1);
+        cm.push_cell(CellType::Tet, &[1, 2, 4, 3], 1);
+        let md = femcore::mesh::Mesh::D3(cm).discretise_mixed().unwrap();
+        let dm = MixedLagrangeDofMap::new(&md, LagrangeSpace::Order2Serendipity);
+        let n_dof = dm.n_dofs;
+        let nloc = md.max_lagrange_nloc(LagrangeSpace::Order2Serendipity);
+        let nc = md.n_cells();
+
+        let comp_re: [Vec<f64>; 3] =
+            std::array::from_fn(|c| (0..n_dof).map(|d| ((c + 1) as f64) * 0.1 + (d as f64) * 0.03).collect());
+        let comp_im: [Vec<f64>; 3] =
+            std::array::from_fn(|c| (0..n_dof).map(|d| -((c + 1) as f64) * 0.05 + (d as f64) * 0.01).collect());
+        let names = ["ux", "uy", "uz"];
+        let cell_fields: Vec<CellField> = names
+            .iter()
+            .enumerate()
+            .map(|(c, name)| {
+                let mut re = vec![0.0; nc * nloc];
+                let mut im = vec![0.0; nc * nloc];
+                for ci in 0..nc {
+                    for (a, &d) in dm.cell_dofs(ci).iter().enumerate() {
+                        re[ci * nloc + a] = comp_re[c][d];
+                        im[ci * nloc + a] = comp_im[c][d];
+                    }
+                }
+                CellField { name: (*name).into(), unit: "m".into(), nloc, re, im, sample_order: Some(2) }
+            })
+            .collect();
+        let mag_u: Vec<f64> = (0..n_dof)
+            .map(|d| (0..3).map(|c| comp_re[c][d].powi(2) + comp_im[c][d].powi(2)).sum::<f64>().sqrt())
+            .collect();
+        let fields = vec![
+            Field::scalar("|u|", "m", mag_u).with_sample_order(2),
+            Field::scalar("Re ux", "m", comp_re[0].clone()).with_sample_order(2),
+            Field::scalar("Re uy", "m", comp_re[1].clone()).with_sample_order(2),
+            Field::scalar("Re uz", "m", comp_re[2].clone()).with_sample_order(2),
+        ];
+
+        let hp_modes = HpModalData {
+            space: HpFieldSpace::H1,
+            order: 4,
+            n_comp: 3,
+            cell_orders: vec![4, 4],
+            vkey: vec![4, 3, 2, 1, 0],
+            solutions: vec![HpModalSolution {
+                names: vec!["ux".into(), "uy".into(), "uz".into()],
+                unit: "m".into(),
+                re: vec![std::f64::consts::PI, -0.0, 1.2345678901234567e-9, -42.5, 0.25, 9.876543210987654e7],
+                im: vec![0.0, -std::f64::consts::E, 3.5e-12, 1.0, -1.0, 7.25e-3],
+            }],
+        };
+        let hp_dm = hp_modes.reconstruct_dof_map(&md);
+        let result = SolveResult {
+            physics: "sms".into(),
+            study: "modes".into(),
+            order: 4,
+            dim: 3,
+            dofs: 3 * hp_dm.n_dofs,
+            seconds: 0.125,
+            solutions: vec![Solution {
+                label: "mode 0".into(),
+                value: None,
+                eigenvalue: Some([1.0e8, 0.0]),
+                fields,
+                cell_fields,
+            }],
+            extensions: Some(SolveExtensions { hp_modes: Some(hp_modes.clone()), ..Default::default() }),
+            ..Default::default()
+        };
+
+        let path = std::env::temp_dir().join(format!("nyx-h5io-hp-order4-{}.h5", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let project = Project::new("hp_order4_rt", 3);
+        write_results_mixed(
+            &path,
+            &project,
+            &md,
+            &BTreeMap::new(),
+            &[("sms".to_string(), &result)],
+            FieldStorageLayout::L4ShuffleDeflatePacked,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let raw_v5 = nyx_storage::read_results_v5(&path, ReadBudgetConfig::from_env()).unwrap();
+        let raw_sol = &raw_v5.results[0].1.solutions[0];
+        let gauge = raw_sol.viz_gauge.as_ref().expect("derived nodal fields must be omitted");
+        assert_eq!(gauge.omitted.len(), 4, "all 4 derived nodal fields should be omitted and recorded");
+        assert!(raw_sol.fields.is_empty());
+
+        let stored = read_results(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(stored.results.len(), 1);
+        let rt = &stored.results[0].1;
+        assert_eq!(rt.order, 4);
+        assert_eq!(rt.field_sample_order(), 2);
+
+        let rt_sol = &rt.solutions[0];
+        assert_eq!(rt_sol.cell_fields.len(), 3);
+        for cf in &rt_sol.cell_fields {
+            assert_eq!(cf.sample_order, Some(2));
+        }
+        assert_eq!(rt_sol.fields.len(), result.solutions[0].fields.len());
+        for (fa, fb) in rt_sol.fields.iter().zip(&result.solutions[0].fields) {
+            assert_eq!(fa.name, fb.name);
+            assert_eq!(fa.sample_order, Some(2));
+            assert_eq!(fa.values.len(), fb.values.len());
+            for (&va, &vb) in fa.values.iter().zip(&fb.values) {
+                assert!((va - vb).abs() <= 1e-12 * vb.abs().max(1.0), "{}: {va} vs {vb}", fa.name);
+            }
+        }
+
+        let rt_hp = HpModalData::of(rt).expect("hp_modes extension must round-trip");
+        assert_eq!(rt_hp.space, hp_modes.space);
+        assert_eq!(rt_hp.order, hp_modes.order);
+        assert_eq!(rt_hp.n_comp, hp_modes.n_comp);
+        assert_eq!(rt_hp.cell_orders, hp_modes.cell_orders);
+        assert_eq!(rt_hp.vkey, hp_modes.vkey);
+        assert_eq!(rt_hp.solutions.len(), hp_modes.solutions.len());
+        for (sa, sb) in rt_hp.solutions.iter().zip(&hp_modes.solutions) {
+            assert_eq!(sa.names, sb.names);
+            assert_eq!(sa.unit, sb.unit);
+            assert_eq!(
+                sa.re.iter().copied().map(f64::to_bits).collect::<Vec<_>>(),
+                sb.re.iter().copied().map(f64::to_bits).collect::<Vec<_>>(),
+            );
+            assert_eq!(
+                sa.im.iter().copied().map(f64::to_bits).collect::<Vec<_>>(),
+                sb.im.iter().copied().map(f64::to_bits).collect::<Vec<_>>(),
+            );
+        }
+    }
 }

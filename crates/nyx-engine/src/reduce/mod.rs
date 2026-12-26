@@ -46,12 +46,13 @@ use femcore::fem_mixed::{cell_measure_mixed, lagrange_shape_into, LagrangeSpace,
 use femcore::fieldexpr::{Fun, Op, Tree, MAX_POWER};
 use femcore::fields::mixed_lagrange_space_for_stride;
 use femcore::formula::{self, Names};
+use femcore::hp::dofmap::HpDofMap;
 use femcore::linalg::csr::C;
 use femcore::mesh::cells::CellType;
 use femcore::mesh::mixed::FacetType;
 use femcore::mesh::MixedDiscretisation;
 use nyx_physics::eme_basis::EmeFieldEvaluator;
-use nyx_physics::{Error, LabelResolver, SolveResult};
+use nyx_physics::{Error, HpFieldSpace, HpModalData, HpModalSolution, LabelResolver, SolveResult};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -196,9 +197,74 @@ impl EmeFieldComp {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HpModalPart {
+    Comp(usize),
+    ReComp(usize),
+    ImComp(usize),
+    Norm,
+}
+
+fn hp_modal_base_name(names: &[String]) -> Option<&str> {
+    if names.len() == 1 {
+        return Some(names[0].as_str());
+    }
+    let first = names.first()?;
+    let base = first.strip_suffix(['x', 'y', 'z'])?;
+    if base.is_empty() {
+        return None;
+    }
+    names.iter().all(|n| n.strip_prefix(base).is_some_and(|s| matches!(s, "x" | "y" | "z"))).then_some(base)
+}
+
+fn hp_modal_part(hp_sol: &HpModalSolution, name: &str) -> Option<(HpModalPart, bool)> {
+    let is_cx = !hp_sol.im.is_empty();
+    if let Some(comp) = hp_sol.names.iter().position(|n| n == name) {
+        return Some((HpModalPart::Comp(comp), is_cx));
+    }
+    if let Some(rest) = name.strip_prefix("Re ") {
+        if let Some(comp) = hp_sol.names.iter().position(|n| n == rest) {
+            return Some((HpModalPart::ReComp(comp), false));
+        }
+    }
+    if let Some(rest) = name.strip_prefix("Im ") {
+        if let Some(comp) = hp_sol.names.iter().position(|n| n == rest) {
+            return Some((HpModalPart::ImComp(comp), false));
+        }
+    }
+    if let Some(base) = hp_modal_base_name(&hp_sol.names) {
+        if name.len() == base.len() + 2
+            && name.starts_with('|')
+            && name.ends_with('|')
+            && &name[1..1 + base.len()] == base
+        {
+            return Some((HpModalPart::Norm, false));
+        }
+    }
+    None
+}
+
+fn hp_modal_valid(res: &SolveResult, sol_idx: usize) -> Option<(&HpModalData, &HpModalSolution)> {
+    let hp = HpModalData::of(res)?;
+    if hp.space != HpFieldSpace::H1 || hp.n_comp == 0 {
+        return None;
+    }
+    let hp_sol = hp.solutions.get(sol_idx)?;
+    if hp_sol.names.len() != hp.n_comp {
+        return None;
+    }
+    Some((hp, hp_sol))
+}
+
+fn hp_dof_map_order(hp: &HpModalData, dm: &HpDofMap) -> usize {
+    dm.spec.cell_orders.iter().copied().fold(hp.order, u8::max).max(1) as usize
+}
+
 enum Kind {
     /// index into `Solution::cell_fields`
     Cell(usize),
+    /// full-coefficient arbitrary-order `H¹` modal vector stored on `SolveExtensions::hp_modes`
+    HpModal { dm_idx: usize, n_comp: usize, order: usize, part: HpModalPart },
     /// analytically evaluated on an [`EmeFieldBasis`] without 3D volumetric cell fields
     EmeBasis(EmeFieldComp),
     /// the node-averaged values of the field, one per dof
@@ -254,6 +320,8 @@ pub(crate) struct Prep {
     space: LagrangeSpace,
     nloc: usize,
     dof_map: Option<MixedLagrangeDofMap>,
+    hp_dof_maps: Vec<Arc<HpDofMap>>,
+    hp_max_geom_order: usize,
     physics: Vec<String>,
     /// some leaf was solved on another mesh and was transferred onto this one (ADR 135), with the nodes snapped to their region and the
     /// nodes whose region the other mesh does not have (read as 0)
@@ -286,6 +354,7 @@ fn same_mesh(a: &MixedDiscretisation, b: &MixedDiscretisation) -> bool {
 fn transfer_leaf(
     kind: Kind,
     sol: &nyx_physics::Solution,
+    src_hp: Option<(&HpModalSolution, &HpDofMap)>,
     src_model: &MeshedModel,
     src_mesh: &MixedDiscretisation,
     src_order: usize,
@@ -312,6 +381,81 @@ fn transfer_leaf(
         Ok((q.cell_offsets, q.sampled.values, n.values))
     };
     match kind {
+        Kind::HpModal { n_comp, order, part, .. } => {
+            let (hp_sol, dm) =
+                src_hp.ok_or_else(|| Error::invalid("source hp modal payload missing during cross-mesh transfer"))?;
+            let q_rules = femcore::fem_mixed::quad_rules_mixed_table(4);
+            let nloc_base = base_mesh.max_lagrange_nloc(base_space);
+            let nc_base = base_mesh.n_cells();
+            let mut quad_offsets = Vec::with_capacity(nc_base + 1);
+            quad_offsets.push(0);
+            let mut quad_re = Vec::new();
+            let has_im = !hp_sol.im.is_empty() && matches!(part, HpModalPart::Comp(_));
+            let mut quad_im = Vec::new();
+            let mut node_re = vec![0.0; nc_base * nloc_base];
+            let mut node_im = if has_im { vec![0.0; nc_base * nloc_base] } else { Vec::new() };
+            let mut hp_sc = eval::HpEvalScratch::default();
+            let (mut sn, mut sdn) = (Vec::with_capacity(27), Vec::with_capacity(27));
+            let dim = base_mesh.dim;
+            for c in 0..nc_base {
+                let ct = base_mesh.cell_type(c);
+                let dom_name = canonical_name(&base_names, base_mesh.cell_labels[c]);
+                let iso = femcore::fem_mixed::IsoparametricCell::from_mesh(base_mesh, c);
+                let rule = &q_rules[ct.code() as usize];
+                for pt in &rule.pts {
+                    let x = iso.eval_into(pt, &mut sn, &mut sdn).x;
+                    let val = match index.locate(&x[..dim], Some(dom_name.as_str())) {
+                        Some(hit) => {
+                            if hit.snapped {
+                                stats.0 += 1;
+                            }
+                            eval::eval_hp_modal_at(
+                                src_mesh,
+                                dm,
+                                0,
+                                hp_sol,
+                                n_comp,
+                                part,
+                                hit.cell,
+                                [hit.coords[0], hit.coords[1], hit.coords[2]],
+                                &mut hp_sc,
+                            )
+                        }
+                        None => {
+                            stats.1 += 1;
+                            C::new(0.0, 0.0)
+                        }
+                    };
+                    quad_re.push(val.re);
+                    if has_im {
+                        quad_im.push(val.im);
+                    }
+                }
+                quad_offsets.push(quad_re.len());
+                let refs = femcore::fem_mixed::lagrange_ref_nodes(ct, base_space);
+                for (a, xi) in refs.iter().enumerate() {
+                    let x = iso.eval_into(xi, &mut sn, &mut sdn).x;
+                    if let Some(hit) = index.locate(&x[..dim], Some(dom_name.as_str())) {
+                        let val = eval::eval_hp_modal_at(
+                            src_mesh,
+                            dm,
+                            0,
+                            hp_sol,
+                            n_comp,
+                            part,
+                            hit.cell,
+                            [hit.coords[0], hit.coords[1], hit.coords[2]],
+                            &mut hp_sc,
+                        );
+                        node_re[c * nloc_base + a] = val.re;
+                        if has_im {
+                            node_im[c * nloc_base + a] = val.im;
+                        }
+                    }
+                }
+            }
+            Ok(Kind::Transferred { quad_offsets, quad_re, quad_im, node_re, node_im, order })
+        }
         Kind::Cell(i) => {
             let f = sol.cell_fields.get(i).ok_or_else(|| Error::invalid("a cell field of the result is missing"))?;
             let (quad_offsets, quad_re, node_re) =
@@ -819,12 +963,37 @@ impl Engine {
         Ok((v, desc.unit.clone()))
     }
 
-    /// The names a solution offers: its cell fields, flat fields, and on-demand EME basis fields.
+    /// The names a solution offers: its `HpModalData` names (when `H¹`), cell fields, flat fields, and on-demand EME basis fields.
     fn field_names(res: &SolveResult, sol: &nyx_physics::Solution, sol_idx: usize) -> Vec<String> {
         let mut v: Vec<String> = sol.cell_fields.iter().map(|f| f.name.clone()).collect();
         for (n, _, _) in sol.flat_fields() {
             if !v.contains(&n) {
                 v.push(n);
+            }
+        }
+        if let Some((_, hp_sol)) = hp_modal_valid(res, sol_idx) {
+            for n in &hp_sol.names {
+                if !v.contains(n) {
+                    v.push(n.clone());
+                }
+            }
+            if let Some(base) = hp_modal_base_name(&hp_sol.names) {
+                let norm_name = format!("|{base}|");
+                if !v.contains(&norm_name) {
+                    v.push(norm_name);
+                }
+            }
+            for n in &hp_sol.names {
+                let re_name = format!("Re {n}");
+                if !v.contains(&re_name) {
+                    v.push(re_name);
+                }
+                if !hp_sol.im.is_empty() {
+                    let im_name = format!("Im {n}");
+                    if !v.contains(&im_name) {
+                        v.push(im_name);
+                    }
+                }
             }
         }
         if sol_idx == 0
@@ -847,6 +1016,8 @@ impl Engine {
         let mut base: Option<(Arc<MeshedModel>, Arc<MixedDiscretisation>, usize, LagrangeSpace)> = None;
         let mut leaves = Vec::with_capacity(specs.len());
         let mut physics: Vec<String> = vec![];
+        let mut hp_dof_maps: Vec<Arc<HpDofMap>> = vec![];
+        let mut hp_dm_owners: Vec<(Arc<SolveResult>, usize)> = vec![];
         let mut cross = false;
         let mut stats = (0usize, 0usize);
         for s in specs {
@@ -879,6 +1050,7 @@ impl Engine {
                 Some((m, b, _, _)) => !Arc::ptr_eq(m, &stored.model) && !same_mesh(b, &mesh),
                 None => false,
             };
+            let mut foreign_hp: Option<(&HpModalSolution, Arc<HpDofMap>)> = None;
             let (kind, space, complex, unit) = match &s.what {
                 What::Coord(a) => (Kind::Coord(*a), infer_default_space(), false, "m".to_string()),
                 What::Normal(a) => (Kind::Normal(*a), infer_default_space(), false, String::new()),
@@ -901,7 +1073,48 @@ impl Engine {
                     (Kind::Const(v), infer_default_space(), false, unit)
                 }
                 What::Field => {
-                    if let Some(i) = sol.cell_fields.iter().position(|f| f.name == s.name) {
+                    let hp_hit = hp_modal_valid(res, s.solution).and_then(|(hp, hp_sol)| {
+                        let (part, is_cx) = hp_modal_part(hp_sol, &s.name)?;
+                        Some((hp, hp_sol, part, is_cx))
+                    });
+                    if let Some((hp, hp_sol, part, is_cx)) = hp_hit {
+                        let dm = if foreign {
+                            Arc::new(hp.reconstruct_dof_map(&mesh))
+                        } else if let Some((_, idx)) = hp_dm_owners.iter().find(|(r, _)| Arc::ptr_eq(r, res)) {
+                            hp_dof_maps[*idx].clone()
+                        } else {
+                            let d = Arc::new(hp.reconstruct_dof_map(&mesh));
+                            let idx = hp_dof_maps.len();
+                            hp_dof_maps.push(d.clone());
+                            hp_dm_owners.push((res.clone(), idx));
+                            d
+                        };
+                        let expected_len = hp.n_comp * dm.n_dofs;
+                        if hp_sol.re.len() != expected_len || (!hp_sol.im.is_empty() && hp_sol.im.len() != expected_len)
+                        {
+                            return invalid(format!(
+                                "the hp modal field '{}' of '{}' does not fit its mesh ({} values for {} components x {} dofs)",
+                                s.name,
+                                s.physics,
+                                hp_sol.re.len(),
+                                hp.n_comp,
+                                dm.n_dofs
+                            ));
+                        }
+                        let hp_order = hp_dof_map_order(hp, &dm);
+                        let dm_idx = if foreign {
+                            foreign_hp = Some((hp_sol, dm));
+                            0
+                        } else {
+                            hp_dm_owners.iter().find(|(r, _)| Arc::ptr_eq(r, res)).expect("hp dof map cached").1
+                        };
+                        (
+                            Kind::HpModal { dm_idx, n_comp: hp.n_comp, order: hp_order, part },
+                            infer_default_space(),
+                            is_cx,
+                            hp_sol.unit.clone(),
+                        )
+                    } else if let Some(i) = sol.cell_fields.iter().position(|f| f.name == s.name) {
                         let f = &sol.cell_fields[i];
                         let sp = mixed_lagrange_space_for_stride(&mesh, order, f.nloc);
                         let nloc = mesh.max_lagrange_nloc(sp);
@@ -982,7 +1195,20 @@ impl Engine {
                         let kind = if matches!(s.what, What::Region) {
                             kind
                         } else {
-                            transfer_leaf(kind, sol, &stored.model, &mesh, order, space, m, b, *sp, &mut stats)?
+                            let src_hp_ref = foreign_hp.as_ref().map(|(hs, dm)| (*hs, dm.as_ref()));
+                            transfer_leaf(
+                                kind,
+                                sol,
+                                src_hp_ref,
+                                &stored.model,
+                                &mesh,
+                                order,
+                                space,
+                                m,
+                                b,
+                                *sp,
+                                &mut stats,
+                            )?
                         };
                         cross = true;
                         leaves.push(Leaf { res: res.clone(), sol: s.solution, kind, complex, unit });
@@ -1002,7 +1228,27 @@ impl Engine {
         let nloc = mesh.max_lagrange_nloc(space);
         let need_dof_map = leaves.iter().any(|l| matches!(l.kind, Kind::Dof(_)));
         let dof_map = need_dof_map.then(|| MixedLagrangeDofMap::new(&mesh, space));
-        Ok(Prep { leaves, model, mesh, order, space, nloc, dof_map, physics, cross_mesh: cross.then_some(stats) })
+        let hp_max_geom_order = if !hp_dof_maps.is_empty() {
+            (0..mesh.n_cells())
+                .map(|c| femcore::fem_mixed::IsoparametricCell::from_mesh(&mesh, c).geom_order())
+                .max()
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        Ok(Prep {
+            leaves,
+            model,
+            mesh,
+            order,
+            space,
+            nloc,
+            dof_map,
+            hp_dof_maps,
+            hp_max_geom_order,
+            physics,
+            cross_mesh: cross.then_some(stats),
+        })
     }
 
     /// Parses expressions that share one leaf table (each a handle, a name or a number), resolved against the stored results.
@@ -1175,11 +1421,16 @@ impl Engine {
                 "handle": handle(n), "name": n, "unit": l.unit, "complex": l.complex,
                 "source": match l.kind {
                     Kind::Cell(_) => "cell",
+                    Kind::HpModal { .. } => "hp_modal",
                     Kind::Dof(_) => "dof",
                     Kind::EmeBasis(_) => "eme_basis",
                     _ => "formula",
                 },
-                "order": p.order, "cells": p.mesh.n_cells(), "nodes_per_cell": p.nloc,
+                "order": match l.kind {
+                    Kind::HpModal { order: ho, .. } => ho,
+                    _ => p.order,
+                },
+                "cells": p.mesh.n_cells(), "nodes_per_cell": p.nloc,
             }))
         };
         let stored = self.require_stored_result(&physics)?;
@@ -1731,6 +1982,7 @@ impl Engine {
         let mut local = vec![C::new(0.0, 0.0); p.leaves.len() * nloc];
         let mut work = Vec::with_capacity(p.leaves.len());
         let (mut sh, mut dxi) = (Vec::with_capacity(27), Vec::with_capacity(27));
+        let mut hp_sc = p.has_hp_modal().then(eval::HpEvalScratch::default);
         for pt in points {
             if average {
                 let hits = loc.locate_all(pt);
@@ -1750,7 +2002,11 @@ impl Engine {
                     for l in &hits {
                         p.gather(l.cell, &mut local);
                         lagrange_shape_into(p.mesh.cell_type(l.cell), p.space, &l.xi, &mut sh, &mut dxi);
-                        let v = p.at_point(tree, &local, &sh, None, &mut work);
+                        let v = if let Some(ref mut sc) = hp_sc {
+                            p.at_point_hp(tree, l.cell, l.xi, &local, &sh, None, None, sc, &mut work)
+                        } else {
+                            p.at_point(tree, &local, &sh, None, &mut work)
+                        };
                         sum_re += v.re;
                         sum_im += v.im;
                     }
@@ -1775,7 +2031,9 @@ impl Engine {
                         } else {
                             None
                         };
-                        let v = if let Some((e, h)) = eh {
+                        let v = if let Some(ref mut sc) = hp_sc {
+                            p.at_point_hp(tree, l.cell, l.xi, &local, &sh, None, eh, sc, &mut work)
+                        } else if let Some((e, h)) = eh {
                             p.at_point_with_eme(tree, &local, &sh, None, Some((e, h)), &mut work)
                         } else {
                             p.at_point(tree, &local, &sh, None, &mut work)
@@ -2567,5 +2825,478 @@ mod tests {
         assert_eq!(mbin.dtype, "<f8");
         assert_eq!(mbin.shape[1], 2);
         assert_eq!(mbin.bytes.len(), mbin.shape[0] * mbin.shape[1] * 8);
+    }
+
+    fn dense_solve(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
+        let mut m = vec![0.0; n * (n + 1)];
+        for r in 0..n {
+            for c in 0..n {
+                m[r * (n + 1) + c] = a[r * n + c];
+            }
+            m[r * (n + 1) + n] = b[r];
+        }
+        for col in 0..n {
+            let piv =
+                (col..n).max_by(|&i, &j| m[i * (n + 1) + col].abs().total_cmp(&m[j * (n + 1) + col].abs())).unwrap();
+            for c in col..=n {
+                m.swap(col * (n + 1) + c, piv * (n + 1) + c);
+            }
+            let d = m[col * (n + 1) + col];
+            for r in (col + 1)..n {
+                let f = m[r * (n + 1) + col] / d;
+                for c in col..=n {
+                    m[r * (n + 1) + c] -= f * m[col * (n + 1) + c];
+                }
+            }
+        }
+        let mut x = vec![0.0; n];
+        for r in (0..n).rev() {
+            let mut s = m[r * (n + 1) + n];
+            for c in (r + 1)..n {
+                s -= m[r * (n + 1) + c] * x[c];
+            }
+            x[r] = s / m[r * (n + 1) + r];
+        }
+        x
+    }
+
+    fn project_hp_h1_3d(
+        mesh: &MixedDiscretisation,
+        dm: &HpDofMap,
+        order: u8,
+        f: impl Fn(f64, f64, f64) -> [C; 3],
+    ) -> (Vec<f64>, Vec<f64>) {
+        let n1 = dm.n_dofs;
+        let mask = vec![1.0; mesh.n_cells()];
+        let m_csr = femcore::hp::assemble::assemble_h1_scalar_mass(mesh, dm, &mask);
+        let mut m_dense = vec![0.0; n1 * n1];
+        for r in 0..n1 {
+            let (cols, vals_r) = m_csr.row(r);
+            for (&col, &val) in cols.iter().zip(vals_r) {
+                m_dense[r * n1 + col as usize] = val;
+            }
+        }
+        let mut rhs_re = [vec![0.0; n1], vec![0.0; n1], vec![0.0; n1]];
+        let mut rhs_im = [vec![0.0; n1], vec![0.0; n1], vec![0.0; n1]];
+        let qrule = femcore::hp::quad::hp_quad_rule(CellType::Tet, (2 * order + 2) as usize);
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        let (mut vals, mut grads) = (Vec::new(), Vec::new());
+        for c in 0..mesh.n_cells() {
+            let iso = femcore::fem_mixed::IsoparametricCell::from_mesh(mesh, c);
+            let dofs = dm.cell_dofs(c);
+            let ord = dm.cell_orders(mesh, c);
+            let orient = dm.cell_orientation(c);
+            vals.resize(dofs.len(), 0.0);
+            grads.resize(dofs.len(), [0.0; 3]);
+            for (&xi, &wq) in qrule.pts.iter().zip(&qrule.w) {
+                let ev = iso.eval_into(&xi, &mut sn, &mut sdn);
+                let w = wq * ev.det.abs();
+                let u = f(ev.x[0], ev.x[1], ev.x[2]);
+                femcore::hp::h1::eval_h1_into(mesh.cell_type(c), &ord, orient, xi, &mut vals, &mut grads);
+                for (a, &gd) in dofs.iter().enumerate() {
+                    let wp = w * vals[a];
+                    for comp in 0..3 {
+                        rhs_re[comp][gd] += wp * u[comp].re;
+                        rhs_im[comp][gd] += wp * u[comp].im;
+                    }
+                }
+            }
+        }
+        let mut re = vec![0.0; 3 * n1];
+        let mut im = vec![0.0; 3 * n1];
+        for comp in 0..3 {
+            let sol_r = dense_solve(&m_dense, &rhs_re[comp], n1);
+            let sol_i = dense_solve(&m_dense, &rhs_im[comp], n1);
+            for d in 0..n1 {
+                re[3 * d + comp] = sol_r[d];
+                im[3 * d + comp] = sol_i[d];
+            }
+        }
+        (re, im)
+    }
+
+    fn simplex_3d_monomial(a: u32, b: u32, c: u32) -> f64 {
+        let mut v = 1.0_f64;
+        for k in 1..=a {
+            v *= k as f64;
+        }
+        for k in 1..=b {
+            v *= k as f64;
+        }
+        for k in 1..=c {
+            v *= k as f64;
+        }
+        for k in 1..=(a + b + c + 3) {
+            v /= k as f64;
+        }
+        v
+    }
+
+    fn simplex_2d_monomial(a: u32, b: u32) -> f64 {
+        let mut v = 1.0_f64;
+        for k in 1..=a {
+            v *= k as f64;
+        }
+        for k in 1..=b {
+            v *= k as f64;
+        }
+        for k in 1..=(a + b + 2) {
+            v /= k as f64;
+        }
+        v
+    }
+
+    #[test]
+    fn hp_modal_order4_probe_line_cut_slice_and_integrals_exact() {
+        use femcore::mesh::cells::CellMesh;
+        use nyx_physics::{CellField, Field, SolveExtensions};
+
+        let mut cm = CellMesh::<3>::new();
+        cm.points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
+        cm.push_cell(CellType::Tet, &[0, 1, 2, 3], 1);
+        cm.push_cell(CellType::Tet, &[1, 2, 4, 3], 2);
+        cm.push_facet(&[0, 1, 2], 1);
+        cm.push_facet(&[1, 2, 3], 2);
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+
+        let exact_u = |x: f64, y: f64, z: f64| -> [C; 3] {
+            let ux = C::new(
+                1.0 * x.powi(4) + 2.0 * x * x * y * z - 0.7 * y.powi(3) + 1.2 * z * z + 0.4,
+                0.5 * x.powi(4) - 0.3 * x * x * y * z + 0.1,
+            );
+            let uy = C::new(0.6 * y.powi(4) + 1.5 * x.powi(3) * z + 0.8 * x * y - 0.3, -0.4 * y.powi(4) + 0.2 * x * z);
+            let uz = C::new(-0.8 * z.powi(4) + 0.5 * x * y * y * z + 0.9 * x * x + 0.2, 0.9 * z.powi(4) - 0.5 * x * y);
+            [ux, uy, uz]
+        };
+
+        // Exact analytic integrals over unit simplex Tet 0 (dom 1 = "core") and face core_bot (z = 0).
+        let exact_terms_3d = [
+            // (coeff, a, b, c) for each component real/imag polynomial
+            (
+                vec![(1.0, 4, 0, 0), (2.0, 2, 1, 1), (-0.7, 0, 3, 0), (1.2, 0, 0, 2), (0.4, 0, 0, 0)],
+                vec![(0.5, 4, 0, 0), (-0.3, 2, 1, 1), (0.1, 0, 0, 0)],
+            ),
+            (
+                vec![(0.6, 0, 4, 0), (1.5, 3, 0, 1), (0.8, 1, 1, 0), (-0.3, 0, 0, 0)],
+                vec![(-0.4, 0, 4, 0), (0.2, 1, 0, 1)],
+            ),
+            (
+                vec![(-0.8, 0, 0, 4), (0.5, 1, 2, 1), (0.9, 2, 0, 0), (0.2, 0, 0, 0)],
+                vec![(0.9, 0, 0, 4), (-0.5, 1, 1, 0)],
+            ),
+        ];
+        let mut exact_core_norm2 = 0.0_f64;
+        for (re_terms, im_terms) in &exact_terms_3d {
+            for terms in [re_terms, im_terms] {
+                for &(c1, a1, b1, d1) in terms {
+                    for &(c2, a2, b2, d2) in terms {
+                        exact_core_norm2 += c1 * c2 * simplex_3d_monomial(a1 + a2, b1 + b2, d1 + d2);
+                    }
+                }
+            }
+        }
+        let mut exact_core_ux_re = 0.0_f64;
+        let mut exact_core_ux_im = 0.0_f64;
+        for &(c1, a1, b1, d1) in &exact_terms_3d[0].0 {
+            exact_core_ux_re += c1 * simplex_3d_monomial(a1, b1, d1);
+        }
+        for &(c1, a1, b1, d1) in &exact_terms_3d[0].1 {
+            exact_core_ux_im += c1 * simplex_3d_monomial(a1, b1, d1);
+        }
+
+        // On core_bot (z = 0): outward normal is [0, 0, -1], so u . n = -uz(x, y, 0).
+        // uz(x, y, 0) = (0.9 x^2 + 0.2) + i (-0.5 x y); also include y^4 / x^4 from norm2(u) (degree 8!).
+        let exact_bot_flux_re = -(0.9 * simplex_2d_monomial(2, 0) + 0.2 * simplex_2d_monomial(0, 0));
+        let exact_bot_flux_im = -(-0.5 * simplex_2d_monomial(1, 1));
+        let exact_terms_bot = [
+            (vec![(1.0, 4, 0), (-0.7, 0, 3), (0.4, 0, 0)], vec![(0.5, 4, 0), (0.1, 0, 0)]),
+            (vec![(0.6, 0, 4), (0.8, 1, 1), (-0.3, 0, 0)], vec![(-0.4, 0, 4)]),
+            (vec![(0.9, 2, 0), (0.2, 0, 0)], vec![(-0.5, 1, 1)]),
+        ];
+        let mut exact_bot_norm2 = 0.0_f64;
+        for (re_terms, im_terms) in &exact_terms_bot {
+            for terms in [re_terms, im_terms] {
+                for &(c1, a1, b1) in terms {
+                    for &(c2, a2, b2) in terms {
+                        exact_bot_norm2 += c1 * c2 * simplex_2d_monomial(a1 + a2, b1 + b2);
+                    }
+                }
+            }
+        }
+        // Degree-4 pure polynomial boundary integral (ux(x, y, 0) * nx? Wait: use ux on core_bot too!).
+        let exact_bot_ux_re = 1.0 * simplex_2d_monomial(4, 0) - 0.7 * simplex_2d_monomial(0, 3) + 0.4 * 0.5;
+        let exact_bot_ux_im = 0.5 * simplex_2d_monomial(4, 0) + 0.1 * 0.5;
+
+        let hp_dm = HpDofMap::uniform(&md, femcore::hp::HpSpace::H1, 4);
+        let (hp_re, hp_im) = project_hp_h1_3d(&md, &hp_dm, 4, exact_u);
+
+        // Coarse P2-sampled cell fields matching hp_solid.rs.
+        let p2_space = LagrangeSpace::Order2Serendipity;
+        let p2_dm = MixedLagrangeDofMap::new(&md, p2_space);
+        let stride = md.max_lagrange_nloc(p2_space);
+        let nc = md.n_cells();
+        let mut cf_re = [vec![0.0; nc * stride], vec![0.0; nc * stride], vec![0.0; nc * stride]];
+        let mut cf_im = [vec![0.0; nc * stride], vec![0.0; nc * stride], vec![0.0; nc * stride]];
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        for c in 0..nc {
+            let iso = femcore::fem_mixed::IsoparametricCell::from_mesh(&md, c);
+            let refs = femcore::fem_mixed::lagrange_ref_nodes(md.cell_type(c), p2_space);
+            for (a, xi) in refs.iter().enumerate() {
+                let x = iso.eval_into(xi, &mut sn, &mut sdn).x;
+                let u = exact_u(x[0], x[1], x[2]);
+                for comp in 0..3 {
+                    cf_re[comp][c * stride + a] = u[comp].re;
+                    cf_im[comp][c * stride + a] = u[comp].im;
+                }
+            }
+        }
+        let make_sol = || nyx_physics::Solution {
+            label: "mode 1".into(),
+            fields: vec![Field::scalar("Re ux", "m", vec![0.0; p2_dm.n_dofs]).with_sample_order(2)],
+            value: Some(1.0e9),
+            eigenvalue: Some([1.0e9, 0.0]),
+            cell_fields: ["ux", "uy", "uz"]
+                .iter()
+                .enumerate()
+                .map(|(k, nm)| CellField {
+                    name: (*nm).into(),
+                    unit: "m".into(),
+                    nloc: stride,
+                    re: cf_re[k].clone(),
+                    im: cf_im[k].clone(),
+                    sample_order: Some(2),
+                })
+                .collect(),
+        };
+
+        let hp_data = HpModalData {
+            space: HpFieldSpace::H1,
+            order: 4,
+            n_comp: 3,
+            cell_orders: Vec::new(),
+            vkey: Vec::new(),
+            solutions: vec![HpModalSolution {
+                names: vec!["ux".into(), "uy".into(), "uz".into()],
+                unit: "m".into(),
+                re: hp_re,
+                im: hp_im,
+            }],
+        };
+
+        let res_hp = SolveResult {
+            physics: "sms".into(),
+            study: "eigenfrequency".into(),
+            order: 4,
+            dim: 3,
+            dofs: 3 * hp_dm.n_dofs,
+            solutions: vec![make_sol()],
+            extensions: Some(SolveExtensions { hp_modes: Some(hp_data), ..Default::default() }),
+            ..Default::default()
+        };
+        let res_p2 = SolveResult {
+            physics: "sms".into(),
+            study: "eigenfrequency".into(),
+            order: 2,
+            dim: 3,
+            dofs: 3 * p2_dm.n_dofs,
+            solutions: vec![make_sol()],
+            ..Default::default()
+        };
+
+        let mut e = Engine::new();
+        e.call("project_new", &json!({ "title": "hp_reduce_test", "dim": 3, "h": 1.0 })).unwrap();
+        e.call("add_box", &json!({ "name": "box", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0] })).unwrap();
+        e.call("add_overlay", &json!({ "regions": [{ "name": "core", "input": "box" }] })).unwrap();
+        let ev = Arc::new(
+            geom::eval::Evaluator::new()
+                .eval_with_assets(&e.project.geometry, geom::eval::Tier::Complex, &e.project.plc_assets)
+                .unwrap(),
+        );
+        let labels = geom::labels::LabelMap {
+            domains: vec![
+                geom::labels::DomainLabel {
+                    id: 1,
+                    name: "core".into(),
+                    region: 0,
+                    kind: geom::model::RegionKind::Material,
+                    pinned: false,
+                },
+                geom::labels::DomainLabel {
+                    id: 2,
+                    name: "clad".into(),
+                    region: 1,
+                    kind: geom::model::RegionKind::Material,
+                    pinned: false,
+                },
+            ],
+            boundaries: vec![
+                geom::labels::BoundaryLabel { id: 1, name: "core_bot".into(), entities: vec![0], pinned: false },
+                geom::labels::BoundaryLabel { id: 2, name: "core_diag".into(), entities: vec![1], pinned: false },
+            ],
+            groups: Vec::new(),
+            sheet_thickness_m: Default::default(),
+            sheet_etch_depth_m: Default::default(),
+            boundary_layers: Default::default(),
+        };
+        let model = Arc::new(MeshedModel::from_mixed_swept(md, ev, labels, None).unwrap());
+        e.results.insert(
+            "sms_hp".into(),
+            crate::engine::Stored {
+                result: Arc::new(res_hp),
+                key: String::new(),
+                job: 0,
+                at: std::time::Instant::now(),
+                model: model.clone(),
+                run: None,
+            },
+        );
+        e.results.insert(
+            "sms_p2".into(),
+            crate::engine::Stored {
+                result: Arc::new(res_p2),
+                key: String::new(),
+                job: 0,
+                at: std::time::Instant::now(),
+                model,
+                run: None,
+            },
+        );
+
+        let f_meta = e.call("field", &json!({ "physics": "sms_hp", "name": "ux" })).unwrap();
+        assert_eq!(f_meta["source"], json!("hp_modal"));
+        assert_eq!(f_meta["order"], json!(4));
+        assert_eq!(f_meta["complex"], json!(true));
+
+        // 1. probe on both tets (exact quartic recovery vs coarse P2 error).
+        let pts = vec![vec![0.35, 0.25, 0.15], vec![0.12, 0.61, 0.18], vec![0.55, 0.50, 0.45]];
+        let pr_hp = e.call("probe", &json!({ "physics": "sms_hp", "expr": "ux", "points": pts })).unwrap();
+        let pr_p2 = e.call("probe", &json!({ "physics": "sms_p2", "expr": "ux", "points": pts })).unwrap();
+        let pr_re = e.call("probe", &json!({ "physics": "sms_hp", "expr": "Re ux", "points": pts })).unwrap();
+        let pr_im = e.call("probe", &json!({ "physics": "sms_hp", "expr": "Im ux", "points": pts })).unwrap();
+        let pr_nm = e.call("probe", &json!({ "physics": "sms_hp", "expr": "|u|", "points": pts })).unwrap();
+        let mut max_p2_err = 0.0_f64;
+        for (i, pt) in pts.iter().enumerate() {
+            let ex = exact_u(pt[0], pt[1], pt[2]);
+            let ex_norm = (ex[0].norm_sqr() + ex[1].norm_sqr() + ex[2].norm_sqr()).sqrt();
+            let got_re = pr_hp["values"][i].as_f64().unwrap();
+            let got_im = pr_hp["im"][i].as_f64().unwrap();
+            assert!((got_re - ex[0].re).abs() < 1e-12, "probe re err at {i}: {got_re} vs {}", ex[0].re);
+            assert!((got_im - ex[0].im).abs() < 1e-12, "probe im err at {i}: {got_im} vs {}", ex[0].im);
+            assert!((pr_re["values"][i].as_f64().unwrap() - ex[0].re).abs() < 1e-12);
+            assert!((pr_im["values"][i].as_f64().unwrap() - ex[0].im).abs() < 1e-12);
+            assert!((pr_nm["values"][i].as_f64().unwrap() - ex_norm).abs() < 1e-12);
+            max_p2_err = max_p2_err.max((pr_p2["values"][i].as_f64().unwrap() - ex[0].re).abs());
+        }
+        assert!(max_p2_err > 1e-2, "expected P2 subsampling error > 1e-2, got {max_p2_err}");
+
+        // 2. line_cut across both tets.
+        let lc = e
+            .call(
+                "line_cut",
+                &json!({ "physics": "sms_hp", "expr": "uz", "from": [0.1, 0.1, 0.1], "to": [0.6, 0.5, 0.5], "n": 11 }),
+            )
+            .unwrap();
+        for i in 0..11 {
+            if lc["inside"][i].as_bool().unwrap() {
+                let t = i as f64 / 10.0;
+                let ex = exact_u(0.1 + 0.5 * t, 0.1 + 0.4 * t, 0.1 + 0.4 * t)[2];
+                assert!((lc["values"][i].as_f64().unwrap() - ex.re).abs() < 1e-12);
+                assert!((lc["im"][i].as_f64().unwrap() - ex.im).abs() < 1e-12);
+            }
+        }
+
+        // 3. slice_grid on z = 0.2.
+        let sg = e
+            .call(
+                "slice_grid",
+                &json!({
+                    "physics": "sms_hp", "expr": "uy", "plane": "xy", "offset": 0.2,
+                    "bounds": [[0.05, 0.05], [0.65, 0.65]], "nx": 4, "ny": 4
+                }),
+            )
+            .unwrap();
+        let uc = sg["u_coords"].as_array().unwrap();
+        let vc = sg["v_coords"].as_array().unwrap();
+        for (j, yv) in vc.iter().enumerate() {
+            for (i, xv) in uc.iter().enumerate() {
+                let idx = j * 4 + i;
+                if sg["inside"][idx].as_bool().unwrap() {
+                    let ex = exact_u(xv.as_f64().unwrap(), yv.as_f64().unwrap(), 0.2)[1];
+                    assert!((sg["values"][idx].as_f64().unwrap() - ex.re).abs() < 1e-12);
+                    assert!((sg["im"][idx].as_f64().unwrap() - ex.im).abs() < 1e-12);
+                }
+            }
+        }
+
+        // 4. Volume integrate (single, batch, by_region, confinement) on degree-8 norm2(u) and complex ux.
+        let int_hp =
+            e.call("integrate", &json!({ "physics": "sms_hp", "expr": "norm2(u)", "region": "core" })).unwrap();
+        let int_p2 =
+            e.call("integrate", &json!({ "physics": "sms_p2", "expr": "norm2(u)", "region": "core" })).unwrap();
+        let got_n2 = int_hp["value"].as_f64().unwrap();
+        let rel_n2 = (got_n2 - exact_core_norm2).abs() / exact_core_norm2;
+        assert!(rel_n2 < 1e-12, "volume norm2 rel err = {rel_n2:e} (got {got_n2} vs {exact_core_norm2})");
+        let p2_rel_n2 = (int_p2["value"].as_f64().unwrap() - exact_core_norm2).abs() / exact_core_norm2;
+        assert!(p2_rel_n2 > 1e-2, "expected P2 norm2 rel err > 1e-2, got {p2_rel_n2}");
+
+        let batch = e
+            .call(
+                "integrate",
+                &json!({ "physics": "sms_hp", "expr": ["ux", "norm2(u)"], "solutions": [0], "by_region": true }),
+            )
+            .unwrap();
+        let core_ux = &batch["regions"]["core"][0];
+        assert!((core_ux[0].as_f64().unwrap() - exact_core_ux_re).abs() < 1e-12);
+        assert!((core_ux[1].as_f64().unwrap() - exact_core_ux_im).abs() < 1e-12);
+        assert!((batch["regions"]["core"][1].as_f64().unwrap() - exact_core_norm2).abs() / exact_core_norm2 < 1e-12);
+        let total_n2 = batch["values"][1].as_f64().unwrap();
+
+        let conf = e
+            .call("confinement", &json!({ "physics": "sms_hp", "fields": ["ux", "uy", "uz"], "region": "core" }))
+            .unwrap();
+        assert!((conf["fraction"].as_f64().unwrap() - exact_core_norm2 / total_n2).abs() < 1e-12);
+
+        // 5. Boundary integrate (single & batch) on core_bot: degree-4 ux, flux u.n, and degree-8 norm2(u).
+        let b_ux = e.call("integrate", &json!({ "physics": "sms_hp", "expr": "ux", "boundary": "core_bot" })).unwrap();
+        assert!((b_ux["value"][0].as_f64().unwrap() - exact_bot_ux_re).abs() < 1e-12);
+        assert!((b_ux["value"][1].as_f64().unwrap() - exact_bot_ux_im).abs() < 1e-12);
+
+        let b_n2_hp =
+            e.call("integrate", &json!({ "physics": "sms_hp", "expr": "norm2(u)", "boundary": "core_bot" })).unwrap();
+        let b_n2_p2 =
+            e.call("integrate", &json!({ "physics": "sms_p2", "expr": "norm2(u)", "boundary": "core_bot" })).unwrap();
+        let got_bn2 = b_n2_hp["value"].as_f64().unwrap();
+        assert!(
+            (got_bn2 - exact_bot_norm2).abs() / exact_bot_norm2 < 1e-12,
+            "boundary norm2 rel err = {:e}",
+            (got_bn2 - exact_bot_norm2).abs() / exact_bot_norm2
+        );
+        assert!(
+            (b_n2_p2["value"].as_f64().unwrap() - exact_bot_norm2).abs() / exact_bot_norm2 > 1e-2,
+            "expected P2 boundary norm2 error > 1e-2"
+        );
+
+        let b_batch = e
+            .call(
+                "integrate",
+                &json!({
+                    "physics": "sms_hp",
+                    "expr": ["ux * nx + uy * ny + uz * nz", "norm2(u)"],
+                    "boundary": "core_bot",
+                    "solutions": [0]
+                }),
+            )
+            .unwrap();
+        let flux = &b_batch["values"][0];
+        assert!((flux[0].as_f64().unwrap() - exact_bot_flux_re).abs() < 1e-12);
+        assert!((flux[1].as_f64().unwrap() - exact_bot_flux_im).abs() < 1e-12);
+        assert!((b_batch["values"][1].as_f64().unwrap() - exact_bot_norm2).abs() / exact_bot_norm2 < 1e-12);
+
+        // 6. extremum reads full HpModal values rather than zeroed scratch buffers.
+        let ext = e
+            .call("extremum", &json!({ "physics": "sms_hp", "expr": "Re ux", "region": "core", "op": "max" }))
+            .unwrap();
+        // At vertex (0, 0, 1), Re ux = 1.2 * 1^2 + 0.4 = 1.6 (larger than 1.4 at (1, 0, 0)).
+        assert!((ext["value"].as_f64().unwrap() - 1.6).abs() < 1e-12, "ext = {ext}");
     }
 }

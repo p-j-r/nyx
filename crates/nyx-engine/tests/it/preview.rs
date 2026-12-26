@@ -78,6 +78,7 @@ fn the_estimate_comes_from_the_runs_of_this_machine_and_says_so() {
         peak_working_set: mb << 20,
         peak_commit: mb << 20,
         seconds: s,
+        order: 0,
     };
     e.history().add(row(1_000, 100, 0.5));
     assert!(e.size_preview(g.clone(), m.clone()).unwrap().run().unwrap().estimate.is_none(), "one run is no estimate");

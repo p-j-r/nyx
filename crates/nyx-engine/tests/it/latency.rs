@@ -175,6 +175,7 @@ fn a_sweep_and_a_mesh_say_what_they_are_expected_to_take_once_the_machine_has_so
             peak_working_set: 1_000_000 * k,
             peak_commit: 1_000_000 * k,
             seconds: 0.001 * (cells * k / 2) as f64,
+            order: 0,
         });
     }
     let m = c(&mut e, "mesh_build", json!({ "wait": true }));

@@ -359,7 +359,7 @@ fn solve_result_v2_3_typed_extensions_prefer_structured_over_scalar_text() {
         physics: "ems".into(),
         study: "eme".into(),
         scalars: vec![(EME_DATA_KEY.into(), Scalar::Text(serde_json::to_string(&eme_legacy).unwrap()))],
-        extensions: Some(SolveExtensions { eme: Some(eme_ext.clone()), eme_basis: None, dgtd: None }),
+        extensions: Some(SolveExtensions { eme: Some(eme_ext.clone()), eme_basis: None, dgtd: None, hp_modes: None }),
         ..Default::default()
     };
     assert_eq!(EmeData::of(&r_both).as_ref(), Some(&eme_ext));
@@ -412,7 +412,7 @@ fn solve_result_v2_3_typed_extensions_prefer_structured_over_scalar_text() {
         physics: "ems".into(),
         study: "dgtd".into(),
         scalars: vec![(DGTD_DATA_KEY.into(), Scalar::Text("not valid json".into()))],
-        extensions: Some(SolveExtensions { eme: None, eme_basis: None, dgtd: Some(dgtd_ext.clone()) }),
+        extensions: Some(SolveExtensions { eme: None, eme_basis: None, dgtd: Some(dgtd_ext.clone()), hp_modes: None }),
         ..Default::default()
     };
     assert_eq!(DgtdData::of(&r_dgtd).as_ref(), Some(&dgtd_ext));

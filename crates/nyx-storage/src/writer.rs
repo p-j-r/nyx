@@ -69,6 +69,11 @@ fn write_mesh_group(fb: &mut FileBuilder, mesh: &MeshData) -> Result<()> {
         let qp_flat: Vec<u32> = mesh.qp_edge_pairs.iter().flat_map(|p| p.iter().copied()).collect();
         put_u32_2d(&mut mg, "qp_edge_pairs", &qp_flat, [mesh.qp_edge_pairs.len(), 2]);
     }
+    if let Some(ref s) = mesh.ho_geom_json {
+        if !s.is_empty() {
+            mg.create_dataset("ho_geom_json").with_u8_data(s.as_bytes());
+        }
+    }
 
     fb.add_group(mg.finish());
     Ok(())
@@ -959,6 +964,9 @@ fn write_v4_mesh_datasets(
         let pos: Vec<f64> = mesh.quad_face_node_points.iter().flat_map(|p| *p).collect();
         fill_v4_u32(m.create_dataset("quad_face_node_keys"), &keys, 4, layout);
         fill_v4_f64(m.create_dataset("quad_face_node_points"), &pos, 3, layout);
+    }
+    if let Some(s) = mesh.ho_geom_json.filter(|s| !s.is_empty()) {
+        fill_v4_u8(m.create_dataset("ho_geom_json"), s.as_bytes(), layout);
     }
     Ok(())
 }

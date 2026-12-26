@@ -936,6 +936,11 @@ impl Evaluated {
 
 impl crate::complex::Complex {
     pub fn discretize_edge(&self, e: u32, o: DiscretizeOpts) -> Vec<(f64, V3)> {
+        self.discretize_edge_with_max_arc(e, o, std::f64::consts::FRAC_PI_2)
+    }
+
+    /// Like [`Self::discretize_edge`], capping circular arc step angles at `max_arc_rad` radians.
+    pub fn discretize_edge_with_max_arc(&self, e: u32, o: DiscretizeOpts, max_arc_rad: f64) -> Vec<(f64, V3)> {
         let (c, t0, t1) = self.curve_of(e);
         let sweep = t1 - t0;
         let len = self.edges[e as usize].length;
@@ -944,9 +949,8 @@ impl crate::complex::Complex {
             Curve::Line { .. } => {}
             Curve::Circle { r, .. } => {
                 let half = (1.0 - o.max_dev / r).clamp(-1.0, 1.0).acos();
-                n = n
-                    .max((sweep / (2.0 * half).max(1e-3)).ceil() as usize)
-                    .max((sweep / std::f64::consts::FRAC_PI_2).ceil() as usize);
+                let arc_cap = max_arc_rad.max(1e-3);
+                n = n.max((sweep / (2.0 * half).max(1e-3)).ceil() as usize).max((sweep / arc_cap).ceil() as usize);
             }
             Curve::Ellipse { .. } => n = n.max((sweep / (std::f64::consts::PI / 8.0)).ceil() as usize),
             Curve::QuadraticBezier { .. } | Curve::CubicBezier { .. } => n = n.max(8),

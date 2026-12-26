@@ -3,19 +3,137 @@
 //! Volume integration, boundary face integration, and node evaluation kernels on `MixedDiscretisation`.
 
 use super::dag::{dot_n, dot_n_complex, BatchSum, ConfinementBatch, DomainMap, FastLeaf, FlatDag, Region, Sum};
-use super::{cell_vol_simplex, interp, invalid, Face, Kind, Prep, SideSpec, BLOCK};
+use super::{cell_vol_simplex, interp, invalid, Face, HpModalPart, Kind, Leaf, Prep, SideSpec, BLOCK};
 use femcore::fem::{facet_rule, facet_rule_degree, quad_rule, shape, RefElement};
 use femcore::fem_mixed::{
     eval_facet_jacobian_verts, facet_rule_mixed, facet_vertices_to_cell_ref, lagrange_nloc, lagrange_ref_nodes,
-    lagrange_shape_into, quad_rules_mixed_table, IsoparametricCell,
+    lagrange_shape_into, quad_rules_mixed_table, IsoparametricCell, MixedFacetRule,
 };
 use femcore::fieldexpr::Tree;
+use femcore::hp::dofmap::HpDofMap;
+use femcore::hp::h1::eval_h1_into;
+use femcore::hp::quad::{gauss_legendre_1d, hp_quad_rule};
+use femcore::hp::HpQuadRule;
 use femcore::linalg::csr::C;
 use femcore::mesh::cells::CellType;
 use femcore::mesh::mixed::{cell_local_edges, cell_local_quad_faces, cell_local_tri_faces, FacetType};
+use femcore::mesh::MixedDiscretisation;
 use nyx_physics::eme_basis::{EmeFieldBasis, EmeFieldEvaluator};
-use nyx_physics::{Error, LabelResolver};
+use nyx_physics::{Error, HpModalData, HpModalSolution, LabelResolver};
 use rayon::prelude::*;
+
+/// Maximum quadrature degree used for high-order `hp` reductions (keeps Gauss-Jacobi nodes within tested accuracy).
+const MAX_HP_QUAD_DEGREE: usize = 24;
+
+/// Zero-allocation scratch buffer for evaluating `femcore::hp` `H¹` basis functions at arbitrary cell points.
+#[derive(Default)]
+pub(super) struct HpEvalScratch {
+    vals: Vec<f64>,
+    grads: Vec<[f64; 3]>,
+    last_key: Option<(usize, usize, [u64; 3])>,
+}
+
+/// Evaluates one scalar component / real part / imaginary part / vector norm of an `HpModalSolution`
+/// at reference coordinates `xi` inside `cell`, caching the last `(dm_idx, cell, xi)` basis evaluation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_hp_modal_at(
+    mesh: &MixedDiscretisation,
+    dm: &HpDofMap,
+    dm_idx: usize,
+    sol: &HpModalSolution,
+    n_comp: usize,
+    part: HpModalPart,
+    cell: usize,
+    xi: [f64; 3],
+    sc: &mut HpEvalScratch,
+) -> C {
+    let dofs = dm.cell_dofs(cell);
+    let nloc = dofs.len();
+    let key = (dm_idx, cell, [xi[0].to_bits(), xi[1].to_bits(), xi[2].to_bits()]);
+    if sc.last_key != Some(key) || sc.vals.len() < nloc {
+        if sc.vals.len() < nloc {
+            sc.vals.resize(nloc, 0.0);
+            sc.grads.resize(nloc, [0.0; 3]);
+        }
+        let ord = dm.cell_orders(mesh, cell);
+        let orient = dm.cell_orientation(cell);
+        eval_h1_into(mesh.cell_type(cell), &ord, orient, xi, &mut sc.vals[..nloc], &mut sc.grads[..nloc]);
+        sc.last_key = Some(key);
+    }
+    let vals = &sc.vals[..nloc];
+    let has_im = !sol.im.is_empty();
+    match part {
+        HpModalPart::Comp(comp) => {
+            let mut re = 0.0_f64;
+            let mut im = 0.0_f64;
+            for (a, &gd) in dofs.iter().enumerate() {
+                let phi = vals[a];
+                let idx = n_comp * gd + comp;
+                re += phi * sol.re[idx];
+                if has_im {
+                    im += phi * sol.im[idx];
+                }
+            }
+            C::new(re, im)
+        }
+        HpModalPart::ReComp(comp) => {
+            let mut re = 0.0_f64;
+            for (a, &gd) in dofs.iter().enumerate() {
+                re += vals[a] * sol.re[n_comp * gd + comp];
+            }
+            C::new(re, 0.0)
+        }
+        HpModalPart::ImComp(comp) => {
+            if !has_im {
+                return C::new(0.0, 0.0);
+            }
+            let mut im = 0.0_f64;
+            for (a, &gd) in dofs.iter().enumerate() {
+                im += vals[a] * sol.im[n_comp * gd + comp];
+            }
+            C::new(im, 0.0)
+        }
+        HpModalPart::Norm => {
+            let mut sum_sq = 0.0_f64;
+            for comp in 0..n_comp {
+                let mut re = 0.0_f64;
+                let mut im = 0.0_f64;
+                for (a, &gd) in dofs.iter().enumerate() {
+                    let phi = vals[a];
+                    let idx = n_comp * gd + comp;
+                    re += phi * sol.re[idx];
+                    if has_im {
+                        im += phi * sol.im[idx];
+                    }
+                }
+                sum_sq += re * re + im * im;
+            }
+            C::new(sum_sq.sqrt(), 0.0)
+        }
+    }
+}
+
+fn hp_facet_rule(ft: FacetType, degree: usize) -> MixedFacetRule {
+    match ft {
+        FacetType::Edge2 => {
+            let n = (degree + 1).div_ceil(2).max(1);
+            let g = gauss_legendre_1d(n);
+            MixedFacetRule {
+                facet_type: ft,
+                pts: g.iter().map(|&(xi, _)| [xi, 0.0]).collect(),
+                w: g.iter().map(|&(_, w)| w).collect(),
+            }
+        }
+        FacetType::Tri3 => {
+            let r = hp_quad_rule(CellType::Tri, degree);
+            MixedFacetRule { facet_type: ft, pts: r.pts.into_iter().map(|p| [p[0], p[1]]).collect(), w: r.w }
+        }
+        FacetType::Quad4 => {
+            let r = hp_quad_rule(CellType::Quad, degree);
+            MixedFacetRule { facet_type: ft, pts: r.pts.into_iter().map(|p| [p[0], p[1]]).collect(), w: r.w }
+        }
+    }
+}
 
 impl Prep {
     pub(super) fn eme_basis(&self) -> Option<&EmeFieldBasis> {
@@ -190,10 +308,109 @@ impl Prep {
                         out[..cloc].fill(C::new(0.0, 0.0));
                     }
                 }
-                Kind::Normal(_) => out[..cloc].fill(C::new(0.0, 0.0)),
+                Kind::Normal(_) | Kind::HpModal { .. } => out[..cloc].fill(C::new(0.0, 0.0)),
             }
             out[cloc..nloc].fill(C::new(0.0, 0.0));
         }
+    }
+
+    pub(super) fn has_hp_modal(&self) -> bool {
+        !self.hp_dof_maps.is_empty() && self.leaves.iter().any(|l| matches!(l.kind, Kind::HpModal { .. }))
+    }
+
+    pub(super) fn max_hp_order(&self) -> usize {
+        self.leaves
+            .iter()
+            .filter_map(|l| match l.kind {
+                Kind::HpModal { order, .. } => Some(order),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(self.order)
+    }
+
+    fn hp_base_quad_degree(&self) -> usize {
+        let p = self.max_hp_order();
+        let g = self.hp_max_geom_order;
+        let raw = if g <= 1 {
+            2 * p + 2
+        } else if g == 2 {
+            2 * p + 6
+        } else {
+            (2 * p + 2 * g + 2).max(2 * p + 6)
+        };
+        raw.min(MAX_HP_QUAD_DEGREE)
+    }
+
+    pub(super) fn eval_hp_leaf(&self, l: &Leaf, c: usize, xi: [f64; 3], sc: &mut HpEvalScratch) -> C {
+        let Kind::HpModal { dm_idx, n_comp, part, .. } = l.kind else {
+            return C::new(0.0, 0.0);
+        };
+        let hp = HpModalData::of(&l.res).expect("hp modal data present for Kind::HpModal");
+        let sol = &hp.solutions[l.sol];
+        eval_hp_modal_at(&self.mesh, &self.hp_dof_maps[dm_idx], dm_idx, sol, n_comp, part, c, xi, sc)
+    }
+
+    /// Evaluates every leaf at one point (`n.len() == cloc`), using full `hp` modal coefficients for `Kind::HpModal`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn at_point_hp(
+        &self,
+        tree: &Tree,
+        c: usize,
+        xi: [f64; 3],
+        loc: &[C],
+        n: &[f64],
+        normal: Option<&[f64; 3]>,
+        eme_eh: Option<([C; 3], [C; 3])>,
+        hp_sc: &mut HpEvalScratch,
+        work: &mut Vec<C>,
+    ) -> C {
+        work.clear();
+        let cloc = n.len();
+        for (i, l) in self.leaves.iter().enumerate() {
+            let nodes = &loc[i * self.nloc..i * self.nloc + cloc];
+            work.push(match &l.kind {
+                Kind::Const(_) => nodes[0],
+                Kind::Normal(a) => C::new(normal.map_or(f64::NAN, |v| v[*a]), 0.0),
+                Kind::HpModal { .. } => self.eval_hp_leaf(l, c, xi, hp_sc),
+                Kind::EmeBasis(comp) => match eme_eh {
+                    Some((e, h)) => comp.eval(e, h),
+                    None => interp(n, nodes),
+                },
+                _ => interp(n, nodes),
+            });
+        }
+        tree.eval(work)
+    }
+
+    /// Like [`Prep::at_quad_point`] with full-coefficient `Kind::HpModal` evaluation at reference point `xi`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn at_quad_point_hp(
+        &self,
+        tree: &Tree,
+        c: usize,
+        q: usize,
+        xi: [f64; 3],
+        loc: &[C],
+        n: &[f64],
+        hp_sc: &mut HpEvalScratch,
+        work: &mut Vec<C>,
+    ) -> C {
+        work.clear();
+        let cloc = n.len();
+        for (i, l) in self.leaves.iter().enumerate() {
+            work.push(match &l.kind {
+                Kind::Const(_) => loc[i * self.nloc],
+                Kind::Normal(_) => C::new(f64::NAN, 0.0),
+                Kind::HpModal { .. } => self.eval_hp_leaf(l, c, xi, hp_sc),
+                Kind::Transferred { quad_re, quad_im, quad_offsets, .. } => {
+                    let idx = quad_offsets[c] + q;
+                    C::new(quad_re[idx], if quad_im.is_empty() { 0.0 } else { quad_im[idx] })
+                }
+                _ => interp(n, &loc[i * self.nloc..i * self.nloc + cloc]),
+            });
+        }
+        tree.eval(work)
     }
 
     /// Evaluates every leaf at one point (`n.len() == cloc`): interpolant of active nodal values or cell constant.
@@ -261,6 +478,16 @@ impl Prep {
     }
 
     pub(super) fn vol_quad_degree(&self, trees: &[Tree], revolution: bool) -> usize {
+        if self.has_hp_modal() {
+            let extra = usize::from(revolution);
+            let mut deg = self.hp_base_quad_degree();
+            for t in trees {
+                if let Some(d) = super::extremum::expr_poly_degree(t, self).map(|d| d + extra) {
+                    deg = deg.max(d);
+                }
+            }
+            return deg.min(MAX_HP_QUAD_DEGREE);
+        }
         if self.mesh.dim != 2 || self.has_transferred_leaf() {
             return 4;
         }
@@ -282,6 +509,16 @@ impl Prep {
     }
 
     pub(super) fn facet_quad_degree(&self, trees: &[Tree], revolution: bool) -> usize {
+        if self.has_hp_modal() {
+            let extra = usize::from(revolution);
+            let mut deg = self.hp_base_quad_degree();
+            for t in trees {
+                if let Some(d) = super::extremum::expr_poly_degree(t, self).map(|d| d + extra) {
+                    deg = deg.max(d);
+                }
+            }
+            return deg.min(MAX_HP_QUAD_DEGREE);
+        }
         if self.mesh.dim != 2 || self.has_transferred_leaf() {
             return 4;
         }
@@ -307,6 +544,30 @@ impl Prep {
         } else {
             4
         }
+    }
+
+    fn hp_vol_quad_shapes(&self, degree: usize) -> ([Option<HpQuadRule>; 5], [Vec<Vec<f64>>; 5]) {
+        let mut rules: [Option<HpQuadRule>; 5] = [None, None, None, None, None];
+        let mut shape_table: [Vec<Vec<f64>>; 5] = [vec![], vec![], vec![], vec![], vec![]];
+        let cts: &[CellType] = if self.mesh.dim == 2 {
+            &[CellType::Tri, CellType::Quad]
+        } else {
+            &[CellType::Tet, CellType::Prism, CellType::Hex]
+        };
+        let mut sh = Vec::with_capacity(27);
+        let mut dxi = Vec::with_capacity(27);
+        for &ct in cts {
+            let r = hp_quad_rule(ct, degree);
+            let mut per_q = Vec::with_capacity(r.pts.len());
+            for pt in &r.pts {
+                lagrange_shape_into(ct, self.space, pt, &mut sh, &mut dxi);
+                per_q.push(sh.clone());
+            }
+            let idx = ct.code() as usize;
+            shape_table[idx] = per_q;
+            rules[idx] = Some(r);
+        }
+        (rules, shape_table)
     }
 
     /// Precomputes mixed shape function tables `[cell_type.code()][q][a]` for `self.space` at `degree`.
@@ -335,10 +596,12 @@ impl Prep {
             return invalid("`revolution` applies to a 2D (r, z) mesh");
         }
         femcore::par::threads();
+        let has_hp = self.has_hp_modal();
         let qdeg = self.vol_quad_degree(std::slice::from_ref(tree), revolution);
-        let el = RefElement::new(dim, self.order, qdeg);
-        let quad = quad_rule(dim, qdeg);
-        let (mixed_rules, mixed_shapes) = self.mixed_quad_shapes(qdeg);
+        let el = (!has_hp).then(|| RefElement::new(dim, self.order, qdeg));
+        let quad = (!has_hp).then(|| quad_rule(dim, qdeg));
+        let mixed_legacy = (!has_hp).then(|| self.mixed_quad_shapes(qdeg));
+        let hp_rules = has_hp.then(|| self.hp_vol_quad_shapes(qdeg));
         let nloc = self.nloc;
         let nb = self.mesh.n_cells().div_ceil(BLOCK);
         let block = |b: usize| -> Sum {
@@ -346,6 +609,7 @@ impl Prep {
             let mut loc = vec![C::new(0.0, 0.0); self.leaves.len() * nloc];
             let mut work = Vec::with_capacity(self.leaves.len());
             let (mut sn, mut sdn) = (Vec::with_capacity(27), Vec::with_capacity(27));
+            let mut hp_sc = HpEvalScratch::default();
             for (c, &in_reg) in
                 region.mask.iter().enumerate().take(((b + 1) * BLOCK).min(self.mesh.n_cells())).skip(b * BLOCK)
             {
@@ -354,6 +618,27 @@ impl Prep {
                 }
                 self.gather(c, &mut loc);
                 let ct = self.mesh.cell_type(c);
+                if let Some((ref rules, ref shapes)) = hp_rules {
+                    let rule = rules[ct.code() as usize].as_ref().expect("hp vol rule present for active dim");
+                    let shs = &shapes[ct.code() as usize];
+                    let iso = IsoparametricCell::from_mesh(&self.mesh, c);
+                    for (q, pt) in rule.pts.iter().enumerate() {
+                        let ev = iso.eval_into(pt, &mut sn, &mut sdn);
+                        let w_phys = rule.w[q] * ev.det.abs();
+                        let rho = if revolution { 2.0 * std::f64::consts::PI * ev.x[0] } else { 1.0 };
+                        let mut f = self.at_quad_point_hp(tree, c, q, *pt, &loc, &shs[q], &mut hp_sc, &mut work);
+                        if revolution {
+                            f = C::new(f.re * rho, f.im * rho);
+                        }
+                        s.re += w_phys * f.re;
+                        s.im += w_phys * f.im;
+                        s.measure += w_phys * rho;
+                    }
+                    continue;
+                }
+                let el = el.as_ref().expect("legacy el present");
+                let quad = quad.as_ref().expect("legacy quad present");
+                let (mixed_rules, mixed_shapes) = mixed_legacy.as_ref().expect("legacy mixed rules present");
                 let straight_simplex = matches!(ct, CellType::Tri | CellType::Tet) && !self.mesh.cell_is_curved(c);
                 if straight_simplex {
                     let (mut cre, mut cim, mut cm) = (0.0, 0.0, 0.0);
@@ -494,6 +779,50 @@ impl Prep {
         }
     }
 
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn interp_fast_leaves_hp(
+        &self,
+        fast: &[FastLeaf<'_>],
+        c: usize,
+        q: usize,
+        xi: [f64; 3],
+        n: &[f64],
+        loc: &[C],
+        normal: Option<&[f64; 3]>,
+        hp_sc: &mut HpEvalScratch,
+        work: &mut [C],
+    ) {
+        let nloc = self.nloc;
+        let cloc = n.len();
+        let base = c * nloc;
+        for (i, fl) in fast.iter().enumerate() {
+            match fl {
+                FastLeaf::CellReal(re) => {
+                    work[i] = C::new(dot_n(n, &re[base..base + cloc]), 0.0);
+                }
+                FastLeaf::CellComplex(re, im) => {
+                    work[i] = dot_n_complex(n, &re[base..base + cloc], &im[base..base + cloc]);
+                }
+                FastLeaf::QuadReal(re, offs) => {
+                    work[i] = C::new(re[offs[c] + q], 0.0);
+                }
+                FastLeaf::QuadComplex(re, im, offs) => {
+                    let idx = offs[c] + q;
+                    work[i] = C::new(re[idx], im[idx]);
+                }
+                FastLeaf::Const(_) => {}
+                FastLeaf::Slow => {
+                    work[i] = match &self.leaves[i].kind {
+                        Kind::Normal(a) => C::new(normal.map_or(f64::NAN, |v| v[*a]), 0.0),
+                        Kind::HpModal { .. } => self.eval_hp_leaf(&self.leaves[i], c, xi, hp_sc),
+                        _ => interp(n, &loc[i * nloc..i * nloc + cloc]),
+                    };
+                }
+            }
+        }
+    }
+
     /// Single-pass bit-exact batch volume integral over all `trees` and optional `dom_map` (`by_region`).
     pub(super) fn integrate_batch(
         &self,
@@ -508,10 +837,12 @@ impl Prep {
             return invalid("`revolution` applies to a 2D (r, z) mesh");
         }
         let nthreads = femcore::par::threads();
+        let has_hp = self.has_hp_modal();
         let qdeg = self.vol_quad_degree(trees, revolution);
-        let el = RefElement::new(dim, self.order, qdeg);
-        let quad = quad_rule(dim, qdeg);
-        let (mixed_rules, mixed_shapes) = self.mixed_quad_shapes(qdeg);
+        let el = (!has_hp).then(|| RefElement::new(dim, self.order, qdeg));
+        let quad = (!has_hp).then(|| quad_rule(dim, qdeg));
+        let mixed_legacy = (!has_hp).then(|| self.mixed_quad_shapes(qdeg));
+        let hp_rules = has_hp.then(|| self.hp_vol_quad_shapes(qdeg));
         let nloc = self.nloc;
         let n_trees = trees.len();
         let n_doms = dom_map.map_or(0, |m| m.names.len());
@@ -528,6 +859,7 @@ impl Prep {
             let mut work = vec![C::new(0.0, 0.0); work_len];
             let mut cell_acc = vec![(0.0, 0.0); n_trees];
             let (mut sn, mut sdn) = (Vec::with_capacity(27), Vec::with_capacity(27));
+            let mut hp_sc = HpEvalScratch::default();
             for (c, &in_reg) in
                 region.mask.iter().enumerate().take(((b + 1) * BLOCK).min(self.mesh.n_cells())).skip(b * BLOCK)
             {
@@ -541,59 +873,12 @@ impl Prep {
                 cell_acc.fill((0.0, 0.0));
                 let mut cm = 0.0;
                 let ct = self.mesh.cell_type(c);
-                let straight_simplex = matches!(ct, CellType::Tri | CellType::Tet) && !self.mesh.cell_is_curved(c);
-                let vol = if straight_simplex {
-                    let v = self.mesh.cell(c);
-                    for q in 0..el.w.len() {
-                        let n = &el.n[q];
-                        self.interp_fast_leaves(&fast_leaves, c, q, n, &loc, None, &mut work);
-                        let mut w = el.w[q];
-                        let rho = if revolution {
-                            let mut r = 0.0;
-                            for (k, &vk) in v.iter().enumerate() {
-                                r += quad.lam[q][k] * self.mesh.point(vk as usize)[0];
-                            }
-                            let rho = 2.0 * std::f64::consts::PI * r;
-                            w *= rho;
-                            rho
-                        } else {
-                            1.0
-                        };
-                        let wq = el.w[q];
-                        cm += w;
-                        if let Some(d) = &dag {
-                            d.eval_all(&mut work);
-                            if revolution {
-                                for (t, &root) in d.roots.iter().enumerate() {
-                                    let f = work[root];
-                                    cell_acc[t].0 += wq * (f.re * rho);
-                                    cell_acc[t].1 += wq * (f.im * rho);
-                                }
-                            } else {
-                                for (t, &root) in d.roots.iter().enumerate() {
-                                    let f = work[root];
-                                    cell_acc[t].0 += wq * f.re;
-                                    cell_acc[t].1 += wq * f.im;
-                                }
-                            }
-                        } else {
-                            for (t, tree) in trees.iter().enumerate() {
-                                let mut f = tree.eval(&work);
-                                if revolution {
-                                    f = C::new(f.re * rho, f.im * rho);
-                                }
-                                cell_acc[t].0 += wq * f.re;
-                                cell_acc[t].1 += wq * f.im;
-                            }
-                        }
-                    }
-                    cell_vol_simplex(&self.mesh, c)
-                } else {
-                    let rule = &mixed_rules[ct.code() as usize];
-                    let shs = &mixed_shapes[ct.code() as usize];
+                let vol = if let Some((ref rules, ref shapes)) = hp_rules {
+                    let rule = rules[ct.code() as usize].as_ref().expect("hp vol rule present for active dim");
+                    let shs = &shapes[ct.code() as usize];
                     let iso = IsoparametricCell::from_mesh(&self.mesh, c);
                     for (q, pt) in rule.pts.iter().enumerate() {
-                        self.interp_fast_leaves(&fast_leaves, c, q, &shs[q], &loc, None, &mut work);
+                        self.interp_fast_leaves_hp(&fast_leaves, c, q, *pt, &shs[q], &loc, None, &mut hp_sc, &mut work);
                         let ev = iso.eval_into(pt, &mut sn, &mut sdn);
                         let w_phys = rule.w[q] * ev.det.abs();
                         let rho = if revolution { 2.0 * std::f64::consts::PI * ev.x[0] } else { 1.0 };
@@ -614,6 +899,84 @@ impl Prep {
                         }
                     }
                     1.0
+                } else {
+                    let el = el.as_ref().expect("legacy el present");
+                    let quad = quad.as_ref().expect("legacy quad present");
+                    let (mixed_rules, mixed_shapes) = mixed_legacy.as_ref().expect("legacy mixed rules present");
+                    let straight_simplex = matches!(ct, CellType::Tri | CellType::Tet) && !self.mesh.cell_is_curved(c);
+                    if straight_simplex {
+                        let v = self.mesh.cell(c);
+                        for q in 0..el.w.len() {
+                            let n = &el.n[q];
+                            self.interp_fast_leaves(&fast_leaves, c, q, n, &loc, None, &mut work);
+                            let mut w = el.w[q];
+                            let rho = if revolution {
+                                let mut r = 0.0;
+                                for (k, &vk) in v.iter().enumerate() {
+                                    r += quad.lam[q][k] * self.mesh.point(vk as usize)[0];
+                                }
+                                let rho = 2.0 * std::f64::consts::PI * r;
+                                w *= rho;
+                                rho
+                            } else {
+                                1.0
+                            };
+                            let wq = el.w[q];
+                            cm += w;
+                            if let Some(d) = &dag {
+                                d.eval_all(&mut work);
+                                if revolution {
+                                    for (t, &root) in d.roots.iter().enumerate() {
+                                        let f = work[root];
+                                        cell_acc[t].0 += wq * (f.re * rho);
+                                        cell_acc[t].1 += wq * (f.im * rho);
+                                    }
+                                } else {
+                                    for (t, &root) in d.roots.iter().enumerate() {
+                                        let f = work[root];
+                                        cell_acc[t].0 += wq * f.re;
+                                        cell_acc[t].1 += wq * f.im;
+                                    }
+                                }
+                            } else {
+                                for (t, tree) in trees.iter().enumerate() {
+                                    let mut f = tree.eval(&work);
+                                    if revolution {
+                                        f = C::new(f.re * rho, f.im * rho);
+                                    }
+                                    cell_acc[t].0 += wq * f.re;
+                                    cell_acc[t].1 += wq * f.im;
+                                }
+                            }
+                        }
+                        cell_vol_simplex(&self.mesh, c)
+                    } else {
+                        let rule = &mixed_rules[ct.code() as usize];
+                        let shs = &mixed_shapes[ct.code() as usize];
+                        let iso = IsoparametricCell::from_mesh(&self.mesh, c);
+                        for (q, pt) in rule.pts.iter().enumerate() {
+                            self.interp_fast_leaves(&fast_leaves, c, q, &shs[q], &loc, None, &mut work);
+                            let ev = iso.eval_into(pt, &mut sn, &mut sdn);
+                            let w_phys = rule.w[q] * ev.det.abs();
+                            let rho = if revolution { 2.0 * std::f64::consts::PI * ev.x[0] } else { 1.0 };
+                            cm += w_phys * rho;
+                            if let Some(d) = &dag {
+                                d.eval_all(&mut work);
+                                for (t, &root) in d.roots.iter().enumerate() {
+                                    let f = work[root];
+                                    cell_acc[t].0 += w_phys * (f.re * rho);
+                                    cell_acc[t].1 += w_phys * (f.im * rho);
+                                }
+                            } else {
+                                for (t, tree) in trees.iter().enumerate() {
+                                    let f = tree.eval(&work);
+                                    cell_acc[t].0 += w_phys * (f.re * rho);
+                                    cell_acc[t].1 += w_phys * (f.im * rho);
+                                }
+                            }
+                        }
+                        1.0
+                    }
                 };
                 let dm = vol * cm;
                 measure += dm;
@@ -686,10 +1049,12 @@ impl Prep {
             return invalid("`revolution` applies to a 2D (r, z) mesh");
         }
         let nthreads = femcore::par::threads();
+        let has_hp = self.has_hp_modal();
         let qdeg = self.vol_quad_degree(power_trees, revolution);
-        let el = RefElement::new(dim, self.order, qdeg);
-        let quad = quad_rule(dim, qdeg);
-        let (mixed_rules, mixed_shapes) = self.mixed_quad_shapes(qdeg);
+        let el = (!has_hp).then(|| RefElement::new(dim, self.order, qdeg));
+        let quad = (!has_hp).then(|| quad_rule(dim, qdeg));
+        let mixed_legacy = (!has_hp).then(|| self.mixed_quad_shapes(qdeg));
+        let hp_rules = has_hp.then(|| self.hp_vol_quad_shapes(qdeg));
         let nloc = self.nloc;
         let n_sols = power_trees.len();
         let n_regs = regions.len();
@@ -704,6 +1069,7 @@ impl Prep {
             let mut work = vec![C::new(0.0, 0.0); work_len];
             let mut cell_acc = vec![0.0; n_sols];
             let (mut sn, mut sdn) = (Vec::with_capacity(27), Vec::with_capacity(27));
+            let mut hp_sc = HpEvalScratch::default();
             for c in b * BLOCK..((b + 1) * BLOCK).min(self.mesh.n_cells()) {
                 if has_slow {
                     self.gather(c, &mut loc);
@@ -711,52 +1077,12 @@ impl Prep {
                 Self::set_const_leaves(&fast_leaves, c, &mut work);
                 cell_acc.fill(0.0);
                 let ct = self.mesh.cell_type(c);
-                let straight_simplex = matches!(ct, CellType::Tri | CellType::Tet) && !self.mesh.cell_is_curved(c);
-                let vol = if straight_simplex {
-                    let v = self.mesh.cell(c);
-                    for q in 0..el.w.len() {
-                        let n = &el.n[q];
-                        self.interp_fast_leaves(&fast_leaves, c, q, n, &loc, None, &mut work);
-                        let rho = if revolution {
-                            let mut r = 0.0;
-                            for (k, &vk) in v.iter().enumerate() {
-                                r += quad.lam[q][k] * self.mesh.point(vk as usize)[0];
-                            }
-                            2.0 * std::f64::consts::PI * r
-                        } else {
-                            1.0
-                        };
-                        let wq = el.w[q];
-                        if let Some(d) = &dag {
-                            d.eval_all(&mut work);
-                            if revolution {
-                                for (s, &root) in d.roots.iter().enumerate() {
-                                    let f = work[root];
-                                    cell_acc[s] += wq * (f.re * rho);
-                                }
-                            } else {
-                                for (s, &root) in d.roots.iter().enumerate() {
-                                    let f = work[root];
-                                    cell_acc[s] += wq * f.re;
-                                }
-                            }
-                        } else {
-                            for (s, tree) in power_trees.iter().enumerate() {
-                                let mut f = tree.eval(&work);
-                                if revolution {
-                                    f = C::new(f.re * rho, f.im * rho);
-                                }
-                                cell_acc[s] += wq * f.re;
-                            }
-                        }
-                    }
-                    cell_vol_simplex(&self.mesh, c)
-                } else {
-                    let rule = &mixed_rules[ct.code() as usize];
-                    let shs = &mixed_shapes[ct.code() as usize];
+                let vol = if let Some((ref rules, ref shapes)) = hp_rules {
+                    let rule = rules[ct.code() as usize].as_ref().expect("hp vol rule present for active dim");
+                    let shs = &shapes[ct.code() as usize];
                     let iso = IsoparametricCell::from_mesh(&self.mesh, c);
                     for (q, pt) in rule.pts.iter().enumerate() {
-                        self.interp_fast_leaves(&fast_leaves, c, q, &shs[q], &loc, None, &mut work);
+                        self.interp_fast_leaves_hp(&fast_leaves, c, q, *pt, &shs[q], &loc, None, &mut hp_sc, &mut work);
                         let ev = iso.eval_into(pt, &mut sn, &mut sdn);
                         let w_phys = rule.w[q] * ev.det.abs();
                         let rho = if revolution { 2.0 * std::f64::consts::PI * ev.x[0] } else { 1.0 };
@@ -774,6 +1100,74 @@ impl Prep {
                         }
                     }
                     1.0
+                } else {
+                    let el = el.as_ref().expect("legacy el present");
+                    let quad = quad.as_ref().expect("legacy quad present");
+                    let (mixed_rules, mixed_shapes) = mixed_legacy.as_ref().expect("legacy mixed rules present");
+                    let straight_simplex = matches!(ct, CellType::Tri | CellType::Tet) && !self.mesh.cell_is_curved(c);
+                    if straight_simplex {
+                        let v = self.mesh.cell(c);
+                        for q in 0..el.w.len() {
+                            let n = &el.n[q];
+                            self.interp_fast_leaves(&fast_leaves, c, q, n, &loc, None, &mut work);
+                            let rho = if revolution {
+                                let mut r = 0.0;
+                                for (k, &vk) in v.iter().enumerate() {
+                                    r += quad.lam[q][k] * self.mesh.point(vk as usize)[0];
+                                }
+                                2.0 * std::f64::consts::PI * r
+                            } else {
+                                1.0
+                            };
+                            let wq = el.w[q];
+                            if let Some(d) = &dag {
+                                d.eval_all(&mut work);
+                                if revolution {
+                                    for (s, &root) in d.roots.iter().enumerate() {
+                                        let f = work[root];
+                                        cell_acc[s] += wq * (f.re * rho);
+                                    }
+                                } else {
+                                    for (s, &root) in d.roots.iter().enumerate() {
+                                        let f = work[root];
+                                        cell_acc[s] += wq * f.re;
+                                    }
+                                }
+                            } else {
+                                for (s, tree) in power_trees.iter().enumerate() {
+                                    let mut f = tree.eval(&work);
+                                    if revolution {
+                                        f = C::new(f.re * rho, f.im * rho);
+                                    }
+                                    cell_acc[s] += wq * f.re;
+                                }
+                            }
+                        }
+                        cell_vol_simplex(&self.mesh, c)
+                    } else {
+                        let rule = &mixed_rules[ct.code() as usize];
+                        let shs = &mixed_shapes[ct.code() as usize];
+                        let iso = IsoparametricCell::from_mesh(&self.mesh, c);
+                        for (q, pt) in rule.pts.iter().enumerate() {
+                            self.interp_fast_leaves(&fast_leaves, c, q, &shs[q], &loc, None, &mut work);
+                            let ev = iso.eval_into(pt, &mut sn, &mut sdn);
+                            let w_phys = rule.w[q] * ev.det.abs();
+                            let rho = if revolution { 2.0 * std::f64::consts::PI * ev.x[0] } else { 1.0 };
+                            if let Some(d) = &dag {
+                                d.eval_all(&mut work);
+                                for (s, &root) in d.roots.iter().enumerate() {
+                                    let f = work[root];
+                                    cell_acc[s] += w_phys * (f.re * rho);
+                                }
+                            } else {
+                                for (s, tree) in power_trees.iter().enumerate() {
+                                    let f = tree.eval(&work);
+                                    cell_acc[s] += w_phys * (f.re * rho);
+                                }
+                            }
+                        }
+                        1.0
+                    }
                 };
                 for s in 0..n_sols {
                     total[s] += vol * cell_acc[s];
@@ -1065,13 +1459,22 @@ impl Prep {
             return invalid("`revolution` applies to a 2D (r, z) mesh");
         }
         femcore::par::threads();
+        let has_hp = self.has_hp_modal();
         let qdeg = self.facet_quad_degree(std::slice::from_ref(tree), revolution);
         let simp_rule = if qdeg <= 4 { facet_rule(dim - 1) } else { facet_rule_degree(dim - 1, qdeg) };
-        let mixed_facet_rules = [
-            facet_rule_mixed(FacetType::Edge2, qdeg),
-            facet_rule_mixed(FacetType::Tri3, 4),
-            facet_rule_mixed(FacetType::Quad4, 4),
-        ];
+        let mixed_facet_rules = if has_hp {
+            [
+                hp_facet_rule(FacetType::Edge2, qdeg),
+                hp_facet_rule(FacetType::Tri3, qdeg),
+                hp_facet_rule(FacetType::Quad4, qdeg),
+            ]
+        } else {
+            [
+                facet_rule_mixed(FacetType::Edge2, qdeg),
+                facet_rule_mixed(FacetType::Tri3, 4),
+                facet_rule_mixed(FacetType::Quad4, 4),
+            ]
+        };
         let nloc = self.nloc;
         let nb = faces.len().div_ceil(BLOCK);
         let block = |b: usize| -> Sum {
@@ -1080,11 +1483,13 @@ impl Prep {
             let mut work = Vec::with_capacity(self.leaves.len());
             let mut lam = vec![0.0; dim + 1];
             let (mut sh, mut dxi) = (Vec::with_capacity(27), Vec::with_capacity(27));
+            let mut hp_sc = HpEvalScratch::default();
             for face in &faces[b * BLOCK..((b + 1) * BLOCK).min(faces.len())] {
                 let c = face.cells[0];
                 self.gather(c, &mut loc);
                 let ct = self.mesh.cell_type(c);
-                let straight_simplex = matches!(ct, CellType::Tri | CellType::Tet)
+                let straight_simplex = !has_hp
+                    && matches!(ct, CellType::Tri | CellType::Tet)
                     && matches!(face.ftype, FacetType::Edge2 | FacetType::Tri3)
                     && !self.mesh.cell_is_curved(c);
                 if straight_simplex {
@@ -1132,7 +1537,11 @@ impl Prep {
                         lagrange_shape_into(ct, self.space, &cell_xi, &mut sh, &mut dxi);
                         let w_phys = rule.w[q] * ds;
                         let rho = if revolution { 2.0 * std::f64::consts::PI * x_q[0] } else { 1.0 };
-                        let mut g = self.at_point(tree, &loc, &sh, Some(&normal), &mut work);
+                        let mut g = if has_hp {
+                            self.at_point_hp(tree, c, cell_xi, &loc, &sh, Some(&normal), None, &mut hp_sc, &mut work)
+                        } else {
+                            self.at_point(tree, &loc, &sh, Some(&normal), &mut work)
+                        };
                         if revolution {
                             g = C::new(g.re * rho, g.im * rho);
                         }
@@ -1171,13 +1580,22 @@ impl Prep {
             return invalid("`revolution` applies to a 2D (r, z) mesh");
         }
         femcore::par::threads();
+        let has_hp = self.has_hp_modal();
         let qdeg = self.facet_quad_degree(trees, revolution);
         let simp_rule = if qdeg <= 4 { facet_rule(dim - 1) } else { facet_rule_degree(dim - 1, qdeg) };
-        let mixed_facet_rules = [
-            facet_rule_mixed(FacetType::Edge2, qdeg),
-            facet_rule_mixed(FacetType::Tri3, 4),
-            facet_rule_mixed(FacetType::Quad4, 4),
-        ];
+        let mixed_facet_rules = if has_hp {
+            [
+                hp_facet_rule(FacetType::Edge2, qdeg),
+                hp_facet_rule(FacetType::Tri3, qdeg),
+                hp_facet_rule(FacetType::Quad4, qdeg),
+            ]
+        } else {
+            [
+                facet_rule_mixed(FacetType::Edge2, qdeg),
+                facet_rule_mixed(FacetType::Tri3, 4),
+                facet_rule_mixed(FacetType::Quad4, 4),
+            ]
+        };
         let nloc = self.nloc;
         let n_trees = trees.len();
         let nb = faces.len().div_ceil(BLOCK);
@@ -1188,12 +1606,14 @@ impl Prep {
             let mut work = vec![C::new(0.0, 0.0); self.leaves.len()];
             let mut lam = vec![0.0; dim + 1];
             let (mut sh, mut dxi) = (Vec::with_capacity(27), Vec::with_capacity(27));
+            let mut hp_sc = HpEvalScratch::default();
             let mut face_acc = vec![(0.0, 0.0); n_trees];
             for face in &faces[b * BLOCK..((b + 1) * BLOCK).min(faces.len())] {
                 let c = face.cells[0];
                 self.gather(c, &mut loc);
                 let ct = self.mesh.cell_type(c);
-                let straight_simplex = matches!(ct, CellType::Tri | CellType::Tet)
+                let straight_simplex = !has_hp
+                    && matches!(ct, CellType::Tri | CellType::Tet)
                     && matches!(face.ftype, FacetType::Edge2 | FacetType::Tri3)
                     && !self.mesh.cell_is_curved(c);
                 face_acc.fill((0.0, 0.0));
@@ -1265,6 +1685,7 @@ impl Prep {
                             work[i] = match &l.kind {
                                 Kind::Const(_) => nodes[0],
                                 Kind::Normal(a) => C::new(normal[*a], 0.0),
+                                Kind::HpModal { .. } => self.eval_hp_leaf(l, c, cell_xi, &mut hp_sc),
                                 _ => interp(&sh, nodes),
                             };
                         }

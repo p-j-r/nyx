@@ -36,6 +36,7 @@ mod fuzz_path_and_archive;
 mod geomdesc;
 #[cfg(feature = "hdf5")]
 mod h5;
+mod hp_phase3_mechanics_gate;
 mod import_gds;
 mod import_plc;
 mod jobs;

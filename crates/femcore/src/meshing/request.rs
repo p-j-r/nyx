@@ -81,7 +81,7 @@ fn is_zero_usize(n: &usize) -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WavesRequest {
     pub sizing: Sizing,
-    /// points per shortest wavelength; absent: 12 for order 1, 6 for order 2 and above
+    /// points per shortest wavelength; absent: `12 / order` (12 for p=1, 6 for p=2, 4 for p=3, 3 for p=4, 2 for p=6, 1.5 for p=8)
     #[serde(default)]
     pub points_per_wavelength: Option<f64>,
     /// factor on the element size inside inline absorbing layers (at least 1; ignored when structured PML is active)

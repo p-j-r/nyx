@@ -236,11 +236,13 @@ pub struct SolveExtensions {
     pub eme_basis: Option<crate::eme_basis::EmeFieldBasis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dgtd: Option<DgtdData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hp_modes: Option<crate::hp_modal::HpModalData>,
 }
 
 impl SolveExtensions {
     /// Returns `true` when no extension payload is populated.
     pub fn is_empty(&self) -> bool {
-        self.eme.is_none() && self.eme_basis.is_none() && self.dgtd.is_none()
+        self.eme.is_none() && self.eme_basis.is_none() && self.dgtd.is_none() && self.hp_modes.is_none()
     }
 }

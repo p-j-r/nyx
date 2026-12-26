@@ -1050,6 +1050,41 @@ pub(crate) fn effective_geometry_for_mesh<'a>(
     Cow::Owned(model.list)
 }
 
+/// Resolves the effective geometric order for meshing `project` under `settings`.
+///
+/// - Explicit `settings.geom_order = Some(g)` returns `Some(g)`.
+/// - Otherwise, when `settings.curved` is true and the highest physics order on `project`
+///   is `>= 3`, returns `Some(max_order)` (clamped to `MAX_HP_ORDER`).
+/// - Otherwise returns `None` so `order <= 2` and non-curved paths remain untouched.
+pub(crate) fn effective_geom_order(project: &crate::project::Project, settings: &MeshSettings) -> Option<u8> {
+    if let Some(g) = settings.geom_order {
+        return Some(g);
+    }
+    if settings.curved {
+        let max_order = project.physics.iter().map(|s| s.order).max().unwrap_or(1);
+        if max_order >= 3 {
+            return Some(max_order.min(femcore::hp::MAX_HP_ORDER as u8));
+        }
+    }
+    None
+}
+
+/// Returns `settings` with `geom_order` populated via [`effective_geom_order`] when it differs,
+/// borrowing without cloning for all `order <= 2` and non-curved projects.
+pub(crate) fn effective_mesh_settings<'a>(
+    project: &crate::project::Project,
+    settings: &'a MeshSettings,
+) -> std::borrow::Cow<'a, MeshSettings> {
+    let eff_go = effective_geom_order(project, settings);
+    if eff_go == settings.geom_order {
+        std::borrow::Cow::Borrowed(settings)
+    } else {
+        let mut s = settings.clone();
+        s.geom_order = eff_go;
+        std::borrow::Cow::Owned(s)
+    }
+}
+
 /// Meshes `project` using its content-addressed `plc_assets` when populated.
 pub(crate) fn mesh_project(
     mesher: &dyn Mesher,
@@ -1058,10 +1093,11 @@ pub(crate) fn mesh_project(
     sizing: Option<&Sizing>,
 ) -> Result<MeshedModel, Error> {
     let geom = effective_geometry_for_mesh(project, settings);
+    let eff_settings = effective_mesh_settings(project, settings);
     if project.plc_assets.is_empty() {
-        mesher.mesh(geom.as_ref(), settings, sizing)
+        mesher.mesh(geom.as_ref(), eff_settings.as_ref(), sizing)
     } else {
-        mesher.mesh_with_assets(geom.as_ref(), &project.plc_assets, settings, sizing)
+        mesher.mesh_with_assets(geom.as_ref(), &project.plc_assets, eff_settings.as_ref(), sizing)
     }
 }
 
@@ -1167,6 +1203,11 @@ pub(crate) fn build_mesh_request(
             return Err(Error::invalid("`quarter_point_xi` must be in [0.25, 0.50]"));
         }
     }
+    if let Some(g) = s.geom_order {
+        if !(1..=8).contains(&g) {
+            return Err(Error::invalid("`geom_order` must be an integer in 1..=8"));
+        }
+    }
     let pml_mode = s.resolved_pml_mode();
     let pml_relax = if pml_mode == PmlModeRequest::Inline { 1.5 } else { 1.0 };
     let waves = match (s.physics_sizing, sizing) {
@@ -1199,7 +1240,7 @@ pub(crate) fn build_mesh_request(
         structured_pml: s.structured_pml,
         waves,
         curved: s.curved,
-        geom_order: None,
+        geom_order: s.geom_order,
         gap_cells: s.gap_cells,
         z_coarsen: s.z_coarsen,
         max_cells: s.max_cells,
@@ -1248,6 +1289,27 @@ impl FemcoreMesher {
         sizing: Option<&Sizing>,
     ) -> Result<MeshedModel, Error> {
         let req = build_mesh_request(s, sizing)?;
+        let max_field_order = sizing.map_or(1, |sz| sz.order as usize);
+        if max_field_order >= 3 || s.geom_order.is_some_and(|g| g >= 3) {
+            let go_label = match (s.curved, s.geom_order) {
+                (true, Some(g)) if g >= 3 => format!("p={g} (curved, >=1 cell/45 deg)"),
+                (true, Some(g)) => format!("p={g} (curved)"),
+                (true, None) => "p=2 (curved)".to_string(),
+                (false, _) => "straight (curved=false)".to_string(),
+            };
+            if sizing.is_some() {
+                let ppw_val = femcore::meshing::physics_size::PhysicsSizing {
+                    points_per_wavelength: s.points_per_wavelength,
+                    ..Default::default()
+                }
+                .ppw(max_field_order);
+                femcore::progress::note(format!(
+                    "high-order meshing: field order={max_field_order}, ppw={ppw_val:.3}, geom_order={go_label}"
+                ));
+            } else {
+                femcore::progress::note(format!("high-order meshing: fixed h, geom_order={go_label}"));
+            }
+        }
         if let Some(layers) = &s.sweep {
             let sweep_axis = s.resolved_sweep_axis();
             if geometry.dim == 3 {
@@ -1323,47 +1385,101 @@ impl FemcoreMesher {
                     }
                 }
                 let sizes = femcore::meshing::geomdrive3::Sizes3 { region_h, skip };
-                let mesh = femcore::meshing::mesher::sweep_model_3d_axis_with_curved(
-                    &ev,
-                    &labels,
-                    s.h * scale_factor,
-                    s.max_dev,
-                    25.0,
-                    &sizes,
-                    &ls,
-                    sweep_axis,
-                    s.curved,
-                )
-                .map_err(mesh_error)?;
-                let ev_arc = Arc::new(ev);
-                let (model, pml_rep) = if use_structured_pml {
-                    let g = femcore::meshing::geomdrive::MeshedGeom {
-                        mesh,
-                        cells: None,
-                        labels: labels.clone(),
-                        eval: ev_arc.clone(),
-                        warnings: vec![],
-                    };
-                    match femcore::meshing::pml_geom3::structured_pml_3d_native_with_curved(g, s.curved)
-                        .map_err(mesh_error)?
-                    {
-                        femcore::meshing::pml_geom3::Native3::Unchanged(g, rep) => {
-                            (MeshedModel::new_swept(g.mesh, g.eval, g.labels, Some(sweep_axis))?, Some(rep))
-                        }
-                        femcore::meshing::pml_geom3::Native3::Cells(cells, rep) => (
-                            MeshedModel::from_exchange_swept(
-                                Mesh::D3(cells),
-                                ev_arc.clone(),
-                                labels.clone(),
-                                Some(sweep_axis),
-                            )?,
-                            Some(rep),
-                        ),
-                    }
+                let use_ho_sweep3d = s.curved && s.geom_order.is_some_and(|g| g >= 3);
+                let mut sweep3d_ho_rep: Option<femcore::meshing::curve_ho::HighOrderCurveReport> = None;
+                let (ev_arc, model, pml_rep) = if use_ho_sweep3d && !use_structured_pml {
+                    let eff_go = s.geom_order.expect("checked >= 3");
+                    let (cm3, ho_rep) = femcore::meshing::curve_ho::sweep_model_3d_cells_ho(
+                        &ev,
+                        &labels,
+                        s.h * scale_factor,
+                        s.max_dev,
+                        25.0,
+                        &sizes,
+                        &ls,
+                        sweep_axis,
+                        s.curved,
+                        eff_go,
+                    )
+                    .map_err(mesh_error)?;
+                    sweep3d_ho_rep = Some(ho_rep);
+                    let ev_arc = Arc::new(ev);
+                    let model = MeshedModel::from_exchange_swept(
+                        Mesh::D3(cm3),
+                        ev_arc.clone(),
+                        labels.clone(),
+                        Some(sweep_axis),
+                    )?;
+                    (ev_arc, model, None)
                 } else {
-                    (MeshedModel::new_swept(mesh, ev_arc.clone(), labels.clone(), Some(sweep_axis))?, None)
+                    let mesh = femcore::meshing::mesher::sweep_model_3d_axis_with_curved(
+                        &ev,
+                        &labels,
+                        s.h * scale_factor,
+                        s.max_dev,
+                        25.0,
+                        &sizes,
+                        &ls,
+                        sweep_axis,
+                        s.curved,
+                    )
+                    .map_err(mesh_error)?;
+                    let ev_arc = Arc::new(ev);
+                    let (model, pml_rep) = if use_structured_pml {
+                        let g = femcore::meshing::geomdrive::MeshedGeom {
+                            mesh,
+                            cells: None,
+                            labels: labels.clone(),
+                            eval: ev_arc.clone(),
+                            warnings: vec![],
+                        };
+                        match femcore::meshing::pml_geom3::structured_pml_3d_native_with_curved(g, s.curved)
+                            .map_err(mesh_error)?
+                        {
+                            femcore::meshing::pml_geom3::Native3::Unchanged(g, rep) => {
+                                (MeshedModel::new_swept(g.mesh, g.eval, g.labels, Some(sweep_axis))?, Some(rep))
+                            }
+                            femcore::meshing::pml_geom3::Native3::Cells(mut cells, rep) => {
+                                if use_ho_sweep3d {
+                                    let eff_go = s.geom_order.expect("checked >= 3");
+                                    let dom = femcore::meshing::geomdrive3::GeomDomain3::new_with(
+                                        ev_arc.as_ref(),
+                                        &labels,
+                                        s.h * scale_factor,
+                                        &sizes,
+                                    )
+                                    .map_err(mesh_error)?
+                                    .with_max_dev_and_curved_ho(s.max_dev, true);
+                                    sweep3d_ho_rep = Some(femcore::meshing::curve_ho::curve_high_order_3d(
+                                        &mut cells,
+                                        &dom,
+                                        ev_arc.complex3(),
+                                        Some(&labels),
+                                        eff_go,
+                                        false,
+                                    ));
+                                }
+                                (
+                                    MeshedModel::from_exchange_swept(
+                                        Mesh::D3(cells),
+                                        ev_arc.clone(),
+                                        labels.clone(),
+                                        Some(sweep_axis),
+                                    )?,
+                                    Some(rep),
+                                )
+                            }
+                        }
+                    } else {
+                        (MeshedModel::new_swept(mesh, ev_arc.clone(), labels.clone(), Some(sweep_axis))?, None)
+                    };
+                    (ev_arc, model, pml_rep)
                 };
-                let rep = build_swept_3d_report(&model, &ev_arc, &labels, &sizes, layers, sweep_axis, pml_rep.as_ref());
+                let mut rep =
+                    build_swept_3d_report(&model, &ev_arc, &labels, &sizes, layers, sweep_axis, pml_rep.as_ref());
+                if let Some(hr) = sweep3d_ho_rep.as_ref() {
+                    apply_ho_curve_report(&mut rep, hr);
+                }
                 return Ok(model.with_report(rep));
             }
         }
@@ -1391,6 +1507,28 @@ impl FemcoreMesher {
         if let Some(layers) = &s.sweep {
             let sweep_axis = s.resolved_sweep_axis();
             let ls = resolve_sweep_layers(layers, &labels)?;
+            if s.curved && s.geom_order.is_some_and(|g| g >= 3) {
+                let Mesh::D2(cm2) = &mesh else {
+                    return Err(Error::Invalid("2D sweep requires a 2D mesh".into()));
+                };
+                let (cm3, ho_rep) = femcore::meshing::curve_ho::extrude_cell_mesh_3d_ho(
+                    cm2,
+                    &ls,
+                    0.0,
+                    sweep_axis,
+                    Some((&eval, &labels)),
+                )
+                .map_err(mesh_error)?;
+                let swept_model = MeshedModel::from_exchange_swept(Mesh::D3(cm3), eval, labels, Some(sweep_axis))?;
+                let swept_report = update_report_for_2d_sweep(
+                    report,
+                    swept_model.mesh().as_ref(),
+                    &swept_model.labels,
+                    &swept_model.eval,
+                    Some(&ho_rep),
+                );
+                return Ok(swept_model.with_report(swept_report));
+            }
             let mut sm = triangulate_2d_for_sweep(&mesh)?;
             // numbered in the order of their coordinates, so that opposite side walls of a periodic cell are cut the same way
             // and a Floquet condition can pair them (`sort_nodes`)
@@ -1404,8 +1542,13 @@ impl FemcoreMesher {
             )
             .map_err(mesh_error)?;
             let swept_model = MeshedModel::new_swept(sm, eval, labels, Some(sweep_axis))?;
-            let swept_report =
-                update_report_for_2d_sweep(report, swept_model.mesh().as_ref(), &swept_model.labels, &swept_model.eval);
+            let swept_report = update_report_for_2d_sweep(
+                report,
+                swept_model.mesh().as_ref(),
+                &swept_model.labels,
+                &swept_model.eval,
+                None,
+            );
             return Ok(swept_model.with_report(swept_report));
         }
         Ok(MeshedModel::from_exchange_swept(mesh, eval, labels, None)?.with_report(report))
@@ -1514,11 +1657,27 @@ fn cell_type_key(t: femcore::mesh::cells::CellType) -> &'static str {
     }
 }
 
+fn apply_ho_curve_report(
+    report: &mut femcore::meshing::request::MeshReport,
+    hr: &femcore::meshing::curve_ho::HighOrderCurveReport,
+) {
+    if let Some(cs) = report.curved.as_mut() {
+        if hr.geom_order >= 3 {
+            cs.geom_order = Some(hr.geom_order);
+        }
+        cs.downgraded_cells = cs.downgraded_cells.max(hr.downgraded_cells);
+        cs.refined_cells = cs.refined_cells.max(hr.refined_cells);
+        cs.inverted_cells = cs.inverted_cells.max(hr.inverted_cells);
+    }
+    report.warnings.extend(hr.warnings.iter().cloned());
+}
+
 fn update_report_for_2d_sweep(
     mut report: femcore::meshing::request::MeshReport,
     mesh: &Mesh,
     labels: &LabelMap,
     eval: &Evaluated,
+    ho_report: Option<&femcore::meshing::curve_ho::HighOrderCurveReport>,
 ) -> femcore::meshing::request::MeshReport {
     use femcore::meshing::request::{mesh_dihedral_stats, mesh_max_surface_deviation, CurvedSummary, DomainReport};
     use std::collections::BTreeMap;
@@ -1563,6 +1722,9 @@ fn update_report_for_2d_sweep(
     report.mesher_used = Some("sweep2d".to_string());
     report.fallback_reason = None;
     report.max_surface_deviation = mesh_max_surface_deviation(mesh, labels, eval);
+    if let Some(hr) = ho_report {
+        apply_ho_curve_report(&mut report, hr);
+    }
     report
 }
 
@@ -1792,7 +1954,7 @@ fn build_swept_3d_report(
         }
     }
 
-    let curved = if !cm.edge_nodes.is_empty() || !cm.quad_face_nodes.is_empty() {
+    let curved = if !cm.edge_nodes.is_empty() || !cm.quad_face_nodes.is_empty() || cm.has_high_order_geom() {
         CurvedSummary::from_mixed_mesh(&model.mixed_mesh())
     } else {
         None
