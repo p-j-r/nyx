@@ -2750,10 +2750,12 @@ where
 }
 
 /// Classifies cells for complex Maxwell assembly, forcing quadrature integration with
-/// `(quad_degree_for(max_order, geom_order) + extra_pml_quad_deg).min(24)` on PML cells.
-fn plan_cell_caches_with_pml(
+/// `(quad_degree_for(max_order, geom_order) + extra_pml_quad_deg).min(24)` on PML cells, and
+/// skipping cells where `cell_mask` is `Some(mask)` with `!mask[c]`.
+fn plan_cell_caches_with_pml_masked(
     mesh: &MixedDiscretisation,
     dof_map: &HpDofMap,
+    cell_mask: Option<&[bool]>,
     is_pml_cell: &[bool],
     extra_pml_quad_deg: usize,
 ) -> (Vec<CellSlot>, Vec<RefKey>, Vec<QuadKey>) {
@@ -2765,6 +2767,10 @@ fn plan_cell_caches_with_pml(
     let mut quad_keys = Vec::new();
 
     for (c, &is_pml) in is_pml_cell.iter().enumerate() {
+        if cell_mask.is_some_and(|m| !m[c]) {
+            slots.push(CellSlot::Affine(usize::MAX));
+            continue;
+        }
         let ct = mesh.cell_type(c);
         let ord = dof_map.cell_orders(mesh, c);
         let orient = dof_map.cell_orientation(c);
@@ -2795,6 +2801,26 @@ fn plan_cell_caches_with_pml(
     }
 
     (slots, affine_keys, quad_keys)
+}
+
+fn hp_work_hint_masked(
+    slots: &[CellSlot],
+    dof_map: &HpDofMap,
+    cell_mask: Option<&[bool]>,
+    scale: usize,
+) -> usize {
+    let Some(mask) = cell_mask else {
+        return hp_work_hint(slots, dof_map, scale);
+    };
+    let mut active = 0usize;
+    let mut max_nloc = 0usize;
+    for (c, &on) in mask.iter().enumerate() {
+        if on {
+            active += 1;
+            max_nloc = max_nloc.max(dof_map.cell_dofs(c).len().saturating_mul(scale));
+        }
+    }
+    active.saturating_mul(max_nloc.saturating_mul(max_nloc))
 }
 
 /// Reusable per-thread scratch storage for chunked `H(curl)` quadrature DGEMM assembly.
@@ -3196,6 +3222,30 @@ pub fn assemble_hcurl_3d_complex<F>(
 where
     F: Fn(usize, [f64; 3]) -> ([[C; 3]; 3], [[C; 3]; 3]) + Sync,
 {
+    assemble_hcurl_3d_complex_masked(
+        mesh,
+        dof_map,
+        None,
+        is_pml_cell,
+        extra_pml_quad_deg,
+        eval_mats,
+    )
+}
+
+/// Masked variant of [`assemble_hcurl_3d_complex`] skipping cells where `cell_mask` is
+/// `Some(mask)` with `!mask[c]`, avoiding cache generation, callback calls, and zero CSR entries
+/// for inactive cells.
+pub fn assemble_hcurl_3d_complex_masked<F>(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    cell_mask: Option<&[bool]>,
+    is_pml_cell: &[bool],
+    extra_pml_quad_deg: usize,
+    eval_mats: F,
+) -> (CCsr, CCsr)
+where
+    F: Fn(usize, [f64; 3]) -> ([[C; 3]; 3], [[C; 3]; 3]) + Sync,
+{
     assert_eq!(mesh.dim, 3, "assemble_hcurl_3d_complex requires a 3D mesh");
     assert_eq!(
         dof_map.space,
@@ -3208,10 +3258,16 @@ where
         nc,
         "is_pml_cell length must equal mesh.n_cells()"
     );
+    if let Some(mask) = cell_mask {
+        assert_eq!(mask.len(), nc, "cell_mask length must equal mesh.n_cells()");
+    }
     let n = dof_map.n_dofs;
+    if cell_mask.is_some_and(|m| !m.iter().any(|&on| on)) {
+        return (CCsr::zeros(n, n), CCsr::zeros(n, n));
+    }
 
     let (slots, affine_keys, quad_keys) =
-        plan_cell_caches_with_pml(mesh, dof_map, is_pml_cell, extra_pml_quad_deg);
+        plan_cell_caches_with_pml_masked(mesh, dof_map, cell_mask, is_pml_cell, extra_pml_quad_deg);
     let affine_cache: Vec<HCurlRefBlocks3D> =
         crate::par::chunk_map(affine_keys.len(), affine_keys.len() > 1, |i| {
             HCurlRefBlocks3D::compute(&affine_keys[i])
@@ -3221,7 +3277,7 @@ where
             HCurlQuadEval::compute(&quad_keys[i])
         });
 
-    let work_hint = hp_work_hint(&slots, dof_map, 1);
+    let work_hint = hp_work_hint_masked(&slots, dof_map, cell_mask, 1);
     assemble_pair_parallel_complex(nc, work_hint, n, n, |range, coo_s, coo_m| {
         let mut qs = HCurlQuadScratch::default();
         let mut imu_re_buf: Vec<[[f64; 3]; 3]> = Vec::new();
@@ -3234,6 +3290,9 @@ where
         let mut me_im = Vec::new();
 
         for c in range {
+            if cell_mask.is_some_and(|m| !m[c]) {
+                continue;
+            }
             let iso = IsoparametricCell::from_mesh(mesh, c);
             let dofs = dof_map.cell_dofs(c);
             let nloc = dofs.len();
@@ -4858,6 +4917,95 @@ mod tests {
         });
         assert_eq!(scz.nnz(), 0);
         assert_eq!(mcz.nnz(), 0);
+    }
+
+    #[test]
+    fn assemble_hcurl_3d_complex_masked_matches_full_and_skips_inactive() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut cm = CellMesh::<3>::new();
+        cm.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [2.0, 0.0, 1.0],
+            [2.0, 1.0, 1.0],
+        ];
+        cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm.push_cell(CellType::Hex, &[1, 8, 9, 2, 5, 10, 11, 6], 2);
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let dm = HpDofMap::uniform(&md, HpSpace::HCurl, 3);
+        let is_pml = [false, true];
+        let eval_mats = |ci: usize, x: [f64; 3]| {
+            let f = if ci == 0 {
+                c(1.0, -0.1)
+            } else {
+                c(1.0 + 0.2 * x[0], -0.3)
+            };
+            let z = c(0.0, 0.0);
+            (
+                [[f, z, z], [z, f, z], [z, z, f]],
+                [
+                    [f.scale(2.0), z, z],
+                    [z, f.scale(2.0), z],
+                    [z, z, f.scale(2.0)],
+                ],
+            )
+        };
+
+        let (s_full, m_full) = assemble_hcurl_3d_complex(&md, &dm, &is_pml, 2, eval_mats);
+        let (s_none, m_none) =
+            assemble_hcurl_3d_complex_masked(&md, &dm, None, &is_pml, 2, eval_mats);
+        assert_eq!(ccsr_max_diff(&s_full, &s_none), 0.0);
+        assert_eq!(ccsr_max_diff(&m_full, &m_none), 0.0);
+
+        let (s_empty, m_empty) = assemble_hcurl_3d_complex_masked(
+            &md,
+            &dm,
+            Some(&[false, false]),
+            &is_pml,
+            2,
+            |_, _| panic!("inactive cells must not invoke eval_mats"),
+        );
+        assert_eq!(s_empty.nnz(), 0);
+        assert_eq!(m_empty.nnz(), 0);
+
+        let calls0 = AtomicUsize::new(0);
+        let (s0, m0) = assemble_hcurl_3d_complex_masked(
+            &md,
+            &dm,
+            Some(&[true, false]),
+            &is_pml,
+            2,
+            |ci, x| {
+                assert_eq!(ci, 0);
+                calls0.fetch_add(1, Ordering::Relaxed);
+                eval_mats(ci, x)
+            },
+        );
+        assert_eq!(calls0.load(Ordering::Relaxed), 1);
+
+        let (s1, m1) = assemble_hcurl_3d_complex_masked(
+            &md,
+            &dm,
+            Some(&[false, true]),
+            &is_pml,
+            2,
+            |ci, x| {
+                assert_eq!(ci, 1);
+                eval_mats(ci, x)
+            },
+        );
+        let s_sum = s0.add_scaled(&s1, c(1.0, 0.0));
+        let m_sum = m0.add_scaled(&m1, c(1.0, 0.0));
+        assert!(ccsr_max_diff(&s_full, &s_sum) < 1e-13 * ccsr_inf_norm(&s_full).max(1.0));
+        assert!(ccsr_max_diff(&m_full, &m_sum) < 1e-13 * ccsr_inf_norm(&m_full).max(1.0));
     }
 
     #[test]

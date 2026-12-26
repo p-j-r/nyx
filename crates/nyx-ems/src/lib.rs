@@ -34,6 +34,7 @@ pub mod heat_source;
 pub mod hp_bloch;
 pub mod hp_cavity;
 pub mod hp_driven;
+pub mod hp_qnm;
 pub mod ibc;
 pub mod mixed_ops;
 pub mod modes;
@@ -2181,7 +2182,12 @@ pub fn run_prepared_with_planar_model(
             let use_mixed =
                 force_mixed || !mixed.is_pure_simplex() || (mesh.dim() == 2 && !mixed.edge_nodes.is_empty());
             if matches!(problem.study, Study::Cavity { .. }) && problem.order >= 3 {
-                let res = hp_cavity::solve_cavity_hp(mesh, &mixed, problem).map_err(Error::from_kernel)?;
+                let res = if problem.dispersive_qnm.is_some() {
+                    hp_qnm::solve_dispersive_qnm_hp(mesh, &mixed, problem)
+                } else {
+                    hp_cavity::solve_cavity_hp(mesh, &mixed, problem)
+                }
+                .map_err(Error::from_kernel)?;
                 (res, Some(mixed))
             } else if matches!(problem.study, Study::Bloch { .. }) && problem.order >= 3 {
                 let res = hp_bloch::solve_bloch_hp(mesh, &mixed, problem).map_err(Error::from_kernel)?;
