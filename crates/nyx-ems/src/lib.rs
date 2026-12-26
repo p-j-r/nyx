@@ -31,6 +31,7 @@ pub mod fdm;
 pub mod fdtd;
 pub mod floquet_port;
 pub mod heat_source;
+pub mod hp_cavity;
 pub mod ibc;
 pub mod mixed_ops;
 pub mod modes;
@@ -1850,9 +1851,13 @@ impl Physics for Ems {
         if spec.study.kind == "planar_ie" {
             return validate_mesh_free_planar_spec(spec, mesh.first_non_finite(), mesh.dim());
         }
-        let max_order = if spec.study.kind == "dgtd" { 3 } else { 2 };
-        if !(1..=max_order).contains(&spec.order) {
-            return Err(Error::Unsupported(format!("ems supports element order 1 and 2, not {}", spec.order)));
+        if spec.study.kind == "cavity" && spec.order >= 3 {
+            hp_cavity::check_ems_hp_spec(mesh.dim(), spec)?;
+        } else {
+            let max_order = if spec.study.kind == "dgtd" { 3 } else { 2 };
+            if !(1..=max_order).contains(&spec.order) {
+                return Err(Error::Unsupported(format!("ems supports element order 1 and 2, not {}", spec.order)));
+            }
         }
         if matches!(spec.study.kind.as_str(), "fdtd" | "dgtd" | "eme") {
             PreparedMesh::from_mesh(mesh.clone()).check_geometry_only()?;
@@ -1883,9 +1888,13 @@ impl Physics for Ems {
         if spec.study.kind == "planar_ie" {
             return validate_mesh_free_planar_spec(spec, mesh.mesh().first_non_finite(), mesh.dim());
         }
-        let max_order = if spec.study.kind == "dgtd" { 3 } else { 2 };
-        if !(1..=max_order).contains(&spec.order) {
-            return Err(Error::Unsupported(format!("ems supports element order 1 and 2, not {}", spec.order)));
+        if spec.study.kind == "cavity" && spec.order >= 3 {
+            hp_cavity::check_ems_hp_spec(mesh.dim(), spec)?;
+        } else {
+            let max_order = if spec.study.kind == "dgtd" { 3 } else { 2 };
+            if !(1..=max_order).contains(&spec.order) {
+                return Err(Error::Unsupported(format!("ems supports element order 1 and 2, not {}", spec.order)));
+            }
         }
         if matches!(spec.study.kind.as_str(), "fdtd" | "dgtd" | "eme") {
             mesh.check_geometry_only()?;
@@ -2083,9 +2092,13 @@ pub fn run_prepared_with_planar_model(
 ) -> Result<SolveResult, Error> {
     let _installed = progress::install(progress);
     let first_line = progress.log().len();
-    let max_order = if matches!(problem.study, Study::Dgtd(_)) { 3 } else { 2 };
-    if !(1..=max_order).contains(&problem.order) {
-        return Err(Error::invalid("element order must be 1 or 2"));
+    if matches!(problem.study, Study::Cavity { .. }) && problem.order >= 3 {
+        hp_cavity::check_ems_hp_problem(prepared.mesh().dim(), problem)?;
+    } else {
+        let max_order = if matches!(problem.study, Study::Dgtd(_)) { 3 } else { 2 };
+        if !(1..=max_order).contains(&problem.order) {
+            return Err(Error::invalid("element order must be 1 or 2"));
+        }
     }
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
@@ -2164,7 +2177,10 @@ pub fn run_prepared_with_planar_model(
                     && problem.cavity_solver == "ams_jd");
             let use_mixed =
                 force_mixed || !mixed.is_pure_simplex() || (mesh.dim() == 2 && !mixed.edge_nodes.is_empty());
-            if use_mixed {
+            if matches!(problem.study, Study::Cavity { .. }) && problem.order >= 3 {
+                let res = hp_cavity::solve_cavity_hp(mesh, &mixed, problem).map_err(Error::from_kernel)?;
+                (res, Some(mixed))
+            } else if use_mixed {
                 if mixed.dim == 3 && matches!(problem.study, Study::Cavity { .. } | Study::Driven { .. }) {
                     mixed_ops::validate_port_contacts_3d_mixed(&mixed, problem).map_err(Error::invalid)?;
                 }

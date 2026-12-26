@@ -1523,4 +1523,362 @@ mod tests {
             "unexpected err: {err}"
         );
     }
+
+    struct PeriodicMeshFixture {
+        md: MixedDiscretisation,
+        vmap: HashMap<u32, u32>,
+        src_cell: usize,
+        dst_cell: usize,
+        src_vs: Vec<u32>,
+        dst_vs: Vec<u32>,
+        shift: [f64; 3],
+        tangents: [[f64; 3]; 2],
+    }
+
+    fn connected_periodic_hex_mesh() -> PeriodicMeshFixture {
+        let yz = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        // Non-trivial D_4 cyclic rotation on destination face.
+        let dst_ids = [9u32, 10, 11, 8];
+        let mut cm = CellMesh::<3>::new();
+        cm.points = vec![[0.0; 3]; 12];
+        for i in 0..4 {
+            cm.points[i] = [0.0, yz[i][0], yz[i][1]];
+            cm.points[4 + i] = [1.0, yz[i][0], yz[i][1]];
+            cm.points[dst_ids[i] as usize] = [2.0, yz[i][0], yz[i][1]];
+        }
+        cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm.push_cell(
+            CellType::Hex,
+            &[4, 5, 6, 7, dst_ids[0], dst_ids[1], dst_ids[2], dst_ids[3]],
+            1,
+        );
+        cm.push_facet(&[0, 3, 2, 1], 1);
+        cm.push_facet(&dst_ids, 2);
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        md.validate_conforming().unwrap();
+        let mut vmap = HashMap::new();
+        for i in 0..4 {
+            vmap.insert(i as u32, dst_ids[i]);
+        }
+        PeriodicMeshFixture {
+            md,
+            vmap,
+            src_cell: 0,
+            dst_cell: 1,
+            src_vs: vec![0, 1, 2, 3],
+            dst_vs: dst_ids.to_vec(),
+            shift: [2.0, 0.0, 0.0],
+            tangents: [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        }
+    }
+
+    fn connected_periodic_prism_mesh() -> PeriodicMeshFixture {
+        let tri_pts = [[0.0, 0.0], [1.0, 0.1], [0.2, 0.9]];
+        // Non-trivial D_3 cyclic permutation on destination face.
+        let dst_tri = [7u32, 8, 6];
+        let mut cm = CellMesh::<3>::new();
+        cm.points = vec![[0.0; 3]; 9];
+        for i in 0..3 {
+            cm.points[i] = [tri_pts[i][0], tri_pts[i][1], 0.0];
+            cm.points[3 + i] = [tri_pts[i][0], tri_pts[i][1], 1.0];
+            cm.points[dst_tri[i] as usize] = [tri_pts[i][0], tri_pts[i][1], 2.0];
+        }
+        cm.push_cell(CellType::Prism, &[0, 1, 2, 3, 4, 5], 1);
+        cm.push_cell(
+            CellType::Prism,
+            &[3, 4, 5, dst_tri[0], dst_tri[1], dst_tri[2]],
+            1,
+        );
+        cm.push_facet(&[0, 2, 1], 1);
+        cm.push_facet(&dst_tri, 2);
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        md.validate_conforming().unwrap();
+        let mut vmap = HashMap::new();
+        for i in 0..3 {
+            vmap.insert(i as u32, dst_tri[i]);
+        }
+        PeriodicMeshFixture {
+            md,
+            vmap,
+            src_cell: 0,
+            dst_cell: 1,
+            src_vs: vec![0, 1, 2],
+            dst_vs: dst_tri.to_vec(),
+            shift: [0.0, 0.0, 2.0],
+            tangents: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        }
+    }
+
+    fn connected_periodic_tet_mesh() -> PeriodicMeshFixture {
+        let tri_pts = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        // Non-trivial D_3 cyclic permutation on destination face.
+        let dst_tri = [7u32, 8, 6];
+        let mut cm = CellMesh::<3>::new();
+        cm.points = vec![[0.0; 3]; 9];
+        for i in 0..3 {
+            cm.points[i] = [tri_pts[i][0], tri_pts[i][1], 0.0];
+            cm.points[3 + i] = [tri_pts[i][0], tri_pts[i][1], 1.0];
+            cm.points[dst_tri[i] as usize] = [tri_pts[i][0], tri_pts[i][1], 2.0];
+        }
+        // Bottom prism [0,1,2,3,4,5] -> 3 conforming tets (bottom face [0,1,2], top face [3,4,5]).
+        cm.push_cell(CellType::Tet, &[0, 1, 2, 5], 1);
+        cm.push_cell(CellType::Tet, &[0, 1, 5, 4], 1);
+        cm.push_cell(CellType::Tet, &[0, 4, 5, 3], 1);
+        // Top prism [3,4,5, dst_tri[0], dst_tri[1], dst_tri[2]] -> 3 conforming tets.
+        let (d0, d1, d2) = (dst_tri[0], dst_tri[1], dst_tri[2]);
+        cm.push_cell(CellType::Tet, &[3, 4, 5, d2], 1);
+        cm.push_cell(CellType::Tet, &[3, 4, d2, d1], 1);
+        cm.push_cell(CellType::Tet, &[3, d1, d2, d0], 1);
+        cm.push_facet(&[0, 2, 1], 1);
+        cm.push_facet(&dst_tri, 2);
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        md.validate_conforming().unwrap();
+        let mut vmap = HashMap::new();
+        for i in 0..3 {
+            vmap.insert(i as u32, dst_tri[i]);
+        }
+        PeriodicMeshFixture {
+            md,
+            vmap,
+            src_cell: 0,
+            dst_cell: 5,
+            src_vs: vec![0, 1, 2],
+            dst_vs: dst_tri.to_vec(),
+            shift: [0.0, 0.0, 2.0],
+            tangents: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        }
+    }
+
+    fn ccsr_inf_norm(m: &crate::linalg::csr::CCsr) -> f64 {
+        (0..m.nrows())
+            .map(|r| m.row(r).1.iter().map(|v| v.norm()).sum::<f64>())
+            .fold(0.0, f64::max)
+    }
+
+    fn scale_rows_ccsr(m: &crate::linalg::csr::CCsr, scales: &[f64]) -> crate::linalg::csr::CCsr {
+        assert_eq!(m.nrows(), scales.len());
+        let mut indptr = Vec::with_capacity(m.nrows() + 1);
+        let mut indices = Vec::with_capacity(m.nnz());
+        let mut values = Vec::with_capacity(m.nnz());
+        indptr.push(0);
+        for (r, &s) in scales.iter().enumerate() {
+            let (cols, vals) = m.row(r);
+            for (&col, &v) in cols.iter().zip(vals) {
+                indices.push(col as usize);
+                values.push(v * s);
+            }
+            indptr.push(indices.len());
+        }
+        crate::linalg::csr::CCsr::from_raw(m.nrows(), m.ncols(), indptr, indices, values)
+    }
+
+    #[test]
+    fn hp_periodic_hcurl_exact_sequence_and_nullspace_zero() {
+        use crate::fem_mixed::{facet_vertices_to_cell_ref, IsoparametricCell};
+        use crate::hp::assemble::assemble_hcurl_3d;
+        use crate::hp::hcurl::eval_hcurl_into;
+        use crate::linalg::scalar::Scalar;
+        use crate::periodic::ccsr_adjoint;
+
+        let cases = [
+            ("Tet", connected_periodic_tet_mesh()),
+            ("Prism", connected_periodic_prism_mesh()),
+            ("Hex", connected_periodic_hex_mesh()),
+        ];
+
+        for (name, fx) in &cases {
+            let md = &fx.md;
+            let vmap = &fx.vmap;
+            let src_cell = fx.src_cell;
+            let dst_cell = fx.dst_cell;
+            let src_vs = &fx.src_vs;
+            let dst_vs = &fx.dst_vs;
+            let shift = &fx.shift;
+            let tangents = &fx.tangents;
+            let vkey = hp_periodic_vkey(md.n_points(), &[vmap]);
+            let nc = md.n_cells();
+            // Spatially non-uniform positive permeability inverse and permittivity.
+            let inv_mu: Vec<f64> = (0..nc).map(|ci| 0.9 + 0.25 * (ci % 3) as f64).collect();
+            let eps: Vec<f64> = (0..nc).map(|ci| 1.8 + 0.45 * (ci % 2) as f64).collect();
+            let iso_src = IsoparametricCell::from_mesh(md, src_cell);
+            let iso_dst = IsoparametricCell::from_mesh(md, dst_cell);
+            let probes: &[[f64; 2]] = if src_vs.len() == 3 {
+                &[[0.19, 0.27], [0.43, 0.31], [0.11, 0.62]]
+            } else {
+                &[[-0.41, 0.23], [0.37, -0.51], [0.13, 0.67]]
+            };
+
+            for p in [2u8, 3, 4] {
+                let spec = HpOrderSpec::uniform(md, p);
+                let h1 = HpDofMap::with_vkey(md, HpSpace::H1, spec.clone(), vkey.clone());
+                let hc = HpDofMap::with_vkey(md, HpSpace::HCurl, spec, vkey.clone());
+                let g = hp_gradient_matrix(md, &h1, &hc).unwrap();
+                let g_c = g.to_complex();
+                let (k, m) = assemble_hcurl_3d(md, &hc, &inv_mu, &eps);
+                let k_c = k.to_complex();
+                let m_c = m.to_complex();
+
+                for &phase in &[0.0_f64, 0.7, std::f64::consts::PI] {
+                    let fac = phase_factor(phase);
+                    let rels_h1 = hp_periodic_relations(md, &h1, &[0], vmap, phase).unwrap();
+                    let rels_hc = hp_periodic_relations(md, &hc, &[0], vmap, phase).unwrap();
+                    let red_h1 = Reduction::try_build(h1.n_dofs, &rels_h1, &[]).unwrap();
+                    let red_hc = Reduction::try_build(hc.n_dofs, &rels_hc, &[]).unwrap();
+
+                    let p_h1 = red_h1.prolong();
+                    let p_hc = red_hc.prolong();
+                    let p_hc_h = ccsr_adjoint(&p_hc);
+
+                    // Compute exact reduced gradient `G_red = (P_hc^H P_hc)^{-1} P_hc^H G P_h1`
+                    // so `P_hc G_red = G P_h1` (matching root-row extraction of `G P_h1`).
+                    // Without the diagonal multiplicity inverse `D^{-1}`, periodic-face rows would
+                    // carry multiplicity `|class| = 2` while interior rows carry `1`.
+                    let mut class_mult = vec![0.0_f64; red_hc.n_reduced()];
+                    for (i, &r) in red_hc.index_of.iter().enumerate() {
+                        if r != usize::MAX {
+                            class_mult[r] += red_hc.ratio[i].modulus_sq();
+                        }
+                    }
+                    let inv_mult: Vec<f64> = class_mult.iter().map(|&c0| 1.0 / c0).collect();
+                    let g_raw = p_hc_h.matmul(&g_c).matmul(&p_h1);
+                    let g_red = scale_rows_ccsr(&g_raw, &inv_mult);
+
+                    // Verify commuting diagram `P_hc G_red = G P_h1`.
+                    let lhs_cd = p_hc.matmul(&g_red);
+                    let rhs_cd = g_c.matmul(&p_h1);
+                    let cd_err = ccsr_inf_norm(&lhs_cd.add_scaled(&rhs_cd, c(-1.0, 0.0)));
+                    assert!(
+                        cd_err < 1e-13 * ccsr_inf_norm(&rhs_cd).max(1.0),
+                        "{name} p={p} phase={phase}: commuting diagram err = {cd_err:e}"
+                    );
+
+                    // Verify exact nullspace `K_red G_red = 0`.
+                    let k_red = red_hc.congruence_fast(&k_c);
+                    let m_red = red_hc.congruence_fast(&m_c);
+                    let kg = k_red.matmul(&g_red);
+                    let kg_norm = ccsr_inf_norm(&kg);
+                    let k_norm = ccsr_inf_norm(&k_red).max(1.0);
+                    assert!(
+                        kg_norm < 1e-11 * k_norm,
+                        "{name} p={p} phase={phase}: ||K_red G_red|| = {kg_norm:e}, ||K_red|| = {k_norm:e}"
+                    );
+
+                    // Verify `M_red G_red` is non-singular on interior/non-constant H1 modes
+                    // by checking eigenvalues of Hermitian SPD `L = G_red^H M_red G_red`.
+                    let mg = m_red.matmul(&g_red);
+                    let l_csr = ccsr_adjoint(&g_red).matmul(&mg);
+                    let nh = red_h1.n_reduced();
+                    let l_dense = l_csr.to_dense();
+                    let mut l_mat = faer::Mat::<faer::c64>::zeros(nh, nh);
+                    for r in 0..nh {
+                        for col in 0..nh {
+                            let v = l_dense[r * nh + col];
+                            l_mat[(r, col)] = faer::c64::new(v.re, v.im);
+                        }
+                    }
+                    let eig = l_mat
+                        .self_adjoint_eigen(faer::Side::Lower)
+                        .expect("Hermitian eigen must succeed");
+                    let evals = eig.S().column_vector();
+                    let lam_max = evals[nh - 1].re.max(1.0);
+                    if phase.abs() < 1e-12 {
+                        assert!(
+                            evals[0].re.abs() < 1e-11 * lam_max,
+                            "{name} p={p} phase=0: expected constant mode zero, got {:e}",
+                            evals[0].re
+                        );
+                        assert!(
+                            evals[1].re > 1e-8 * lam_max,
+                            "{name} p={p} phase=0: non-constant H1 mode singular, lam_1={:e}",
+                            evals[1].re
+                        );
+                    } else {
+                        assert!(
+                            evals[0].re > 1e-8 * lam_max,
+                            "{name} p={p} phase={phase}: G_red^H M_red G_red singular, lam_0={:e}",
+                            evals[0].re
+                        );
+                    }
+
+                    // Verify pointwise tangential Bloch periodicity `t · w(dst) = exp(-i phase) t · w(src)`.
+                    let xr: Vec<C> = (0..red_hc.n_reduced())
+                        .map(|idx| {
+                            c(
+                                ((idx + 1) as f64 * 0.37).sin(),
+                                ((idx + 2) as f64 * 0.19).cos(),
+                            )
+                        })
+                        .collect();
+                    let x_full = red_hc.expand(&xr);
+                    let os = hc.cell_orders(md, src_cell);
+                    let od = hc.cell_orders(md, dst_cell);
+                    let ds = hc.cell_dofs(src_cell);
+                    let dd = hc.cell_dofs(dst_cell);
+                    let mut val_s = vec![[0.0; 3]; ds.len()];
+                    let mut curl_s = vec![[0.0; 3]; ds.len()];
+                    let mut val_d = vec![[0.0; 3]; dd.len()];
+                    let mut curl_d = vec![[0.0; 3]; dd.len()];
+                    let mut sn = Vec::new();
+                    let mut sdn = Vec::new();
+
+                    for &uv in probes {
+                        let xi_s = facet_vertices_to_cell_ref(md, src_cell, src_vs, uv).unwrap();
+                        let xi_d = facet_vertices_to_cell_ref(md, dst_cell, dst_vs, uv).unwrap();
+                        let jac_s = iso_src.eval_into(&xi_s, &mut sn, &mut sdn);
+                        let jac_d = iso_dst.eval_into(&xi_d, &mut sn, &mut sdn);
+                        for ax in 0..3 {
+                            assert!(
+                                (jac_d.x[ax] - (jac_s.x[ax] + shift[ax])).abs() < 1e-13,
+                                "{name} probe coordinate mismatch axis {ax}: {:?} vs {:?}",
+                                jac_d.x,
+                                jac_s.x
+                            );
+                        }
+                        eval_hcurl_into(
+                            md.cell_type(src_cell),
+                            &os,
+                            hc.cell_orientation(src_cell),
+                            xi_s,
+                            &mut val_s,
+                            &mut curl_s,
+                        );
+                        eval_hcurl_into(
+                            md.cell_type(dst_cell),
+                            &od,
+                            hc.cell_orientation(dst_cell),
+                            xi_d,
+                            &mut val_d,
+                            &mut curl_d,
+                        );
+                        let mut w_s = [c(0.0, 0.0); 3];
+                        let mut w_d = [c(0.0, 0.0); 3];
+                        for (&gd, &vr) in ds.iter().zip(&val_s) {
+                            let wp = jac_s.covariant_piola(vr);
+                            let coef = x_full[gd];
+                            for ax in 0..3 {
+                                w_s[ax] += coef * wp[ax];
+                            }
+                        }
+                        for (&gd, &vr) in dd.iter().zip(&val_d) {
+                            let wp = jac_d.covariant_piola(vr);
+                            let coef = x_full[gd];
+                            for ax in 0..3 {
+                                w_d[ax] += coef * wp[ax];
+                            }
+                        }
+                        for t in tangents {
+                            let ts = w_s[0] * t[0] + w_s[1] * t[1] + w_s[2] * t[2];
+                            let td = w_d[0] * t[0] + w_d[1] * t[1] + w_d[2] * t[2];
+                            let scale = ts.norm().max(1.0);
+                            assert!(
+                                (td - fac * ts).norm() < 1e-12 * scale,
+                                "{name} p={p} phase={phase} t={t:?}: td={td}, fac*ts={}",
+                                fac * ts
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
