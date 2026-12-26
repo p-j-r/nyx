@@ -35,7 +35,12 @@ pub const EPS0: f64 = 8.8541878128e-12;
 const E_CHARGE: f64 = 1.602_176_634e-19;
 const PLANCK_H: f64 = 6.626_070_15e-34;
 
-fn maybe_warn_uncertified_spatial_discretization(spec: &Problem, dim: usize, has_sheets: bool, diag: &mut DfsDiag) {
+pub(crate) fn maybe_warn_uncertified_spatial_discretization(
+    spec: &Problem,
+    dim: usize,
+    has_sheets: bool,
+    diag: &mut DfsDiag,
+) {
     if spec.adapt_passes == 1 && spec.flux_bounds == "none" {
         let msg = if dim == 3 && has_sheets {
             "spatial discretization is uncertified (adapt_passes=1 with flux_bounds=\"none\"); on 3D sheet stacks check near-sheet dz_min (<= gap/4), order=2 with singular_edges=\"quarter_point\", or formulation=\"planar_bem\" with richardson=True (adapt_passes alone only adapts the 2D overlay unless dz_min is small)"
@@ -331,7 +336,7 @@ pub fn prepare_electro_mesh(mesh: &Discretisation, spec: &Problem) -> (Option<(D
     (enrich_quarter_point_mesh(mesh, spec), false)
 }
 
-fn append_terminal_charge_scalars(
+pub(crate) fn append_terminal_charge_scalars(
     scalars: &mut Vec<(String, Scalar)>,
     terminals: &[(String, Vec<i32>)],
     term_dofs: &[BTreeSet<usize>],
@@ -902,11 +907,11 @@ fn build_tls_meta(mesh: &Discretisation, spec: &Problem) -> TlsMeta {
     build_tls_meta_from_labels(mesh.domain_labels(), &mesh.facet_labels, &mesh.exterior_facets(), spec)
 }
 
-fn build_tls_meta_mixed(mesh: &MixedDiscretisation, spec: &Problem) -> TlsMeta {
+pub(crate) fn build_tls_meta_mixed(mesh: &MixedDiscretisation, spec: &Problem) -> TlsMeta {
     build_tls_meta_from_labels(mesh.domain_labels(), &mesh.facet_labels, &mesh.exterior_facets(), spec)
 }
 
-fn invert_spd_ec_matrix(maxwell: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, String> {
+pub(crate) fn invert_spd_ec_matrix(maxwell: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, String> {
     let n = maxwell.len();
     if n == 0 {
         return Ok(vec![]);

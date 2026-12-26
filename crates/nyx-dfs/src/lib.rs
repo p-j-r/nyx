@@ -17,6 +17,7 @@ mod diag;
 pub mod electro;
 pub mod heat;
 pub mod heat_harmonic;
+pub mod hp_scalar;
 pub mod magneto;
 pub mod magnetodynamic;
 pub mod planar_bem;
@@ -33,6 +34,10 @@ pub use electro::{
 };
 pub use heat::{assemble_heat, heat_fields, solve_heat, solve_heat_mixed, solve_heat_states, HeatStates, HeatSystem};
 pub use heat_harmonic::{solve_heat_harmonic, solve_heat_harmonic_mixed};
+pub use hp_scalar::{
+    check_dfs_hp_problem, check_dfs_hp_spec, is_supported_hp_order, solve_conduction_hp, solve_electrostatics_hp,
+    solve_heat_stationary_hp, MAX_DFS_HP_ORDER,
+};
 pub use magneto::{solve_magnetostatics, solve_magnetostatics_mixed, solve_planar_stream_from_model, MU0};
 pub use magnetodynamic::{solve_magnetodynamic, solve_magnetodynamic_mixed};
 pub use planar_bem::{layered_greens_function, solve_planar_bem, solve_planar_bem_with_planar_model, LayeredStack};
@@ -886,8 +891,13 @@ impl Physics for Dfs {
     }
 
     fn validate(&self, spec: &ProblemSpec, mesh: &Mesh) -> Result<(), Error> {
-        if !(1..=2).contains(&spec.order) {
-            return Err(Error::Unsupported(format!("dfs supports element order 1 and 2, not {}", spec.order)));
+        if spec.order > 2 {
+            hp_scalar::check_dfs_hp_spec(mesh.dim(), spec)?;
+        } else if spec.order < 1 {
+            return Err(Error::Unsupported(format!(
+                "dfs supports element orders 1..={MAX_DFS_HP_ORDER}, not {}",
+                spec.order
+            )));
         }
         if mesh.n_cells() == 0 && spec_is_mesh_free_planar(spec) {
             validate_mesh_free_planar_spec(spec, mesh)?;
@@ -898,8 +908,13 @@ impl Physics for Dfs {
     }
 
     fn validate_prepared(&self, spec: &ProblemSpec, mesh: &PreparedMesh) -> Result<(), Error> {
-        if !(1..=2).contains(&spec.order) {
-            return Err(Error::Unsupported(format!("dfs supports element order 1 and 2, not {}", spec.order)));
+        if spec.order > 2 {
+            hp_scalar::check_dfs_hp_spec(mesh.mesh().dim(), spec)?;
+        } else if spec.order < 1 {
+            return Err(Error::Unsupported(format!(
+                "dfs supports element orders 1..={MAX_DFS_HP_ORDER}, not {}",
+                spec.order
+            )));
         }
         if mesh.mesh().n_cells() == 0 && spec_is_mesh_free_planar(spec) {
             validate_mesh_free_planar_spec(spec, mesh.mesh())?;
@@ -1073,7 +1088,8 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
     if ctx.transferred_inputs.is_empty() && ctx.transferred_input_lists.is_empty() {
         return Ok(());
     }
-    let use_simplex_tgt = mesh.is_pure_simplex()
+    let use_simplex_tgt = problem.order <= 2
+        && mesh.is_pure_simplex()
         && !problem.has_infinite_element()
         && !problem.study.is_axisymmetric()
         && !(mesh.dim() == 2 && mesh_has_curved(mesh));
@@ -1089,8 +1105,9 @@ fn apply_transferred_inputs_dfs(mesh: &Mesh, problem: &mut Problem, ctx: &Ctx) -
         let src_idx = TransferIndex::new(SourceMesh::Mixed(&src_mixed), &tf.domain_names, TransferOptions::default())
             .map_err(|e| Error::from_kernel(e.to_string()))?;
         let src_field = SourceField::MixedNodal { dofs: &src_dm, space: src_space, values: &tf.values, ncomp };
-        let proj = project_scalar_conservative(&src_idx, &src_field, tgt_idx, problem.order, MassKind::Consistent)
-            .map_err(|e| Error::from_kernel(e.to_string()))?;
+        let proj =
+            project_scalar_conservative(&src_idx, &src_field, tgt_idx, problem.order.min(2), MassKind::Consistent)
+                .map_err(|e| Error::from_kernel(e.to_string()))?;
         if proj.cell_values.iter().any(|v| !v.is_finite()) {
             return Err(Error::NonFinite(
                 "conservatively projected 'heat_source' field contains NaN or infinity".into(),
@@ -1339,8 +1356,8 @@ pub fn run_prepared(
 ) -> Result<SolveResult, Error> {
     let _installed = progress::install(progress);
     let first_line = progress.log().len();
-    if !(1..=2).contains(&problem.order) {
-        return Err(Error::invalid("element order must be 1 or 2"));
+    if problem.order < 1 || problem.order > MAX_DFS_HP_ORDER as usize {
+        return Err(Error::invalid(format!("element order must be in 1..={MAX_DFS_HP_ORDER}")));
     }
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
@@ -1348,6 +1365,38 @@ pub fn run_prepared(
     problem.check_finite().map_err(Error::NonFinite)?;
     let mesh = prepared.mesh();
     let mixed = prepared.check_and_mixed()?;
+    if problem.order > 2 {
+        hp_scalar::check_dfs_hp_problem(mesh.dim(), problem, mesh_has_qp(mesh) || mixed.has_qp())?;
+        if problem.study.is_heat() && problem.perfusion < 0.0 {
+            return Err(Error::invalid(format!(
+                "blood perfusion parameter 'perfusion' must be >= 0 (got {})",
+                problem.perfusion
+            )));
+        }
+        let mut result = {
+            let _s = progress::stage(format!(
+                "solving high-order (p={}) diffusion on a 3D mesh of {} cells",
+                problem.order,
+                mesh.n_cells()
+            ));
+            match problem.study {
+                Study::Electrostatic => hp_scalar::solve_electrostatics_hp(mesh, &mixed, problem),
+                Study::HeatStationary => hp_scalar::solve_heat_stationary_hp(mesh, &mixed, problem),
+                Study::Conduction => hp_scalar::solve_conduction_hp(mesh, &mixed, problem),
+                _ => unreachable!("checked by check_dfs_hp_problem"),
+            }
+            .map_err(Error::from_kernel)?
+        };
+        nyx_physics::check_result_finite_mixed(&result, &mixed)?;
+        if !problem.compute_cell_fields {
+            for sol in &mut result.solutions {
+                sol.cell_fields.clear();
+                sol.cell_fields.shrink_to_fit();
+            }
+        }
+        result.log.extend(progress.log().into_iter().skip(first_line));
+        return Ok(result);
+    }
     if problem.study.is_axisymmetric() {
         common::validate_axisymmetric_mixed(&mixed).map_err(Error::invalid)?;
     }
