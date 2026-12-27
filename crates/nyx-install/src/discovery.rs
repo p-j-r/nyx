@@ -48,7 +48,10 @@ fn current_exe_install_root(exe: &Path) -> Option<PathBuf> {
 }
 
 fn looks_like_source_or_cargo_dir(root: &Path, paths: &HostPaths, os: TargetOs) -> bool {
-    if root.join(".git").exists() || root.join("Cargo.toml").is_file() {
+    if root.join(".git").exists()
+        || root.join(".wot-ws").exists()
+        || root.join("Cargo.toml").is_file()
+    {
         return true;
     }
     let key = path_cmp_key(os, root);
@@ -278,5 +281,40 @@ pub fn analyze_path_conflicts(
         detected,
         shadowing,
         shadowed_by_system_hive,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_dir_guard_recognizes_wot_ws_without_git() {
+        let root = std::env::temp_dir().join(format!("nyx-install-wot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let wot_root = root.join("wot_only");
+        let empty_root = root.join("plain_prefix");
+        std::fs::create_dir_all(wot_root.join(".wot-ws")).unwrap();
+        std::fs::create_dir_all(&empty_root).unwrap();
+
+        let sandbox = root.join("sandbox");
+        let paths = HostPaths::sandboxed(&sandbox, TargetOs::Linux);
+        assert!(looks_like_source_or_cargo_dir(
+            &wot_root,
+            &paths,
+            TargetOs::Linux
+        ));
+        assert!(looks_like_source_or_cargo_dir(
+            &wot_root,
+            &HostPaths::sandboxed(&sandbox, TargetOs::Windows),
+            TargetOs::Windows
+        ));
+        assert!(!looks_like_source_or_cargo_dir(
+            &empty_root,
+            &paths,
+            TargetOs::Linux
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

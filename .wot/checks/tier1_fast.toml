@@ -1,0 +1,32 @@
+name = "tier1_fast"
+kind = "test"
+cmd = ["bash", "tools/vvuq_ci.sh", "--tier", "1"]
+inputs = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "deny.toml",
+  "rust-toolchain.toml",
+  "crates/**",
+  "materials/**",
+  "benchmarks/**",
+  "examples/**",
+  "docs/knowledge/**",
+  "docs/architecture/contracts/**",
+  "docs/scripting-samples/**",
+  "website/**",
+  "tools/vvuq_ci.sh",
+  "tools/vvuq_telemetry.py",
+  "tools/vvuq_release_gate.py",
+  "tools/test_vvuq_release_gate.py",
+]
+package_adapter = "cargo"
+outputs = []
+env_allow = [
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+  "PATH",
+  "TMPDIR",
+  "NYX_QUEUE_LEASE_DEAD_SECS",
+  "NYX_REQUIRE_H5PY",
+]
+timeout_secs = 900

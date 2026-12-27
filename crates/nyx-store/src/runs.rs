@@ -47,6 +47,8 @@ pub struct BuildProvenance {
     pub profile: String,
     #[serde(default)]
     pub cargo_lock_blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wot_rev: Option<String>,
 }
 
 /// Execution environment provenance for a run (`store_run` `1.1`).
@@ -764,6 +766,7 @@ mod tests {
             target_triple: "x86_64-unknown-linux-gnu".into(),
             profile: "release".into(),
             cargo_lock_blake3: "b3:0123".into(),
+            wot_rev: None,
         });
         rec.runtime = Some(RuntimeProvenance {
             os: "linux".into(),
@@ -788,9 +791,21 @@ mod tests {
         });
         rec.material_hashes = Some([("silicon".into(), "b3:abcd".into())].into());
         let line = serde_json::to_string(&rec).unwrap();
+        assert!(
+            !line.contains("\"wot_rev\""),
+            "unset wot_rev must be omitted from JSON"
+        );
         let (parsed, bad) = parse(&line);
         assert_eq!(bad, 0);
         assert_eq!(parsed[0], rec);
+
+        let mut rec_wot = rec.clone();
+        rec_wot.build.as_mut().unwrap().wot_rev = Some("main@42".into());
+        let line_wot = serde_json::to_string(&rec_wot).unwrap();
+        assert!(line_wot.contains("\"wot_rev\":\"main@42\""));
+        let (parsed_wot, bad_wot) = parse(&line_wot);
+        assert_eq!(bad_wot, 0);
+        assert_eq!(parsed_wot[0], rec_wot);
     }
 
     #[test]

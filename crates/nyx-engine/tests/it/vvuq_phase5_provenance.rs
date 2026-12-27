@@ -265,6 +265,7 @@ fn store_link_persists_run_record_v1_1_provenance_and_gci_convergence() {
     assert_eq!(bp.target_triple, env!("NYX_BUILD_TARGET"));
     assert_eq!(bp.profile, env!("NYX_BUILD_PROFILE"));
     assert_eq!(bp.cargo_lock_blake3, env!("NYX_BUILD_CARGO_LOCK_BLAKE3"));
+    assert_eq!(bp.wot_rev.as_deref(), option_env!("NYX_BUILD_WOT_REV").filter(|s| !s.is_empty()));
     assert!(bp.cargo_lock_blake3.starts_with("b3:"));
 
     // RuntimeProvenance keeps created_utc in RunRecord only (never in HDF5).

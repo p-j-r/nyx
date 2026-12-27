@@ -2,10 +2,61 @@
 # Builds the release programs of nyx and invokes `nyx-pack` to produce dist/<name>/ (split layout),
 # dist/<name>.zip, and the self-extracting installer dist/<name>-setup[.exe] with 96B NYXINST1 trailer (ADR 122).
 # Usage: bash tools/package_dist.sh [name]  (default: nyx-main-<short commit>).
-# Set CARGO_TARGET_DIR to a folder of your own when several jj workspaces build on one machine.
+# Set CARGO_TARGET_DIR to a folder of your own when several Wot or jj workspaces build on one machine.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-name="${1:-nyx-main-$(jj --ignore-working-copy log -r 'main' --no-graph -T 'commit_id.short(8)' 2>/dev/null || echo local)}"
+
+read_wot_json_rev() {
+    local path="$1"
+    local short_key="$2"
+    local full_key="$3"
+    local full_len="$4"
+    local out=""
+    [ -f "$path" ] || return 0
+    if command -v python3 >/dev/null 2>&1; then
+        out=$(python3 -c 'import json, sys
+path, sk, fk, flen = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+try:
+    with open(path, encoding="utf-8") as fh:
+        d = json.load(fh)
+    r = str(d.get(sk) or "").strip() or str(d.get(fk) or "").strip()[:flen]
+    print(r, end="")
+except Exception:
+    pass' "$path" "$short_key" "$full_key" "$full_len" 2>/dev/null || true)
+    fi
+    if [ -z "$out" ]; then
+        out=$(sed -n "s/.*\"${short_key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$path" | head -n 1 || true)
+        if [ -z "$out" ]; then
+            out=$(sed -n "s/.*\"${full_key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$path" | head -n 1 | cut -c1-"$full_len" || true)
+        fi
+    fi
+    printf '%s' "$out"
+}
+
+resolve_rev() {
+    local rev=""
+    if [ -n "${NYX_BUILD_WOT_REV:-}" ]; then
+        rev="${NYX_BUILD_WOT_REV}"
+    elif [ -n "${WOT_REV:-}" ]; then
+        rev="${WOT_REV}"
+    fi
+    if [ -z "$rev" ]; then
+        rev=$(read_wot_json_rev ".wot-ws/base-rev" "short_base_rev" "base_rev" 12)
+    fi
+    if [ -z "$rev" ]; then
+        rev=$(read_wot_json_rev ".wot-ws/shim-state.json" "short_rev" "rev_id_40" 8)
+    fi
+    if [ -z "$rev" ] && command -v jj >/dev/null 2>&1; then
+        rev=$(jj --ignore-working-copy log -r 'main' --no-graph -T 'commit_id.short(8)' 2>/dev/null || true)
+    fi
+    if [ -z "$rev" ] && command -v git >/dev/null 2>&1; then
+        rev=$(git rev-parse --short=8 HEAD 2>/dev/null || true)
+    fi
+    rev=$(printf '%s' "$rev" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-*//; s/-*$//')
+    printf '%s' "${rev:-local}"
+}
+
+name="${1:-nyx-main-$(resolve_rev)}"
 target="${CARGO_TARGET_DIR:-target}"
 
 # Verify supply-chain dependency bans on normal runtime dependencies (SEC-17).

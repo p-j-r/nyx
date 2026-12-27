@@ -1,0 +1,4 @@
+inherit = true
+owners = ["p-j-r"]
+auto_approve_if = "none"
+self_approve = true

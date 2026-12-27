@@ -26,6 +26,7 @@ pub struct MaterialProvenance {
 
 /// Returns compile-time build provenance captured by `crates/nyx-engine/build.rs`.
 pub fn build_provenance() -> BuildProvenance {
+    let wot_rev_raw = env!("NYX_BUILD_WOT_REV");
     BuildProvenance {
         nyx_version: env!("CARGO_PKG_VERSION").to_string(),
         git_commit: env!("NYX_BUILD_GIT_COMMIT").to_string(),
@@ -34,6 +35,7 @@ pub fn build_provenance() -> BuildProvenance {
         target_triple: env!("NYX_BUILD_TARGET").to_string(),
         profile: env!("NYX_BUILD_PROFILE").to_string(),
         cargo_lock_blake3: env!("NYX_BUILD_CARGO_LOCK_BLAKE3").to_string(),
+        wot_rev: (!wot_rev_raw.is_empty()).then(|| wot_rev_raw.to_string()),
     }
 }
 

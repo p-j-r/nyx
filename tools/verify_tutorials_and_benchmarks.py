@@ -328,23 +328,55 @@ def verify_benchmarks(
     return results
 
 
+def _read_wot_rev(repo_root: Path) -> str | None:
+    for var in ("NYX_BUILD_WOT_REV", "WOT_REV"):
+        val = os.environ.get(var, "").replace("\0", "").strip()
+        if val:
+            return val
+    for filename, short_key, full_key, full_len in (
+        ("base-rev", "short_base_rev", "base_rev", 12),
+        ("shim-state.json", "short_rev", "rev_id_40", 8),
+    ):
+        marker = repo_root / ".wot-ws" / filename
+        if not marker.is_file():
+            continue
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            short_rev = str(data.get(short_key) or "").replace("\0", "").strip()
+            if short_rev:
+                return short_rev
+            full_rev = str(data.get(full_key) or "").replace("\0", "").strip()
+            if full_rev:
+                return full_rev[:full_len]
+        except Exception:
+            pass
+    return None
+
+
 def git_info(repo_root: Path) -> tuple[str, str]:
+    wot_rev = _read_wot_rev(repo_root)
     git_exe = shutil.which("git")
-    if not git_exe:
-        return "unknown", "untagged"
-    sha = subprocess.run(
-        [git_exe, "rev-parse", "--short=8", "HEAD"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    tag = subprocess.run(
-        [git_exe, "describe", "--tags", "--always"],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    return sha or "unknown", tag or "untagged"
+    sha = wot_rev or ""
+    if not sha and git_exe:
+        proc = subprocess.run(
+            [git_exe, "rev-parse", "--short=8", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0:
+            sha = proc.stdout.strip()
+    tag = "untagged"
+    if git_exe:
+        proc = subprocess.run(
+            [git_exe, "describe", "--tags", "--always"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            tag = proc.stdout.strip()
+    return sha or "unknown", tag
 
 
 def nyx_version(nyx_bin: Path, env: dict[str, str]) -> str:
