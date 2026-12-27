@@ -18,6 +18,7 @@ protected_paths = [
   "OWNERS",
   ".wot/**",
   "deny.toml",
+  ".cargo/audit.toml",
   "rust-toolchain.toml",
   "formal/**",
   "tools/vvuq_release_gate.py",
