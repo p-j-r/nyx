@@ -1,10 +1,7 @@
 [workspace]
 scratch_paths = [
   "target/",
-  "formal/harnesses/nyx-fv-curve3fp/target/",
-  "formal/harnesses/nyx-fv-mixed/target/",
-  "formal/harnesses/nyx-fv-storage/target/",
-  "formal/harnesses/nyx-fv-vectors/target/",
+  "formal/harnesses/*/target/",
   "formal/verus/target/",
   "website/site-prep/target/",
   "formal/.lake/",
