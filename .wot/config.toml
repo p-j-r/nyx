@@ -28,7 +28,7 @@ protected_paths = [
 [access]
 auto_approve_if = "none"
 self_approve = true
-hardware_key_for_owner_actions = true
+hardware_key_for_owner_actions = false # Bootstrap with standard ssh-ed25519 keys; flip to true after enrolling FIDO2 sk- keys
 
 [checks]
 landing_mode = "train"
