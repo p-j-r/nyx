@@ -698,7 +698,7 @@ fn integrate_boundary_scalar_hp(
 /// Hierarchical `H¹` constant Dirichlet constraints: sets vertex DOFs (`d < n_vertices`) to the
 /// boundary value (averaging shared boundary vertices to match `MixedLagrangeDofMap::dirichlet_constraints`)
 /// and sets all higher-order edge/face bubble DOFs (`d >= n_vertices`) to `0.0`.
-fn dirichlet_constraints_hp(
+pub(crate) fn dirichlet_constraints_hp(
     mixed: &MixedDiscretisation,
     dof_map: &HpDofMap,
     values: &BTreeMap<i32, f64>,
@@ -1621,6 +1621,406 @@ pub fn solve_conduction_hp(_raw: &Mesh, mixed: &MixedDiscretisation, spec: &Prob
         error_budget: Some(error_budget),
         extensions: Some(SolveExtensions { hp_modes: Some(hp_data), ..Default::default() }),
     })
+}
+
+// ------------------------------------------------------------------ D. Sensitivity Assembly Helpers
+
+pub(crate) struct ElectroHpAssembly {
+    pub dof_map: HpDofMap,
+    pub k: Csr,
+    pub f: Vec<f64>,
+    pub fixed: Vec<usize>,
+    pub vals: Vec<f64>,
+    pub volt: BTreeMap<i32, f64>,
+}
+
+pub(crate) fn assemble_electrostatics_hp_for_sens(
+    mixed: &MixedDiscretisation,
+    spec: &Problem,
+    eps_override: Option<&[(usize, f64)]>,
+    rho_override: Option<&[(usize, f64)]>,
+) -> Result<ElectroHpAssembly, String> {
+    let order = spec.order as u8;
+    validate_curved_tets_mixed(mixed)?;
+    check_bcs_active_mixed(mixed, &spec.bcs, &[])?;
+
+    let dof_map = HpDofMap::uniform(mixed, HpSpace::H1, order);
+    let n = dof_map.n_dofs;
+    let nc = mixed.n_cells();
+
+    let eps_r = cell_values_mixed(&spec.materials, mixed, "eps_r", Some(1.0))?;
+    let mut rho = cell_values_mixed(&spec.materials, mixed, "rho_v", Some(0.0))?;
+    let mut eps_abs_tensor: Vec<M3> = if spec.materials.has_tensor(TensorKind::Permittivity) {
+        let mut tr =
+            plane_tensors_mixed(mixed, cell_tensor_mixed(&spec.materials, mixed, TensorKind::Permittivity, Some(1.0))?);
+        for m in &mut tr {
+            for r in m.iter_mut() {
+                for x in r.iter_mut() {
+                    *x *= EPS0;
+                }
+            }
+        }
+        tr
+    } else {
+        eps_r
+            .iter()
+            .map(|&er| {
+                let e = EPS0 * er;
+                [[e, 0.0, 0.0], [0.0, e, 0.0], [0.0, 0.0, e]]
+            })
+            .collect()
+    };
+    if let Some(ov) = eps_override {
+        for &(c, eps_val) in ov {
+            let e = EPS0 * eps_val;
+            eps_abs_tensor[c] = [[e, 0.0, 0.0], [0.0, e, 0.0], [0.0, 0.0, e]];
+        }
+    }
+    if let Some(ov) = rho_override {
+        for &(c, rho_val) in ov {
+            rho[c] = rho_val;
+        }
+    }
+
+    let zeros = vec![0.0; nc];
+    let (k, _) = assemble_h1_scalar_aniso(mixed, &dof_map, &eps_abs_tensor, &zeros);
+    let mut f = if rho.iter().any(|&r| r != 0.0) {
+        assemble_volume_source_hp(mixed, &dof_map, order, &rho)
+    } else {
+        vec![0.0; n]
+    };
+
+    let facet_maps = FacetParentMaps::build(mixed);
+    let mut volt: BTreeMap<i32, f64> = BTreeMap::new();
+    for bc in &spec.bcs {
+        for &lab in &bc.labels {
+            match &bc.kind {
+                BcKind::Potential(v) => {
+                    volt.insert(lab, *v);
+                }
+                BcKind::Ground => {
+                    volt.insert(lab, 0.0);
+                }
+                BcKind::Terminal(name) => {
+                    if name.trim().is_empty() {
+                        return Err("terminal condition requires a non-empty 'name'".into());
+                    }
+                    volt.entry(lab).or_insert(0.0);
+                }
+                BcKind::SurfaceCharge(s) => {
+                    add_boundary_load_hp(mixed, &dof_map, order, &facet_maps, lab, *s, &mut f)?;
+                }
+                other => return Err(format!("'{}' is not an electrostatics boundary condition", other.name())),
+            }
+        }
+    }
+    if volt.is_empty() {
+        return Err("electrostatics needs at least one potential, ground or terminal boundary".into());
+    }
+    let (fixed, vals) = dirichlet_constraints_hp(mixed, &dof_map, &volt);
+    Ok(ElectroHpAssembly { dof_map, k, f, fixed, vals, volt })
+}
+
+pub(crate) struct HeatHpAssembly {
+    pub dof_map: HpDofMap,
+    pub k: Csr,
+    pub f: Vec<f64>,
+    pub fixed: Vec<usize>,
+    pub vals: Vec<f64>,
+}
+
+pub(crate) fn assemble_heat_hp_for_sens(
+    mixed: &MixedDiscretisation,
+    spec: &Problem,
+    k_override: Option<&[(usize, f64)]>,
+    q_override: Option<&[(usize, f64)]>,
+) -> Result<HeatHpAssembly, String> {
+    let order = spec.order as u8;
+    validate_curved_tets_mixed(mixed)?;
+    check_bcs_active_mixed(mixed, &spec.bcs, &[])?;
+
+    let dof_map = HpDofMap::uniform(mixed, HpSpace::H1, order);
+    let n = dof_map.n_dofs;
+    let nc = mixed.n_cells();
+
+    let mut ktensor =
+        plane_tensors_mixed(mixed, cell_tensor_mixed(&spec.materials, mixed, TensorKind::Conductivity, None)?);
+    if let Some(ov) = k_override {
+        for &(c, kval) in ov {
+            ktensor[c] = [[kval, 0.0, 0.0], [0.0, kval, 0.0], [0.0, 0.0, kval]];
+        }
+    }
+    for (c, kt) in ktensor.iter().enumerate() {
+        if (0..3).any(|i| !kt[i][i].is_finite() || kt[i][i] <= 0.0) {
+            return Err(format!(
+                "domain {} thermal conductivity 'k' must be positive (got {:?})",
+                mixed.cell_labels[c], kt[0][0]
+            ));
+        }
+    }
+    let (wb, wb_tb, has_perfusion) = resolve_cell_perfusion(&mixed.cell_labels, spec)?;
+    let need_m1 = spec.heat_source.is_some() || !spec.heat_source_extra.is_empty();
+    let m_coeff = if has_perfusion {
+        wb.clone()
+    } else if need_m1 {
+        vec![1.0; nc]
+    } else {
+        vec![0.0; nc]
+    };
+
+    let (mut k, m_aux) = assemble_h1_scalar_aniso(mixed, &dof_map, &ktensor, &m_coeff);
+    if has_perfusion {
+        k = k.add_scaled(&m_aux, 1.0);
+    }
+
+    let mut q = cell_values_mixed(&spec.materials, mixed, "Q", Some(0.0))?;
+    if let Some(ov) = q_override {
+        for &(c, qval) in ov {
+            q[c] = qval;
+        }
+    }
+    let mut f =
+        if q.iter().any(|&x| x != 0.0) { assemble_volume_source_hp(mixed, &dof_map, order, &q) } else { vec![0.0; n] };
+    if has_perfusion && wb_tb.iter().any(|&v| v != 0.0) {
+        let fp = assemble_volume_source_hp(mixed, &dof_map, order, &wb_tb);
+        for (fi, &pi) in f.iter_mut().zip(&fp) {
+            *fi += pi;
+        }
+    }
+    if let Some(ref cv) = spec.heat_source_cell_nodes {
+        let f_imp = assemble_imported_cell_source_hp(mixed, &dof_map, order, cv)?;
+        for (fi, &bi) in f.iter_mut().zip(&f_imp) {
+            *fi += bi;
+        }
+    }
+    if need_m1 {
+        let m1_owned;
+        let m1: &Csr = if !has_perfusion {
+            &m_aux
+        } else {
+            m1_owned = femcore::hp::assemble::assemble_h1_scalar_mass(mixed, &dof_map, &vec![1.0; nc]);
+            &m1_owned
+        };
+        if let Some(ref hs) = spec.heat_source {
+            let f_imp = assemble_imported_nodal_source_hp(mixed, &dof_map, order, m1, hs)?;
+            for (fi, &bi) in f.iter_mut().zip(&f_imp) {
+                *fi += bi;
+            }
+        }
+        for (hs, scale) in &spec.heat_source_extra {
+            let f_imp = assemble_imported_nodal_source_hp(mixed, &dof_map, order, m1, hs)?;
+            for (fi, &bi) in f.iter_mut().zip(&f_imp) {
+                *fi += bi * *scale;
+            }
+        }
+    }
+
+    let facet_maps = FacetParentMaps::build(mixed);
+    let mut tfix: BTreeMap<i32, f64> = BTreeMap::new();
+    let mut has_convection = false;
+    for bc in &spec.bcs {
+        for &lab in &bc.labels {
+            match &bc.kind {
+                BcKind::Temperature(t) => {
+                    tfix.insert(lab, *t);
+                }
+                BcKind::Flux(q0) => {
+                    add_boundary_load_hp(mixed, &dof_map, order, &facet_maps, lab, *q0, &mut f)?;
+                }
+                BcKind::Convection { h, text } => {
+                    has_convection |= *h != 0.0;
+                    if *h != 0.0 {
+                        let k_c = assemble_boundary_mass_hp(mixed, &dof_map, order, &facet_maps, lab, *h)?;
+                        k = k.add_scaled(&k_c, 1.0);
+                        add_boundary_load_hp(mixed, &dof_map, order, &facet_maps, lab, h * text, &mut f)?;
+                    }
+                }
+                other => return Err(format!("'{}' is not a heat-transfer boundary condition", other.name())),
+            }
+        }
+    }
+
+    let (fixed, vals) = dirichlet_constraints_hp(mixed, &dof_map, &tfix);
+    if fixed.is_empty() && !has_convection && !has_perfusion {
+        return Err(
+            "heat transfer needs a fixed-temperature, convection, or radiation boundary (or nonzero perfusion w_b; an all-insulated body with w_b = 0 has no unique solution)".into(),
+        );
+    }
+    Ok(HeatHpAssembly { dof_map, k, f, fixed, vals })
+}
+
+pub(crate) struct ConductionHpAssembly {
+    pub dof_map: HpDofMap,
+    pub k: Csr,
+    pub f: Vec<f64>,
+    pub fixed: Vec<usize>,
+    pub vals: Vec<f64>,
+}
+
+pub(crate) fn assemble_conduction_hp_for_sens(
+    mixed: &MixedDiscretisation,
+    spec: &Problem,
+    sigma_override: Option<&[(usize, f64)]>,
+) -> Result<ConductionHpAssembly, String> {
+    let order = spec.order as u8;
+    validate_curved_tets_mixed(mixed)?;
+    check_bcs_active_mixed(mixed, &spec.bcs, &[])?;
+
+    let dof_map = HpDofMap::uniform(mixed, HpSpace::H1, order);
+    let n = dof_map.n_dofs;
+    let nc = mixed.n_cells();
+
+    let mut base_sigma = cell_sigma_tensors_mixed(mixed, &spec.materials)?;
+    if let Some(ov) = sigma_override {
+        for &(c, sval) in ov {
+            base_sigma[c] = femcore::material::iso_tensor(sval);
+        }
+    }
+    let zeros = vec![0.0; nc];
+    let (k, _) = assemble_h1_scalar_aniso(mixed, &dof_map, &base_sigma, &zeros);
+
+    let facet_maps = FacetParentMaps::build(mixed);
+    let mut f = vec![0.0; n];
+    let mut vfix: BTreeMap<i32, f64> = BTreeMap::new();
+    for bc in &spec.bcs {
+        for &lab in &bc.labels {
+            match &bc.kind {
+                BcKind::Voltage(v) | BcKind::Potential(v) => {
+                    vfix.insert(lab, *v);
+                }
+                BcKind::Ground => {
+                    vfix.insert(lab, 0.0);
+                }
+                BcKind::CurrentDensity(jn) => {
+                    add_boundary_load_hp(mixed, &dof_map, order, &facet_maps, lab, *jn, &mut f)?;
+                }
+                other => return Err(format!("'{}' is not a steady-conduction boundary condition", other.name())),
+            }
+        }
+    }
+    let (fixed, vals) = dirichlet_constraints_hp(mixed, &dof_map, &vfix);
+    if fixed.is_empty() {
+        return Err("steady conduction needs at least one fixed-voltage or ground boundary".into());
+    }
+    let free = free_dofs(n, &fixed);
+    let diag_k = k.diagonal();
+    if free.iter().any(|&i| diag_k[i] <= 0.0) {
+        return Err(
+            "steady conduction has zero-conductivity free degrees of freedom; assign positive electrical conductivity 'sigma' (> 0 S/m) on conducting regions".into(),
+        );
+    }
+    Ok(ConductionHpAssembly { dof_map, k, f, fixed, vals })
+}
+
+/// Evaluates `TargetTemperature` objective `(J, dJ/dT)` at `t_vec` on a native mixed 3D `hp` mesh.
+pub(crate) fn eval_temperature_objective_hp(
+    mixed: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    t_vec: &[f64],
+    cells: &[usize],
+    target_k: Option<f64>,
+    p_norm: Option<f64>,
+) -> (f64, Vec<f64>) {
+    let n = dof_map.n_dofs;
+    let mut cache: HashMap<(OrientKey, usize), VolQuadTable> = HashMap::new();
+    let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+
+    let mut v_dom = 0.0;
+    for &c in cells {
+        let ct = mixed.cell_type(c);
+        let iso = IsoparametricCell::from_mesh(mixed, c);
+        let ord = dof_map.cell_orders(mixed, c);
+        let q_deg = (2 * ord.cell as usize + iso.geom_order().min(4) + 4).clamp(6, 24);
+        let key = (OrientKey::new(ct, dof_map.cell_orientation(c)), q_deg);
+        let tbl =
+            cache.entry(key).or_insert_with(|| VolQuadTable::compute(ct, &ord, &key.0.orientation(), q_deg, false));
+        for (xi, &wq) in tbl.pts.iter().zip(&tbl.w) {
+            let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+            v_dom += wq * jg.det.abs();
+        }
+    }
+    let v_dom = v_dom.max(1e-30);
+    let mut grad_t = vec![0.0; n];
+
+    if let Some(t_ref) = target_k {
+        let mut int_sq = 0.0;
+        for &c in cells {
+            let ct = mixed.cell_type(c);
+            let iso = IsoparametricCell::from_mesh(mixed, c);
+            let ord = dof_map.cell_orders(mixed, c);
+            let q_deg = (2 * ord.cell as usize + iso.geom_order().min(4) + 4).clamp(6, 24);
+            let key = (OrientKey::new(ct, dof_map.cell_orientation(c)), q_deg);
+            let tbl = &cache[&key];
+            let dofs = dof_map.cell_dofs(c);
+            for (q, (xi, &wq)) in tbl.pts.iter().zip(&tbl.w).enumerate() {
+                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+                let v_row = &tbl.vals[q * tbl.nloc..(q + 1) * tbl.nloc];
+                let tq: f64 = dofs.iter().enumerate().map(|(a, &gd)| v_row[a] * t_vec[gd]).sum();
+                let diff = tq - t_ref;
+                let dw = wq * jg.det.abs();
+                int_sq += dw * 0.5 * diff * diff;
+                let sc = (dw / v_dom) * diff;
+                for (a, &gd) in dofs.iter().enumerate() {
+                    grad_t[gd] += sc * v_row[a];
+                }
+            }
+        }
+        (int_sq / v_dom, grad_t)
+    } else if let Some(p) = p_norm {
+        let t_scale = t_vec.iter().copied().map(f64::abs).fold(0.0f64, f64::max).max(1.0);
+        let mut int_tp = 0.0;
+        let mut raw_grad = vec![0.0; n];
+        for &c in cells {
+            let ct = mixed.cell_type(c);
+            let iso = IsoparametricCell::from_mesh(mixed, c);
+            let ord = dof_map.cell_orders(mixed, c);
+            let q_deg = (2 * ord.cell as usize + iso.geom_order().min(4) + 4).clamp(6, 24);
+            let key = (OrientKey::new(ct, dof_map.cell_orientation(c)), q_deg);
+            let tbl = &cache[&key];
+            let dofs = dof_map.cell_dofs(c);
+            for (q, (xi, &wq)) in tbl.pts.iter().zip(&tbl.w).enumerate() {
+                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+                let v_row = &tbl.vals[q * tbl.nloc..(q + 1) * tbl.nloc];
+                let tq: f64 = dofs.iter().enumerate().map(|(a, &gd)| v_row[a] * t_vec[gd]).sum();
+                let ts = (tq / t_scale).max(1e-30);
+                let dw = wq * jg.det.abs() / v_dom;
+                int_tp += dw * ts.powf(p);
+                let sc = dw * (p * ts.powf(p - 1.0) / t_scale);
+                for (a, &gd) in dofs.iter().enumerate() {
+                    raw_grad[gd] += sc * v_row[a];
+                }
+            }
+        }
+        let mean_tp = int_tp.max(1e-300);
+        let val = t_scale * mean_tp.powf(1.0 / p);
+        let factor = t_scale * (1.0 / p) * mean_tp.powf(1.0 / p - 1.0);
+        for (g, &rg) in grad_t.iter_mut().zip(&raw_grad) {
+            *g = factor * rg;
+        }
+        (val, grad_t)
+    } else {
+        let mut int_t = 0.0;
+        for &c in cells {
+            let ct = mixed.cell_type(c);
+            let iso = IsoparametricCell::from_mesh(mixed, c);
+            let ord = dof_map.cell_orders(mixed, c);
+            let q_deg = (2 * ord.cell as usize + iso.geom_order().min(4) + 4).clamp(6, 24);
+            let key = (OrientKey::new(ct, dof_map.cell_orientation(c)), q_deg);
+            let tbl = &cache[&key];
+            let dofs = dof_map.cell_dofs(c);
+            for (q, (xi, &wq)) in tbl.pts.iter().zip(&tbl.w).enumerate() {
+                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+                let v_row = &tbl.vals[q * tbl.nloc..(q + 1) * tbl.nloc];
+                let tq: f64 = dofs.iter().enumerate().map(|(a, &gd)| v_row[a] * t_vec[gd]).sum();
+                let dw = wq * jg.det.abs() / v_dom;
+                int_t += dw * tq;
+                for (a, &gd) in dofs.iter().enumerate() {
+                    grad_t[gd] += dw * v_row[a];
+                }
+            }
+        }
+        (int_t, grad_t)
+    }
 }
 
 #[cfg(test)]

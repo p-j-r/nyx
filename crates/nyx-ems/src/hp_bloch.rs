@@ -734,6 +734,175 @@ pub fn solve_bloch_hp(_mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Probl
     })
 }
 
+pub(crate) struct BlochHpAssembly {
+    pub hc_dm: HpDofMap,
+    pub asm: BlochAssembly,
+}
+
+pub(crate) fn assemble_bloch_hp_for_sens(
+    mixed: &MixedDiscretisation,
+    problem: &Problem,
+    eps_overrides: &[(usize, C)],
+) -> Result<BlochHpAssembly, String> {
+    check_ems_hp_problem(mixed.dim, problem).map_err(|e| e.to_string())?;
+    if mixed.dim != 3 {
+        return Err("the bloch study of EM waves needs a 3D mesh".into());
+    }
+    let Study::Bloch { freq, n_target, n_modes, brillouin_zone } = problem.study.clone() else {
+        return Err("assemble_bloch_hp_for_sens requires a Bloch study".into());
+    };
+    if !(freq > 0.0 && freq.is_finite()) {
+        return Err("bloch frequency must be positive and finite".into());
+    }
+    if n_modes < 1 {
+        return Err("at least one mode is needed".into());
+    }
+    if let Some((dom, _)) = problem.materials.pml.iter().find(|(_, p)| {
+        p.y != PmlDir::Off || matches!(p.coord, PmlCoord::Spherical { thickness, .. } if thickness > 0.0)
+    }) {
+        return Err(format!(
+            "the bloch study is periodic along y and cannot use a y-absorbing PML (domain {dom}); use x or z (or a cylindrical radial shell around y) for transverse radiation"
+        ));
+    }
+
+    let mut matches = Vec::with_capacity(problem.periodic.len());
+    let mut is_y_pair = Vec::with_capacity(problem.periodic.len());
+    let mut period_y: Option<f64> = None;
+    for p in &problem.periodic {
+        let mt = match_vertices_mixed(mixed, p)?;
+        let sn = (mt.shift[0] * mt.shift[0] + mt.shift[1] * mt.shift[1] + mt.shift[2] * mt.shift[2]).sqrt();
+        if sn <= 0.0 {
+            return Err("periodic pair has zero translation vector".into());
+        }
+        if mt.shift[1].abs() > 0.99 * sn {
+            let ly = mt.shift[1].abs();
+            if let Some(prev) = period_y {
+                if (ly - prev).abs() > 1e-6 * prev.max(1e-30) {
+                    return Err(format!("conflicting y-periodic pitches in bloch study ({prev:.6e} m vs {ly:.6e} m)"));
+                }
+            } else {
+                period_y = Some(ly);
+            }
+            is_y_pair.push(true);
+        } else {
+            if mt.shift[1].abs() > 1e-6 * sn {
+                return Err(
+                    "transverse periodic pairs in the bloch study must have zero translation along the y propagation axis"
+                        .into(),
+                );
+            }
+            is_y_pair.push(false);
+        }
+        matches.push(mt);
+    }
+    let period_y = period_y.ok_or_else(|| {
+        "the bloch study requires a periodic boundary condition along the y propagation axis".to_string()
+    })?;
+
+    let order = problem.order as u8;
+    let prob_eff;
+    let problem = if problem.materials.has_conductive_loss() {
+        prob_eff = problem.with_conductive_loss_at(freq);
+        &prob_eff
+    } else {
+        problem
+    };
+    let mats = MixedCellMaterials::from_problem(mixed, problem)?;
+    let pml_table = EmPmlTable::from_mixed(mixed, &problem.materials, freq, true, false);
+    if !pml_table.inactive_domains.is_empty() {
+        return Err(format!(
+            "pml domain(s) {:?} have no active absorbing directions (set x/y/z or coord='spherical'/'cylindrical')",
+            pml_table.inactive_domains
+        ));
+    }
+    let pml_cells = pml_table.pml_cells_mask();
+    let has_pml = pml_table.has_any();
+
+    let vkey = vertex_keys_mixed(mixed, &matches);
+    let hc_dm = HpDofMap::with_vkey(mixed, HpSpace::HCurl, HpOrderSpec::uniform(mixed, order), vkey);
+    let n = hc_dm.n_dofs;
+    let nc = mixed.n_cells();
+    let k0 = 2.0 * PI * freq / C0;
+    let lambda0 = C0 / freq;
+
+    let mut eps0_cells: Vec<C3> = (0..nc).map(|ci| *mats.eps_0.get_cell(&mixed.cell_labels, ci)).collect();
+    for &(ci, z) in eps_overrides {
+        eps0_cells[ci] = [[z, c(0.0, 0.0), c(0.0, 0.0)], [c(0.0, 0.0), z, c(0.0, 0.0)], [c(0.0, 0.0), c(0.0, 0.0), z]];
+    }
+    let mu_inv0_cells: Vec<C3> = (0..nc).map(|ci| *mats.mu_inv_0.get_cell(&mixed.cell_labels, ci)).collect();
+    let (a0_full, a1_full, a2_full) = if has_pml {
+        assemble_hcurl_3d_bloch(mixed, &hc_dm, k0, &pml_cells, 4, |ci, x| {
+            let (e_t, m_t) = pml_table.eval_3d(ci, eps0_cells[ci], mu_inv0_cells[ci], x);
+            (m_t, e_t)
+        })
+    } else {
+        assemble_hcurl_3d_bloch(mixed, &hc_dm, k0, &pml_cells, 0, |ci, _x| (mu_inv0_cells[ci], eps0_cells[ci]))
+    };
+
+    let periodic_labels: Vec<i32> =
+        problem.periodic.iter().flat_map(|p| p.source.iter().chain(p.dest.iter()).copied()).collect();
+    let (sym_pec_facets, sym_pmc_facets) = symmetry_facet_flags_mixed(mixed, problem.symmetry)?;
+
+    let mut fixed_set = BTreeSet::new();
+    for f in 0..mixed.n_facets() {
+        let label = mixed.facet_labels[f];
+        let is_ext_pec = mixed.exterior_facets[f]
+            && !periodic_labels.contains(&label)
+            && (sym_pec_facets[f] || (!problem.pmc.contains(&label) && !sym_pmc_facets[f]));
+        let is_int_pec = problem.pec.contains(&label);
+        if is_ext_pec || is_int_pec {
+            fixed_set.extend(hc_dm.facet_dofs(mixed, f));
+        }
+    }
+    let fixed: Vec<usize> = fixed_set.into_iter().collect();
+
+    let mut relations = Vec::new();
+    for ((p, mt), &y_axis) in problem.periodic.iter().zip(&matches).zip(&is_y_pair) {
+        let phase_eff = if y_axis { 0.0 } else { p.phase };
+        relations.extend(hp_periodic_relations(mixed, &hc_dm, &mt.src_facets, &mt.map, phase_eff)?);
+    }
+    let red = Reduction::build(n, &relations, &fixed);
+    let nred = red.n_reduced();
+    if nred == 0 || n_modes >= 2 * nred {
+        return Err("number of modes exceeds the reduced Bloch degree-of-freedom count".into());
+    }
+
+    let a0_red = congruence_fast(&red, &a0_full);
+    let a1_red = congruence_fast(&red, &a1_full);
+    let a2_red = congruence_fast(&red, &a2_full);
+    drop((a0_full, a1_full, a2_full));
+
+    let (lo, _) = mixed.bbox();
+    let y_min = lo[1];
+    let sigma = n_target + (brillouin_zone - 1) as f64 * (lambda0 / period_y);
+    let asm = BlochAssembly {
+        order: order as usize,
+        n,
+        nred,
+        ned: Ned3::empty(order as usize),
+        red,
+        a0_red,
+        a1_red,
+        a2_red,
+        freq,
+        k0,
+        lambda0,
+        period_y,
+        y_min,
+        n_target,
+        brillouin_zone,
+        sigma,
+        n_modes,
+        mu_inv: mats.mu_inv_0,
+        pml_cells,
+        eps_phys_re: mats.eps_phys_re,
+        d_omega_eps: mats.d_omega_eps,
+        mur_phys: mats.mur_phys,
+        is_non_symmetric: mats.is_non_symmetric,
+    };
+    Ok(BlochHpAssembly { hc_dm, asm })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

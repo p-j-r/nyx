@@ -11,15 +11,19 @@
 //!   left_eigenvector, match_modes}` across real symmetric, PML complex-symmetric, and Floquet-reduced pencils.
 
 use crate::cross_section::{assemble_cross_section, solve_cross_section_modes, CrossSection};
+use crate::hp_piezo::assemble_piezo_hp_for_sens;
+use crate::hp_solid::assemble_solid_hp_for_sens;
 use crate::piezo::{
-    piezo_complex_equilibrated_scaling, solve_piezo_eigen_modes, solve_static_with_adjoint_rhs, PiezoModeSolved,
+    piezo_complex_equilibrated_scaling, solve_piezo_eigen_modes, solve_piezo_real_schur, solve_static_with_adjoint_rhs,
+    PiezoModeSolved,
 };
-use crate::piezo_asm::{assemble_piezo_eigen_simplex, assemble_piezo_static_simplex, PiezoEigenAssembly};
+use crate::piezo_asm::{assemble_piezo_eigen_simplex, assemble_piezo_static_simplex, sub_csr, PiezoEigenAssembly};
 use crate::piezo_driven::{assemble_piezo_driven, run_piezo_driven_core, PiezoDrivenAssembly};
 use crate::problem::{decode, Problem, Study};
 use crate::solid::{assemble_solid, assemble_static, b_matrix, cell_rho, d_matrix, dof_layout, setup};
 use crate::Sms;
 use femcore::fem::{assemble_mass, free_dofs, geometry, shape_gradients, RefElement};
+use femcore::hp::assemble::{hp_cell_elastic_complex_dots, hp_cell_elastic_strain_dots};
 use femcore::linalg::csr::{c, CCoo, CCsr, RCsr as Csr, C};
 use femcore::linalg::direct::Definiteness;
 use femcore::linalg::driver::{eigs_sym, DirectSolver, EigOpts};
@@ -32,10 +36,11 @@ use femcore::linalg::sens::{
     invert_small_c64, left_eigenvector, match_modes, nonlinear_eigenvalue_derivative, rotated_cluster_cell_derivatives,
 };
 use femcore::material::{Stiffness, Tensor, M6};
-use femcore::topology::{displace_simplex_mesh, ramp_interpolate, simp_interpolate};
+use femcore::topology::{displace_mesh, displace_simplex_mesh, ramp_interpolate, simp_interpolate};
 use nyx_physics::{
-    check_mesh, validate_spec, Ctx, DesignParam, Discretisation, Error, EvaluatedTopologyParam, Mesh, Physics,
-    ProblemSpec, SensitivityObjective, SensitivityReport, SensitivityRequest, TrackedModeBasis,
+    check_mesh, validate_spec, Ctx, DesignParam, Discretisation, Error, EvaluatedTopologyParam, Mesh,
+    MixedDiscretisation, Physics, ProblemSpec, SensitivityObjective, SensitivityReport, SensitivityRequest,
+    TrackedModeBasis,
 };
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -56,6 +61,31 @@ pub fn compute_sensitivity(
 
     let base_problem = decode(spec, ctx)?;
 
+    if base_problem.order >= 3 {
+        if mesh.dim() != 3 {
+            return Err(Error::Unsupported(format!(
+                "sms order={} sensitivity supports 3D meshes only, got {}D",
+                base_problem.order,
+                mesh.dim()
+            )));
+        }
+        return match base_problem.study {
+            Study::Static if base_problem.uses_piezoelectric() => {
+                piezo_static_hp_sensitivity(mesh, ctx, &base_problem, req)
+            }
+            Study::Static => static_hp_sensitivity(mesh, ctx, &base_problem, req),
+            Study::Eigenfrequency { .. } if base_problem.uses_piezoelectric() => {
+                piezo_eigen_hp_sensitivity(mesh, ctx, &base_problem, req)
+            }
+            Study::Eigenfrequency { .. } => eigen_solid_hp_sensitivity(mesh, ctx, &base_problem, req),
+            ref other => Err(Error::Unsupported(format!(
+                "sms study '{}' does not support order={} sensitivities (supported: static, eigenfrequency in 3D)",
+                other.kind(),
+                base_problem.order
+            ))),
+        };
+    }
+
     match base_problem.study {
         Study::Static if base_problem.uses_piezoelectric() => piezo_static_sensitivity(mesh, ctx, &base_problem, req),
         Study::Static => static_sensitivity(mesh, ctx, &base_problem, req),
@@ -74,6 +104,36 @@ pub fn compute_sensitivity(
             cross_section_sensitivity(mesh, ctx, &base_problem, req, CrossSection::Axisymmetric(azimuthal_order as f64))
         }
     }
+}
+
+fn build_topology_states_mixed(
+    mixed: &MixedDiscretisation,
+    ctx: &Ctx,
+    req: &SensitivityRequest,
+) -> Result<BTreeMap<usize, EvaluatedTopologyParam>, Error> {
+    let mut out = BTreeMap::new();
+    for (idx, param) in req.params.iter().enumerate() {
+        if let DesignParam::TopologyDensity { domain, filter_radius, beta, eta, initial_density, densities, .. } = param
+        {
+            let dom_labels = ctx.resolver.domains(domain)?;
+            if dom_labels.is_empty() {
+                return Err(Error::invalid(format!("TopologyDensity domain '{domain}' resolved to zero mesh domains")));
+            }
+            let cached = req.topology_filters.get(&idx);
+            let st = EvaluatedTopologyParam::build_mixed(
+                mixed,
+                &dom_labels,
+                *filter_radius,
+                *beta,
+                *eta,
+                *initial_density,
+                densities,
+                cached,
+            )?;
+            out.insert(idx, st);
+        }
+    }
+    Ok(out)
 }
 
 fn build_topology_states(
@@ -1979,6 +2039,931 @@ fn piezo_driven_sensitivity(
         volume_fractions: BTreeMap::new(),
         volume_fraction_gradients: BTreeMap::new(),
         mode_basis: None,
+        log: Vec::new(),
+    };
+    rep.check_finite()?;
+    Ok(rep)
+}
+
+// ---------------------------------------------------------------------------
+// High-order 3D (`p = 3..=8`) solid & piezoelectric sensitivities
+// ---------------------------------------------------------------------------
+
+fn sms_hp_err(text: String) -> Error {
+    if let Some(rest) = text.strip_prefix("unsupported: ") {
+        Error::Unsupported(rest.to_owned())
+    } else {
+        Error::from_kernel(text)
+    }
+}
+
+fn static_hp_sensitivity(
+    mesh: &Mesh,
+    ctx: &mut Ctx,
+    base_problem: &Problem,
+    req: &SensitivityRequest,
+) -> Result<SensitivityReport, Error> {
+    let SensitivityObjective::Compliance { target } = &req.objective else {
+        return Err(Error::Unsupported(format!("sms static supports Compliance objective, got '{:?}'", req.objective)));
+    };
+    let mixed = mesh.discretise_mixed().map_err(Error::from_kernel)?;
+    let topo_states = build_topology_states_mixed(&mixed, ctx, req)?;
+    let mut k_scales: Vec<(usize, f64)> = Vec::new();
+    for (idx, param) in req.params.iter().enumerate() {
+        if let DesignParam::TopologyDensity { simp_penalty, ramp_q, val_min, val_max, .. } = param {
+            let ts = &topo_states[&idx];
+            for (&c_idx, &rb) in ts.filter.design_cells().iter().zip(&ts.rho_bar) {
+                let (scale, _) = eval_scalar_interp(rb, *val_min, *val_max, *simp_penalty, *ramp_q);
+                k_scales.push((c_idx, scale));
+            }
+        }
+    }
+    let ks_ref = (!k_scales.is_empty()).then_some(k_scales.as_slice());
+
+    let asm = assemble_solid_hp_for_sens(&mixed, base_problem, false, ks_ref, None).map_err(sms_hp_err)?;
+    let n = asm.k.nrows();
+    let mut u_full = vec![0.0; n];
+    let mut lam_full = vec![0.0; n];
+
+    let comp = if let Some((ref red, ref g_vals)) = asm.red {
+        let nred = red.n_reduced();
+        if nred == 0 {
+            u_full.copy_from_slice(g_vals);
+        } else {
+            let kr = red.congruence_real(&asm.k).map_err(Error::from_kernel)?;
+            let rhs_r = red.lift_rhs(&asm.k, &asm.f, g_vals);
+            let f_c: Vec<C> = asm.f.iter().map(|&v| c(v, 0.0)).collect();
+            let adj_r: Vec<f64> = red.restrict_rhs(&f_c).into_iter().map(|z| z.re).collect();
+            let solver = DirectSolver::new(&kr, true).map_err(Error::from_kernel)?;
+            let u_r = solver.try_solve(&rhs_r).map_err(Error::from_kernel)?;
+            let l_r = solver.try_solve(&adj_r).map_err(Error::from_kernel)?;
+            u_full = red.expand_with(&u_r, g_vals);
+            let l_c: Vec<C> = l_r.iter().map(|&v| c(v, 0.0)).collect();
+            lam_full = red.expand(&l_c).into_iter().map(|z| z.re).collect();
+        }
+        asm.f.iter().zip(&u_full).map(|(fi, ui)| fi * ui).sum()
+    } else {
+        let free = free_dofs(n, &asm.fixed);
+        for (&d, &v) in asm.fixed.iter().zip(&asm.fixed_vals) {
+            u_full[d] = v;
+        }
+        if asm.fixed_vals.iter().all(|&v| v == 0.0) && !free.is_empty() {
+            let kff = asm.k.submatrix(&free, &free);
+            let ff: Vec<f64> = free.iter().map(|&gi| asm.f[gi]).collect();
+            let (c_val, _, uf) =
+                adjoint_gradient(&kff, &ff, &ff, 0, |_, _| Vec::new(), |_| None, Definiteness::PositiveDefinite)
+                    .map_err(|e| Error::Solver(e.to_string()))?;
+            for (a, &gi) in free.iter().enumerate() {
+                u_full[gi] = uf[a];
+                lam_full[gi] = uf[a];
+            }
+            c_val
+        } else {
+            if !free.is_empty() {
+                let kff = asm.k.submatrix(&free, &free);
+                let kfx = asm.k.submatrix(&free, &asm.fixed);
+                let kx = kfx.matvec(&asm.fixed_vals);
+                let rhs: Vec<f64> = free.iter().enumerate().map(|(a, &gi)| asm.f[gi] - kx[a]).collect();
+                let solver = DirectSolver::new(&kff, true).map_err(Error::from_kernel)?;
+                let uf = solver.try_solve(&rhs).map_err(Error::from_kernel)?;
+                let gf: Vec<f64> = free.iter().map(|&gi| asm.f[gi]).collect();
+                let lf = solver.try_solve(&gf).map_err(Error::from_kernel)?;
+                for (a, &gi) in free.iter().enumerate() {
+                    u_full[gi] = uf[a];
+                    lam_full[gi] = lf[a];
+                }
+            }
+            asm.f.iter().zip(&u_full).map(|(fi, ui)| fi * ui).sum()
+        }
+    };
+
+    let mut aux_scalars = BTreeMap::new();
+    aux_scalars.insert("compliance".into(), comp);
+    let (objective, chain_mult) = match target {
+        Some(t) => (0.5 * (comp - t).powi(2), comp - t),
+        None => (comp, 1.0),
+    };
+
+    let char_len = {
+        let (lo, hi) = mixed.bbox();
+        (0..3).map(|a| hi[a] - lo[a]).fold(0.0f64, f64::max).max(1e-9)
+    };
+
+    let contract_static = |kp: &Csr, km: &Csr, fp: &[f64], fm: &[f64], inv_2h: f64| -> f64 {
+        let dk = Csr::axpby(inv_2h, kp, -inv_2h, km);
+        let dku = dk.matvec(&u_full);
+        let mut acc = 0.0;
+        for i in 0..n {
+            let df_i = (fp[i] - fm[i]) * inv_2h;
+            acc += df_i * u_full[i] + lam_full[i] * (df_i - dku[i]);
+        }
+        chain_mult * acc
+    };
+
+    let mut gradients = Vec::with_capacity(req.params.len());
+    let mut flat_gradient = Vec::new();
+    let mut param_names = Vec::with_capacity(req.params.len());
+    let mut projected_densities = BTreeMap::new();
+    let mut volume_fractions = BTreeMap::new();
+    let mut volume_fraction_gradients = BTreeMap::new();
+
+    for (idx, param) in req.params.iter().enumerate() {
+        param_names.push(param.label());
+        match param {
+            DesignParam::MaterialScalar { region, property, .. } => {
+                let doms = ctx.resolver.domains(region)?;
+                if doms.is_empty() {
+                    return Err(Error::invalid(format!("region '{region}' resolved to no mesh domains")));
+                }
+                let p0 = base_problem.materials.get(doms[0], property).ok_or_else(|| {
+                    Error::invalid(format!("material property '{property}' not set on region '{region}'"))
+                })?;
+                let h = 3e-5 * p0.abs().max(1.0);
+                let inv_2h = 1.0 / (2.0 * h);
+                let mut prob_p = base_problem.clone();
+                let mut prob_m = base_problem.clone();
+                for &d in &doms {
+                    prob_p.materials.domains.entry(d).or_default().insert(property.clone(), p0 + h);
+                    prob_m.materials.domains.entry(d).or_default().insert(property.clone(), p0 - h);
+                }
+                let asm_p = assemble_solid_hp_for_sens(&mixed, &prob_p, false, ks_ref, None).map_err(sms_hp_err)?;
+                let asm_m = assemble_solid_hp_for_sens(&mixed, &prob_m, false, ks_ref, None).map_err(sms_hp_err)?;
+                let load_unchanged = asm_p.f.iter().zip(&asm_m.f).all(|(a, b)| (a - b).abs() == 0.0);
+                let g = if load_unchanged {
+                    let all_cells: Vec<usize> = (0..mixed.n_cells()).collect();
+                    let cp_all = crate::solid::problem_cell_stiffness(&prob_p, &mixed.cell_labels)
+                        .map_err(Error::from_kernel)?;
+                    let cm_all = crate::solid::problem_cell_stiffness(&prob_m, &mixed.cell_labels)
+                        .map_err(Error::from_kernel)?;
+                    let mut dc6: Vec<M6> = cp_all
+                        .iter()
+                        .zip(&cm_all)
+                        .map(|(cp, cm)| {
+                            let mut d6 = [[0.0; 6]; 6];
+                            for r in 0..6 {
+                                for c_i in 0..6 {
+                                    d6[r][c_i] = (cp[r][c_i] - cm[r][c_i]) * inv_2h;
+                                }
+                            }
+                            d6
+                        })
+                        .collect();
+                    for &(c_idx, sc) in &k_scales {
+                        dc6[c_idx] = scale_m6(&dc6[c_idx], sc);
+                    }
+                    let edots = hp_cell_elastic_strain_dots(&mixed, &asm.dof_map, &dc6, &lam_full, &u_full, &all_cells);
+                    -chain_mult * edots.iter().sum::<f64>()
+                } else {
+                    contract_static(&asm_p.k, &asm_m.k, &asm_p.f, &asm_m.f, inv_2h)
+                };
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::ParamVar { name, .. } => {
+                let Some(vel) = req.shape_velocities.get(name) else {
+                    return Err(Error::invalid(format!("missing precomputed shape velocity for parameter '{name}'")));
+                };
+                let h = vel.optimal_step(char_len, 1e-6);
+                let mp = displace_mesh(mesh, h, vel)
+                    .map_err(Error::from_kernel)?
+                    .discretise_mixed()
+                    .map_err(Error::from_kernel)?;
+                let mm = displace_mesh(mesh, -h, vel)
+                    .map_err(Error::from_kernel)?
+                    .discretise_mixed()
+                    .map_err(Error::from_kernel)?;
+                let asm_p = assemble_solid_hp_for_sens(&mp, base_problem, false, ks_ref, None).map_err(sms_hp_err)?;
+                let asm_m = assemble_solid_hp_for_sens(&mm, base_problem, false, ks_ref, None).map_err(sms_hp_err)?;
+                debug_assert_eq!(asm_p.dof_map.n_dofs, asm.dof_map.n_dofs);
+                debug_assert_eq!(asm_m.dof_map.n_dofs, asm.dof_map.n_dofs);
+                let g = contract_static(&asm_p.k, &asm_m.k, &asm_p.f, &asm_m.f, 1.0 / (2.0 * h));
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::TopologyDensity { simp_penalty, ramp_q, val_min, val_max, .. } => {
+                let ts = &topo_states[&idx];
+                let dcells = ts.filter.design_cells();
+                let edots = hp_cell_elastic_strain_dots(&mixed, &asm.dof_map, &asm.base_c6, &lam_full, &u_full, dcells);
+                let dj_dbar: Vec<f64> = ts
+                    .rho_bar
+                    .iter()
+                    .zip(&edots)
+                    .map(|(&rb, &edot)| {
+                        let (_, dw) = eval_scalar_interp(rb, *val_min, *val_max, *simp_penalty, *ramp_q);
+                        chain_mult * (-dw * edot)
+                    })
+                    .collect();
+                let g_rho = ts.pullback(&dj_dbar)?;
+                let (vf, vf_grad) = ts.volume_fraction_and_grad()?;
+                aux_scalars.insert(format!("volume_fraction_{idx}"), vf);
+                projected_densities.insert(idx, ts.rho_bar.clone());
+                volume_fractions.insert(idx, vf);
+                volume_fraction_gradients.insert(idx, vf_grad);
+                flat_gradient.extend_from_slice(&g_rho);
+                gradients.push(g_rho);
+            }
+            DesignParam::EmeSegmentLength { .. } => {
+                return Err(Error::invalid("eme_segment_length applies only to ems 'eme' studies"));
+            }
+        }
+    }
+
+    let rep = SensitivityReport {
+        objective,
+        gradients,
+        flat_gradient,
+        param_names,
+        aux_scalars,
+        projected_densities,
+        volume_fractions,
+        volume_fraction_gradients,
+        mode_basis: None,
+        log: Vec::new(),
+    };
+    rep.check_finite()?;
+    Ok(rep)
+}
+
+fn eigen_solid_hp_sensitivity(
+    mesh: &Mesh,
+    ctx: &mut Ctx,
+    base_problem: &Problem,
+    req: &SensitivityRequest,
+) -> Result<SensitivityReport, Error> {
+    let Study::Eigenfrequency { n_modes, f_search } = base_problem.study else {
+        return Err(Error::invalid("expected Eigenfrequency study"));
+    };
+    let mixed = mesh.discretise_mixed().map_err(Error::from_kernel)?;
+    let topo_states = build_topology_states_mixed(&mixed, ctx, req)?;
+    let mut k_scales: Vec<(usize, f64)> = Vec::new();
+    let mut m_scales: Vec<(usize, f64)> = Vec::new();
+    for (idx, param) in req.params.iter().enumerate() {
+        if let DesignParam::TopologyDensity { simp_penalty, ramp_q, val_min, val_max, .. } = param {
+            let ts = &topo_states[&idx];
+            for (&c_idx, &rb) in ts.filter.design_cells().iter().zip(&ts.rho_bar) {
+                let (ks, _) = eval_scalar_interp(rb, *val_min, *val_max, *simp_penalty, *ramp_q);
+                let (ms, _) = simp_interpolate(rb, (*val_min).max(1e-6), *val_max, 1.0);
+                k_scales.push((c_idx, ks));
+                m_scales.push((c_idx, ms));
+            }
+        }
+    }
+    let ks_ref = (!k_scales.is_empty()).then_some(k_scales.as_slice());
+    let ms_ref = (!m_scales.is_empty()).then_some(m_scales.as_slice());
+
+    let asm = assemble_solid_hp_for_sens(&mixed, base_problem, true, ks_ref, ms_ref).map_err(sms_hp_err)?;
+    let m_full = asm.m.as_ref().expect("mass assembled for eigenfrequency");
+    let n = asm.k.nrows();
+    let free = free_dofs(n, &asm.fixed);
+    let mode_idx = target_mode_index(&req.objective);
+    let ask_modes = n_modes.max(mode_idx + 1);
+    let kff = asm.k.submatrix(&free, &free);
+    let mff = m_full.submatrix(&free, &free);
+    let sigma = if f_search > 0.0 { (2.0 * PI * f_search).powi(2) } else { -1.0 };
+    let pairs = if crate::diag::use_small_dense_gep(free.len(), ask_modes) {
+        crate::diag::dense_gep_real_spd(&kff, &mff, sigma, ask_modes).map_err(Error::from_kernel)?
+    } else {
+        if ask_modes + 1 >= free.len() {
+            return Err(Error::invalid("requested mode count exceeds free degrees of freedom"));
+        }
+        eigs_sym(&kff, &mff, sigma, ask_modes, &EigOpts::default(), None).map_err(Error::from_kernel)?
+    };
+
+    let mut order_idx: Vec<usize> = (0..pairs.values.len()).collect();
+    order_idx.sort_by(|&a, &b| pairs.values[a].total_cmp(&pairs.values[b]));
+    let mut evals: Vec<C> = order_idx.iter().map(|&i| c(pairs.values[i], 0.0)).collect();
+    let mut evecs: Vec<Vec<C>> =
+        order_idx.iter().map(|&i| pairs.vectors[i].iter().map(|&v| c(v, 0.0)).collect()).collect();
+
+    let mf_c = mff.to_complex();
+    if let Some(ref ref_basis) = req.reference_modes {
+        if ref_basis.eigenvectors.len() == evecs.len()
+            && ref_basis.eigenvectors.first().is_some_and(|v| v.len() == free.len())
+        {
+            let matched = match_modes(&ref_basis.eigenvectors, &evecs, Some(&mf_c), 0.1, 0.05);
+            let old_evals = evals.clone();
+            let old_evecs = evecs.clone();
+            for (old_k, &new_j) in matched.assignment.iter().enumerate() {
+                evals[old_k] = old_evals[new_j];
+                evecs[old_k] = old_evecs[new_j].clone();
+            }
+        }
+    }
+
+    if mode_idx >= evals.len() {
+        return Err(Error::invalid(format!("requested mode {mode_idx} not found (converged {} modes)", evals.len())));
+    }
+    let lambda = evals[mode_idx];
+    let x_free = &evecs[mode_idx];
+    let y_free = x_free.clone();
+    let f_hz = c(lambda.re.max(0.0).sqrt() / (2.0 * PI), 0.0);
+    if f_hz.re <= 1e-12 {
+        return Err(Error::invalid(
+            "target mode is a zero-frequency rigid-body mode; add fixed boundary constraints or select a higher mode",
+        ));
+    }
+
+    let (objective, df_weight, mut aux_scalars) = eval_freq_or_q_objective(&req.objective, f_hz)?;
+    let dlam_to_df = c(1.0 / (8.0 * PI * PI * f_hz.re), 0.0);
+    let cluster = detect_degenerate_cluster(&evals, mode_idx, 1e-5);
+    let cluster_rank = cluster.iter().position(|&i| i == mode_idx).unwrap_or(0);
+    let is_degenerate = cluster.len() > 1;
+    if is_degenerate {
+        aux_scalars.insert("degenerate_cluster_size".into(), cluster.len() as f64);
+    }
+    let x_cluster: Vec<Vec<C>> = cluster.iter().map(|&i| evecs[i].clone()).collect();
+    let y_cluster: Vec<Vec<C>> = x_cluster.clone();
+
+    let mut x_full = vec![c(0.0, 0.0); n];
+    for (a, &gi) in free.iter().enumerate() {
+        x_full[gi] = x_free[a];
+    }
+    let mx_f = mf_c.matvec(x_free);
+    let denom_ymx: C = y_free.iter().zip(&mx_f).map(|(&yi, &mxi)| yi.conj() * mxi).sum();
+
+    let char_len = {
+        let (lo, hi) = mixed.bbox();
+        (0..3).map(|a| hi[a] - lo[a]).fold(0.0f64, f64::max).max(1e-9)
+    };
+
+    let mut gradients = Vec::with_capacity(req.params.len());
+    let mut flat_gradient = Vec::new();
+    let mut param_names = Vec::with_capacity(req.params.len());
+    let mut projected_densities = BTreeMap::new();
+    let mut volume_fractions = BTreeMap::new();
+    let mut volume_fraction_gradients = BTreeMap::new();
+
+    for (idx, param) in req.params.iter().enumerate() {
+        param_names.push(param.label());
+        match param {
+            DesignParam::MaterialScalar { region, property, .. } => {
+                let doms = ctx.resolver.domains(region)?;
+                if doms.is_empty() {
+                    return Err(Error::invalid(format!("region '{region}' resolved to no mesh domains")));
+                }
+                let p0 = base_problem.materials.get(doms[0], property).ok_or_else(|| {
+                    Error::invalid(format!("material property '{property}' not set on region '{region}'"))
+                })?;
+                let h = 1e-6 * p0.abs().max(1e-6);
+                let mut prob_p = base_problem.clone();
+                let mut prob_m = base_problem.clone();
+                for &dom in &doms {
+                    prob_p.materials.domains.entry(dom).or_default().insert(property.clone(), p0 + h);
+                    prob_m.materials.domains.entry(dom).or_default().insert(property.clone(), p0 - h);
+                }
+                let asm_p = assemble_solid_hp_for_sens(&mixed, &prob_p, true, ks_ref, ms_ref).map_err(sms_hp_err)?;
+                let asm_m = assemble_solid_hp_for_sens(&mixed, &prob_m, true, ks_ref, ms_ref).map_err(sms_hp_err)?;
+                let inv_2h = 1.0 / (2.0 * h);
+                let dk_f = asm_p
+                    .k
+                    .submatrix(&free, &free)
+                    .add_scaled(&asm_m.k.submatrix(&free, &free), -1.0)
+                    .scaled(inv_2h)
+                    .to_complex();
+                let dm_f = asm_p
+                    .m
+                    .as_ref()
+                    .unwrap()
+                    .submatrix(&free, &free)
+                    .add_scaled(&asm_m.m.as_ref().unwrap().submatrix(&free, &free), -1.0)
+                    .scaled(inv_2h)
+                    .to_complex();
+                let g = if is_degenerate {
+                    let deg = degenerate_eigenvalue_derivative(
+                        lambda,
+                        &x_cluster,
+                        &y_cluster,
+                        Some(&mf_c),
+                        &dk_f,
+                        Some(&dm_f),
+                    )
+                    .map_err(|e| Error::Solver(e.to_string()))?;
+                    select_degenerate_branch(
+                        &deg.directional_derivatives,
+                        cluster_rank,
+                        dlam_to_df,
+                        df_weight,
+                        idx,
+                        &mut aux_scalars,
+                    )
+                } else {
+                    let dlam = eigenvalue_derivative(lambda, x_free, &y_free, Some(&mf_c), &dk_f, Some(&dm_f));
+                    let df = dlam * dlam_to_df;
+                    df_weight.re * df.re + df_weight.im * df.im
+                };
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::ParamVar { name, .. } => {
+                let Some(vel) = req.shape_velocities.get(name) else {
+                    return Err(Error::invalid(format!("missing precomputed shape velocity for parameter '{name}'")));
+                };
+                let h = vel.optimal_step(char_len, 1e-6);
+                let mp = displace_mesh(mesh, h, vel)
+                    .map_err(Error::from_kernel)?
+                    .discretise_mixed()
+                    .map_err(Error::from_kernel)?;
+                let mm = displace_mesh(mesh, -h, vel)
+                    .map_err(Error::from_kernel)?
+                    .discretise_mixed()
+                    .map_err(Error::from_kernel)?;
+                let asm_p = assemble_solid_hp_for_sens(&mp, base_problem, true, ks_ref, ms_ref).map_err(sms_hp_err)?;
+                let asm_m = assemble_solid_hp_for_sens(&mm, base_problem, true, ks_ref, ms_ref).map_err(sms_hp_err)?;
+                debug_assert_eq!(asm_p.dof_map.n_dofs, asm.dof_map.n_dofs);
+                debug_assert_eq!(asm_m.dof_map.n_dofs, asm.dof_map.n_dofs);
+                let inv_2h = 1.0 / (2.0 * h);
+                let dk_f = asm_p
+                    .k
+                    .submatrix(&free, &free)
+                    .add_scaled(&asm_m.k.submatrix(&free, &free), -1.0)
+                    .scaled(inv_2h)
+                    .to_complex();
+                let dm_f = asm_p
+                    .m
+                    .as_ref()
+                    .unwrap()
+                    .submatrix(&free, &free)
+                    .add_scaled(&asm_m.m.as_ref().unwrap().submatrix(&free, &free), -1.0)
+                    .scaled(inv_2h)
+                    .to_complex();
+                let g = if is_degenerate {
+                    let deg = degenerate_eigenvalue_derivative(
+                        lambda,
+                        &x_cluster,
+                        &y_cluster,
+                        Some(&mf_c),
+                        &dk_f,
+                        Some(&dm_f),
+                    )
+                    .map_err(|e| Error::Solver(e.to_string()))?;
+                    select_degenerate_branch(
+                        &deg.directional_derivatives,
+                        cluster_rank,
+                        dlam_to_df,
+                        df_weight,
+                        idx,
+                        &mut aux_scalars,
+                    )
+                } else {
+                    let dlam = eigenvalue_derivative(lambda, x_free, &y_free, Some(&mf_c), &dk_f, Some(&dm_f));
+                    let df = dlam * dlam_to_df;
+                    df_weight.re * df.re + df_weight.im * df.im
+                };
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::TopologyDensity { simp_penalty, ramp_q, val_min, val_max, .. } => {
+                let ts = &topo_states[&idx];
+                let dcells = ts.filter.design_cells();
+                let dj_dbar: Vec<f64> = if is_degenerate {
+                    let (xb, yb) = biorthogonalize_cluster(&x_cluster, &y_cluster, Some(&mf_c))
+                        .map_err(|e| Error::Solver(e.to_string()))?;
+                    let mc = cluster.len();
+                    let expand_vec = |xf: &[C]| -> Vec<C> {
+                        let mut out = vec![c(0.0, 0.0); n];
+                        for (a, &gi) in free.iter().enumerate() {
+                            out[gi] = xf[a];
+                        }
+                        out
+                    };
+                    if mc <= 4 {
+                        let x_fulls: Vec<Vec<C>> = xb.iter().map(|v| expand_vec(v)).collect();
+                        let y_fulls: Vec<Vec<C>> = yb.iter().map(|v| expand_vec(v)).collect();
+                        let mut pair_dots = vec![vec![Vec::new(); mc]; mc];
+                        for a in 0..mc {
+                            for b in 0..mc {
+                                pair_dots[a][b] = hp_cell_elastic_complex_dots(
+                                    &mixed,
+                                    &asm.dof_map,
+                                    &asm.base_c6,
+                                    &asm.base_rho,
+                                    &y_fulls[a],
+                                    &x_fulls[b],
+                                    dcells,
+                                );
+                            }
+                        }
+                        let mut h_cells = Vec::with_capacity(dcells.len());
+                        for (slot, &rb) in ts.rho_bar.iter().enumerate() {
+                            let (_, dk_w) = eval_scalar_interp(rb, *val_min, *val_max, *simp_penalty, *ramp_q);
+                            let (_, dm_w) = simp_interpolate(rb, (*val_min).max(1e-6), *val_max, 1.0);
+                            let mut h_cell = vec![vec![c(0.0, 0.0); mc]; mc];
+                            for a in 0..mc {
+                                for b in 0..mc {
+                                    let (k_dot, m_dot) = pair_dots[a][b][slot];
+                                    h_cell[a][b] = k_dot * dk_w - lambda * m_dot * dm_w;
+                                }
+                            }
+                            h_cells.push(h_cell);
+                        }
+                        let (dir_dlam, per_cell) = rotated_cluster_cell_derivatives(&h_cells, cluster_rank)
+                            .map_err(|e| Error::Solver(e.to_string()))?;
+                        let _ = select_degenerate_branch(
+                            &dir_dlam,
+                            cluster_rank,
+                            dlam_to_df,
+                            df_weight,
+                            idx,
+                            &mut aux_scalars,
+                        );
+                        per_cell
+                            .into_iter()
+                            .map(|dlam| {
+                                let df = dlam * dlam_to_df;
+                                df_weight.re * df.re + df_weight.im * df.im
+                            })
+                            .collect()
+                    } else {
+                        let xf_r = expand_vec(&xb[cluster_rank]);
+                        let yf_r = expand_vec(&yb[cluster_rank]);
+                        let km_dots = hp_cell_elastic_complex_dots(
+                            &mixed,
+                            &asm.dof_map,
+                            &asm.base_c6,
+                            &asm.base_rho,
+                            &yf_r,
+                            &xf_r,
+                            dcells,
+                        );
+                        ts.rho_bar
+                            .iter()
+                            .zip(&km_dots)
+                            .map(|(&rb, &(k_dot, m_dot))| {
+                                let (_, dk_w) = eval_scalar_interp(rb, *val_min, *val_max, *simp_penalty, *ramp_q);
+                                let (_, dm_w) = simp_interpolate(rb, (*val_min).max(1e-6), *val_max, 1.0);
+                                let dlam = k_dot * dk_w - lambda * m_dot * dm_w;
+                                let df = dlam * dlam_to_df;
+                                df_weight.re * df.re + df_weight.im * df.im
+                            })
+                            .collect()
+                    }
+                } else {
+                    let km_dots = hp_cell_elastic_complex_dots(
+                        &mixed,
+                        &asm.dof_map,
+                        &asm.base_c6,
+                        &asm.base_rho,
+                        &x_full,
+                        &x_full,
+                        dcells,
+                    );
+                    ts.rho_bar
+                        .iter()
+                        .zip(&km_dots)
+                        .map(|(&rb, &(k_dot, m_dot))| {
+                            let (_, dk_w) = eval_scalar_interp(rb, *val_min, *val_max, *simp_penalty, *ramp_q);
+                            let (_, dm_w) = simp_interpolate(rb, (*val_min).max(1e-6), *val_max, 1.0);
+                            let dlam = (k_dot * dk_w - lambda * m_dot * dm_w) / denom_ymx;
+                            let df = dlam * dlam_to_df;
+                            df_weight.re * df.re + df_weight.im * df.im
+                        })
+                        .collect()
+                };
+                let g_rho = ts.pullback(&dj_dbar)?;
+                let (vf, vf_grad) = ts.volume_fraction_and_grad()?;
+                aux_scalars.insert(format!("volume_fraction_{idx}"), vf);
+                projected_densities.insert(idx, ts.rho_bar.clone());
+                volume_fractions.insert(idx, vf);
+                volume_fraction_gradients.insert(idx, vf_grad);
+                flat_gradient.extend_from_slice(&g_rho);
+                gradients.push(g_rho);
+            }
+            DesignParam::EmeSegmentLength { .. } => {
+                return Err(Error::invalid("eme_segment_length applies only to ems 'eme' studies"));
+            }
+        }
+    }
+
+    let rep = SensitivityReport {
+        objective,
+        gradients,
+        flat_gradient,
+        param_names,
+        aux_scalars,
+        projected_densities,
+        volume_fractions,
+        volume_fraction_gradients,
+        mode_basis: Some(TrackedModeBasis { eigenvalues: evals, eigenvectors: evecs, mass_matrix: Some(mf_c) }),
+        log: Vec::new(),
+    };
+    rep.check_finite()?;
+    Ok(rep)
+}
+
+fn piezo_static_hp_sensitivity(
+    mesh: &Mesh,
+    ctx: &mut Ctx,
+    base_problem: &Problem,
+    req: &SensitivityRequest,
+) -> Result<SensitivityReport, Error> {
+    if req.params.iter().any(|p| matches!(p, DesignParam::TopologyDensity { .. })) {
+        return Err(Error::Unsupported(
+            "topology_density on piezoelectric studies is not yet enabled; use MaterialScalar or ParamVar".into(),
+        ));
+    }
+    let SensitivityObjective::Compliance { target } = &req.objective else {
+        return Err(Error::Unsupported(format!(
+            "sms piezoelectric static supports Compliance objective, got '{:?}'",
+            req.objective
+        )));
+    };
+    let mixed = mesh.discretise_mixed().map_err(Error::from_kernel)?;
+    let asm = assemble_piezo_hp_for_sens(&mixed, base_problem, false).map_err(sms_hp_err)?;
+    let f_full_c: Vec<C> = asm.f_full.iter().map(|&v| c(v, 0.0)).collect();
+    let adj_rhs_red: Vec<f64> = asm.constraints.red_all.restrict_rhs(&f_full_c).into_iter().map(|z| z.re).collect();
+    let (x_red, lam_red) = if asm.n_tot_red == 0 {
+        (Vec::new(), Vec::new())
+    } else {
+        let solver = DirectSolver::new(&asm.k_red, false).map_err(Error::from_kernel)?;
+        let xr = solver.try_solve(&asm.rhs_red).map_err(Error::from_kernel)?;
+        let lr = solver.try_solve(&adj_rhs_red).map_err(Error::from_kernel)?;
+        (xr, lr)
+    };
+    let x_full = asm.constraints.red_all.expand_with(&x_red, &asm.constraints.g_all);
+
+    let comp: f64 = asm.f_full.iter().zip(&x_full).map(|(&fi, &xi)| fi * xi).sum();
+    let mut aux_scalars = BTreeMap::new();
+    aux_scalars.insert("compliance".into(), comp);
+    let (objective, chain_mult) = match target {
+        Some(t) => (0.5 * (comp - t).powi(2), comp - t),
+        None => (comp, 1.0),
+    };
+
+    let char_len = {
+        let (lo, hi) = mixed.bbox();
+        (0..3).map(|a| hi[a] - lo[a]).fold(0.0f64, f64::max).max(1e-9)
+    };
+
+    let contract = |asm_p: &crate::hp_piezo::PiezoHpAssembly,
+                    asm_m: &crate::hp_piezo::PiezoHpAssembly,
+                    inv_2h: f64|
+     -> f64 {
+        let df_x: f64 =
+            asm_p.f_full.iter().zip(&asm_m.f_full).zip(&x_full).map(|((&fp, &fm), &xi)| (fp - fm) * inv_2h * xi).sum();
+        let f_dg: f64 = asm
+            .f_full
+            .iter()
+            .zip(asm_p.constraints.g_all.iter().zip(&asm_m.constraints.g_all))
+            .map(|(&fi, (&gp, &gm))| fi * (gp - gm) * inv_2h)
+            .sum();
+        let dk = Csr::axpby(inv_2h, &asm_p.k_red, -inv_2h, &asm_m.k_red);
+        let dk_x = dk.matvec(&x_red);
+        let adj: f64 = lam_red
+            .iter()
+            .zip(asm_p.rhs_red.iter().zip(&asm_m.rhs_red))
+            .zip(&dk_x)
+            .map(|((&li, (&rp, &rm)), &dkxi)| li * ((rp - rm) * inv_2h - dkxi))
+            .sum();
+        chain_mult * (df_x + f_dg + adj)
+    };
+
+    let mut gradients = Vec::with_capacity(req.params.len());
+    let mut flat_gradient = Vec::new();
+    let mut param_names = Vec::with_capacity(req.params.len());
+
+    for param in &req.params {
+        param_names.push(param.label());
+        match param {
+            DesignParam::MaterialScalar { region, property, .. } => {
+                let doms = ctx.resolver.domains(region)?;
+                let (prob_p, prob_m, h) = perturb_piezo_material(base_problem, &doms, property)?;
+                let asm_p = assemble_piezo_hp_for_sens(&mixed, &prob_p, false).map_err(sms_hp_err)?;
+                let asm_m = assemble_piezo_hp_for_sens(&mixed, &prob_m, false).map_err(sms_hp_err)?;
+                let g = contract(&asm_p, &asm_m, 1.0 / (2.0 * h));
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::ParamVar { name, .. } => {
+                let Some(vel) = req.shape_velocities.get(name) else {
+                    return Err(Error::invalid(format!("missing precomputed shape velocity for parameter '{name}'")));
+                };
+                let h = vel.optimal_step(char_len, 1e-6);
+                let mp = displace_mesh(mesh, h, vel)
+                    .map_err(Error::from_kernel)?
+                    .discretise_mixed()
+                    .map_err(Error::from_kernel)?;
+                let mm = displace_mesh(mesh, -h, vel)
+                    .map_err(Error::from_kernel)?
+                    .discretise_mixed()
+                    .map_err(Error::from_kernel)?;
+                let asm_p = assemble_piezo_hp_for_sens(&mp, base_problem, false).map_err(sms_hp_err)?;
+                let asm_m = assemble_piezo_hp_for_sens(&mm, base_problem, false).map_err(sms_hp_err)?;
+                debug_assert_eq!(asm_p.n_tot_red, asm.n_tot_red);
+                debug_assert_eq!(asm_m.n_tot_red, asm.n_tot_red);
+                let g = contract(&asm_p, &asm_m, 1.0 / (2.0 * h));
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::TopologyDensity { .. } => unreachable!(),
+            DesignParam::EmeSegmentLength { .. } => {
+                return Err(Error::invalid("eme_segment_length applies only to ems 'eme' studies"));
+            }
+        }
+    }
+
+    let rep = SensitivityReport {
+        objective,
+        gradients,
+        flat_gradient,
+        param_names,
+        aux_scalars,
+        projected_densities: BTreeMap::new(),
+        volume_fractions: BTreeMap::new(),
+        volume_fraction_gradients: BTreeMap::new(),
+        mode_basis: None,
+        log: Vec::new(),
+    };
+    rep.check_finite()?;
+    Ok(rep)
+}
+
+fn piezo_eigen_hp_sensitivity(
+    mesh: &Mesh,
+    ctx: &mut Ctx,
+    base_problem: &Problem,
+    req: &SensitivityRequest,
+) -> Result<SensitivityReport, Error> {
+    if req.params.iter().any(|p| matches!(p, DesignParam::TopologyDensity { .. })) {
+        return Err(Error::Unsupported(
+            "topology_density on piezoelectric eigenfrequency is not yet enabled; use MaterialScalar or ParamVar"
+                .into(),
+        ));
+    }
+    let Study::Eigenfrequency { n_modes, f_search } = base_problem.study else {
+        return Err(Error::invalid("expected Eigenfrequency study"));
+    };
+    let mixed = mesh.discretise_mixed().map_err(Error::from_kernel)?;
+    let asm = assemble_piezo_hp_for_sens(&mixed, base_problem, true).map_err(sms_hp_err)?;
+    let m_uu_red = asm.m_uu_red.as_ref().expect("mass assembled for piezo eigenfrequency");
+    let k_pp_red = sub_csr(&asm.k_red, asm.n_u_red, asm.n_tot_red, asm.n_u_red, asm.n_tot_red);
+    let k_pu_red = sub_csr(&asm.k_red, asm.n_u_red, asm.n_tot_red, 0, asm.n_u_red);
+    let mode_idx = target_mode_index(&req.objective);
+    let nm_ask = n_modes.max(mode_idx + 1);
+    crate::diag::check_mode_count_for_dofs(nm_ask, asm.n_u_red, "free mechanical dofs").map_err(Error::from_kernel)?;
+    let solved = solve_piezo_real_schur(
+        asm.n_u_red,
+        asm.n_tot_red,
+        nm_ask,
+        f_search,
+        &asm.k_red,
+        m_uu_red,
+        &k_pp_red,
+        &k_pu_red,
+    )
+    .map_err(Error::from_kernel)?;
+    if solved.freqs.is_empty() {
+        return Err(Error::Solver("no converged coupled piezoelectric eigenfrequencies found".into()));
+    }
+
+    let k_red_c = asm.k_red.to_complex();
+    let m_full = pad_block_to(&m_uu_red.to_complex(), asm.n_u_red, asm.n_tot_red);
+    let mut freqs: Vec<C> = solved.freqs.iter().map(|&f| c(f, 0.0)).collect();
+    let mut red_vecs: Vec<Vec<C>> =
+        solved.reduced_vecs.iter().map(|v| v.iter().map(|&x| c(x, 0.0)).collect()).collect();
+    let mut evals: Vec<C> = freqs
+        .iter()
+        .map(|&f| {
+            let w = f * (2.0 * PI);
+            w * w
+        })
+        .collect();
+
+    if let Some(ref ref_basis) = req.reference_modes {
+        if ref_basis.eigenvectors.len() == red_vecs.len()
+            && ref_basis.eigenvectors.first().is_some_and(|v| v.len() == asm.n_tot_red)
+        {
+            let matched = match_modes(&ref_basis.eigenvectors, &red_vecs, Some(&m_full), 0.1, 0.05);
+            let (old_f, old_e, old_x) = (freqs.clone(), evals.clone(), red_vecs.clone());
+            for (ok, &nj) in matched.assignment.iter().enumerate() {
+                freqs[ok] = old_f[nj];
+                evals[ok] = old_e[nj];
+                red_vecs[ok] = old_x[nj].clone();
+            }
+        }
+    }
+    if mode_idx >= freqs.len() {
+        return Err(Error::invalid(format!(
+            "requested mode {mode_idx} out of range (converged {} modes)",
+            freqs.len()
+        )));
+    }
+
+    let mut f_val = freqs[mode_idx];
+    let mut lambda = evals[mode_idx];
+    let x_polished = red_vecs[mode_idx].clone();
+    let cluster = detect_degenerate_cluster(&evals, mode_idx, 1e-5);
+    let cluster_rank = cluster.iter().position(|&i| i == mode_idx).unwrap_or(0);
+    let is_degenerate = cluster.len() > 1;
+    if !is_degenerate {
+        let kx = k_red_c.matvec(&x_polished);
+        let mx = m_full.matvec(&x_polished);
+        let ykx: C = x_polished.iter().zip(&kx).map(|(&yi, &kxi)| yi.conj() * kxi).sum();
+        let ymx: C = x_polished.iter().zip(&mx).map(|(&yi, &mxi)| yi.conj() * mxi).sum();
+        if ymx.norm() > 1e-30 {
+            let lam_rq = ykx / ymx;
+            if lam_rq.re.is_finite() && lam_rq.im.is_finite() {
+                lambda = lam_rq;
+                let mut ff = lambda.sqrt() / (2.0 * PI);
+                if ff.re < 0.0 {
+                    ff = -ff;
+                }
+                f_val = ff;
+            }
+        }
+    }
+    let y_free = x_polished.clone();
+    let x_cluster: Vec<Vec<C>> =
+        if is_degenerate { cluster.iter().map(|&i| red_vecs[i].clone()).collect() } else { Vec::new() };
+    let y_cluster: Vec<Vec<C>> = x_cluster.clone();
+
+    let (objective, df_weight, mut aux_scalars) = eval_freq_or_q_objective(&req.objective, f_val)?;
+    if is_degenerate {
+        aux_scalars.insert("degenerate_cluster_size".into(), cluster.len() as f64);
+    }
+    let dlam_to_df = c(1.0, 0.0) / (f_val * (8.0 * PI * PI));
+
+    let char_len = {
+        let (lo, hi) = mixed.bbox();
+        (0..3).map(|a| hi[a] - lo[a]).fold(0.0f64, f64::max).max(1e-9)
+    };
+
+    let contract_asm = |idx: usize,
+                        asm_p: &crate::hp_piezo::PiezoHpAssembly,
+                        asm_m: &crate::hp_piezo::PiezoHpAssembly,
+                        inv_2h: C,
+                        aux: &mut BTreeMap<String, f64>|
+     -> Result<f64, Error> {
+        let kp = asm_p.k_red.to_complex();
+        let km = asm_m.k_red.to_complex();
+        let mp = pad_block_to(&asm_p.m_uu_red.as_ref().unwrap().to_complex(), asm_p.n_u_red, asm_p.n_tot_red);
+        let mm = pad_block_to(&asm_m.m_uu_red.as_ref().unwrap().to_complex(), asm_m.n_u_red, asm_m.n_tot_red);
+        let dk = CCsr::axpby(inv_2h, &kp, -inv_2h, &km);
+        let dm = CCsr::axpby(inv_2h, &mp, -inv_2h, &mm);
+        if is_degenerate {
+            let deg = degenerate_eigenvalue_derivative(lambda, &x_cluster, &y_cluster, Some(&m_full), &dk, Some(&dm))
+                .map_err(|e| Error::Solver(e.to_string()))?;
+            Ok(select_degenerate_branch(&deg.directional_derivatives, cluster_rank, dlam_to_df, df_weight, idx, aux))
+        } else {
+            let dlam = eigenvalue_derivative(lambda, &x_polished, &y_free, Some(&m_full), &dk, Some(&dm));
+            let df = dlam * dlam_to_df;
+            Ok(df_weight.re * df.re + df_weight.im * df.im)
+        }
+    };
+
+    let mut gradients = Vec::with_capacity(req.params.len());
+    let mut flat_gradient = Vec::new();
+    let mut param_names = Vec::with_capacity(req.params.len());
+
+    for (idx, param) in req.params.iter().enumerate() {
+        param_names.push(param.label());
+        match param {
+            DesignParam::MaterialScalar { region, property, .. } => {
+                let doms = ctx.resolver.domains(region)?;
+                let (prob_p, prob_m, h) = perturb_piezo_material(base_problem, &doms, property)?;
+                let asm_p = assemble_piezo_hp_for_sens(&mixed, &prob_p, true).map_err(sms_hp_err)?;
+                let asm_m = assemble_piezo_hp_for_sens(&mixed, &prob_m, true).map_err(sms_hp_err)?;
+                let g = contract_asm(idx, &asm_p, &asm_m, c(1.0 / (2.0 * h), 0.0), &mut aux_scalars)?;
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::ParamVar { name, .. } => {
+                let Some(vel) = req.shape_velocities.get(name) else {
+                    return Err(Error::invalid(format!("missing precomputed shape velocity for parameter '{name}'")));
+                };
+                let h = vel.optimal_step(char_len, 1e-6);
+                let mp = displace_mesh(mesh, h, vel)
+                    .map_err(Error::from_kernel)?
+                    .discretise_mixed()
+                    .map_err(Error::from_kernel)?;
+                let mm = displace_mesh(mesh, -h, vel)
+                    .map_err(Error::from_kernel)?
+                    .discretise_mixed()
+                    .map_err(Error::from_kernel)?;
+                let asm_p = assemble_piezo_hp_for_sens(&mp, base_problem, true).map_err(sms_hp_err)?;
+                let asm_m = assemble_piezo_hp_for_sens(&mm, base_problem, true).map_err(sms_hp_err)?;
+                debug_assert_eq!(asm_p.n_tot_red, asm.n_tot_red);
+                debug_assert_eq!(asm_m.n_tot_red, asm.n_tot_red);
+                let g = contract_asm(idx, &asm_p, &asm_m, c(1.0 / (2.0 * h), 0.0), &mut aux_scalars)?;
+                gradients.push(vec![g]);
+                flat_gradient.push(g);
+            }
+            DesignParam::TopologyDensity { .. } => unreachable!(),
+            DesignParam::EmeSegmentLength { .. } => {
+                return Err(Error::invalid("eme_segment_length applies only to ems 'eme' studies"));
+            }
+        }
+    }
+
+    let rep = SensitivityReport {
+        objective,
+        gradients,
+        flat_gradient,
+        param_names,
+        aux_scalars,
+        projected_densities: BTreeMap::new(),
+        volume_fractions: BTreeMap::new(),
+        volume_fraction_gradients: BTreeMap::new(),
+        mode_basis: Some(TrackedModeBasis { eigenvalues: evals, eigenvectors: red_vecs, mass_matrix: Some(m_full) }),
         log: Vec::new(),
     };
     rep.check_finite()?;
