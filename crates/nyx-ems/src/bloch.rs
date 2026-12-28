@@ -40,7 +40,7 @@ fn lap(t: &mut Instant, what: &str) {
 
 /// Emits P6-1 extended Bloch scalars (`alpha_db_per_um`, `Q_rad`, `coupling_angle_deg`) identically for simplex & mixed solves.
 #[allow(clippy::too_many_arguments)]
-fn push_bloch_extra_scalars(
+pub(crate) fn push_bloch_extra_scalars(
     scalars: &mut Vec<(String, Scalar)>,
     mode_scalars: &mut Vec<nyx_physics::ModeScalarMeta>,
     mode_index: usize,
@@ -100,7 +100,7 @@ fn push_bloch_extra_scalars(
 }
 
 /// Conversion factor `20 / (100 * ln 10)` turning `-Im(k_y)` (`1/m` amplitude decay) into power attenuation in `dB/cm`.
-const ALPHA_DB_PER_CM_FROM_NEG_IM_KY: f64 = 0.086_858_896_380_650_36;
+pub(crate) const ALPHA_DB_PER_CM_FROM_NEG_IM_KY: f64 = 0.086_858_896_380_650_36;
 
 /// Stage 1 of the 3D fixed-frequency Bloch kernel: Nedelec numbering, reduced quadratic pencil `(A0, A1, A2)` in `nu = k_y / k_0`,
 /// unit-cell pitch `period_y`, reference origin `y_min`, and unstretched material data for Poynting `v_g`/`n_g` and energy shares.
