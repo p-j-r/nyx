@@ -221,11 +221,11 @@ fn check_sms_order_and_study(order: u8, dim: usize, study_kind: &str) -> Result<
     if (1..=2).contains(&order) {
         return Ok(());
     }
-    if dim == 3 && study_kind == "eigenfrequency" && hp_solid::is_supported_hp_order(order) {
+    if dim == 3 && matches!(study_kind, "eigenfrequency" | "static") && hp_solid::is_supported_hp_order(order) {
         return Ok(());
     }
     Err(Error::Unsupported(format!(
-        "sms supports element order > 2 only for 3D eigenfrequency studies (orders 3..={}), not order {order} on {dim}D '{study_kind}'",
+        "sms supports element order > 2 only for 3D eigenfrequency and static studies (orders 3..={}), not order {order} on {dim}D '{study_kind}'",
         hp_solid::MAX_SMS_HP_ORDER
     )))
 }
@@ -942,17 +942,20 @@ pub fn run_prepared(
     if problem.order > 2 {
         let order_u8 = u8::try_from(problem.order).unwrap_or(u8::MAX);
         if prepared.dim() != 3
-            || !matches!(problem.study, Study::Eigenfrequency { .. })
+            || !matches!(problem.study, Study::Eigenfrequency { .. } | Study::Static)
             || !hp_solid::is_supported_hp_order(order_u8)
             || problem.plane == Plane::Generalized
         {
             return Err(Error::Unsupported(format!(
-                "sms supports element order > 2 only for 3D eigenfrequency studies (orders 3..={}), not order {} on {}D '{}'",
+                "sms supports element order > 2 only for 3D eigenfrequency and static studies (orders 3..={}), not order {} on {}D '{}'",
                 hp_solid::MAX_SMS_HP_ORDER,
                 problem.order,
                 prepared.dim(),
                 problem.study.kind()
             )));
+        }
+        if problem.uses_piezoelectric() {
+            return Err(Error::Unsupported("piezoelectric coupling is not supported at order > 2 yet".into()));
         }
     }
     if progress.is_cancelled() {
@@ -985,7 +988,13 @@ pub fn run_prepared(
         let use_mixed = !mixed.is_pure_simplex() || mixed.has_curved() || problem.has_infinite_elements();
         let map_err = |text: String| kernel_err_for_problem(problem, text);
         let res = if problem.order > 2 {
-            hp_solid::solve_solid_hp_eigenfrequency(mesh, &mixed, problem).map_err(map_err)?
+            match problem.study {
+                Study::Eigenfrequency { .. } => {
+                    hp_solid::solve_solid_hp_eigenfrequency(mesh, &mixed, problem).map_err(map_err)?
+                }
+                Study::Static => hp_solid::solve_solid_hp_static(mesh, &mixed, problem).map_err(map_err)?,
+                _ => unreachable!("guarded above"),
+            }
         } else if matches!(problem.study, Study::AxisymmetricStatic) {
             if mixed.dim != 2 {
                 return Err(Error::invalid("the axisymmetric_static study needs a 2D mesh (the (r, z) half plane)"));

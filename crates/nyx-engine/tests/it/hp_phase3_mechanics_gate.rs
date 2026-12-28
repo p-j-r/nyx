@@ -580,26 +580,21 @@ fn unsupported_hp_requests_rejected_explicitly() {
     let err2 = e2.call("solve_run", &json!({})).expect_err("2D order=4 sms eigenfrequency must be rejected");
     assert_unsupported("2D order=4 sms eigenfrequency", err2);
 
-    // 3. 3D order = 4 sms static
+    // 3. 3D order = 4 sms driven (static is now supported at order 3..=8)
     let mut e3 = Engine::new();
-    call(&mut e3, "project_new", json!({ "title": "bad_static_p4", "dim": 3 }));
+    call(&mut e3, "project_new", json!({ "title": "bad_driven_p4", "dim": 3 }));
     call(&mut e3, "add_box", json!({ "name": "box", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0] }));
     call(&mut e3, "add_overlay", json!({ "regions": [{ "name": "solid", "input": "box" }] }));
     call(&mut e3, "set_mesh", json!({ "h": 0.5 }));
-    call(&mut e3, "add_physics", json!({ "physics": "sms", "study": "static", "order": 4 }));
+    call(&mut e3, "add_physics", json!({ "physics": "sms", "study": "driven", "order": 4 }));
     call(
         &mut e3,
         "set_material",
         json!({ "physics": "sms", "region": "solid", "material": { "E": 169.0e9, "nu": 0.28, "rho": 2329.0 } }),
     );
-    call(
-        &mut e3,
-        "add_condition",
-        json!({ "physics": "sms", "on": "outer & plane(x = 0)", "kind": "fixed", "params": {} }),
-    );
     call(&mut e3, "mesh_build", json!({}));
-    let err3 = e3.call("solve_run", &json!({})).expect_err("3D order=4 sms static must be rejected");
-    assert_unsupported("3D order=4 sms static", err3);
+    let err3 = e3.call("solve_run", &json!({})).expect_err("3D order=4 sms driven must be rejected");
+    assert_unsupported("3D order=4 sms driven", err3);
 
     // 4. 3D order = 4 sms eigenfrequency with PML
     let mut e4 = Engine::new();

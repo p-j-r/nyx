@@ -3,8 +3,11 @@
 //! Arbitrary-order (`p = 3..=8`) 3D linear solid mechanics eigenfrequency kernel backed by
 //! `femcore::hp` hierarchical `H¹` basis functions, keeping order `<= 2` solver paths untouched.
 
-use crate::problem::{BcKind, Plane, Problem, Study};
-use femcore::fem_mixed::{lagrange_ref_nodes, LagrangeSpace, MixedLagrangeDofMap};
+use crate::problem::{BcKind, CompiledTraction, Plane, Problem, Study, ThermalSource};
+use femcore::fem_mixed::{
+    cell_corner_ref_coords, facet_lagrange_shape, facet_vertices_to_cell_ref, lagrange_ref_nodes, lagrange_shape_into,
+    IsoparametricCell, LagrangeSpace, MixedLagrangeDofMap,
+};
 use femcore::hp::assemble::{assemble_h1_elastic_3d, assemble_h1_scalar_mass, free_dofs};
 use femcore::hp::condense::{
     collect_cell_interior_blocks_from_free, collect_cell_interior_blocks_from_reduction, CondensedShiftedSolver,
@@ -12,26 +15,30 @@ use femcore::hp::condense::{
 use femcore::hp::dofmap::{hp_periodic_relations, hp_periodic_vkey, HpDofMap};
 use femcore::hp::h1::eval_h1_into;
 use femcore::hp::pmg::{ElasticPMultigrid, ShiftedElasticOp};
+use femcore::hp::quad::hp_quad_rule;
 use femcore::hp::{h1_entity_counts, CellOrders, CellOrientation, HpOrderSpec, HpSpace};
 use femcore::linalg::arnoldi_real::EigPairs;
 use femcore::linalg::csr::{c, RCsr as Csr, C};
 use femcore::linalg::direct::{Definiteness, ShiftedSolver};
 use femcore::linalg::driver::{
-    catching_cancel, eigs_near, eigs_near_mixed, eigs_near_with_solver, eigs_sym, eigs_sym_indefinite_mixed,
-    eigs_sym_with_solver, CEigPairs, EigOpts, EigenOptions,
+    backward_residual_many, catching_cancel, eigs_near, eigs_near_mixed, eigs_near_with_solver, eigs_sym,
+    eigs_sym_indefinite_mixed, eigs_sym_with_solver, CEigPairs, DirectSolver, EigOpts, EigenOptions,
 };
 use femcore::linalg::linop::{LinearOperator, Preconditioner};
 use femcore::linalg::lobpcg::{lobpcg, LobpcgError, LobpcgOptions, LobpcgReason};
 use femcore::linalg::problem::Symmetry;
-use femcore::mesh::cells::CellType;
-use femcore::mesh::mixed::{cell_local_edges, cell_local_quad_faces, cell_local_tri_faces, MixedDiscretisation};
+use femcore::material::{M3, M6};
+use femcore::mesh::cells::{canonical_quad_face, CellType};
+use femcore::mesh::mixed::{
+    cell_local_edges, cell_local_quad_faces, cell_local_tri_faces, sorted_tri_face, FacetType, MixedDiscretisation,
+};
 use femcore::periodic::Reduction;
-use femcore::props::LinearSolver;
+use femcore::props::{LinearSolver, TensorKind};
 use nyx_physics::{
     CellField, Field, HpFieldSpace, HpModalData, HpModalSolution, Mesh, ModeScalarMeta, Scalar, Solution,
     SolveExtensions, SolveResult,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -76,6 +83,8 @@ struct P2EvalTable {
     nloc_hp: usize,
     /// Row-major `[p2_node * nloc_hp + hp_local_dof]`.
     vals: Vec<f64>,
+    /// Row-major `[p2_node * nloc_hp + hp_local_dof]`, populated only when requested for statics.
+    grads: Vec<[f64; 3]>,
 }
 
 struct P2PlotSampler {
@@ -88,6 +97,14 @@ struct P2PlotSampler {
 
 impl P2PlotSampler {
     fn new(mixed: &MixedDiscretisation, hp_dm: &HpDofMap, order: u8, inactive: &[i32]) -> Self {
+        Self::new_inner(mixed, hp_dm, order, inactive, false)
+    }
+
+    fn new_with_grads(mixed: &MixedDiscretisation, hp_dm: &HpDofMap, order: u8, inactive: &[i32]) -> Self {
+        Self::new_inner(mixed, hp_dm, order, inactive, true)
+    }
+
+    fn new_inner(mixed: &MixedDiscretisation, hp_dm: &HpDofMap, order: u8, inactive: &[i32], with_grads: bool) -> Self {
         let p2_dm = MixedLagrangeDofMap::new(mixed, LagrangeSpace::Order2Serendipity);
         let stride = mixed.max_lagrange_nloc(LagrangeSpace::Order2Serendipity);
         let ord = CellOrders::uniform(order);
@@ -109,13 +126,18 @@ impl P2PlotSampler {
                 let nloc_hp = h1_entity_counts(ct, &ord).total;
                 let orient = key.orientation();
                 let mut vals = vec![0.0; n_p2 * nloc_hp];
-                let mut grad_scratch = vec![[0.0; 3]; nloc_hp];
+                let mut grads = if with_grads { vec![[0.0; 3]; n_p2 * nloc_hp] } else { Vec::new() };
+                let mut grad_scratch = if with_grads { Vec::new() } else { vec![[0.0; 3]; nloc_hp] };
                 for (q, &xi) in ref_nodes.iter().enumerate() {
                     let s = q * nloc_hp;
-                    eval_h1_into(ct, &ord, &orient, xi, &mut vals[s..s + nloc_hp], &mut grad_scratch);
+                    if with_grads {
+                        eval_h1_into(ct, &ord, &orient, xi, &mut vals[s..s + nloc_hp], &mut grads[s..s + nloc_hp]);
+                    } else {
+                        eval_h1_into(ct, &ord, &orient, xi, &mut vals[s..s + nloc_hp], &mut grad_scratch);
+                    }
                 }
                 let id = tables.len();
-                tables.push(P2EvalTable { n_p2, nloc_hp, vals });
+                tables.push(P2EvalTable { n_p2, nloc_hp, vals, grads });
                 id
             });
             cell_slots.push(slot);
@@ -366,6 +388,165 @@ impl P2PlotSampler {
         };
         (fields, cell_fields)
     }
+
+    fn sample_static_with_stress(
+        &self,
+        mixed: &MixedDiscretisation,
+        hp_dm: &HpDofMap,
+        u_hp: &[f64],
+        c_voigt: &[M6],
+        thermal: Option<&HpThermal>,
+        with_cell_fields: bool,
+    ) -> (Vec<Field>, Vec<CellField>) {
+        let nc = self.cell_slots.len();
+        let stride = self.stride;
+        let mut raw_u = [vec![f64::NAN; nc * stride], vec![f64::NAN; nc * stride], vec![f64::NAN; nc * stride]];
+        let mut vm_raw = vec![f64::NAN; nc * stride];
+        let mut sig_raw: [Vec<f64>; 6] = std::array::from_fn(|_| vec![f64::NAN; nc * stride]);
+        let mut eps_raw: [Vec<f64>; 6] = std::array::from_fn(|_| vec![f64::NAN; nc * stride]);
+        let mut sn = Vec::new();
+        let mut sdn = Vec::new();
+
+        for c_idx in 0..nc {
+            let tbl = &self.tables[self.cell_slots[c_idx]];
+            debug_assert_eq!(tbl.grads.len(), tbl.n_p2 * tbl.nloc_hp);
+            let s_dofs = hp_dm.cell_dofs(c_idx);
+            debug_assert_eq!(s_dofs.len(), tbl.nloc_hp);
+            let base = c_idx * stride;
+            let is_act = self.active_cell[c_idx];
+
+            if !is_act {
+                for a in 0..tbl.n_p2 {
+                    for comp in 0..3 {
+                        raw_u[comp][base + a] = 0.0;
+                    }
+                    vm_raw[base + a] = 0.0;
+                    for k in 0..6 {
+                        sig_raw[k][base + a] = 0.0;
+                        eps_raw[k][base + a] = 0.0;
+                    }
+                }
+                continue;
+            }
+
+            let ct = mixed.cell_type(c_idx);
+            let ref_nodes = lagrange_ref_nodes(ct, LagrangeSpace::Order2Serendipity);
+            let iso = IsoparametricCell::from_mesh(mixed, c_idx);
+            let cv = &c_voigt[c_idx];
+
+            for (a, xi) in ref_nodes.iter().enumerate() {
+                let row = a * tbl.nloc_hp;
+                let v_row = &tbl.vals[row..row + tbl.nloc_hp];
+                let g_row = &tbl.grads[row..row + tbl.nloc_hp];
+                let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+
+                let mut u_acc = [0.0_f64; 3];
+                let mut g_phys = [[0.0_f64; 3]; 3];
+                for (b, &d_s) in s_dofs.iter().enumerate() {
+                    let phi = v_row[b];
+                    let gp = jg.map_grad(g_row[b]);
+                    let off = 3 * d_s;
+                    let ux = u_hp[off];
+                    let uy = u_hp[off + 1];
+                    let uz = u_hp[off + 2];
+                    u_acc[0] += phi * ux;
+                    u_acc[1] += phi * uy;
+                    u_acc[2] += phi * uz;
+                    for k in 0..3 {
+                        g_phys[0][k] += ux * gp[k];
+                        g_phys[1][k] += uy * gp[k];
+                        g_phys[2][k] += uz * gp[k];
+                    }
+                }
+                for comp in 0..3 {
+                    raw_u[comp][base + a] = u_acc[comp];
+                }
+
+                let mut e = [
+                    g_phys[0][0],
+                    g_phys[1][1],
+                    g_phys[2][2],
+                    g_phys[0][1] + g_phys[1][0],
+                    g_phys[1][2] + g_phys[2][1],
+                    g_phys[0][2] + g_phys[2][0],
+                ];
+                if let Some(th) = thermal {
+                    let tq = match &th.field {
+                        HpTempField::Uniform(tv) => *tv,
+                        HpTempField::PerCell(tc) => tc[c_idx],
+                        HpTempField::NodalHp(tn) => s_dofs.iter().enumerate().map(|(b, &d_s)| v_row[b] * tn[d_s]).sum(),
+                        HpTempField::NodalP2 { values, p2_dm } => values[p2_dm.cell_dofs(c_idx)[a]],
+                    };
+                    let eth = crate::solid::thermal_strain(&th.alpha[c_idx], tq - th.t_ref);
+                    for k in 0..6 {
+                        e[k] -= eth[k];
+                    }
+                }
+
+                let mut sig = [0.0_f64; 6];
+                for i in 0..6 {
+                    let mut acc = 0.0_f64;
+                    for j in 0..6 {
+                        acc += cv[i][j] * e[j];
+                    }
+                    sig[i] = acc;
+                    sig_raw[i][base + a] = acc;
+                    eps_raw[i][base + a] = e[i];
+                }
+                vm_raw[base + a] = crate::solid::von_mises(&sig);
+            }
+        }
+
+        let u_comps =
+            [self.avg_to_p2_nodal(&raw_u[0]), self.avg_to_p2_nodal(&raw_u[1]), self.avg_to_p2_nodal(&raw_u[2])];
+        let vm_nodal = self.avg_to_p2_nodal(&vm_raw);
+        let mut fields = vec![
+            Field::vector("u", "m", &["x", "y", "z"], &u_comps).with_sample_order(2),
+            Field::scalar("von Mises", "Pa", vm_nodal).with_sample_order(2),
+        ];
+        let mut cell_fields = Vec::new();
+        if with_cell_fields {
+            cell_fields.push(CellField {
+                name: "von Mises".into(),
+                unit: "Pa".into(),
+                nloc: stride,
+                re: vm_raw,
+                im: Vec::new(),
+                sample_order: Some(2),
+            });
+            for (comp, ax) in ["x", "y", "z"].iter().enumerate() {
+                cell_fields.push(CellField {
+                    name: format!("u{ax}"),
+                    unit: "m".into(),
+                    nloc: stride,
+                    re: std::mem::take(&mut raw_u[comp]),
+                    im: Vec::new(),
+                    sample_order: Some(2),
+                });
+            }
+        }
+
+        for (idx, sig_comp) in sig_raw.into_iter().enumerate() {
+            let sname = femcore::section::stress_name(3, idx);
+            let nodal = self.avg_to_p2_nodal(&sig_comp);
+            fields.push(Field::scalar(sname, "Pa", nodal).with_sample_order(2));
+            if with_cell_fields {
+                cell_fields.push(CellField {
+                    name: sname.into(),
+                    unit: "Pa".into(),
+                    nloc: stride,
+                    re: sig_comp,
+                    im: Vec::new(),
+                    sample_order: Some(2),
+                });
+            }
+        }
+        let strain_nodal: Vec<Vec<f64>> = eps_raw.iter().map(|comp| self.avg_to_p2_nodal(comp)).collect();
+        fields
+            .push(Field::vector("S", "m/m", &["xx", "yy", "zz", "xy", "yz", "xz"], &strain_nodal).with_sample_order(2));
+
+        (fields, cell_fields)
+    }
 }
 
 fn push_interleaved_shares_real(
@@ -450,6 +631,381 @@ fn collect_fixed_dofs_interleaved(mixed: &MixedDiscretisation, dof_map: &HpDofMa
     }
 
     fixed_set.into_iter().collect()
+}
+
+/// Collects fixed interleaved DOFs and prescribed values for hierarchical `H¹` Dirichlet BCs.
+///
+/// For any constant prescribed component value `v` on a boundary, vertex hat functions form a
+/// partition of unity on every facet while all integrated Legendre/Jacobi edge and face bubbles
+/// vanish at vertices, so setting vertex DOFs (`d_s < dof_map.n_vertices`) to `v` and bubble DOFs
+/// (`d_s >= dof_map.n_vertices`) to `0.0` reproduces `u_comp = v` identically across the boundary.
+fn collect_fixed_dofs_and_values_interleaved(
+    mixed: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    spec: &Problem,
+) -> (Vec<usize>, Vec<f64>, bool) {
+    let n1 = dof_map.n_dofs;
+    let nv = dof_map.n_vertices;
+    let mut seen = BTreeMap::<usize, f64>::new();
+
+    let mut touched = vec![false; n1];
+    for c in 0..mixed.n_cells() {
+        if !spec.inactive.contains(&mixed.cell_labels[c]) {
+            for &d_s in dof_map.cell_dofs(c) {
+                touched[d_s] = true;
+            }
+        }
+    }
+    for (d_s, &is_touched) in touched.iter().enumerate() {
+        if !is_touched {
+            seen.insert(3 * d_s, 0.0);
+            seen.insert(3 * d_s + 1, 0.0);
+            seen.insert(3 * d_s + 2, 0.0);
+        }
+    }
+
+    let mut has_bc_fixed = false;
+    for bc in &spec.bcs {
+        if let BcKind::Fixed { fixed: fx, values } = &bc.kind {
+            for &d_s in &dof_map.boundary_dofs(mixed, &bc.labels) {
+                for comp in 0..3 {
+                    if fx[comp] {
+                        has_bc_fixed = true;
+                        let val = if d_s < nv { values[comp] } else { 0.0 };
+                        seen.entry(3 * d_s + comp).or_insert(val);
+                    }
+                }
+            }
+        }
+    }
+
+    let fixed: Vec<usize> = seen.keys().copied().collect();
+    let fixed_vals: Vec<f64> = seen.values().copied().collect();
+    (fixed, fixed_vals, has_bc_fixed)
+}
+
+enum HpTempField {
+    Uniform(f64),
+    PerCell(Vec<f64>),
+    NodalHp(Vec<f64>),
+    NodalP2 { values: Vec<f64>, p2_dm: MixedLagrangeDofMap },
+}
+
+struct HpThermal {
+    alpha: Vec<M3>,
+    field: HpTempField,
+    t_ref: f64,
+}
+
+fn resolve_hp_thermal(
+    mixed: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    spec: &Problem,
+) -> Result<Option<HpThermal>, String> {
+    let Some(th) = &spec.thermal else {
+        return Ok(None);
+    };
+    let alpha: Vec<M3> = spec.materials.cell_tensor_skipping_labels(
+        &mixed.cell_labels,
+        TensorKind::Expansion,
+        Some(0.0),
+        &spec.inactive,
+    )?;
+    let nc = mixed.n_cells();
+    let nv = mixed.n_points();
+    let field = match &th.source {
+        ThermalSource::Uniform(tv) => {
+            if let Some(tc) = spec.temperature_cells.as_ref().filter(|v| v.len() == nc) {
+                if tc.iter().any(|&v| v != *tv) {
+                    HpTempField::PerCell(tc.clone())
+                } else {
+                    HpTempField::Uniform(*tv)
+                }
+            } else {
+                HpTempField::Uniform(*tv)
+            }
+        }
+        ThermalSource::Imported(vals) => {
+            if vals.iter().any(|v| !v.is_finite()) {
+                return Err("imported temperature field contains NaN or infinity".into());
+            }
+            if vals.len() == dof_map.n_dofs {
+                HpTempField::NodalHp(vals.clone())
+            } else if vals.len() == nv {
+                let mut lifted = vec![0.0; dof_map.n_dofs];
+                lifted[..nv].copy_from_slice(vals);
+                HpTempField::NodalHp(lifted)
+            } else if vals.len() == nc {
+                HpTempField::PerCell(vals.clone())
+            } else {
+                let p2_dm = MixedLagrangeDofMap::new(mixed, LagrangeSpace::Order2Serendipity);
+                if vals.len() == p2_dm.n_dofs {
+                    HpTempField::NodalP2 { values: vals.clone(), p2_dm }
+                } else if let Some(tc) = spec.temperature_cells.as_ref().filter(|v| v.len() == nc) {
+                    HpTempField::PerCell(tc.clone())
+                } else {
+                    return Err(
+                        "no heat-transfer result on this mesh and element order; solve Heat transfer first".into()
+                    );
+                }
+            }
+        }
+    };
+    Ok(Some(HpThermal { alpha, field, t_ref: th.t_ref }))
+}
+
+fn build_facet_parent_cell_map(
+    mixed: &MixedDiscretisation,
+    inactive: &[i32],
+) -> (HashMap<[u32; 3], usize>, HashMap<[u32; 4], usize>) {
+    let mut tri_map = HashMap::new();
+    let mut quad_map = HashMap::new();
+    for c in 0..mixed.n_cells() {
+        if inactive.contains(&mixed.cell_labels[c]) {
+            continue;
+        }
+        let ct = mixed.cell_type(c);
+        let vs = mixed.cell(c);
+        for lf in cell_local_tri_faces(ct) {
+            tri_map.entry(sorted_tri_face([vs[lf[0]], vs[lf[1]], vs[lf[2]]])).or_insert(c);
+        }
+        for lq in cell_local_quad_faces(ct) {
+            quad_map.entry(canonical_quad_face([vs[lq[0]], vs[lq[1]], vs[lq[2]], vs[lq[3]]])).or_insert(c);
+        }
+    }
+    (tri_map, quad_map)
+}
+
+fn facet_ref_point_and_tangents(
+    mixed: &MixedDiscretisation,
+    parent_c: usize,
+    ft: FacetType,
+    fv: &[u32],
+    uv: [f64; 2],
+) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
+    let cell_vs = mixed.cell(parent_c);
+    let corners = cell_corner_ref_coords(mixed.cell_type(parent_c));
+    let mut fc_ref = [[0.0; 3]; 4];
+    for (k, &v) in fv.iter().enumerate() {
+        let pos = cell_vs.iter().position(|&cv| cv == v)?;
+        fc_ref[k] = corners[pos];
+    }
+    let xi = facet_vertices_to_cell_ref(mixed, parent_c, fv, uv)?;
+    let (dxi_du, dxi_dv) = match ft {
+        FacetType::Edge2 => return None,
+        FacetType::Tri3 => (
+            [fc_ref[1][0] - fc_ref[0][0], fc_ref[1][1] - fc_ref[0][1], fc_ref[1][2] - fc_ref[0][2]],
+            [fc_ref[2][0] - fc_ref[0][0], fc_ref[2][1] - fc_ref[0][1], fc_ref[2][2] - fc_ref[0][2]],
+        ),
+        FacetType::Quad4 => {
+            let (_, dshape) = facet_lagrange_shape(FacetType::Quad4, LagrangeSpace::Order1, &uv);
+            let mut du = [0.0; 3];
+            let mut dv = [0.0; 3];
+            for k in 0..4 {
+                for a in 0..3 {
+                    du[a] += dshape[k][0] * fc_ref[k][a];
+                    dv[a] += dshape[k][1] * fc_ref[k][a];
+                }
+            }
+            (du, dv)
+        }
+    };
+    Some((xi, dxi_du, dxi_dv))
+}
+
+#[inline]
+fn eval_traction_3d(comps: &[CompiledTraction; 3], x3: &[f64; 3]) -> Result<[f64; 3], String> {
+    let r = x3[0].hypot(x3[1]);
+    let mut out = [0.0; 3];
+    for comp in 0..3 {
+        if !comps[comp].is_zero() {
+            out[comp] = comps[comp].eval(x3[0], x3[1], x3[2], r)?;
+        }
+    }
+    Ok(out)
+}
+
+fn add_load_bcs_hp(
+    mixed: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    order: u8,
+    spec: &Problem,
+    f: &mut [f64],
+) -> Result<(), String> {
+    if !spec.bcs.iter().any(|b| b.kind.is_load()) {
+        return Ok(());
+    }
+    let (tri_map, quad_map) = build_facet_parent_cell_map(mixed, &spec.inactive);
+    let mut sn = Vec::new();
+    let mut sdn = Vec::new();
+    let mut vals = Vec::new();
+    let mut grads = Vec::new();
+
+    for bc in &spec.bcs {
+        let Some(comps) = bc.kind.compile_load()? else { continue };
+        let has_expr = comps.iter().any(CompiledTraction::is_expr);
+        let const_tr = if has_expr { [0.0; 3] } else { eval_traction_3d(&comps, &[0.0; 3])? };
+        if !has_expr && const_tr == [0.0; 3] {
+            continue;
+        }
+
+        for fc in 0..mixed.n_facets() {
+            if !bc.labels.contains(&mixed.facet_labels[fc]) {
+                continue;
+            }
+            let ft = mixed.facet_type(fc);
+            let fv = mixed.facet(fc);
+            let parent_c = match ft {
+                FacetType::Edge2 => continue,
+                FacetType::Tri3 => tri_map.get(&sorted_tri_face([fv[0], fv[1], fv[2]])).copied(),
+                FacetType::Quad4 => quad_map.get(&canonical_quad_face([fv[0], fv[1], fv[2], fv[3]])).copied(),
+            };
+            let Some(parent_c) = parent_c else { continue };
+            let ct_parent = mixed.cell_type(parent_c);
+            let iso = IsoparametricCell::from_mesh(mixed, parent_c);
+            let ord = dof_map.cell_orders(mixed, parent_c);
+            let orient = dof_map.cell_orientation(parent_c);
+            let s_dofs = dof_map.cell_dofs(parent_c);
+            let nloc = s_dofs.len();
+            vals.resize(nloc, 0.0);
+            grads.resize(nloc, [0.0; 3]);
+
+            let g_extra = iso.geom_order().min(4);
+            let deg = if iso.curved {
+                (2 * order as usize + if has_expr { 10 } else { 8 } + g_extra).max(16)
+            } else {
+                (2 * order as usize + if has_expr { 4 } else { 2 } + g_extra).max(6)
+            };
+            let rule_ct = match ft {
+                FacetType::Tri3 => CellType::Tri,
+                FacetType::Quad4 => CellType::Quad,
+                FacetType::Edge2 => unreachable!(),
+            };
+            let rule = hp_quad_rule(rule_ct, deg);
+
+            for (uv_pt, &wq) in rule.pts.iter().zip(&rule.w) {
+                let uv = [uv_pt[0], uv_pt[1]];
+                let (xi, dxi_du, dxi_dv) = facet_ref_point_and_tangents(mixed, parent_c, ft, fv, uv)
+                    .ok_or_else(|| format!("facet {fc} corners do not match parent cell {parent_c}"))?;
+                let jg = iso.eval_into(&xi, &mut sn, &mut sdn);
+                let mut t0 = [0.0; 3];
+                let mut t1 = [0.0; 3];
+                for r in 0..3 {
+                    t0[r] = jg.j[r][0] * dxi_du[0] + jg.j[r][1] * dxi_du[1] + jg.j[r][2] * dxi_du[2];
+                    t1[r] = jg.j[r][0] * dxi_dv[0] + jg.j[r][1] * dxi_dv[1] + jg.j[r][2] * dxi_dv[2];
+                }
+                let cx = [t0[1] * t1[2] - t0[2] * t1[1], t0[2] * t1[0] - t0[0] * t1[2], t0[0] * t1[1] - t0[1] * t1[0]];
+                let ds = (cx[0] * cx[0] + cx[1] * cx[1] + cx[2] * cx[2]).sqrt();
+                if ds <= 0.0 {
+                    continue;
+                }
+                let tr = if has_expr { eval_traction_3d(&comps, &jg.x)? } else { const_tr };
+                eval_h1_into(ct_parent, &ord, orient, xi, &mut vals, &mut grads);
+                let w_ds = wq * ds;
+                for (b, &d_s) in s_dofs.iter().enumerate() {
+                    let phi = vals[b];
+                    if phi == 0.0 {
+                        continue;
+                    }
+                    let wa = w_ds * phi;
+                    let off = 3 * d_s;
+                    f[off] += wa * tr[0];
+                    f[off + 1] += wa * tr[1];
+                    f[off + 2] += wa * tr[2];
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct ThermalQuadEval {
+    nloc: usize,
+    pts: Vec<[f64; 3]>,
+    w: Vec<f64>,
+    vals: Vec<f64>,
+    grads: Vec<[f64; 3]>,
+}
+
+fn add_thermal_load_hp(
+    mixed: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    order: u8,
+    c_voigt: &[M6],
+    thermal: &HpThermal,
+    inactive: &[i32],
+    f: &mut [f64],
+) {
+    let ord = CellOrders::uniform(order);
+    let mut cache: HashMap<(OrientKey, usize), ThermalQuadEval> = HashMap::new();
+    let mut sn = Vec::new();
+    let mut sdn = Vec::new();
+    let mut p2_vals = Vec::new();
+    let mut p2_dxi = Vec::new();
+
+    for c in 0..mixed.n_cells() {
+        if inactive.contains(&mixed.cell_labels[c]) {
+            continue;
+        }
+        let ct = mixed.cell_type(c);
+        let iso = IsoparametricCell::from_mesh(mixed, c);
+        let g_ord = iso.geom_order();
+        let deg = if g_ord <= 1 { 2 * order as usize + 2 } else { 2 * order as usize + g_ord.min(4) + 2 };
+        let key = (OrientKey::new(ct, dof_map.cell_orientation(c)), deg);
+        let qe = cache.entry(key).or_insert_with(|| {
+            let nloc = h1_entity_counts(ct, &ord).total;
+            let orient = key.0.orientation();
+            let rule = hp_quad_rule(ct, deg);
+            let nq = rule.pts.len();
+            let mut vals = vec![0.0; nq * nloc];
+            let mut grads = vec![[0.0; 3]; nq * nloc];
+            for (q, &xi) in rule.pts.iter().enumerate() {
+                let s = q * nloc;
+                eval_h1_into(ct, &ord, &orient, xi, &mut vals[s..s + nloc], &mut grads[s..s + nloc]);
+            }
+            ThermalQuadEval { nloc, pts: rule.pts, w: rule.w, vals, grads }
+        });
+
+        let s_dofs = dof_map.cell_dofs(c);
+        let cv = &c_voigt[c];
+        let alpha_c = &thermal.alpha[c];
+        for (q, (xi, &wq)) in qe.pts.iter().zip(&qe.w).enumerate() {
+            let base = q * qe.nloc;
+            let v_q = &qe.vals[base..base + qe.nloc];
+            let g_q = &qe.grads[base..base + qe.nloc];
+            let t_q = match &thermal.field {
+                HpTempField::Uniform(tv) => *tv,
+                HpTempField::PerCell(tc) => tc[c],
+                HpTempField::NodalHp(tn) => s_dofs.iter().enumerate().map(|(b, &d_s)| v_q[b] * tn[d_s]).sum(),
+                HpTempField::NodalP2 { values, p2_dm } => {
+                    lagrange_shape_into(ct, LagrangeSpace::Order2Serendipity, xi, &mut p2_vals, &mut p2_dxi);
+                    p2_dm.cell_dofs(c).iter().enumerate().map(|(a, &gd)| p2_vals[a] * values[gd]).sum()
+                }
+            };
+            let dt = t_q - thermal.t_ref;
+            if dt == 0.0 {
+                continue;
+            }
+            let eth = crate::solid::thermal_strain(alpha_c, dt);
+            let mut sig = [0.0_f64; 6];
+            for i in 0..6 {
+                let mut acc = 0.0_f64;
+                for j in 0..6 {
+                    acc += cv[i][j] * eth[j];
+                }
+                sig[i] = acc;
+            }
+            let jg = iso.eval_into(xi, &mut sn, &mut sdn);
+            let w_eff = wq * jg.det.abs();
+            for (b, &d_s) in s_dofs.iter().enumerate() {
+                let g = jg.map_grad(g_q[b]);
+                let off = 3 * d_s;
+                f[off] += w_eff * (g[0] * sig[0] + g[1] * sig[3] + g[2] * sig[5]);
+                f[off + 1] += w_eff * (g[1] * sig[1] + g[0] * sig[3] + g[2] * sig[4]);
+                f[off + 2] += w_eff * (g[2] * sig[2] + g[1] * sig[4] + g[0] * sig[5]);
+            }
+        }
+    }
 }
 
 fn filter_modes_real_periodic(
@@ -1157,6 +1713,303 @@ pub(crate) fn solve_solid_hp_eigenfrequency(
     })
 }
 
+/// Solves a 3D linear elastic static problem at polynomial order `3..=8` using
+/// `femcore::hp` hierarchical `H¹` elements, storing physical displacements (in metres) in
+/// [`HpModalData`] and un-normalized P2-sampled displacement/stress/strain fields on
+/// [`SolveResult::solutions`].
+pub(crate) fn solve_solid_hp_static(
+    _raw_mesh: &Mesh,
+    mixed: &MixedDiscretisation,
+    spec: &Problem,
+) -> Result<SolveResult, String> {
+    let t0 = Instant::now();
+    let mut tl = t0;
+
+    if mixed.dim != 3 {
+        return Err(format!("unsupported: solid hp static requires a 3D mesh, got {}D", mixed.dim));
+    }
+    if !matches!(spec.study, Study::Static) {
+        return Err(format!(
+            "unsupported: solve_solid_hp_static supports only the static study, not '{}'",
+            spec.study.kind()
+        ));
+    }
+    if spec.plane == Plane::Generalized {
+        return Err("unsupported: plane = 'generalized' is only supported on 2D meshes".into());
+    }
+    let order = u8::try_from(spec.order).ok().filter(|&o| is_supported_hp_order(o)).ok_or_else(|| {
+        format!("unsupported: sms hp static supports orders 3..={MAX_SMS_HP_ORDER}, not {}", spec.order)
+    })?;
+    if spec.materials.has_pml() {
+        return Err("unsupported: PML is not supported at order > 2 yet".into());
+    }
+    if spec.uses_piezoelectric() {
+        return Err("unsupported: piezoelectric coupling is not supported at order > 2 yet".into());
+    }
+    if spec.prestress {
+        return Err("unsupported: linearized prestress is not supported at order > 2 yet".into());
+    }
+    if spec.has_infinite_elements() {
+        return Err("unsupported: infinite_element domains are not supported at order > 2 yet".into());
+    }
+    if spec.rigid_body_removal {
+        return Err("unsupported: rigid_body_removal is not supported at order > 2 yet".into());
+    }
+    if spec.bcs.iter().any(|b| matches!(b.kind, BcKind::LowReflecting | BcKind::Pinned)) {
+        return Err(
+            "unsupported: low-reflecting and pinned boundary conditions are not supported at order > 2 yet".into()
+        );
+    }
+
+    crate::solid::mixed_check_boundary_labels(mixed, &spec.bcs)?;
+    let mut spec_owned = None;
+    let spec = crate::solid::maybe_resolve_symmetry_mixed(mixed, spec, &mut spec_owned)?;
+    if spec.bcs.iter().any(|b| matches!(b.kind, BcKind::Roller)) {
+        return Err("unsupported: oblique roller constraints are not supported at order > 2 yet".into());
+    }
+
+    let matched = if !spec.periodic.is_empty() {
+        if spec.periodic.iter().any(|p| p.phase.sin().abs() >= 1e-12) {
+            return Err(
+                "unsupported: non-zero Floquet phase is not supported on static studies at order > 2 yet".into()
+            );
+        }
+        let mut out = Vec::with_capacity(spec.periodic.len());
+        for p in &spec.periodic {
+            out.push(crate::floquet::match_mixed_periodic_vertices(mixed, p)?);
+        }
+        out
+    } else {
+        Vec::new()
+    };
+
+    let dof_map = if !matched.is_empty() {
+        let vmap_refs: Vec<&HashMap<u32, u32>> = matched.iter().map(|(_, m)| m).collect();
+        let vkey = hp_periodic_vkey(mixed.n_points(), &vmap_refs);
+        HpDofMap::with_vkey(mixed, HpSpace::H1, HpOrderSpec::uniform(mixed, order), vkey)
+    } else {
+        HpDofMap::uniform(mixed, HpSpace::H1, order)
+    };
+    let n1 = dof_map.n_dofs;
+    let n = 3 * n1;
+    let c_voigt = crate::solid::problem_cell_stiffness(spec, &mixed.cell_labels)?;
+    let (fixed, fixed_vals, has_bc_fixed) = collect_fixed_dofs_and_values_interleaved(mixed, &dof_map, spec);
+    if !has_bc_fixed {
+        return Err("a static solid problem needs a fixed boundary (otherwise it floats freely)".into());
+    }
+    let thermal = resolve_hp_thermal(mixed, &dof_map, spec)?;
+    crate::solid::lap(&mut tl, "setup (materials, constraints)");
+
+    let rho_zero = vec![0.0; mixed.n_cells()];
+    let (k, _) = assemble_h1_elastic_3d(mixed, &dof_map, &c_voigt, &rho_zero);
+    crate::solid::lap(&mut tl, "stiffness assembly");
+
+    let mut f = vec![0.0; n];
+    add_load_bcs_hp(mixed, &dof_map, order, spec, &mut f)?;
+    if let Some(ref th) = thermal {
+        add_thermal_load_hp(mixed, &dof_map, order, &c_voigt, th, &spec.inactive, &mut f);
+    }
+    crate::solid::lap(&mut tl, "loads");
+
+    let mut log = Vec::new();
+    let (u_hp, diag) = if spec.periodic.is_empty() {
+        let free = free_dofs(n, &fixed);
+        let n_free = free.len();
+        let has_nonzero_fixed = fixed_vals.iter().any(|&v| v != 0.0);
+        let rhs: Vec<f64> = if fixed.is_empty() || !has_nonzero_fixed {
+            free.iter().map(|&i| f[i]).collect()
+        } else {
+            let kfx = k.submatrix(&free, &fixed);
+            let kx = kfx.matvec(&fixed_vals);
+            free.iter().enumerate().map(|(a, &i)| f[i] - kx[a]).collect()
+        };
+        let kff = if fixed.is_empty() {
+            k
+        } else {
+            let kf = k.submatrix(&free, &free);
+            drop(k);
+            kf
+        };
+
+        let solve_direct =
+            |kff: &Csr, rhs: &[f64], warn_msg: Option<String>| -> Result<(Vec<f64>, crate::diag::SmsDiag), String> {
+                let mut u = vec![0.0; n];
+                for (&dof, &val) in fixed.iter().zip(&fixed_vals) {
+                    u[dof] = val;
+                }
+                let mut diag = crate::diag::SmsDiag::new("direct_chol");
+                if n_free > 0 {
+                    let solver = DirectSolver::new(kff, true)?;
+                    let (uf, chk) = solver.try_solve_checked(kff, rhs)?;
+                    diag.absorb_direct(&chk);
+                    for (a, &dof) in free.iter().enumerate() {
+                        u[dof] = uf[a];
+                    }
+                }
+                if let Some(msg) = warn_msg {
+                    diag.push_warning("pmg_fallback_to_direct", nyx_physics::DiagnosticSeverity::Warning, &msg);
+                }
+                Ok((u, diag))
+            };
+
+        let want_pmg = match spec.solver {
+            LinearSolver::Direct => false,
+            LinearSolver::Iterative => true,
+            LinearSolver::Auto => n_free >= 80_000,
+        };
+        if !want_pmg || n_free == 0 {
+            let (u, d) = solve_direct(&kff, &rhs, None)?;
+            log.push(format!("hierarchical hp order {order}: {n} dofs, {n_free} free; direct Cholesky static solve"));
+            (u, d)
+        } else {
+            let t_setup = Instant::now();
+            match ElasticPMultigrid::new(mixed, &dof_map, &kff, None, 0.0, &free, &fixed) {
+                Ok(pmg) => {
+                    let setup_s = t_setup.elapsed().as_secs_f64();
+                    let t_solve = Instant::now();
+                    match pmg.solve_pcg(&rhs, 1e-11, 600) {
+                        Ok(res) if res.relative_residual.is_finite() && res.relative_residual <= 1e-7 => {
+                            let solve_s = t_solve.elapsed().as_secs_f64();
+                            let bw_rel = backward_residual_many(&kff, &[rhs], std::slice::from_ref(&res.x));
+                            let mut u = vec![0.0; n];
+                            for (&dof, &val) in fixed.iter().zip(&fixed_vals) {
+                                u[dof] = val;
+                            }
+                            for (a, &dof) in free.iter().enumerate() {
+                                u[dof] = res.x[a];
+                            }
+                            let mut d = crate::diag::SmsDiag::new("pmg_pcg");
+                            d.iterations = Some(res.iterations);
+                            d.max_algebraic_residual = res.relative_residual.max(bw_rel);
+                            log.push(format!(
+                                "p-MG-CG: p-levels {:?}, AMG {:?}, {} iterations, residual {:.1e} (setup {:.2} s, solve {:.2} s)",
+                                pmg.sizes(),
+                                pmg.amg_sizes(),
+                                res.iterations,
+                                res.relative_residual,
+                                setup_s,
+                                solve_s
+                            ));
+                            (u, d)
+                        }
+                        Ok(res) if spec.solver == LinearSolver::Auto => {
+                            let msg = format!(
+                                "p-multigrid PCG did not converge ({} iterations, residual {:.1e}); used direct Cholesky",
+                                res.iterations, res.relative_residual
+                            );
+                            log.push(msg.clone());
+                            solve_direct(&kff, &rhs, Some(msg))?
+                        }
+                        Ok(res) => {
+                            return Err(format!(
+                                "the iterative solver did not converge ({} iterations, residual {:.2e}); choose the direct solver",
+                                res.iterations, res.relative_residual
+                            ));
+                        }
+                        Err(e) if spec.solver == LinearSolver::Auto => {
+                            let msg = format!("p-multigrid PCG failed ({e}); used direct Cholesky");
+                            log.push(msg.clone());
+                            solve_direct(&kff, &rhs, Some(msg))?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(_) if spec.solver == LinearSolver::Auto => {
+                    let (u, d) = solve_direct(&kff, &rhs, None)?;
+                    log.push(format!(
+                        "hierarchical hp order {order}: {n} dofs, {n_free} free; direct Cholesky static solve"
+                    ));
+                    (u, d)
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    } else {
+        let mut real_rels = Vec::new();
+        for (p, (src_facets, vmap)) in spec.periodic.iter().zip(&matched) {
+            let s_rels = hp_periodic_relations(mixed, &dof_map, src_facets, vmap, p.phase)?;
+            for (dst_s, src_s, factor) in s_rels {
+                for comp in 0..3 {
+                    real_rels.push((3 * dst_s + comp, 3 * src_s + comp, factor.re));
+                }
+            }
+        }
+        let fixed_pairs: Vec<(usize, f64)> = fixed.iter().zip(&fixed_vals).map(|(&i, &v)| (i, v)).collect();
+        let (red, g) = Reduction::try_build_real_with_values(n, &real_rels, &fixed_pairs)?;
+        let nred = red.n_reduced();
+        let rhs_r = red.lift_rhs(&k, &f, &g);
+        let kr = red.congruence_real(&k)?;
+        drop(k);
+        let mut d = crate::diag::SmsDiag::new("direct_chol");
+        let u_hp = if nred == 0 {
+            g
+        } else {
+            let solver = DirectSolver::new(&kr, true)?;
+            let (ur, chk) = solver.try_solve_checked(&kr, &rhs_r)?;
+            d.absorb_direct(&chk);
+            red.expand_with(&ur, &g)
+        };
+        if spec.solver == LinearSolver::Iterative {
+            log.push("periodic static hp solve uses direct Cholesky factorisation".into());
+        } else {
+            log.push(format!(
+                "hierarchical hp order {order}, {} periodic pair(s): {n} dofs, {nred} after constraints; direct Cholesky static solve",
+                spec.periodic.len()
+            ));
+        }
+        (u_hp, d)
+    };
+    crate::solid::lap(&mut tl, "linear solve");
+
+    let sampler = P2PlotSampler::new_with_grads(mixed, &dof_map, order, &spec.inactive);
+    let (fields, cell_fields) =
+        sampler.sample_static_with_stress(mixed, &dof_map, &u_hp, &c_voigt, thermal.as_ref(), spec.compute_cell_fields);
+    crate::solid::lap(&mut tl, "fields (gradients, stress)");
+
+    let u_field = fields.iter().find(|f| f.name == "u").unwrap();
+    let n_p2 = sampler.p2_dm.n_dofs;
+    let umax = (0..n_p2)
+        .map(|a| {
+            let ux = u_field.values[a * 3];
+            let uy = u_field.values[a * 3 + 1];
+            let uz = u_field.values[a * 3 + 2];
+            (ux * ux + uy * uy + uz * uz).sqrt()
+        })
+        .fold(0.0_f64, f64::max);
+    let vmax = fields.iter().find(|f| f.name == "von Mises").unwrap().values.iter().cloned().fold(0.0_f64, f64::max);
+    let scalars = vec![("max |u| (m)".into(), Scalar::Num(umax)), ("max von Mises (Pa)".into(), Scalar::Num(vmax))];
+    let (diagnostics, error_budget) = diag.finish();
+    let hp_data = HpModalData {
+        space: HpFieldSpace::H1,
+        order,
+        n_comp: 3,
+        cell_orders: Vec::new(),
+        vkey: if spec.periodic.is_empty() { Vec::new() } else { dof_map.vkey.clone() },
+        solutions: vec![HpModalSolution {
+            names: vec!["ux".into(), "uy".into(), "uz".into()],
+            unit: "m".into(),
+            re: u_hp,
+            im: Vec::new(),
+        }],
+    };
+
+    Ok(SolveResult {
+        physics: "sms".into(),
+        study: "static".into(),
+        order,
+        dim: 3,
+        solutions: vec![Solution { label: "static".into(), fields, cell_fields, value: None, eigenvalue: None }],
+        scalars,
+        mode_scalars: Vec::new(),
+        log,
+        seconds: t0.elapsed().as_secs_f64(),
+        dofs: n,
+        diagnostics: Some(diagnostics),
+        error_budget: Some(error_budget),
+        extensions: Some(SolveExtensions { hp_modes: Some(hp_data), ..Default::default() }),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1515,8 +2368,8 @@ mod tests {
 
         // 2D sms at order 4
         assert!(matches!(Sms.validate_prepared(&make_spec(4, "eigenfrequency"), &prep2), Err(Error::Unsupported(_))));
-        // 3D static and driven at order 4
-        assert!(matches!(Sms.validate_prepared(&make_spec(4, "static"), &prep3), Err(Error::Unsupported(_))));
+        // 3D static at order 4 passes validate_prepared; driven remains unsupported
+        assert!(Sms.validate_prepared(&make_spec(4, "static"), &prep3).is_ok());
         assert!(matches!(Sms.validate_prepared(&make_spec(4, "driven"), &prep3), Err(Error::Unsupported(_))));
         // order 9 on 3D eigenfrequency
         assert!(matches!(Sms.validate_prepared(&make_spec(9, "eigenfrequency"), &prep3), Err(Error::Unsupported(_))));
@@ -1551,10 +2404,38 @@ mod tests {
         p_loss.materials.set(1, "eta_s", 1e-3);
         assert!(matches!(run_prepared(&prep3, &p_loss, &Progress::new()), Err(Error::Unsupported(_))));
 
-        // driven and static via run_prepared return Unsupported
+        // static at order 4 with unsupported options returns Unsupported; missing fixed BC returns an error
         let mut p_stat = Problem::new(Study::Static, 4);
         p_stat.materials = iso_materials(169.0e9, 0.28, 2329.0);
-        assert!(matches!(run_prepared(&prep3, &p_stat, &Progress::new()), Err(Error::Unsupported(_))));
+        let err_nofix = run_prepared(&prep3, &p_stat, &Progress::new()).expect_err("missing fixed BC must fail");
+        assert!(err_nofix.to_string().contains("needs a fixed boundary"), "unexpected error: {err_nofix}");
+        let mut p_stat_rbr = p_stat.clone();
+        p_stat_rbr.rigid_body_removal = true;
+        assert!(matches!(run_prepared(&prep3, &p_stat_rbr, &Progress::new()), Err(Error::Unsupported(_))));
+        let mut p_stat_piezo = p_stat.clone();
+        p_stat_piezo.piezoelectric = crate::problem::PiezoMode::On;
+        assert!(matches!(run_prepared(&prep3, &p_stat_piezo, &Progress::new()), Err(Error::Unsupported(_))));
+        let mut p_stat_pml = p_stat.clone();
+        p_stat_pml.materials.pml.insert(1, Pml::auto_cartesian(PmlDir::Off, PmlDir::Off, PmlDir::Plus));
+        assert!(matches!(run_prepared(&prep3, &p_stat_pml, &Progress::new()), Err(Error::Unsupported(_))));
+        let mut p_stat_ie = p_stat.clone();
+        p_stat_ie.infinite_elements.insert(
+            1,
+            crate::problem::InfiniteElement {
+                pml: Pml::auto_cartesian(PmlDir::Plus, PmlDir::Off, PmlDir::Off),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(run_prepared(&prep3, &p_stat_ie, &Progress::new()), Err(Error::Unsupported(_))));
+        let mut p_stat_pin = p_stat.clone();
+        p_stat_pin.bcs = vec![Bc { labels: vec![1], kind: BcKind::Pinned }];
+        assert!(matches!(run_prepared(&prep3, &p_stat_pin, &Progress::new()), Err(Error::Unsupported(_))));
+        let mut p_stat_lrb = p_stat.clone();
+        p_stat_lrb.bcs = vec![Bc { labels: vec![1], kind: BcKind::LowReflecting }];
+        assert!(matches!(run_prepared(&prep3, &p_stat_lrb, &Progress::new()), Err(Error::Unsupported(_))));
+        let mut p_stat_phase = p_stat.clone();
+        p_stat_phase.periodic = vec![Periodic { source: vec![1], dest: vec![2], phase: 0.5 }];
+        assert!(matches!(run_prepared(&prep3, &p_stat_phase, &Progress::new()), Err(Error::Unsupported(_))));
 
         // check generalized plane rejected at order 4
         let mut p_gen = Problem::new(Study::Eigenfrequency { n_modes: 1, f_search: 0.0 }, 4);
@@ -1582,5 +2463,255 @@ mod tests {
         );
         p_drv.materials = iso_materials(169.0e9, 0.28, 2329.0);
         assert!(matches!(run_prepared(&prep3, &p_drv, &Progress::new()), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn facet_traction_integration_exact_on_tet_prism_hex_straight_and_curved() {
+        use crate::problem::{Bc, TractionComp};
+        use femcore::fem_mixed::eval_facet_jacobian;
+        use femcore::mesh::cells::CellMesh;
+
+        let check_cell_faces = |name: &str, cm: CellMesh<3>, curved: bool| {
+            let mixed = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+            let order = 4u8;
+            let dof_map = HpDofMap::uniform(&mixed, HpSpace::H1, order);
+            let n = 3 * dof_map.n_dofs;
+            let exprs = [
+                ("1", TractionComp::Const(1.0)),
+                ("x", TractionComp::Expr("x".into())),
+                ("x2", TractionComp::Expr("x*x + 0.5*y*z".into())),
+            ];
+            for fc in 0..mixed.n_facets() {
+                let lbl = mixed.facet_labels[fc];
+                let ft = mixed.facet_type(fc);
+                let ref_deg = if curved { 24 } else { 14 };
+                let ref_ct = match ft {
+                    FacetType::Tri3 => CellType::Tri,
+                    FacetType::Quad4 => CellType::Quad,
+                    FacetType::Edge2 => unreachable!(),
+                };
+                let ref_rule = hp_quad_rule(ref_ct, ref_deg);
+                for (ename, tcomp) in &exprs {
+                    let mut p = Problem::new(Study::Static, order as usize);
+                    p.bcs = vec![Bc {
+                        labels: vec![lbl],
+                        kind: BcKind::LoadExpr([tcomp.clone(), TractionComp::Const(0.0), TractionComp::Const(0.0)]),
+                    }];
+                    let mut f = vec![0.0; n];
+                    add_load_bcs_hp(&mixed, &dof_map, order, &p, &mut f).unwrap();
+                    // Vertex hat functions form a partition of unity on every facet, so the vertex force
+                    // sum equals the exact integrated traction regardless of bubble contributions.
+                    let sum_vertex_fx: f64 = (0..mixed.n_points()).map(|v| f[3 * v]).sum();
+                    // Verify no traction leaks onto non-facet DOFs.
+                    let face_dofs: BTreeSet<usize> = dof_map.facet_dofs(&mixed, fc).into_iter().collect();
+                    for d in 0..dof_map.n_dofs {
+                        if !face_dofs.contains(&d) {
+                            assert!(
+                                f[3 * d].abs() < 1e-13,
+                                "{name} face {lbl} expr {ename}: leaked force {} onto non-face dof {d}",
+                                f[3 * d]
+                            );
+                        }
+                        assert_eq!(f[3 * d + 1], 0.0);
+                        assert_eq!(f[3 * d + 2], 0.0);
+                    }
+                    // Reference integral via `eval_facet_jacobian` (total traction and every basis DOF).
+                    let fv = mixed.facet(fc);
+                    let parent_c = (0..mixed.n_cells())
+                        .find(|&c| {
+                            let cv = mixed.cell(c);
+                            fv.iter().all(|v| cv.contains(v))
+                        })
+                        .unwrap();
+                    let ct_parent = mixed.cell_type(parent_c);
+                    let ord = dof_map.cell_orders(&mixed, parent_c);
+                    let orient = dof_map.cell_orientation(parent_c);
+                    let s_dofs = dof_map.cell_dofs(parent_c);
+                    let mut ref_vals = vec![0.0; s_dofs.len()];
+                    let mut ref_grads = vec![[0.0; 3]; s_dofs.len()];
+                    let mut f_ref = vec![0.0; n];
+                    let mut exact = 0.0_f64;
+                    for (uv, &w) in ref_rule.pts.iter().zip(&ref_rule.w) {
+                        let (x3, ds, _) = eval_facet_jacobian(&mixed, fc, &[uv[0], uv[1]]);
+                        let val = match *ename {
+                            "1" => 1.0,
+                            "x" => x3[0],
+                            "x2" => x3[0] * x3[0] + 0.5 * x3[1] * x3[2],
+                            _ => unreachable!(),
+                        };
+                        exact += w * ds * val;
+                        let xi = facet_vertices_to_cell_ref(&mixed, parent_c, fv, [uv[0], uv[1]]).unwrap();
+                        eval_h1_into(ct_parent, &ord, orient, xi, &mut ref_vals, &mut ref_grads);
+                        for (b, &d_s) in s_dofs.iter().enumerate() {
+                            f_ref[3 * d_s] += w * ds * val * ref_vals[b];
+                        }
+                    }
+                    let tol_base = if curved { 1e-11 } else { 1e-12 };
+                    let tol = tol_base * exact.abs().max(1.0);
+                    assert!(
+                        (sum_vertex_fx - exact).abs() < tol,
+                        "{name} face {lbl} expr {ename}: sum_vertex_fx={sum_vertex_fx:.15e} vs exact={exact:.15e}"
+                    );
+                    for &d_s in &face_dofs {
+                        let dtol = tol_base * f_ref[3 * d_s].abs().max(1.0);
+                        assert!(
+                            (f[3 * d_s] - f_ref[3 * d_s]).abs() < dtol,
+                            "{name} face {lbl} expr {ename} dof {d_s}: got={:.15e} vs ref={:.15e}",
+                            f[3 * d_s],
+                            f_ref[3 * d_s]
+                        );
+                    }
+                }
+            }
+        };
+
+        // Single Tet (straight)
+        let mut tet = CellMesh::<3>::new();
+        tet.points = vec![[0.0, 0.0, 0.0], [1.2, 0.1, 0.0], [0.2, 1.1, 0.0], [0.1, 0.2, 1.3]];
+        tet.push_cell(CellType::Tet, &[0, 1, 2, 3], 1);
+        for (i, lf) in femcore::mesh::mixed::TET_TRI_FACES.iter().enumerate() {
+            tet.push_facet(&[lf[0] as u32, lf[1] as u32, lf[2] as u32], (i + 1) as i32);
+        }
+        check_cell_faces("tet_straight", tet, false);
+
+        // Single Prism (straight, tilted)
+        let mut prism = CellMesh::<3>::new();
+        prism.points =
+            vec![[0.0, 0.0, 0.0], [1.1, 0.1, 0.0], [0.1, 0.9, 0.1], [0.1, 0.0, 1.4], [1.2, 0.2, 1.3], [0.2, 1.0, 1.5]];
+        prism.push_cell(CellType::Prism, &[0, 1, 2, 3, 4, 5], 1);
+        let mut lbl = 1i32;
+        for lf in femcore::mesh::mixed::PRISM_TRI_FACES {
+            prism.push_facet(&[lf[0] as u32, lf[1] as u32, lf[2] as u32], lbl);
+            lbl += 1;
+        }
+        for lq in femcore::mesh::mixed::PRISM_QUAD_FACES {
+            prism.push_facet(&[lq[0] as u32, lq[1] as u32, lq[2] as u32, lq[3] as u32], lbl);
+            lbl += 1;
+        }
+        check_cell_faces("prism_straight", prism, false);
+
+        // Single Hex (straight)
+        let mut hex = CellMesh::<3>::new();
+        hex.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.1, 0.9, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.1, 0.0, 1.2],
+            [1.1, 0.1, 1.1],
+            [1.2, 1.0, 1.3],
+            [0.1, 1.1, 1.2],
+        ];
+        hex.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        for (i, lq) in femcore::mesh::mixed::HEX_QUAD_FACES.iter().enumerate() {
+            hex.push_facet(&[lq[0] as u32, lq[1] as u32, lq[2] as u32, lq[3] as u32], (i + 1) as i32);
+        }
+        check_cell_faces("hex_straight", hex.clone(), false);
+
+        // Curved Hex (bowed mid-edge nodes on face +z and +x, sorted by vertex pair)
+        hex.edge_nodes.push(([1, 5], [1.18, 0.05, 0.55]));
+        hex.edge_nodes.push(([4, 5], [0.6, 0.05, 1.30]));
+        hex.edge_nodes.push(([5, 6], [1.22, 0.55, 1.35]));
+        check_cell_faces("hex_curved", hex, true);
+
+        // Curved Tet (bowed slanted face edge)
+        let mut tet_c = CellMesh::<3>::new();
+        tet_c.points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        tet_c.push_cell(CellType::Tet, &[0, 1, 2, 3], 1);
+        for (i, lf) in femcore::mesh::mixed::TET_TRI_FACES.iter().enumerate() {
+            tet_c.push_facet(&[lf[0] as u32, lf[1] as u32, lf[2] as u32], (i + 1) as i32);
+        }
+        tet_c.edge_nodes.push(([1, 2], [0.62, 0.62, 0.0]));
+        tet_c.edge_nodes.push(([2, 3], [0.0, 0.58, 0.58]));
+        check_cell_faces("tet_curved", tet_c, true);
+    }
+
+    #[test]
+    fn static_prescribed_fixed_and_thermal_expansion_and_pmg_parity() {
+        let (lx, ly, lz) = (1.0e-6, 0.5e-6, 0.4e-6);
+        let (e_pa, nu, rho) = (169.0e9, 0.28, 2329.0);
+        let alpha = 2.6e-6;
+        let mesh = hex_box_mesh(2, 2, 1, lx, ly, lz, |_, _, _| 1);
+        let prep = PreparedMesh::from_mesh(mesh);
+        let mixed = prep.check_and_mixed().unwrap();
+
+        // 1. Non-zero prescribed Fixed displacement (uniaxial stretch, roller/even symmetry sides).
+        let delta = 1.5e-9;
+        let mut p_disp = Problem::new(Study::Static, 3);
+        p_disp.materials = iso_materials(e_pa, nu, rho);
+        p_disp.bcs = vec![
+            Bc { labels: vec![1], kind: BcKind::Fixed { fixed: [true, false, false], values: [0.0; 3] } },
+            Bc { labels: vec![3], kind: BcKind::Fixed { fixed: [false, true, false], values: [0.0; 3] } },
+            Bc { labels: vec![5], kind: BcKind::Fixed { fixed: [false, false, true], values: [0.0; 3] } },
+            Bc { labels: vec![2], kind: BcKind::Fixed { fixed: [true, false, false], values: [delta, 0.0, 0.0] } },
+        ];
+        let r_disp = run_prepared(&prep, &p_disp, &Progress::new()).unwrap();
+        assert_eq!(r_disp.order, 3);
+        assert_eq!(r_disp.study, "static");
+        assert_eq!(r_disp.solutions[0].label, "static");
+        let eps_xx = delta / lx;
+        let sig_ex = e_pa * eps_xx;
+        let umax_ex = (delta * delta + (nu * eps_xx * ly).powi(2) + (nu * eps_xx * lz).powi(2)).sqrt();
+        assert!((r_disp.scalar("max |u| (m)").unwrap() - umax_ex).abs() / umax_ex < 1e-12);
+        assert!((r_disp.scalar("max von Mises (Pa)").unwrap() - sig_ex).abs() / sig_ex < 1e-12);
+
+        // Verify exact constant prescribed rigid translation produces zero stress.
+        let mut p_rig = Problem::new(Study::Static, 4);
+        p_rig.materials = iso_materials(e_pa, nu, rho);
+        let shift = [2.0e-9, -1.0e-9, 0.5e-9];
+        p_rig.bcs = vec![
+            Bc { labels: vec![1], kind: BcKind::Fixed { fixed: [true; 3], values: shift } },
+            Bc { labels: vec![2], kind: BcKind::Fixed { fixed: [true; 3], values: shift } },
+        ];
+        let r_rig = run_prepared(&prep, &p_rig, &Progress::new()).unwrap();
+        assert!(r_rig.scalar("max von Mises (Pa)").unwrap() < 1e-3);
+        let shift_norm = (shift[0] * shift[0] + shift[1] * shift[1] + shift[2] * shift[2]).sqrt();
+        assert!((r_rig.scalar("max |u| (m)").unwrap() - shift_norm).abs() / shift_norm < 1e-12);
+
+        // 2. Uniform thermal expansion: zero stress and exact dL = alpha * L * dT.
+        let dt = 100.0;
+        let mut p_th = Problem::new(Study::Static, 3);
+        p_th.materials = iso_materials(e_pa, nu, rho);
+        p_th.materials.set(1, "alpha", alpha);
+        p_th.thermal = Some(crate::problem::ThermalExpansion {
+            source: crate::problem::ThermalSource::Uniform(293.15 + dt),
+            t_ref: 293.15,
+        });
+        p_th.bcs =
+            vec![Bc { labels: vec![1, 3, 5], kind: BcKind::Symmetry { parity: crate::problem::SymmetryParity::Even } }];
+        let r_th = run_prepared(&prep, &p_th, &Progress::new()).unwrap();
+        let umax_th = alpha * dt * (lx * lx + ly * ly + lz * lz).sqrt();
+        assert!((r_th.scalar("max |u| (m)").unwrap() - umax_th).abs() / umax_th < 1e-12);
+        assert!(r_th.scalar("max von Mises (Pa)").unwrap() < 1e-3);
+
+        // Imported vertex-nodal and hp-nodal uniform temperature match exactly.
+        let mut p_imp_v = p_th.clone();
+        p_imp_v.thermal = Some(crate::problem::ThermalExpansion {
+            source: crate::problem::ThermalSource::Imported(vec![293.15 + dt; mixed.n_points()]),
+            t_ref: 293.15,
+        });
+        let r_imp_v = run_prepared(&prep, &p_imp_v, &Progress::new()).unwrap();
+        assert!((r_imp_v.scalar("max |u| (m)").unwrap() - umax_th).abs() / umax_th < 1e-12);
+        assert!(r_imp_v.scalar("max von Mises (Pa)").unwrap() < 1e-3);
+
+        // 3. p-MG PCG vs Direct Cholesky static parity at p = 4.
+        let mut p_dir = Problem::new(Study::Static, 4);
+        p_dir.materials = iso_materials(e_pa, nu, rho);
+        p_dir.solver = LinearSolver::Direct;
+        p_dir.bcs = vec![
+            Bc { labels: vec![1], kind: BcKind::Fixed { fixed: [true; 3], values: [0.0; 3] } },
+            Bc { labels: vec![2], kind: BcKind::Load([0.0, 0.0, -1.0e6]) },
+        ];
+        let mut p_it = p_dir.clone();
+        p_it.solver = LinearSolver::Iterative;
+
+        let r_dir = run_prepared(&prep, &p_dir, &Progress::new()).unwrap();
+        let r_it = run_prepared(&prep, &p_it, &Progress::new()).unwrap();
+        assert_eq!(r_it.diagnostics.as_ref().unwrap().solver_kind, "pmg_pcg");
+        let u_dir = &HpModalData::of(&r_dir).unwrap().solutions[0].re;
+        let u_it = &HpModalData::of(&r_it).unwrap().solutions[0].re;
+        let norm_dir = u_dir.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let diff = u_dir.iter().zip(u_it).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt();
+        assert!(diff / norm_dir < 1e-9, "p-MG vs direct rel_err={:e}", diff / norm_dir);
     }
 }
