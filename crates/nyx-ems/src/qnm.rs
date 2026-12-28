@@ -880,6 +880,205 @@ pub(crate) fn resolve_qnm_dipole(dipole_opt: Option<[f64; 3]>, e_x_probe: &[C; 3
     }
 }
 
+pub(crate) fn is_uniform_cartesian_pml(pml_table: &EmPmlTable, disp_map: &BTreeMap<i32, DomainDispersion>) -> bool {
+    pml_table.resolved_domains().iter().all(|(&dom, rp)| {
+        matches!(rp.spec.coord, PmlCoord::Cartesian)
+            && rp.spec.order == 0.0
+            && matches!(rp.spec.profile, PmlProfile::KappaPolynomial { .. })
+            && !matches!(rp.spec.stabilization, PmlStabilization::Mpml { .. })
+            && !disp_map.contains_key(&dom)
+    })
+}
+
+pub(crate) fn uniform_pml_kappas_psis(rp: &crate::mixed_ops::ResolvedDomainPml) -> ([f64; 3], [f64; 3]) {
+    let s_re = match rp.spec.profile {
+        PmlProfile::KappaPolynomial { kappa_max } if (kappa_max - 1.0).abs() > 0.0 => kappa_max,
+        _ => rp.spec.re,
+    };
+    let axis_dir = [rp.spec.x, rp.spec.y, rp.spec.z];
+    let kappas: [f64; 3] = axis_dir.map(|d| if d != PmlDir::Off { s_re } else { 1.0 });
+    let psis: [f64; 3] = axis_dir.map(|d| if d != PmlDir::Off { rp.spec.strength } else { 0.0 });
+    (kappas, psis)
+}
+
+pub(crate) fn pml_dft_disk_params(config: &DispersiveQnmConfig, omega_0: f64) -> (f64, f64, usize) {
+    let r_disk = config.radius_frac * omega_0;
+    let tol_taylor = (config.nleigs_tol * 0.1).clamp(1e-13, 1e-8);
+    let n_req = (tol_taylor.ln() / config.radius_frac.clamp(0.05, 0.94).ln()).ceil() as usize + 2;
+    let n_nodes: usize = n_req.clamp(12, 24);
+    (r_disk, tol_taylor, n_nodes)
+}
+
+pub(crate) struct SplitNepTerms {
+    pub(crate) phys_terms: Vec<NepTerm>,
+    pub(crate) deriv_terms: Vec<NepDerivTerm>,
+    pub(crate) k_terms: Vec<NepTerm>,
+    pub(crate) m_terms: Vec<SaddleMassTerm>,
+    pub(crate) singularities: Vec<C>,
+}
+
+impl SplitNepTerms {
+    pub(crate) fn new() -> Self {
+        Self {
+            phys_terms: Vec::new(),
+            deriv_terms: Vec::new(),
+            k_terms: Vec::new(),
+            m_terms: Vec::new(),
+            singularities: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push_const_k(&mut self, k_mat: CCsr) {
+        if k_mat.nnz() == 0 {
+            return;
+        }
+        self.phys_terms.push(NepTerm { matrix: k_mat.clone(), f: Box::new(|_| c(1.0, 0.0)) });
+        self.deriv_terms.push(NepDerivTerm { matrix: k_mat.clone(), df: Box::new(|_| c(0.0, 0.0)) });
+        self.k_terms.push(NepTerm { matrix: k_mat, f: Box::new(|_| c(1.0, 0.0)) });
+    }
+
+    pub(crate) fn push_static_m(&mut self, m_mat: CCsr) {
+        if m_mat.nnz() == 0 {
+            return;
+        }
+        let inv_c02 = 1.0 / (C0 * C0);
+        self.phys_terms.push(NepTerm { matrix: m_mat.clone(), f: Box::new(move |w| -(w * w).scale(inv_c02)) });
+        self.deriv_terms.push(NepDerivTerm { matrix: m_mat.clone(), df: Box::new(move |w| -w.scale(2.0 * inv_c02)) });
+        self.m_terms.push(SaddleMassTerm {
+            matrix: m_mat,
+            f_mass: Box::new(move |w| -(w * w).scale(inv_c02)),
+            f_div: Box::new(|_| c(1.0, 0.0)),
+        });
+    }
+
+    /// Appends conductive loss term corresponding to `ε_eff(ω) = ε_r - j σ / (ω ε_0)` under `e^{+jωt}`:
+    /// `f_mass(ω) = +j ω μ_0`, `f_div(ω) = -j / (ω ε_0)`.
+    pub(crate) fn push_conductive_m(&mut self, m_sig: CCsr) {
+        if m_sig.nnz() == 0 {
+            return;
+        }
+        self.singularities.push(c(0.0, 0.0));
+        self.phys_terms.push(NepTerm { matrix: m_sig.clone(), f: Box::new(|w| c(0.0, MU0) * w) });
+        self.deriv_terms.push(NepDerivTerm { matrix: m_sig.clone(), df: Box::new(|_| c(0.0, MU0)) });
+        self.m_terms.push(SaddleMassTerm {
+            matrix: m_sig,
+            f_mass: Box::new(|w| c(0.0, MU0) * w),
+            f_div: Box::new(|w| c(0.0, -1.0 / EPS0) / w),
+        });
+    }
+
+    pub(crate) fn push_dispersive_m(&mut self, m_mat: CCsr, disp: &DomainDispersion) {
+        if m_mat.nnz() == 0 {
+            return;
+        }
+        let inv_c02 = 1.0 / (C0 * C0);
+        let d_ev = disp.clone();
+        let d_der = disp.clone();
+        let d_m = disp.clone();
+        let d_div = disp.clone();
+        self.phys_terms.push(NepTerm {
+            matrix: m_mat.clone(),
+            f: Box::new(move |w| -(w * w).scale(inv_c02) * d_ev.eval_scalar(w)),
+        });
+        self.deriv_terms.push(NepDerivTerm {
+            matrix: m_mat.clone(),
+            df: Box::new(move |w| {
+                -((w.scale(2.0) * d_der.eval_scalar(w) + w * w * d_der.deriv_scalar(w)).scale(inv_c02))
+            }),
+        });
+        self.m_terms.push(SaddleMassTerm {
+            matrix: m_mat,
+            f_mass: Box::new(move |w| -(w * w).scale(inv_c02) * d_m.eval_scalar(w)),
+            f_div: Box::new(move |w| d_div.eval_scalar(w)),
+        });
+    }
+
+    pub(crate) fn push_uniform_pml_axis(
+        &mut self,
+        ka: CCsr,
+        ma: CCsr,
+        kappas: [f64; 3],
+        psis: [f64; 3],
+        a: usize,
+        omega_0: f64,
+    ) {
+        let inv_c02 = 1.0 / (C0 * C0);
+        let (b, c_ax) = ((a + 1) % 3, (a + 2) % 3);
+        let (ka_kp, ka_ps) = (kappas[a], psis[a]);
+        let (kb_kp, kb_ps) = (kappas[b], psis[b]);
+        let (kc_kp, kc_ps) = (kappas[c_ax], psis[c_ax]);
+        if ka.nnz() > 0 {
+            let f_k = move |w: C| {
+                let (sa, _) = pml_s_and_deriv(w, ka_kp, ka_ps, omega_0);
+                let (sb, _) = pml_s_and_deriv(w, kb_kp, kb_ps, omega_0);
+                let (sc, _) = pml_s_and_deriv(w, kc_kp, kc_ps, omega_0);
+                sa / (sb * sc)
+            };
+            let df_k = move |w: C| {
+                let (sa, dsa) = pml_s_and_deriv(w, ka_kp, ka_ps, omega_0);
+                let (sb, dsb) = pml_s_and_deriv(w, kb_kp, kb_ps, omega_0);
+                let (sc, dsc) = pml_s_and_deriv(w, kc_kp, kc_ps, omega_0);
+                let den = sb * sc;
+                let dden = dsb * sc + sb * dsc;
+                (dsa * den - sa * dden) / (den * den)
+            };
+            self.phys_terms.push(NepTerm { matrix: ka.clone(), f: Box::new(f_k) });
+            self.deriv_terms.push(NepDerivTerm { matrix: ka.clone(), df: Box::new(df_k) });
+            self.k_terms.push(NepTerm { matrix: ka, f: Box::new(f_k) });
+        }
+        if ma.nnz() > 0 {
+            let f_m_raw = move |w: C| {
+                let (sa, _) = pml_s_and_deriv(w, ka_kp, ka_ps, omega_0);
+                let (sb, _) = pml_s_and_deriv(w, kb_kp, kb_ps, omega_0);
+                let (sc, _) = pml_s_and_deriv(w, kc_kp, kc_ps, omega_0);
+                (sb * sc) / sa
+            };
+            let df_m_raw = move |w: C| {
+                let (sa, dsa) = pml_s_and_deriv(w, ka_kp, ka_ps, omega_0);
+                let (sb, dsb) = pml_s_and_deriv(w, kb_kp, kb_ps, omega_0);
+                let (sc, dsc) = pml_s_and_deriv(w, kc_kp, kc_ps, omega_0);
+                let num = sb * sc;
+                let dnum = dsb * sc + sb * dsc;
+                (dnum * sa - num * dsa) / (sa * sa)
+            };
+            let f_mass = move |w: C| -(w * w).scale(inv_c02) * f_m_raw(w);
+            let df_mass = move |w: C| {
+                let lam = f_m_raw(w);
+                let dlam = df_m_raw(w);
+                -((w.scale(2.0) * lam + w * w * dlam).scale(inv_c02))
+            };
+            self.phys_terms.push(NepTerm { matrix: ma.clone(), f: Box::new(f_mass) });
+            self.deriv_terms.push(NepDerivTerm { matrix: ma.clone(), df: Box::new(df_mass) });
+            self.m_terms.push(SaddleMassTerm { matrix: ma, f_mass: Box::new(f_mass), f_div: Box::new(f_m_raw) });
+        }
+    }
+
+    pub(crate) fn finalize(
+        self,
+        g_red: &CCsr,
+        g_h: &CCsr,
+        m_spd_red: &CCsr,
+        region: &Ellipse,
+        omega_0: f64,
+    ) -> Result<(NonlinearEigenProblem, Vec<NepDerivTerm>, NonlinearEigenProblem, Vec<C>), String> {
+        let filtered_sings = filter_and_dedup_singularities(self.singularities, region, omega_0);
+        let phys_nep = NonlinearEigenProblem::new(self.phys_terms).map_err(|e| e.to_string())?;
+        let scale_k0_sq = (omega_0 / C0).powi(2);
+        let saddle_nep = curl_curl_saddle_point_nep(self.k_terms, self.m_terms, g_red, g_h, m_spd_red, scale_k0_sq)
+            .map_err(|e| e.to_string())?;
+        Ok((phys_nep, self.deriv_terms, saddle_nep, filtered_sings))
+    }
+}
+
+pub(crate) fn format_qnm_mode_label(j: usize, mode: &QnmModeMetrics) -> String {
+    let f = mode.freq_hz;
+    if mode.q_signed.is_finite() {
+        format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e})", j + 1, f.re, f.im, mode.q_signed)
+    } else {
+        format!("mode {}: {:.6} GHz", j + 1, f.re / 1e9)
+    }
+}
+
 pub(crate) fn record_qnm_mode_scalars(
     mode: &QnmModeMetrics,
     j: usize,
@@ -1109,11 +1308,7 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
         [c(0.0, 0.0), c(0.0, 0.0), c(1.0, 0.0)],
     ];
 
-    let mut phys_terms: Vec<NepTerm> = Vec::new();
-    let mut deriv_terms: Vec<NepDerivTerm> = Vec::new();
-    let mut k_terms: Vec<NepTerm> = Vec::new();
-    let mut m_terms: Vec<SaddleMassTerm> = Vec::new();
-    let mut singularities: Vec<C> = Vec::new();
+    let mut terms = SplitNepTerms::new();
 
     // 1. Non-PML physical curl-curl matrix K_phys (frequency-independent)
     let has_phys_cells = pml_cells.iter().any(|&p| !p);
@@ -1127,11 +1322,7 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
             &|ci| *mats.mu_inv_0.get_cell(&mesh.cell_labels, ci),
             &|ci| !pml_cells[ci],
         );
-        if k_phys_red.nnz() > 0 {
-            phys_terms.push(NepTerm { matrix: k_phys_red.clone(), f: Box::new(|_| c(1.0, 0.0)) });
-            deriv_terms.push(NepDerivTerm { matrix: k_phys_red.clone(), df: Box::new(|_| c(0.0, 0.0)) });
-            k_terms.push(NepTerm { matrix: k_phys_red, f: Box::new(|_| c(1.0, 0.0)) });
-        }
+        terms.push_const_k(k_phys_red);
     }
 
     // 2. Non-PML static mass matrix M_static (domains absent from domain_dispersions)
@@ -1152,17 +1343,7 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
             &|_| zero_c3,
             &|ci| !pml_cells[ci] && !disp_map.contains_key(&mesh.cell_labels[ci]),
         );
-        if m_stat_red.nnz() > 0 {
-            let inv_c02 = 1.0 / (C0 * C0);
-            phys_terms.push(NepTerm { matrix: m_stat_red.clone(), f: Box::new(move |w| -(w * w).scale(inv_c02)) });
-            deriv_terms
-                .push(NepDerivTerm { matrix: m_stat_red.clone(), df: Box::new(move |w| -w.scale(2.0 * inv_c02)) });
-            m_terms.push(SaddleMassTerm {
-                matrix: m_stat_red,
-                f_mass: Box::new(move |w| -(w * w).scale(inv_c02)),
-                f_div: Box::new(|_| c(1.0, 0.0)),
-            });
-        }
+        terms.push_static_m(m_stat_red);
     }
 
     // 3. Per-domain dispersive non-PML mass terms
@@ -1171,8 +1352,7 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
         if !has_dom_phys {
             continue;
         }
-        singularities.extend(disp.poles());
-        let inv_c02 = 1.0 / (C0 * C0);
+        terms.singularities.extend(disp.poles());
         match disp {
             DomainDispersion::AnisotropicAxes { axes, euler_deg } => {
                 let rot = material::rotation(*euler_deg);
@@ -1187,61 +1367,20 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
                     let m_ax = assemble_cell_subset_red(mesh, &ned, &pmat, 1, &|_| proj, &|_| zero_c3, &|ci| {
                         !pml_cells[ci] && mesh.cell_labels[ci] == dom
                     });
-                    if m_ax.nnz() > 0 {
-                        let d_ev = (*axes[axis_idx]).clone();
-                        let d_der = (*axes[axis_idx]).clone();
-                        let d_m = (*axes[axis_idx]).clone();
-                        let d_div = (*axes[axis_idx]).clone();
-                        phys_terms.push(NepTerm {
-                            matrix: m_ax.clone(),
-                            f: Box::new(move |w| -(w * w).scale(inv_c02) * d_ev.eval_scalar(w)),
-                        });
-                        deriv_terms.push(NepDerivTerm {
-                            matrix: m_ax.clone(),
-                            df: Box::new(move |w| {
-                                -((w.scale(2.0) * d_der.eval_scalar(w) + w * w * d_der.deriv_scalar(w)).scale(inv_c02))
-                            }),
-                        });
-                        m_terms.push(SaddleMassTerm {
-                            matrix: m_ax,
-                            f_mass: Box::new(move |w| -(w * w).scale(inv_c02) * d_m.eval_scalar(w)),
-                            f_div: Box::new(move |w| d_div.eval_scalar(w)),
-                        });
-                    }
+                    terms.push_dispersive_m(m_ax, &axes[axis_idx]);
                 }
             }
             scalar_disp => {
                 let m_dom = assemble_cell_subset_red(mesh, &ned, &pmat, 1, &|_| eye_c3, &|_| zero_c3, &|ci| {
                     !pml_cells[ci] && mesh.cell_labels[ci] == dom
                 });
-                if m_dom.nnz() > 0 {
-                    let d_ev = scalar_disp.clone();
-                    let d_der = scalar_disp.clone();
-                    let d_m = scalar_disp.clone();
-                    let d_div = scalar_disp.clone();
-                    phys_terms.push(NepTerm {
-                        matrix: m_dom.clone(),
-                        f: Box::new(move |w| -(w * w).scale(inv_c02) * d_ev.eval_scalar(w)),
-                    });
-                    deriv_terms.push(NepDerivTerm {
-                        matrix: m_dom.clone(),
-                        df: Box::new(move |w| {
-                            -((w.scale(2.0) * d_der.eval_scalar(w) + w * w * d_der.deriv_scalar(w)).scale(inv_c02))
-                        }),
-                    });
-                    m_terms.push(SaddleMassTerm {
-                        matrix: m_dom,
-                        f_mass: Box::new(move |w| -(w * w).scale(inv_c02) * d_m.eval_scalar(w)),
-                        f_div: Box::new(move |w| d_div.eval_scalar(w)),
-                    });
-                }
+                terms.push_dispersive_m(m_dom, scalar_disp);
             }
         }
     }
 
     // 4. PML domains (frequency-dependent rational PML vs fixed coordinate stretch)
     if pml_table.has_any() {
-        let inv_c02 = 1.0 / (C0 * C0);
         if !config.rational_pml {
             let (k_pml_red, m_pml_red) = assemble_pml_at_freq_scale(
                 mesh,
@@ -1252,51 +1391,22 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
                 mats.mu_inv_0.as_ref(),
                 c(1.0, 0.0),
             );
-            if k_pml_red.nnz() > 0 {
-                phys_terms.push(NepTerm { matrix: k_pml_red.clone(), f: Box::new(|_| c(1.0, 0.0)) });
-                deriv_terms.push(NepDerivTerm { matrix: k_pml_red.clone(), df: Box::new(|_| c(0.0, 0.0)) });
-                k_terms.push(NepTerm { matrix: k_pml_red, f: Box::new(|_| c(1.0, 0.0)) });
-            }
-            if m_pml_red.nnz() > 0 {
-                phys_terms.push(NepTerm { matrix: m_pml_red.clone(), f: Box::new(move |w| -(w * w).scale(inv_c02)) });
-                deriv_terms
-                    .push(NepDerivTerm { matrix: m_pml_red.clone(), df: Box::new(move |w| -w.scale(2.0 * inv_c02)) });
-                m_terms.push(SaddleMassTerm {
-                    matrix: m_pml_red,
-                    f_mass: Box::new(move |w| -(w * w).scale(inv_c02)),
-                    f_div: Box::new(|_| c(1.0, 0.0)),
-                });
-            }
+            terms.push_const_k(k_pml_red);
+            terms.push_static_m(m_pml_red);
         } else {
             // Check if all PML domains qualify for exact 3-axis rational closed-form splitting
-            let all_uniform_cart = pml_table.resolved_domains().iter().all(|(&dom, rp)| {
-                matches!(rp.spec.coord, PmlCoord::Cartesian)
-                    && rp.spec.order == 0.0
-                    && matches!(rp.spec.profile, PmlProfile::KappaPolynomial { .. })
-                    && !matches!(rp.spec.stabilization, PmlStabilization::Mpml { .. })
-                    && !disp_map.contains_key(&dom)
-            });
+            let all_uniform_cart = is_uniform_cartesian_pml(&pml_table, disp_map);
 
             if all_uniform_cart {
                 for (&dom, rp) in pml_table.resolved_domains() {
-                    let s_re = match rp.spec.profile {
-                        PmlProfile::KappaPolynomial { kappa_max } if (kappa_max - 1.0).abs() > 0.0 => kappa_max,
-                        _ => rp.spec.re,
-                    };
-                    let axis_dir = [rp.spec.x, rp.spec.y, rp.spec.z];
-                    let kappas: [f64; 3] = axis_dir.map(|d| if d != PmlDir::Off { s_re } else { 1.0 });
-                    let psis: [f64; 3] = axis_dir.map(|d| if d != PmlDir::Off { rp.spec.strength } else { 0.0 });
+                    let (kappas, psis) = uniform_pml_kappas_psis(rp);
                     for u in 0..3 {
                         if psis[u] > 0.0 {
-                            singularities.push(c(0.0, 0.0));
-                            singularities.push(c(0.0, omega_0 * psis[u] / kappas[u]));
+                            terms.singularities.push(c(0.0, 0.0));
+                            terms.singularities.push(c(0.0, omega_0 * psis[u] / kappas[u]));
                         }
                     }
                     for a in 0..3 {
-                        let (b, c_ax) = ((a + 1) % 3, (a + 2) % 3);
-                        let (ka_kp, ka_ps) = (kappas[a], psis[a]);
-                        let (kb_kp, kb_ps) = (kappas[b], psis[b]);
-                        let (kc_kp, kc_ps) = (kappas[c_ax], psis[c_ax]);
                         let ka = assemble_cell_subset_red(
                             mesh,
                             &ned,
@@ -1325,64 +1435,14 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
                             &|_| zero_c3,
                             &|ci| pml_cells[ci] && mesh.cell_labels[ci] == dom,
                         );
-                        if ka.nnz() > 0 {
-                            let f_k = move |w: C| {
-                                let (sa, _) = pml_s_and_deriv(w, ka_kp, ka_ps, omega_0);
-                                let (sb, _) = pml_s_and_deriv(w, kb_kp, kb_ps, omega_0);
-                                let (sc, _) = pml_s_and_deriv(w, kc_kp, kc_ps, omega_0);
-                                sa / (sb * sc)
-                            };
-                            let df_k = move |w: C| {
-                                let (sa, dsa) = pml_s_and_deriv(w, ka_kp, ka_ps, omega_0);
-                                let (sb, dsb) = pml_s_and_deriv(w, kb_kp, kb_ps, omega_0);
-                                let (sc, dsc) = pml_s_and_deriv(w, kc_kp, kc_ps, omega_0);
-                                let den = sb * sc;
-                                let dden = dsb * sc + sb * dsc;
-                                (dsa * den - sa * dden) / (den * den)
-                            };
-                            phys_terms.push(NepTerm { matrix: ka.clone(), f: Box::new(f_k) });
-                            deriv_terms.push(NepDerivTerm { matrix: ka.clone(), df: Box::new(df_k) });
-                            k_terms.push(NepTerm { matrix: ka, f: Box::new(f_k) });
-                        }
-                        if ma.nnz() > 0 {
-                            let f_m_raw = move |w: C| {
-                                let (sa, _) = pml_s_and_deriv(w, ka_kp, ka_ps, omega_0);
-                                let (sb, _) = pml_s_and_deriv(w, kb_kp, kb_ps, omega_0);
-                                let (sc, _) = pml_s_and_deriv(w, kc_kp, kc_ps, omega_0);
-                                (sb * sc) / sa
-                            };
-                            let df_m_raw = move |w: C| {
-                                let (sa, dsa) = pml_s_and_deriv(w, ka_kp, ka_ps, omega_0);
-                                let (sb, dsb) = pml_s_and_deriv(w, kb_kp, kb_ps, omega_0);
-                                let (sc, dsc) = pml_s_and_deriv(w, kc_kp, kc_ps, omega_0);
-                                let num = sb * sc;
-                                let dnum = dsb * sc + sb * dsc;
-                                (dnum * sa - num * dsa) / (sa * sa)
-                            };
-                            let f_mass = move |w: C| -(w * w).scale(inv_c02) * f_m_raw(w);
-                            let df_mass = move |w: C| {
-                                let lam = f_m_raw(w);
-                                let dlam = df_m_raw(w);
-                                -((w.scale(2.0) * lam + w * w * dlam).scale(inv_c02))
-                            };
-                            phys_terms.push(NepTerm { matrix: ma.clone(), f: Box::new(f_mass) });
-                            deriv_terms.push(NepDerivTerm { matrix: ma.clone(), df: Box::new(df_mass) });
-                            m_terms.push(SaddleMassTerm {
-                                matrix: ma,
-                                f_mass: Box::new(f_mass),
-                                f_div: Box::new(f_m_raw),
-                            });
-                        }
+                        terms.push_uniform_pml_axis(ka, ma, kappas, psis, a, omega_0);
                     }
                 }
             } else {
                 // General graded / curvilinear / dispersive PML: exact circle DFT-Taylor representation on
                 // |\omega - \omega_0| <= radius_frac * \omega_0 (poles lie at |\xi_pole| >= 1/radius_frac > 1).
-                let r_disk = config.radius_frac * omega_0;
-                let tol_taylor = (config.nleigs_tol * 0.1).clamp(1e-13, 1e-8);
-                let n_req = (tol_taylor.ln() / config.radius_frac.clamp(0.05, 0.94).ln()).ceil() as usize + 2;
-                let n_nodes: usize = n_req.clamp(12, 24);
-                collect_pml_rational_singularities(&pml_table, disp_map, omega_0, &mut singularities);
+                let (r_disk, tol_taylor, n_nodes) = pml_dft_disk_params(&config, omega_0);
+                collect_pml_rational_singularities(&pml_table, disp_map, omega_0, &mut terms.singularities);
 
                 let mut xi_nodes = Vec::with_capacity(n_nodes);
                 let mut k_samples = Vec::with_capacity(n_nodes);
@@ -1419,23 +1479,19 @@ pub fn assemble_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Resu
                     omega_0,
                     r_disk,
                     tol_taylor,
-                    &mut phys_terms,
-                    &mut deriv_terms,
-                    &mut k_terms,
-                    &mut m_terms,
+                    &mut terms.phys_terms,
+                    &mut terms.deriv_terms,
+                    &mut terms.k_terms,
+                    &mut terms.m_terms,
                 );
             }
         }
     }
 
     // Deduplicate singularities and keep strictly outside the search region (with safety margin)
-    let filtered_sings = filter_and_dedup_singularities(singularities, &region, omega_0);
-
-    let phys_nep = NonlinearEigenProblem::new(phys_terms).map_err(|e| e.to_string())?;
     let m_spd_red = assemble_cell_subset_red(mesh, &ned, &pmat, 1, &|_| eye_c3, &|_| zero_c3, &|_| true);
-    let scale_k0_sq = (omega_0 / C0).powi(2);
-    let saddle_nep = curl_curl_saddle_point_nep(k_terms, m_terms, &g_red, &g_h, &m_spd_red, scale_k0_sq)
-        .map_err(|e| e.to_string())?;
+    let (phys_nep, deriv_terms, saddle_nep, filtered_sings) =
+        terms.finalize(&g_red, &g_h, &m_spd_red, &region, omega_0)?;
 
     Ok(DispersiveQnmAssembly {
         config,
@@ -1641,31 +1697,49 @@ pub(crate) fn left_eigenvector_transpose_nep(phys_nep: &NonlinearEigenProblem, o
     x_right.to_vec()
 }
 
-/// Solves Stage 2 of the dispersive QNM pipeline: computes complex modes `\tilde{ω}_m`, unconjugated
-/// Sauvan/Lalanne normalization `N_m`, complex `Ṽ_eff`, signed `Q`, and Purcell factor `F_P`.
-pub fn solve_dispersive_qnm_modes(
-    mesh: &Discretisation,
-    asm: &DispersiveQnmAssembly,
-) -> Result<DispersiveQnmSolve, String> {
-    let nev = (asm.n_modes + asm.config.nev_extra).min(asm.saddle_nep.dim().saturating_sub(1)).max(1);
-    let mut nopts = NleigsOptions::new(asm.region, nev);
-    nopts.singularities = asm.singularities.clone();
-    nopts.tol = asm.config.nleigs_tol;
-    nopts.interpolation_tol = asm.config.nleigs_tol;
-    nopts.polish = asm.config.polish;
-    nopts.min_abs_lambda = Some(1e-3 * asm.omega_0);
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_qnm_nep_modes<F>(
+    cell_labels: &[i32],
+    pml_cells: &[bool],
+    config: &DispersiveQnmConfig,
+    nred: usize,
+    n_modes: usize,
+    f0: f64,
+    omega_0: f64,
+    region: Ellipse,
+    singularities: &[C],
+    phys_nep: &NonlinearEigenProblem,
+    deriv_terms: &[NepDerivTerm],
+    saddle_nep: &NonlinearEigenProblem,
+    red: &Reduction,
+    eps_static_re: &CellProp<material::M3>,
+    eps_static_im: &CellProp<material::M3>,
+    sigma_phys: Option<&CellProp<material::M3>>,
+    domain_dispersions: &BTreeMap<i32, DomainDispersion>,
+    is_non_symmetric: bool,
+    eval_probe: F,
+) -> Result<DispersiveQnmSolve, String>
+where
+    F: Fn(&[C], Option<[f64; 3]>) -> Result<(usize, [f64; 3], [C; 3]), String>,
+{
+    let nev = (n_modes + config.nev_extra).min(saddle_nep.dim().saturating_sub(1)).max(1);
+    let mut nopts = NleigsOptions::new(region, nev);
+    nopts.singularities = singularities.to_vec();
+    nopts.tol = config.nleigs_tol;
+    nopts.interpolation_tol = config.nleigs_tol;
+    nopts.polish = config.polish;
+    nopts.min_abs_lambda = Some(1e-3 * omega_0);
 
-    let res = nleigs(&asm.saddle_nep, &nopts).map_err(|e| format!("TOAR-NLEIGS failed: {e}"))?;
-    let geo = geometry(mesh);
-    let mut tmp = vec![c(0.0, 0.0); asm.nred];
-    let mut tp_x = vec![c(0.0, 0.0); asm.nred];
+    let res = nleigs(saddle_nep, &nopts).map_err(|e| format!("TOAR-NLEIGS failed: {e}"))?;
+    let mut tmp = vec![c(0.0, 0.0); nred];
+    let mut tp_x = vec![c(0.0, 0.0); nred];
 
     let mut pairs: Vec<(QnmModeMetrics, Vec<C>)> = Vec::new();
     for (&omega_m, v_full) in res.values.iter().zip(&res.vectors) {
         if omega_m.re <= 0.0 {
             continue;
         }
-        let mut x_red = v_full[..asm.nred].to_vec();
+        let mut x_red = v_full[..nred].to_vec();
         let nx = norm2(&x_red);
         if nx == 0.0 || !nx.is_finite() {
             continue;
@@ -1673,21 +1747,18 @@ pub fn solve_dispersive_qnm_modes(
         for v in &mut x_red {
             *v = v.scale(1.0 / nx);
         }
-        let phys_res = asm.phys_nep.relative_residual(omega_m, &x_red);
+        let phys_res = phys_nep.relative_residual(omega_m, &x_red);
         if phys_res > 1e-6 {
             continue;
         }
 
         // Unconjugated left eigenvector y (y == x when reciprocal Lorentz symmetry holds)
-        let y_red = if !asm.is_non_symmetric {
-            x_red.clone()
-        } else {
-            left_eigenvector_transpose_nep(&asm.phys_nep, omega_m, &x_red)
-        };
+        let y_red =
+            if !is_non_symmetric { x_red.clone() } else { left_eigenvector_transpose_nep(phys_nep, omega_m, &x_red) };
 
         // Compute T'(omega_m) x_red
         tp_x.fill(c(0.0, 0.0));
-        for dt in &asm.deriv_terms {
+        for dt in deriv_terms {
             dt.matrix.spmv(&x_red, &mut tmp);
             let f_d = (dt.df)(omega_m);
             for (dst, &tv) in tp_x.iter_mut().zip(&tmp) {
@@ -1698,30 +1769,42 @@ pub fn solve_dispersive_qnm_modes(
         let y_tp_x = dotu(&y_red, &tp_x);
         let norm_sauvan = -y_tp_x / (omega_m * MU0);
 
-        let x_full = asm.red.expand(&x_red);
-        let (ci_probe, probe_point, e_x_probe) =
-            eval_field_at_probe(mesh, &asm.ned, &geo, &asm.pml_cells, &x_full, asm.config.probe)?;
-        let e_y_probe = if !asm.is_non_symmetric {
+        let x_full = red.expand(&x_red);
+        let (ci_probe, probe_point, e_x_probe) = eval_probe(&x_full, config.probe)?;
+        let e_y_probe = if !is_non_symmetric {
             e_x_probe
         } else {
-            let y_full = asm.red.expand(&y_red);
-            eval_field_at_probe(mesh, &asm.ned, &geo, &asm.pml_cells, &y_full, Some(probe_point))?.2
+            let y_full = red.expand(&y_red);
+            eval_probe(&y_full, Some(probe_point))?.2
         };
 
         // Unit dipole orientation u
-        let dipole = resolve_qnm_dipole(asm.config.dipole, &e_x_probe)?;
+        let dipole = resolve_qnm_dipole(config.dipole, &e_x_probe)?;
 
         let e_x_u = e_x_probe[0] * dipole[0] + e_x_probe[1] * dipole[1] + e_x_probe[2] * dipole[2];
         let e_y_u = e_y_probe[0] * dipole[0] + e_y_probe[1] * dipole[1] + e_y_probe[2] * dipole[2];
 
-        let dom_probe = mesh.cell_labels[ci_probe];
-        let eps_r_tensor = if let Some(disp) = asm.domain_dispersions.get(&dom_probe) {
+        let dom_probe = cell_labels[ci_probe];
+        let eps_r_tensor = if let Some(disp) = domain_dispersions.get(&dom_probe) {
             disp.eval_tensor(omega_m)
         } else {
-            complex_eps_c3(
-                asm.eps_static_re.get_cell(&mesh.cell_labels, ci_probe),
-                asm.eps_static_im.get_cell(&mesh.cell_labels, ci_probe),
-            )
+            let mut ep = complex_eps_c3(
+                eps_static_re.get_cell(cell_labels, ci_probe),
+                eps_static_im.get_cell(cell_labels, ci_probe),
+            );
+            if let Some(sig_prop) = sigma_phys {
+                if !pml_cells[ci_probe] {
+                    let sig = sig_prop.get_cell(cell_labels, ci_probe);
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            if sig[a][b] != 0.0 {
+                                ep[a][b] -= c(0.0, sig[a][b] / EPS0) / omega_m;
+                            }
+                        }
+                    }
+                }
+            }
+            ep
         };
         let eps_r_uu = c3_dot_rr(&eps_r_tensor, dipole, dipole);
 
@@ -1763,13 +1846,13 @@ pub fn solve_dispersive_qnm_modes(
     }
 
     pairs.sort_by(|a, b| {
-        (a.0.freq_hz.re - asm.f0)
+        (a.0.freq_hz.re - f0)
             .abs()
-            .total_cmp(&(b.0.freq_hz.re - asm.f0).abs())
+            .total_cmp(&(b.0.freq_hz.re - f0).abs())
             .then_with(|| a.0.freq_hz.re.total_cmp(&b.0.freq_hz.re))
             .then_with(|| a.0.freq_hz.im.total_cmp(&b.0.freq_hz.im))
     });
-    pairs.truncate(asm.n_modes);
+    pairs.truncate(n_modes);
 
     let (modes, vectors): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
     Ok(DispersiveQnmSolve {
@@ -1781,6 +1864,36 @@ pub fn solve_dispersive_qnm_modes(
         matvecs: res.matvecs,
         restarts: res.restarts,
     })
+}
+
+/// Solves Stage 2 of the dispersive QNM pipeline: computes complex modes `\tilde{ω}_m`, unconjugated
+/// Sauvan/Lalanne normalization `N_m`, complex `Ṽ_eff`, signed `Q`, and Purcell factor `F_P`.
+pub fn solve_dispersive_qnm_modes(
+    mesh: &Discretisation,
+    asm: &DispersiveQnmAssembly,
+) -> Result<DispersiveQnmSolve, String> {
+    let geo = geometry(mesh);
+    solve_qnm_nep_modes(
+        &mesh.cell_labels,
+        &asm.pml_cells,
+        &asm.config,
+        asm.nred,
+        asm.n_modes,
+        asm.f0,
+        asm.omega_0,
+        asm.region,
+        &asm.singularities,
+        &asm.phys_nep,
+        &asm.deriv_terms,
+        &asm.saddle_nep,
+        &asm.red,
+        &asm.eps_static_re,
+        &asm.eps_static_im,
+        None,
+        &asm.domain_dispersions,
+        asm.is_non_symmetric,
+        |x_full, probe| eval_field_at_probe(mesh, &asm.ned, &geo, &asm.pml_cells, x_full, probe),
+    )
 }
 
 /// End-to-end dispersive QNM solver producing a standard 3D `cavity` [`SolveResult`].
@@ -1893,11 +2006,7 @@ pub fn solve_dispersive_qnm(mesh: &Discretisation, problem: &Problem) -> Result<
         }
 
         let f = mode.freq_hz;
-        let label = if mode.q_signed.is_finite() {
-            format!("mode {}: {:.6e} {:+.3e}i Hz (Q = {:.3e})", j + 1, f.re, f.im, mode.q_signed)
-        } else {
-            format!("mode {}: {:.6} GHz", j + 1, f.re / 1e9)
-        };
+        let label = format_qnm_mode_label(j, mode);
         solutions.push(Solution {
             label,
             fields,

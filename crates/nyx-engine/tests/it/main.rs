@@ -44,6 +44,7 @@ mod hp_phase7_bloch_gate;
 mod hp_phase7_dfs_gate;
 mod hp_phase7_driven_gate;
 mod hp_phase7_piezo_gate;
+mod hp_phase7_qnm_gate;
 mod hp_phase7_static_gate;
 mod import_gds;
 mod import_plc;
