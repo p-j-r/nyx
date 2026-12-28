@@ -1501,6 +1501,790 @@ pub fn assemble_h1_elastic_3d(
     })
 }
 
+/// Coupled 3D linear piezoelectric finite-element matrices returned by [`assemble_h1_piezo_3d`].
+///
+/// Displacement DOFs are interleaved `[3 * d + comp]` (`comp in 0..3`, size `3 * dof_map.n_dofs`),
+/// matching [`assemble_h1_elastic_3d`]; electric-potential DOFs use scalar order `d` (size
+/// `dof_map.n_dofs`). Sign convention matches `nyx-sms::piezo_asm`:
+/// - `k_uu = +\int B_u^T C^E B_u \, dV` (symmetric positive semi-definite on `mech_active` cells),
+/// - `k_up = +\int B_u^T e^T (\nabla \phi) \, dV` (rectangular `(3 * n1) x n1`, on `mech_active && elec_active` cells),
+/// - `k_pp = +\int (\nabla N_a)^T \varepsilon^S (\nabla N_b) \, dV` (positive semi-definite on `elec_active` cells;
+///   negated when forming the monolithic saddle-point matrix `[[K_uu, K_up], [K_up^T, -K_pp]]`),
+/// - `m_uu = +\int \rho N_a N_b \, dV` (block-diagonal across components, on `mech_active` cells).
+pub struct H1PiezoMats3D {
+    pub k_uu: Csr,
+    pub k_up: Csr,
+    pub k_pp: Csr,
+    pub m_uu: Csr,
+}
+
+/// Deterministic work-aware parallel 4-matrix assembler for 3D high-order piezoelectric CSR outputs.
+/// Partition count depends purely on `(nc, work_hint)` (never on thread count) so ADR-11 0-ULP
+/// determinism across `NYX_THREADS` is preserved.
+fn assemble_piezo_parallel_hp<F>(
+    nc: usize,
+    work_hint: usize,
+    n_u: usize,
+    n_p: usize,
+    f: F,
+) -> H1PiezoMats3D
+where
+    F: Fn(std::ops::Range<usize>, &mut Coo, &mut Coo, &mut Coo, &mut Coo) + Sync,
+{
+    let nt = crate::par::threads_up_to(16);
+    let nparts = hp_assembly_nparts(nc, work_hint);
+    let chunk = nc.div_ceil(nparts).max(1);
+    let _stage = crate::progress::stage(format!(
+        "assembling coupled hp piezo element matrices ({nc} cells, {nparts} parts, {nt} threads)"
+    ));
+    let mut tl = std::time::Instant::now();
+    let build_part = |t: usize| -> (Csr, Csr, Csr, Csr) {
+        let (c0, c1) = ((t * chunk).min(nc), ((t + 1) * chunk).min(nc));
+        if c0 >= c1 {
+            return (
+                Csr::zeros(n_u, n_u),
+                Csr::zeros(n_u, n_p),
+                Csr::zeros(n_p, n_p),
+                Csr::zeros(n_u, n_u),
+            );
+        }
+        let sub = hp_sub_batch(c0, c1, work_hint, nc);
+        let mut acc: Option<(Csr, Csr, Csr, Csr)> = None;
+        let mut s0 = c0;
+        loop {
+            let s1 = (s0 + sub).min(c1);
+            let mut coo_uu = Coo::new(n_u, n_u);
+            let mut coo_up = Coo::new(n_u, n_p);
+            let mut coo_pp = Coo::new(n_p, n_p);
+            let mut coo_m = Coo::new(n_u, n_u);
+            f(s0..s1, &mut coo_uu, &mut coo_up, &mut coo_pp, &mut coo_m);
+            let p_uu = coo_uu.to_csr();
+            drop(coo_uu);
+            let p_up = coo_up.to_csr();
+            drop(coo_up);
+            let p_pp = coo_pp.to_csr();
+            drop(coo_pp);
+            let p_m = coo_m.to_csr();
+            drop(coo_m);
+            acc = Some(match acc {
+                None => (p_uu, p_up, p_pp, p_m),
+                Some((auu, aup, app, am)) => (
+                    auu.add_scaled(&p_uu, 1.0),
+                    aup.add_scaled(&p_up, 1.0),
+                    app.add_scaled(&p_pp, 1.0),
+                    am.add_scaled(&p_m, 1.0),
+                ),
+            });
+            if s1 >= c1 {
+                break;
+            }
+            s0 = s1;
+        }
+        acc.unwrap()
+    };
+    let parts: Vec<(Csr, Csr, Csr, Csr)> =
+        crate::par::chunk_map(nparts, nt > 1 && nparts > 1, build_part);
+    crate::progress::lap_since(
+        &mut tl,
+        "    assembly: fused hp piezo element loops and per-thread CSR",
+    );
+    let mut p_uu = Vec::with_capacity(parts.len());
+    let mut p_up = Vec::with_capacity(parts.len());
+    let mut p_pp = Vec::with_capacity(parts.len());
+    let mut p_m = Vec::with_capacity(parts.len());
+    for (uu, up, pp, m) in parts {
+        p_uu.push(uu);
+        p_up.push(up);
+        p_pp.push(pp);
+        p_m.push(m);
+    }
+    let out = H1PiezoMats3D {
+        k_uu: Csr::sum_all(p_uu),
+        k_up: Csr::sum_all(p_up),
+        k_pp: Csr::sum_all(p_pp),
+        m_uu: Csr::sum_all(p_m),
+    };
+    crate::progress::lap_since(&mut tl, "    assembly: merge");
+    out
+}
+
+/// Assembles coupled 3D linear piezoelectric finite-element matrices `(k_uu, k_up, k_pp, m_uu)`
+/// on a 3D [`MixedDiscretisation`] with uniform or variable [`CellOrders`].
+///
+/// Uses `nyx`'s **solver Voigt order** `[xx, yy, zz, xy, yz, xz]` with engineering shear strains.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_h1_piezo_3d(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    c_voigt: &[[[f64; 6]; 6]],
+    e_mat: &[[[f64; 6]; 3]],
+    eps_s: &[[[f64; 3]; 3]],
+    rho: &[f64],
+    mech_active: &[bool],
+    elec_active: &[bool],
+) -> H1PiezoMats3D {
+    assert_eq!(mesh.dim, 3, "assemble_h1_piezo_3d requires a 3D mesh");
+    assert_eq!(
+        dof_map.space,
+        HpSpace::H1,
+        "assemble_h1_piezo_3d requires HpSpace::H1 dofmap"
+    );
+    let nc = mesh.n_cells();
+    assert_eq!(
+        c_voigt.len(),
+        nc,
+        "c_voigt length must equal mesh.n_cells()"
+    );
+    assert_eq!(e_mat.len(), nc, "e_mat length must equal mesh.n_cells()");
+    assert_eq!(eps_s.len(), nc, "eps_s length must equal mesh.n_cells()");
+    assert_eq!(rho.len(), nc, "rho length must equal mesh.n_cells()");
+    assert_eq!(
+        mech_active.len(),
+        nc,
+        "mech_active length must equal mesh.n_cells()"
+    );
+    assert_eq!(
+        elec_active.len(),
+        nc,
+        "elec_active length must equal mesh.n_cells()"
+    );
+    for c in 0..nc {
+        if elec_active[c] {
+            assert!(
+                is_sym_3x3(&eps_s[c], 3),
+                "assemble_h1_piezo_3d requires symmetric eps_s[{c}]"
+            );
+        }
+    }
+
+    let n_p = dof_map.n_dofs;
+    let n_u = 3 * n_p;
+
+    let (slots, affine_keys, quad_keys) = plan_cell_caches(mesh, dof_map);
+    let affine_cache: Vec<H1RefBlocks> =
+        crate::par::chunk_map(affine_keys.len(), affine_keys.len() > 1, |i| {
+            H1RefBlocks::compute(&affine_keys[i])
+        });
+    let quad_cache: Vec<H1QuadEval> =
+        crate::par::chunk_map(quad_keys.len(), quad_keys.len() > 1, |i| {
+            H1QuadEval::compute(&quad_keys[i])
+        });
+    let work_hint = hp_work_hint(&slots, dof_map, 4);
+
+    assemble_piezo_parallel_hp(
+        nc,
+        work_hint,
+        n_u,
+        n_p,
+        |range, coo_uu, coo_up, coo_pp, coo_m| {
+            let mut sn = Vec::new();
+            let mut sdn = Vec::new();
+            let mut det_w_buf: Vec<f64> = Vec::new();
+            let mut g_buf: Vec<f64> = Vec::new();
+            let mut gw_buf: Vec<f64> = Vec::new();
+            let mut s_blk: Vec<f64> = Vec::new();
+            let mut ke_uu = Vec::new();
+            let mut ke_up = Vec::new();
+            let mut ke_pp = Vec::new();
+            let mut me_s = Vec::new();
+            let mut el_dofs = Vec::new();
+            let mut comp_dofs = [Vec::new(), Vec::new(), Vec::new()];
+
+            for c in range {
+                let m_act = mech_active[c];
+                let e_act = elec_active[c];
+                if !m_act && !e_act {
+                    continue;
+                }
+                let cv = &c_voigt[c];
+                let ev = &e_mat[c];
+                let eps = &eps_s[c];
+                let rho_c = rho[c];
+                let has_e = m_act && e_act && ev.iter().flatten().any(|&v| v != 0.0);
+                let has_k_uu = m_act && *cv != [[0.0; 6]; 6];
+                let has_m_uu = m_act && rho_c != 0.0;
+                let has_k_pp = e_act && !is_zero_3x3(eps);
+                if !has_k_uu && !has_m_uu && !has_e && !has_k_pp {
+                    continue;
+                }
+
+                let iso = IsoparametricCell::from_mesh(mesh, c);
+                let s_dofs = dof_map.cell_dofs(c);
+                let nloc = s_dofs.len();
+                let nn = nloc * nloc;
+                let nd = 3 * nloc;
+
+                if has_k_uu || has_m_uu || has_e {
+                    el_dofs.clear();
+                    el_dofs.reserve(nd);
+                    for k in 0..3 {
+                        comp_dofs[k].clear();
+                        comp_dofs[k].reserve(nloc);
+                    }
+                    for &d in s_dofs {
+                        let b0 = 3 * d;
+                        el_dofs.push(b0);
+                        el_dofs.push(b0 + 1);
+                        el_dofs.push(b0 + 2);
+                        comp_dofs[0].push(b0);
+                        comp_dofs[1].push(b0 + 1);
+                        comp_dofs[2].push(b0 + 2);
+                    }
+                }
+                if has_k_uu {
+                    ke_uu.clear();
+                    ke_uu.resize(nd * nd, 0.0);
+                }
+                if has_e {
+                    ke_up.clear();
+                    ke_up.resize(nd * nloc, 0.0);
+                }
+                if has_k_pp {
+                    ke_pp.clear();
+                    ke_pp.resize(nn, 0.0);
+                }
+                if has_m_uu {
+                    me_s.clear();
+                    me_s.resize(nn, 0.0);
+                }
+                let sym_c = is_sym_6x6(cv);
+
+                match slots[c] {
+                    CellSlot::Affine(idx) => {
+                        let rb = &affine_cache[idx];
+                        debug_assert_eq!(rb.nloc, nloc);
+                        let jac = iso.eval_into(&cell_ref_center(iso.cell_type), &mut sn, &mut sdn);
+                        let abs_det = jac.det.abs();
+                        let g = &jac.j_inv_t;
+
+                        if has_m_uu {
+                            let wm = rho_c * abs_det;
+                            for a in 0..nn {
+                                me_s[a] = wm * rb.m_ref[a];
+                            }
+                        }
+
+                        if has_k_uu {
+                            let mut c_tilde = [[[[0.0_f64; 3]; 3]; 3]; 3];
+                            for i in 0..3 {
+                                let mut tmp = [[[0.0_f64; 3]; 3]; 3];
+                                for k in 0..3 {
+                                    let vr = VOIGT_IDX[i][k];
+                                    for j in 0..3 {
+                                        for beta in 0..3 {
+                                            let mut s = 0.0;
+                                            for l in 0..3 {
+                                                s += cv[vr][VOIGT_IDX[j][l]] * g[l][beta];
+                                            }
+                                            tmp[k][j][beta] = s;
+                                        }
+                                    }
+                                }
+                                for j in 0..3 {
+                                    for alpha in 0..3 {
+                                        for beta in 0..3 {
+                                            let mut s = 0.0;
+                                            for k in 0..3 {
+                                                s += g[k][alpha] * tmp[k][j][beta];
+                                            }
+                                            c_tilde[i][j][alpha][beta] = abs_det * s;
+                                        }
+                                    }
+                                }
+                            }
+                            for (p, &(alpha, beta)) in SYM_PAIRS_3D.iter().enumerate() {
+                                let blk = &rb.k_blocks[p * nn..(p + 1) * nn];
+                                if alpha == beta {
+                                    let mut t = [[0.0_f64; 3]; 3];
+                                    let mut any_nz = false;
+                                    for i in 0..3 {
+                                        for j in 0..3 {
+                                            let v = c_tilde[i][j][alpha][alpha];
+                                            t[i][j] = v;
+                                            any_nz |= v != 0.0;
+                                        }
+                                    }
+                                    if !any_nz {
+                                        continue;
+                                    }
+                                    for a in 0..nloc {
+                                        let b_start = if sym_c { a } else { 0 };
+                                        let ra = 3 * a;
+                                        for b in b_start..nloc {
+                                            let rab = blk[a * nloc + b];
+                                            let rb_idx = 3 * b;
+                                            for i in 0..3 {
+                                                let row = (ra + i) * nd + rb_idx;
+                                                ke_uu[row] += t[i][0] * rab;
+                                                ke_uu[row + 1] += t[i][1] * rab;
+                                                ke_uu[row + 2] += t[i][2] * rab;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let mut t1 = [[0.0_f64; 3]; 3];
+                                    let mut t2 = [[0.0_f64; 3]; 3];
+                                    let mut any_nz = false;
+                                    for i in 0..3 {
+                                        for j in 0..3 {
+                                            let v1 = c_tilde[i][j][alpha][beta];
+                                            let v2 = c_tilde[i][j][beta][alpha];
+                                            t1[i][j] = v1;
+                                            t2[i][j] = v2;
+                                            any_nz |= v1 != 0.0 || v2 != 0.0;
+                                        }
+                                    }
+                                    if !any_nz {
+                                        continue;
+                                    }
+                                    for a in 0..nloc {
+                                        let b_start = if sym_c { a } else { 0 };
+                                        let ra = 3 * a;
+                                        for b in b_start..nloc {
+                                            let r1 = blk[a * nloc + b];
+                                            let r2 = blk[b * nloc + a];
+                                            let rb_idx = 3 * b;
+                                            for i in 0..3 {
+                                                let row = (ra + i) * nd + rb_idx;
+                                                ke_uu[row] += t1[i][0] * r1 + t2[i][0] * r2;
+                                                ke_uu[row + 1] += t1[i][1] * r1 + t2[i][1] * r2;
+                                                ke_uu[row + 2] += t1[i][2] * r1 + t2[i][2] * r2;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if sym_c {
+                                for a in 0..nloc {
+                                    for b in (a + 1)..nloc {
+                                        for i in 0..3 {
+                                            for j in 0..3 {
+                                                ke_uu[(3 * b + j) * nd + (3 * a + i)] =
+                                                    ke_uu[(3 * a + i) * nd + (3 * b + j)];
+                                            }
+                                        }
+                                    }
+                                    for i in 0..3 {
+                                        for j in (i + 1)..3 {
+                                            ke_uu[(3 * a + j) * nd + (3 * a + i)] =
+                                                ke_uu[(3 * a + i) * nd + (3 * a + j)];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if has_e {
+                            // e_tilde[i][alpha][beta] = |det J| sum_{k, p} G[k][alpha] e[p][VOIGT[i][k]] G[p][beta]
+                            let mut e_tilde = [[[0.0_f64; 3]; 3]; 3];
+                            for i in 0..3 {
+                                let mut tmp = [[0.0_f64; 3]; 3];
+                                for k in 0..3 {
+                                    let vr = VOIGT_IDX[i][k];
+                                    for beta in 0..3 {
+                                        let mut s = 0.0;
+                                        for p_dir in 0..3 {
+                                            s += ev[p_dir][vr] * g[p_dir][beta];
+                                        }
+                                        tmp[k][beta] = s;
+                                    }
+                                }
+                                for alpha in 0..3 {
+                                    for beta in 0..3 {
+                                        let mut s = 0.0;
+                                        for k in 0..3 {
+                                            s += g[k][alpha] * tmp[k][beta];
+                                        }
+                                        e_tilde[i][alpha][beta] = abs_det * s;
+                                    }
+                                }
+                            }
+                            for (p, &(alpha, beta)) in SYM_PAIRS_3D.iter().enumerate() {
+                                let blk = &rb.k_blocks[p * nn..(p + 1) * nn];
+                                if alpha == beta {
+                                    let v = [
+                                        e_tilde[0][alpha][alpha],
+                                        e_tilde[1][alpha][alpha],
+                                        e_tilde[2][alpha][alpha],
+                                    ];
+                                    if v == [0.0; 3] {
+                                        continue;
+                                    }
+                                    for a in 0..nloc {
+                                        let s_row = a * nloc;
+                                        let r0 = (3 * a) * nloc;
+                                        let r1 = r0 + nloc;
+                                        let r2 = r1 + nloc;
+                                        for b in 0..nloc {
+                                            let rab = blk[s_row + b];
+                                            ke_up[r0 + b] += v[0] * rab;
+                                            ke_up[r1 + b] += v[1] * rab;
+                                            ke_up[r2 + b] += v[2] * rab;
+                                        }
+                                    }
+                                } else {
+                                    let v1 = [
+                                        e_tilde[0][alpha][beta],
+                                        e_tilde[1][alpha][beta],
+                                        e_tilde[2][alpha][beta],
+                                    ];
+                                    let v2 = [
+                                        e_tilde[0][beta][alpha],
+                                        e_tilde[1][beta][alpha],
+                                        e_tilde[2][beta][alpha],
+                                    ];
+                                    if v1 == [0.0; 3] && v2 == [0.0; 3] {
+                                        continue;
+                                    }
+                                    for a in 0..nloc {
+                                        let s_row = a * nloc;
+                                        let r0 = (3 * a) * nloc;
+                                        let r1 = r0 + nloc;
+                                        let r2 = r1 + nloc;
+                                        for b in 0..nloc {
+                                            let rab = blk[s_row + b];
+                                            let rba = blk[b * nloc + a];
+                                            ke_up[r0 + b] += v1[0] * rab + v2[0] * rba;
+                                            ke_up[r1 + b] += v1[1] * rab + v2[1] * rba;
+                                            ke_up[r2 + b] += v1[2] * rab + v2[2] * rba;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if has_k_pp {
+                            for (p, &(alpha, beta)) in SYM_PAIRS_3D.iter().enumerate() {
+                                let mut acc = 0.0;
+                                for i in 0..3 {
+                                    let ga = g[i][alpha];
+                                    let mut row = 0.0;
+                                    for j in 0..3 {
+                                        row += eps[i][j] * g[j][beta];
+                                    }
+                                    acc += ga * row;
+                                }
+                                let cf = abs_det * acc;
+                                if cf == 0.0 {
+                                    continue;
+                                }
+                                let blk = &rb.k_blocks[p * nn..(p + 1) * nn];
+                                if alpha == beta {
+                                    for a in 0..nloc {
+                                        let row = a * nloc;
+                                        for b in a..nloc {
+                                            ke_pp[row + b] += cf * blk[row + b];
+                                        }
+                                    }
+                                } else {
+                                    for a in 0..nloc {
+                                        let row = a * nloc;
+                                        for b in a..nloc {
+                                            ke_pp[row + b] +=
+                                                cf * (blk[row + b] + blk[b * nloc + a]);
+                                        }
+                                    }
+                                }
+                            }
+                            mirror_upper(&mut ke_pp, nloc);
+                        }
+                    }
+                    CellSlot::Quad(idx) => {
+                        let qe = &quad_cache[idx];
+                        debug_assert_eq!(qe.nloc, nloc);
+                        let nq = qe.pts.len();
+                        let nq_nloc = nq * nloc;
+
+                        det_w_buf.resize(nq, 0.0);
+                        g_buf.resize(3 * nq_nloc, 0.0);
+                        gw_buf.resize(nq_nloc, 0.0);
+                        s_blk.resize(nn, 0.0);
+
+                        let (g0, g12) = g_buf.split_at_mut(nq_nloc);
+                        let (g1, g2) = g12.split_at_mut(nq_nloc);
+                        for (q, (xi, &wq)) in qe.pts.iter().zip(&qe.w).enumerate() {
+                            let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                            let base = q * nloc;
+                            det_w_buf[q] = wq * jac.det.abs();
+                            for a in 0..nloc {
+                                let ga = jac.map_grad(qe.grads[base + a]);
+                                g0[base + a] = ga[0];
+                                g1[base + a] = ga[1];
+                                g2[base + a] = ga[2];
+                            }
+                        }
+
+                        if has_m_uu {
+                            for (q, &dw) in det_w_buf.iter().enumerate() {
+                                let base = q * nloc;
+                                let wm = dw * rho_c;
+                                let src = &qe.vals[base..base + nloc];
+                                let dst = &mut gw_buf[base..base + nloc];
+                                for a in 0..nloc {
+                                    dst[a] = wm * src[a];
+                                }
+                            }
+                            let v_t =
+                                MatRef::from_column_major_slice(&qe.vals[..nq_nloc], nloc, nq);
+                            let vw_t =
+                                MatRef::from_column_major_slice(&gw_buf[..nq_nloc], nloc, nq);
+                            let me_mat =
+                                MatMut::from_column_major_slice_mut(&mut me_s[..nn], nloc, nloc);
+                            faer::linalg::matmul::matmul(
+                                me_mat,
+                                Accum::Replace,
+                                v_t,
+                                vw_t.transpose(),
+                                1.0_f64,
+                                Par::Seq,
+                            );
+                            mirror_upper(&mut me_s, nloc);
+                        }
+
+                        let mut c4 = [[[[0.0_f64; 3]; 3]; 3]; 3];
+                        if has_k_uu {
+                            for i in 0..3 {
+                                for j in 0..3 {
+                                    for alpha in 0..3 {
+                                        let vr = VOIGT_IDX[i][alpha];
+                                        for beta in 0..3 {
+                                            c4[i][j][alpha][beta] = cv[vr][VOIGT_IDX[j][beta]];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut e4 = [[[0.0_f64; 3]; 3]; 3];
+                        if has_e {
+                            for i in 0..3 {
+                                for alpha in 0..3 {
+                                    let vr = VOIGT_IDX[i][alpha];
+                                    for beta in 0..3 {
+                                        e4[i][alpha][beta] = ev[beta][vr];
+                                    }
+                                }
+                            }
+                        }
+
+                        let g_slices: [&[f64]; 3] = [g0, g1, g2];
+                        for alpha in 0..3 {
+                            let mut alpha_used = false;
+                            for beta in alpha..3 {
+                                if has_k_uu {
+                                    for i in 0..3 {
+                                        for j in 0..3 {
+                                            alpha_used |= c4[i][j][alpha][beta] != 0.0
+                                                || (beta != alpha && c4[i][j][beta][alpha] != 0.0);
+                                        }
+                                    }
+                                }
+                                if has_e {
+                                    for i in 0..3 {
+                                        alpha_used |= e4[i][alpha][beta] != 0.0
+                                            || (beta != alpha && e4[i][beta][alpha] != 0.0);
+                                    }
+                                }
+                                if has_k_pp {
+                                    alpha_used |= eps[alpha][beta] != 0.0;
+                                }
+                            }
+                            if !alpha_used {
+                                continue;
+                            }
+                            let ga_slice = g_slices[alpha];
+                            for (q, &dw) in det_w_buf.iter().enumerate() {
+                                let base = q * nloc;
+                                let src = &ga_slice[base..base + nloc];
+                                let dst = &mut gw_buf[base..base + nloc];
+                                for a in 0..nloc {
+                                    dst[a] = dw * src[a];
+                                }
+                            }
+                            let gaw_t =
+                                MatRef::from_column_major_slice(&gw_buf[..nq_nloc], nloc, nq);
+
+                            for beta in alpha..3 {
+                                let mut t1 = [[0.0_f64; 3]; 3];
+                                let mut t2 = [[0.0_f64; 3]; 3];
+                                let mut need_uu = false;
+                                if has_k_uu {
+                                    for i in 0..3 {
+                                        for j in 0..3 {
+                                            let v1 = c4[i][j][alpha][beta];
+                                            t1[i][j] = v1;
+                                            if alpha == beta {
+                                                need_uu |= v1 != 0.0;
+                                            } else {
+                                                let v2 = c4[i][j][beta][alpha];
+                                                t2[i][j] = v2;
+                                                need_uu |= v1 != 0.0 || v2 != 0.0;
+                                            }
+                                        }
+                                    }
+                                }
+                                let e1 =
+                                    [e4[0][alpha][beta], e4[1][alpha][beta], e4[2][alpha][beta]];
+                                let e2 =
+                                    [e4[0][beta][alpha], e4[1][beta][alpha], e4[2][beta][alpha]];
+                                let need_up =
+                                    has_e && (e1 != [0.0; 3] || (alpha != beta && e2 != [0.0; 3]));
+                                let need_pp = has_k_pp && eps[alpha][beta] != 0.0;
+                                if !need_uu && !need_up && !need_pp {
+                                    continue;
+                                }
+
+                                let gb_t = MatRef::from_column_major_slice(
+                                    &g_slices[beta][..nq_nloc],
+                                    nloc,
+                                    nq,
+                                );
+                                let s_mat = MatMut::from_column_major_slice_mut(
+                                    &mut s_blk[..nn],
+                                    nloc,
+                                    nloc,
+                                );
+                                faer::linalg::matmul::matmul(
+                                    s_mat,
+                                    Accum::Replace,
+                                    gb_t,
+                                    gaw_t.transpose(),
+                                    1.0_f64,
+                                    Par::Seq,
+                                );
+
+                                if need_uu {
+                                    if alpha == beta {
+                                        for a in 0..nloc {
+                                            let b_start = if sym_c { a } else { 0 };
+                                            let ra = 3 * a;
+                                            let s_row = a * nloc;
+                                            for b in b_start..nloc {
+                                                let rab = s_blk[s_row + b];
+                                                let rb_idx = 3 * b;
+                                                for i in 0..3 {
+                                                    let row = (ra + i) * nd + rb_idx;
+                                                    ke_uu[row] += t1[i][0] * rab;
+                                                    ke_uu[row + 1] += t1[i][1] * rab;
+                                                    ke_uu[row + 2] += t1[i][2] * rab;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        for a in 0..nloc {
+                                            let b_start = if sym_c { a } else { 0 };
+                                            let ra = 3 * a;
+                                            let s_row = a * nloc;
+                                            for b in b_start..nloc {
+                                                let r1 = s_blk[s_row + b];
+                                                let r2 = s_blk[b * nloc + a];
+                                                let rb_idx = 3 * b;
+                                                for i in 0..3 {
+                                                    let row = (ra + i) * nd + rb_idx;
+                                                    ke_uu[row] += t1[i][0] * r1 + t2[i][0] * r2;
+                                                    ke_uu[row + 1] += t1[i][1] * r1 + t2[i][1] * r2;
+                                                    ke_uu[row + 2] += t1[i][2] * r1 + t2[i][2] * r2;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if need_up {
+                                    if alpha == beta {
+                                        for a in 0..nloc {
+                                            let s_row = a * nloc;
+                                            let r0 = (3 * a) * nloc;
+                                            let r1 = r0 + nloc;
+                                            let r2 = r1 + nloc;
+                                            for b in 0..nloc {
+                                                let rab = s_blk[s_row + b];
+                                                ke_up[r0 + b] += e1[0] * rab;
+                                                ke_up[r1 + b] += e1[1] * rab;
+                                                ke_up[r2 + b] += e1[2] * rab;
+                                            }
+                                        }
+                                    } else {
+                                        for a in 0..nloc {
+                                            let s_row = a * nloc;
+                                            let r0 = (3 * a) * nloc;
+                                            let r1 = r0 + nloc;
+                                            let r2 = r1 + nloc;
+                                            for b in 0..nloc {
+                                                let r1v = s_blk[s_row + b];
+                                                let r2v = s_blk[b * nloc + a];
+                                                ke_up[r0 + b] += e1[0] * r1v + e2[0] * r2v;
+                                                ke_up[r1 + b] += e1[1] * r1v + e2[1] * r2v;
+                                                ke_up[r2 + b] += e1[2] * r1v + e2[2] * r2v;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if need_pp {
+                                    let cf = eps[alpha][beta];
+                                    if alpha == beta {
+                                        for a in 0..nloc {
+                                            let row = a * nloc;
+                                            for b in a..nloc {
+                                                ke_pp[row + b] += cf * s_blk[row + b];
+                                            }
+                                        }
+                                    } else {
+                                        for a in 0..nloc {
+                                            let row = a * nloc;
+                                            for b in a..nloc {
+                                                ke_pp[row + b] +=
+                                                    cf * (s_blk[row + b] + s_blk[b * nloc + a]);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if has_k_uu && sym_c {
+                            for a in 0..nloc {
+                                for b in (a + 1)..nloc {
+                                    for i in 0..3 {
+                                        for j in 0..3 {
+                                            ke_uu[(3 * b + j) * nd + (3 * a + i)] =
+                                                ke_uu[(3 * a + i) * nd + (3 * b + j)];
+                                        }
+                                    }
+                                }
+                                for i in 0..3 {
+                                    for j in (i + 1)..3 {
+                                        ke_uu[(3 * a + j) * nd + (3 * a + i)] =
+                                            ke_uu[(3 * a + i) * nd + (3 * a + j)];
+                                    }
+                                }
+                            }
+                        }
+                        if has_k_pp {
+                            mirror_upper(&mut ke_pp, nloc);
+                        }
+                    }
+                }
+
+                if has_k_uu {
+                    coo_uu.push_block(&el_dofs, &el_dofs, &ke_uu);
+                }
+                if has_e {
+                    coo_up.push_block(&el_dofs, s_dofs, &ke_up);
+                }
+                if has_k_pp {
+                    coo_pp.push_block(s_dofs, s_dofs, &ke_pp);
+                }
+                if has_m_uu {
+                    for cd in &comp_dofs {
+                        coo_m.push_block(cd, cd, &me_s);
+                    }
+                }
+            }
+        },
+    )
+}
+
 /// Caps per-thread `(nloc, 3 * q_block)` vector buffer size at ~4 MiB (8 MiB for `v_buf + vw_buf`)
 /// so peak scratch memory stays flat at `p = 6, 8`.
 const MAX_HCURL_VBUF_LEN: usize = 512 * 1024;
@@ -4523,5 +5307,161 @@ mod tests {
         assert_eq!(z0.nnz(), 0);
         assert_eq!(z1.nnz(), 0);
         assert_eq!(z2.nnz(), 0);
+    }
+
+    #[test]
+    fn assemble_h1_piezo_3d_matches_elastic_scalar_aniso_and_direct_quad() {
+        let c_hex = crate::material::stiffness_global(
+            &crate::material::Stiffness::Hexagonal {
+                c11: 410e9,
+                c12: 149e9,
+                c13: 99e9,
+                c33: 389e9,
+                c44: 125e9,
+            },
+            [17.0, -23.0, 31.0],
+        );
+        let e_aln = [
+            [0.0, 0.0, 0.0, 0.0, -0.48, 0.0],
+            [0.0, 0.0, 0.0, -0.48, 0.0, 0.0],
+            [-0.58, -0.58, 1.55, 0.0, 0.0, 0.0],
+        ];
+        let e_rot = crate::material::piezo_e_global(&e_aln, [17.0, -23.0, 31.0]);
+        let eps_r = crate::material::tensor_global(
+            &crate::material::Tensor::Diagonal {
+                x: 9.0,
+                y: 9.5,
+                z: 10.7,
+            },
+            [17.0, -23.0, 31.0],
+        );
+        let eps0 = crate::material::coupled::EPSILON_0;
+        let mut eps_abs = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                eps_abs[i][j] = eps0 * eps_r[i][j];
+            }
+        }
+        let rho = 3260.0;
+
+        for ct in [CellType::Tet, CellType::Prism, CellType::Hex] {
+            for curved in [false, true] {
+                let md = single_cell_mesh(ct, false, curved);
+                for p in [3u8, 4] {
+                    let dm = HpDofMap::uniform(&md, HpSpace::H1, p);
+                    let pm = assemble_h1_piezo_3d(
+                        &md,
+                        &dm,
+                        &[c_hex],
+                        &[e_rot],
+                        &[eps_abs],
+                        &[rho],
+                        &[true],
+                        &[true],
+                    );
+                    let (k_el, m_el) = assemble_h1_elastic_3d(&md, &dm, &[c_hex], &[rho]);
+                    let (k_sc, _) = assemble_h1_scalar_aniso(&md, &dm, &[eps_abs], &[0.0]);
+
+                    let uu_rel = csr_max_diff(&pm.k_uu, &k_el) / csr_inf_norm(&k_el).max(1.0);
+                    let m_rel = csr_max_diff(&pm.m_uu, &m_el) / csr_inf_norm(&m_el).max(1.0);
+                    let pp_rel = csr_max_diff(&pm.k_pp, &k_sc) / csr_inf_norm(&k_sc).max(1.0);
+                    assert!(
+                        uu_rel < 1e-13,
+                        "{ct:?} curved={curved} p={p} k_uu rel diff {uu_rel:e}"
+                    );
+                    assert!(
+                        m_rel < 1e-13,
+                        "{ct:?} curved={curved} p={p} m_uu rel diff {m_rel:e}"
+                    );
+                    assert!(
+                        pp_rel < 1e-13,
+                        "{ct:?} curved={curved} p={p} k_pp rel diff {pp_rel:e}"
+                    );
+
+                    // Direct quadrature reference for K_up = \int B_u^T e^T (\nabla N_b) dV.
+                    let iso = IsoparametricCell::from_mesh(&md, 0);
+                    let ord = dm.cell_orders(&md, 0);
+                    let orient = dm.cell_orientation(0);
+                    let q_deg = quad_degree_for(p as usize, iso.geom_order());
+                    let rule = hp_quad_rule(ct, q_deg);
+                    let s_dofs = dm.cell_dofs(0);
+                    let nloc = s_dofs.len();
+                    let mut vals = vec![0.0; nloc];
+                    let mut grads = vec![[0.0; 3]; nloc];
+                    let mut sn = Vec::new();
+                    let mut sdn = Vec::new();
+                    let mut ref_up = vec![0.0; 3 * nloc * nloc];
+                    for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                        let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                        eval_h1_into(ct, &ord, orient, *xi, &mut vals, &mut grads);
+                        let dw = wq * jac.det.abs();
+                        let pg: Vec<[f64; 3]> = grads.iter().map(|&g| jac.map_grad(g)).collect();
+                        for a in 0..nloc {
+                            for i in 0..3 {
+                                for p_dir in 0..3 {
+                                    let be_ip = (0..3)
+                                        .map(|k| pg[a][k] * e_rot[p_dir][VOIGT_IDX[i][k]])
+                                        .sum::<f64>();
+                                    for b in 0..nloc {
+                                        ref_up[(3 * a + i) * nloc + b] += dw * be_ip * pg[b][p_dir];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut coo_ref = Coo::new(3 * dm.n_dofs, dm.n_dofs);
+                    let el_dofs: Vec<usize> = s_dofs
+                        .iter()
+                        .flat_map(|&d| [3 * d, 3 * d + 1, 3 * d + 2])
+                        .collect();
+                    coo_ref.push_block(&el_dofs, s_dofs, &ref_up);
+                    let up_ref = coo_ref.to_csr();
+                    let up_rel = csr_max_diff(&pm.k_up, &up_ref) / csr_inf_norm(&up_ref).max(1.0);
+                    assert!(
+                        up_rel < 1e-13,
+                        "{ct:?} curved={curved} p={p} k_up rel diff {up_rel:e}"
+                    );
+
+                    // Verify K_pu == K_up^T strictly.
+                    let k_pu = pm.k_up.transpose();
+                    let k_pu_t = k_pu.transpose();
+                    assert!(
+                        csr_max_diff(&pm.k_up, &k_pu_t) < 1e-14 * csr_inf_norm(&pm.k_up).max(1.0)
+                    );
+                }
+            }
+        }
+
+        // Verify mech_active / elec_active masking.
+        let md = single_cell_mesh(CellType::Hex, false, false);
+        let dm = HpDofMap::uniform(&md, HpSpace::H1, 3);
+        let diel = assemble_h1_piezo_3d(
+            &md,
+            &dm,
+            &[c_hex],
+            &[e_rot],
+            &[eps_abs],
+            &[rho],
+            &[false],
+            &[true],
+        );
+        assert_eq!(diel.k_uu.nnz(), 0);
+        assert_eq!(diel.k_up.nnz(), 0);
+        assert_eq!(diel.m_uu.nnz(), 0);
+        assert!(diel.k_pp.nnz() > 0);
+        let cond = assemble_h1_piezo_3d(
+            &md,
+            &dm,
+            &[c_hex],
+            &[e_rot],
+            &[eps_abs],
+            &[rho],
+            &[true],
+            &[false],
+        );
+        assert!(cond.k_uu.nnz() > 0);
+        assert!(cond.m_uu.nnz() > 0);
+        assert_eq!(cond.k_up.nnz(), 0);
+        assert_eq!(cond.k_pp.nnz(), 0);
     }
 }
