@@ -628,9 +628,10 @@ fn ems_hp_unsupported_studies_and_bcs_rejected_cleanly() {
         e
     };
 
-    let mut e_driven = make_box_ems("driven", json!({ "f_min": 1.0e9, "f_max": 2.0e9, "n_points": 2 }));
+    let mut e_driven =
+        make_box_ems("driven", json!({ "f_min": 1.0e9, "f_max": 2.0e9, "n_points": 2, "solver": "ams_fgmres" }));
     call(&mut e_driven, "mesh_build", json!({}));
-    assert_unsupported("ems order=4 driven", e_driven.call("solve_run", &json!({})).unwrap_err());
+    assert_unsupported("ems order=4 driven ams_fgmres", e_driven.call("solve_run", &json!({})).unwrap_err());
 
     let mut e_modes = make_box_ems("modes", json!({ "freq": 1.0e9 }));
     call(&mut e_modes, "mesh_build", json!({}));

@@ -42,6 +42,7 @@ mod hp_phase5_edge_grading_gate;
 mod hp_phase6_large_problems_gate;
 mod hp_phase7_bloch_gate;
 mod hp_phase7_dfs_gate;
+mod hp_phase7_driven_gate;
 mod hp_phase7_static_gate;
 mod import_gds;
 mod import_plc;

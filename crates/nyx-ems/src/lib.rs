@@ -33,6 +33,7 @@ pub mod floquet_port;
 pub mod heat_source;
 pub mod hp_bloch;
 pub mod hp_cavity;
+pub mod hp_driven;
 pub mod ibc;
 pub mod mixed_ops;
 pub mod modes;
@@ -1852,7 +1853,7 @@ impl Physics for Ems {
         if spec.study.kind == "planar_ie" {
             return validate_mesh_free_planar_spec(spec, mesh.first_non_finite(), mesh.dim());
         }
-        if matches!(spec.study.kind.as_str(), "cavity" | "bloch") && spec.order >= 3 {
+        if matches!(spec.study.kind.as_str(), "cavity" | "bloch" | "driven") && spec.order >= 3 {
             hp_cavity::check_ems_hp_spec(mesh.dim(), spec)?;
         } else {
             let max_order = if spec.study.kind == "dgtd" { 3 } else { 2 };
@@ -1889,7 +1890,7 @@ impl Physics for Ems {
         if spec.study.kind == "planar_ie" {
             return validate_mesh_free_planar_spec(spec, mesh.mesh().first_non_finite(), mesh.dim());
         }
-        if matches!(spec.study.kind.as_str(), "cavity" | "bloch") && spec.order >= 3 {
+        if matches!(spec.study.kind.as_str(), "cavity" | "bloch" | "driven") && spec.order >= 3 {
             hp_cavity::check_ems_hp_spec(mesh.dim(), spec)?;
         } else {
             let max_order = if spec.study.kind == "dgtd" { 3 } else { 2 };
@@ -2093,7 +2094,8 @@ pub fn run_prepared_with_planar_model(
 ) -> Result<SolveResult, Error> {
     let _installed = progress::install(progress);
     let first_line = progress.log().len();
-    if matches!(problem.study, Study::Cavity { .. } | Study::Bloch { .. }) && problem.order >= 3 {
+    if matches!(problem.study, Study::Cavity { .. } | Study::Bloch { .. } | Study::Driven { .. }) && problem.order >= 3
+    {
         hp_cavity::check_ems_hp_problem(prepared.mesh().dim(), problem)?;
     } else {
         let max_order = if matches!(problem.study, Study::Dgtd(_)) { 3 } else { 2 };
@@ -2183,6 +2185,9 @@ pub fn run_prepared_with_planar_model(
                 (res, Some(mixed))
             } else if matches!(problem.study, Study::Bloch { .. }) && problem.order >= 3 {
                 let res = hp_bloch::solve_bloch_hp(mesh, &mixed, problem).map_err(Error::from_kernel)?;
+                (res, Some(mixed))
+            } else if matches!(problem.study, Study::Driven { .. }) && problem.order >= 3 {
+                let res = hp_driven::solve_driven_hp(mesh, &mixed, problem).map_err(Error::from_kernel)?;
                 (res, Some(mixed))
             } else if use_mixed {
                 if mixed.dim == 3 && matches!(problem.study, Study::Cavity { .. } | Study::Driven { .. }) {

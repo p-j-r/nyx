@@ -59,12 +59,12 @@ pub fn is_supported_hp_order(order: u8) -> bool {
 const UNSUPPORTED_HP_BCS: [&str; 6] =
     ["surface_impedance", "sheet_2d", "lumped_jj", "lumped_port", "lumped_element", "radiation"];
 
-/// Validates a [`ProblemSpec`] targeting the high-order (`p = 3..=8`) 3D `ems` `Cavity` or `Bloch` kernel.
+/// Validates a [`ProblemSpec`] targeting the high-order (`p = 3..=8`) 3D `ems` `Cavity`, `Bloch`, or `Driven` kernel.
 pub fn check_ems_hp_spec(mesh_dim: usize, spec: &ProblemSpec) -> Result<(), Error> {
     let study = spec.study.kind.as_str();
-    if !matches!(study, "cavity" | "bloch") {
+    if !matches!(study, "cavity" | "bloch" | "driven") {
         return Err(Error::Unsupported(format!(
-            "ems high-order elements (order {}) are only supported for study='cavity' or 'bloch', not '{study}'",
+            "ems high-order elements (order {}) are only supported for study='cavity', 'bloch', or 'driven', not '{study}'",
             spec.order
         )));
     }
@@ -83,28 +83,57 @@ pub fn check_ems_hp_spec(mesh_dim: usize, spec: &ProblemSpec) -> Result<(), Erro
     if spec.study.params.get("dispersive").and_then(serde_json::Value::as_bool) == Some(true) {
         return Err(Error::Unsupported("ems dispersive QNM solver does not support order >= 3".into()));
     }
-    if spec.study.params.get("solver").and_then(serde_json::Value::as_str) == Some("ams_jd") {
-        return Err(Error::Unsupported(
-            "ems ams_jd solver only supports order 1 and 2; use solver='auto' or 'direct' for order >= 3".into(),
-        ));
-    }
-    for bc in &spec.bcs {
-        if UNSUPPORTED_HP_BCS.contains(&bc.kind.as_str()) {
-            return Err(Error::Unsupported(format!(
-                "ems high-order {study} (order {}) does not yet support '{}' boundary conditions",
-                spec.order, bc.kind
-            )));
+    if study == "driven" {
+        if let Some(solver) = spec.study.params.get("solver").and_then(serde_json::Value::as_str) {
+            if !matches!(solver, "auto" | "direct" | "lblt") {
+                return Err(Error::Unsupported(format!(
+                    "ems high-order driven (order {}) only supports solver='auto', 'direct', or 'lblt', not '{solver}'",
+                    spec.order
+                )));
+            }
+        }
+        for bc in &spec.bcs {
+            if matches!(
+                bc.kind.as_str(),
+                "surface_impedance" | "sheet_2d" | "lumped_jj" | "lumped_element" | "diffraction_port" | "floquet_port"
+            ) {
+                return Err(Error::Unsupported(format!(
+                    "ems high-order driven (order {}) does not yet support '{}' boundary conditions",
+                    spec.order, bc.kind
+                )));
+            }
+            if bc.kind == "waveport" && bc.params.get("interior").and_then(serde_json::Value::as_bool) == Some(true) {
+                return Err(Error::Unsupported(format!(
+                    "ems high-order driven (order {}) does not yet support interior=true waveports",
+                    spec.order
+                )));
+            }
+        }
+    } else {
+        if spec.study.params.get("solver").and_then(serde_json::Value::as_str) == Some("ams_jd") {
+            return Err(Error::Unsupported(
+                "ems ams_jd solver only supports order 1 and 2; use solver='auto' or 'direct' for order >= 3".into(),
+            ));
+        }
+        for bc in &spec.bcs {
+            if UNSUPPORTED_HP_BCS.contains(&bc.kind.as_str()) {
+                return Err(Error::Unsupported(format!(
+                    "ems high-order {study} (order {}) does not yet support '{}' boundary conditions",
+                    spec.order, bc.kind
+                )));
+            }
         }
     }
     Ok(())
 }
 
-/// Validates a typed [`Problem`] targeting the high-order (`p = 3..=8`) 3D `ems` `Cavity` or `Bloch` kernel.
+/// Validates a typed [`Problem`] targeting the high-order (`p = 3..=8`) 3D `ems` `Cavity`, `Bloch`, or `Driven` kernel.
 pub fn check_ems_hp_problem(mesh_dim: usize, problem: &Problem) -> Result<(), Error> {
     let study = problem.study.kind();
-    if !matches!(problem.study, Study::Cavity { .. } | Study::Bloch { .. }) {
+    let is_driven = matches!(problem.study, Study::Driven { .. });
+    if !matches!(problem.study, Study::Cavity { .. } | Study::Bloch { .. } | Study::Driven { .. }) {
         return Err(Error::Unsupported(format!(
-            "ems high-order elements (order {}) are only supported for study='cavity' or 'bloch', not '{study}'",
+            "ems high-order elements (order {}) are only supported for study='cavity', 'bloch', or 'driven', not '{study}'",
             problem.order
         )));
     }
@@ -116,7 +145,13 @@ pub fn check_ems_hp_problem(mesh_dim: usize, problem: &Problem) -> Result<(), Er
             "ems high-order {study} (order {order}) requires a 3D mesh, got {mesh_dim}D"
         )));
     }
-    if problem.cavity_solver == "ams_jd" {
+    if let Study::Driven { ref solver, .. } = problem.study {
+        if !matches!(solver.as_str(), "auto" | "direct" | "lblt") {
+            return Err(Error::Unsupported(format!(
+                "ems high-order driven (order {order}) only supports solver='auto', 'direct', or 'lblt', not '{solver}'"
+            )));
+        }
+    } else if problem.cavity_solver == "ams_jd" {
         return Err(Error::Unsupported(
             "ems ams_jd solver only supports order 1 and 2; use solver='auto' or 'direct' for order >= 3".into(),
         ));
@@ -136,17 +171,26 @@ pub fn check_ems_hp_problem(mesh_dim: usize, problem: &Problem) -> Result<(), Er
     if !problem.lumped_jj.is_empty() {
         return Err(Error::Unsupported("ems lumped_jj is not supported at order >= 3".into()));
     }
-    if !problem.lumped_ports.is_empty() {
-        return Err(Error::Unsupported("ems lumped_ports are not supported at order >= 3".into()));
-    }
     if !problem.lumped_elements.is_empty() {
         return Err(Error::Unsupported("ems lumped_elements are not supported at order >= 3".into()));
     }
-    if !problem.radiation.is_empty() {
-        return Err(Error::Unsupported("ems radiation ABC is not supported at order >= 3".into()));
-    }
     if !problem.d_omega_eps.is_empty() {
         return Err(Error::Unsupported("ems dispersive d_omega_eps is not supported at order >= 3".into()));
+    }
+    if is_driven {
+        if !problem.diffraction_ports.is_empty() {
+            return Err(Error::Unsupported("ems diffraction_port/floquet_port is not supported at order >= 3".into()));
+        }
+        if problem.waveports.iter().any(|w| w.interior) {
+            return Err(Error::Unsupported("ems interior=true waveports are not supported at order >= 3".into()));
+        }
+    } else {
+        if !problem.lumped_ports.is_empty() {
+            return Err(Error::Unsupported("ems lumped_ports are not supported at order >= 3".into()));
+        }
+        if !problem.radiation.is_empty() {
+            return Err(Error::Unsupported("ems radiation ABC is not supported at order >= 3".into()));
+        }
     }
     Ok(())
 }
