@@ -363,6 +363,177 @@ impl HpDofMap {
         }
         set.into_iter().collect()
     }
+
+    /// Returns the sorted ascending unique scalar DOF indices belonging to the hierarchical
+    /// `H¹` subspace of order `<= target_p`.
+    ///
+    /// Matches the exact basis-function loop order of `hp::h1::eval_h1_into` so that
+    /// extracting `K_p.submatrix(&sub, &sub)` reproduces the stiffness and mass matrices
+    /// assembled directly on the `target_p` mesh (up to rounding).
+    pub fn h1_subspace_scalar_dofs(&self, mesh: &MixedDiscretisation, target_p: u8) -> Vec<usize> {
+        assert_eq!(
+            self.space,
+            HpSpace::H1,
+            "h1_subspace_scalar_dofs requires HpSpace::H1 dofmap"
+        );
+        assert!(
+            (1..=MAX_HP_ORDER as u8).contains(&target_p),
+            "target_p {target_p} out of supported range 1..={MAX_HP_ORDER}"
+        );
+        assert_eq!(
+            self.spec.edge_orders.len(),
+            mesh.n_edges(),
+            "dofmap edge count must match mesh.n_edges()"
+        );
+        assert_eq!(
+            self.spec.tri_face_orders.len(),
+            mesh.n_tri_faces(),
+            "dofmap tri-face count must match mesh.n_tri_faces()"
+        );
+        assert_eq!(
+            self.spec.quad_face_orders.len(),
+            mesh.n_quad_faces(),
+            "dofmap quad-face count must match mesh.n_quad_faces()"
+        );
+        assert_eq!(
+            self.spec.cell_orders.len(),
+            mesh.n_cells(),
+            "dofmap cell count must match mesh.n_cells()"
+        );
+        if target_p == 1 {
+            return (0..self.n_vertices).collect();
+        }
+        let tp = target_p as usize;
+        let mut out = Vec::with_capacity(self.n_dofs);
+
+        // 1. Vertices (always included).
+        out.extend(0..self.n_vertices);
+
+        // 2. Edges: take the first min(pe, target_p).saturating_sub(1) bubbles per edge.
+        for e in 0..self.n_edges {
+            let pe = self.spec.edge_orders[e];
+            let take = pe.min(target_p).saturating_sub(1) as usize;
+            let start = self.edge_dof_offsets[e];
+            debug_assert_eq!(
+                self.edge_dof_offsets[e + 1] - start,
+                pe.saturating_sub(1) as usize
+            );
+            out.extend(start..start + take);
+        }
+
+        // 3. Triangular faces: exact loop order of `H1Sink::tri_bubbles`.
+        for tf in 0..self.n_tri_faces {
+            let pf = self.spec.tri_face_orders[tf] as usize;
+            let mut cur = self.tri_face_dof_offsets[tf];
+            if pf >= 3 {
+                for i in 2..pf {
+                    for j in 1..=(pf - i) {
+                        if i + j <= tp {
+                            out.push(cur);
+                        }
+                        cur += 1;
+                    }
+                }
+            }
+            debug_assert_eq!(cur, self.tri_face_dof_offsets[tf + 1]);
+        }
+
+        // 4. Quadrilateral faces: exact loop order of `H1Sink::quad_bubbles`.
+        for qf in 0..self.n_quad_faces {
+            let pf = self.spec.quad_face_orders[qf] as usize;
+            let mut cur = self.quad_face_dof_offsets[qf];
+            if pf >= 2 {
+                for i in 2..=pf {
+                    for j in 2..=pf {
+                        if i <= tp && j <= tp {
+                            out.push(cur);
+                        }
+                        cur += 1;
+                    }
+                }
+            }
+            debug_assert_eq!(cur, self.quad_face_dof_offsets[qf + 1]);
+        }
+
+        // 5. Cell interiors: exact loop order of `eval_h1_into` per cell shape.
+        for c in 0..mesh.n_cells() {
+            let pc = self.spec.cell_orders[c] as usize;
+            let ct = mesh.cell_type(c);
+            let mut cur = self.cell_interior_offsets[c];
+            match ct {
+                CellType::Tri => {
+                    if pc >= 3 {
+                        for i in 2..pc {
+                            for j in 1..=(pc - i) {
+                                if i + j <= tp {
+                                    out.push(cur);
+                                }
+                                cur += 1;
+                            }
+                        }
+                    }
+                }
+                CellType::Quad => {
+                    if pc >= 2 {
+                        for i in 2..=pc {
+                            for j in 2..=pc {
+                                if i <= tp && j <= tp {
+                                    out.push(cur);
+                                }
+                                cur += 1;
+                            }
+                        }
+                    }
+                }
+                CellType::Tet => {
+                    if pc >= 4 {
+                        for i in 2..(pc - 1) {
+                            for j in 1..=(pc - 1 - i) {
+                                for k in 1..=(pc - i - j) {
+                                    if i + j + k <= tp {
+                                        out.push(cur);
+                                    }
+                                    cur += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                CellType::Prism => {
+                    if pc >= 3 {
+                        for i in 2..pc {
+                            for j in 1..=(pc - i) {
+                                for k in 2..=pc {
+                                    if i + j <= tp && k <= tp {
+                                        out.push(cur);
+                                    }
+                                    cur += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                CellType::Hex => {
+                    if pc >= 2 {
+                        for i in 2..=pc {
+                            for j in 2..=pc {
+                                for k in 2..=pc {
+                                    if i <= tp && j <= tp && k <= tp {
+                                        out.push(cur);
+                                    }
+                                    cur += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            debug_assert_eq!(cur, self.cell_interior_offsets[c + 1]);
+        }
+
+        debug_assert!(out.windows(2).all(|w| w[0] < w[1]));
+        out
+    }
 }
 
 /// Builds a deterministic periodic vertex-key array (`vkey[v] = min_class_vertex_id`) from one or more
@@ -1879,6 +2050,94 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn h1_subspace_scalar_dofs_matches_direct_p2_and_elastic() {
+        use crate::hp::assemble::{assemble_h1_elastic_3d, assemble_h1_scalar};
+        use crate::material::isotropic_stiffness;
+
+        let max_rel_diff = |a: &Csr<f64>, b: &Csr<f64>| -> f64 {
+            assert_eq!(a.nrows(), b.nrows());
+            assert_eq!(a.ncols(), b.ncols());
+            let scale = a
+                .values()
+                .iter()
+                .chain(b.values().iter())
+                .fold(0.0_f64, |m, &v| m.max(v.abs()))
+                .max(1.0);
+            let diff = a.add_scaled(b, -1.0);
+            let max_err = diff.values().iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+            max_err / scale
+        };
+
+        // 3D mixed Hex + Prism + Tet mesh: extract p=2 (and p=1, p=3) from p=4 and p=6.
+        let md3 = mixed_3d_hex_prism_tet();
+        let nc3 = md3.n_cells();
+        let k_coeff3 = vec![1.7; nc3];
+        let m_coeff3 = vec![2.3; nc3];
+        let c_iso = isotropic_stiffness(70e9, 0.31);
+        let c_voigt = vec![c_iso; nc3];
+        let rho = vec![2700.0; nc3];
+
+        for p_hi in [4u8, 6u8] {
+            let dm_hi = HpDofMap::uniform(&md3, HpSpace::H1, p_hi);
+            let (k_hi, m_hi) = assemble_h1_scalar(&md3, &dm_hi, &k_coeff3, &m_coeff3);
+            let (ke_hi, me_hi) = assemble_h1_elastic_3d(&md3, &dm_hi, &c_voigt, &rho);
+
+            for target_p in [1u8, 2u8, 3u8] {
+                let dm_lo = HpDofMap::uniform(&md3, HpSpace::H1, target_p);
+                let sub = dm_hi.h1_subspace_scalar_dofs(&md3, target_p);
+                assert_eq!(sub.len(), dm_lo.n_dofs);
+                assert!(sub.windows(2).all(|w| w[0] < w[1]));
+
+                let (k_lo, m_lo) = assemble_h1_scalar(&md3, &dm_lo, &k_coeff3, &m_coeff3);
+                let k_sub = k_hi.submatrix(&sub, &sub);
+                let m_sub = m_hi.submatrix(&sub, &sub);
+                let ek = max_rel_diff(&k_sub, &k_lo);
+                let em = max_rel_diff(&m_sub, &m_lo);
+                assert!(
+                    ek < 1e-13 && em < 1e-13,
+                    "3D scalar p={p_hi}->{target_p}: ek={ek:.3e}, em={em:.3e}"
+                );
+
+                let mut sub_v3 = Vec::with_capacity(3 * sub.len());
+                for &d in &sub {
+                    sub_v3.push(3 * d);
+                    sub_v3.push(3 * d + 1);
+                    sub_v3.push(3 * d + 2);
+                }
+                let (ke_lo, me_lo) = assemble_h1_elastic_3d(&md3, &dm_lo, &c_voigt, &rho);
+                let ke_sub = ke_hi.submatrix(&sub_v3, &sub_v3);
+                let me_sub = me_hi.submatrix(&sub_v3, &sub_v3);
+                let eke = max_rel_diff(&ke_sub, &ke_lo);
+                let eme = max_rel_diff(&me_sub, &me_lo);
+                assert!(
+                    eke < 1e-13 && eme < 1e-13,
+                    "3D elastic p={p_hi}->{target_p}: eke={eke:.3e}, eme={eme:.3e}"
+                );
+            }
+        }
+
+        // 2D mixed Tri + Quad mesh: exercise Tri/Quad interior branches.
+        let md2 = mixed_2d_tri_quad();
+        let nc2 = md2.n_cells();
+        let k_coeff2 = vec![1.5; nc2];
+        let m_coeff2 = vec![0.9; nc2];
+        let dm2_hi = HpDofMap::uniform(&md2, HpSpace::H1, 4);
+        let (k2_hi, m2_hi) = assemble_h1_scalar(&md2, &dm2_hi, &k_coeff2, &m_coeff2);
+        for target_p in [1u8, 2u8, 3u8] {
+            let dm2_lo = HpDofMap::uniform(&md2, HpSpace::H1, target_p);
+            let sub2 = dm2_hi.h1_subspace_scalar_dofs(&md2, target_p);
+            assert_eq!(sub2.len(), dm2_lo.n_dofs);
+            let (k2_lo, m2_lo) = assemble_h1_scalar(&md2, &dm2_lo, &k_coeff2, &m_coeff2);
+            let ek = max_rel_diff(&k2_hi.submatrix(&sub2, &sub2), &k2_lo);
+            let em = max_rel_diff(&m2_hi.submatrix(&sub2, &sub2), &m2_lo);
+            assert!(
+                ek < 1e-13 && em < 1e-13,
+                "2D scalar p=4->{target_p}: ek={ek:.3e}, em={em:.3e}"
+            );
         }
     }
 }

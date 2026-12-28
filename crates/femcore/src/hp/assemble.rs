@@ -149,17 +149,21 @@ fn hp_assembly_nparts(nc: usize, work_hint: usize) -> usize {
 
 fn hp_work_hint(slots: &[CellSlot], dof_map: &HpDofMap, scale: usize) -> usize {
     let nc = slots.len();
-    let mut n_quad_cells = 0usize;
     let mut max_nloc = 0usize;
-    for (c, slot) in slots.iter().enumerate() {
-        if matches!(slot, CellSlot::Quad(_)) {
-            n_quad_cells += 1;
-        }
+    for c in 0..nc {
         max_nloc = max_nloc.max(dof_map.cell_dofs(c).len().saturating_mul(scale));
     }
-    n_quad_cells
-        .saturating_mul(max_nloc.saturating_mul(max_nloc))
-        .saturating_add((nc - n_quad_cells).saturating_mul(max_nloc))
+    nc.saturating_mul(max_nloc.saturating_mul(max_nloc))
+}
+
+/// Deterministic, thread-count-independent sub-flush cell batch size bounding transient
+/// COO triplet memory on high-order cells (preserving ADR-11 0-ULP determinism).
+#[inline]
+fn hp_sub_batch(c0: usize, c1: usize, work_hint: usize, nc: usize) -> usize {
+    let est_work_per_cell = (work_hint / nc.max(1)).max(1);
+    (2_000_000 / est_work_per_cell)
+        .clamp(64, 1024)
+        .min((c1 - c0).max(1))
 }
 
 /// Deterministic work-aware parallel dual-matrix assembler for high-order real CSR outputs.
@@ -187,7 +191,7 @@ where
         if c0 >= c1 {
             return (Csr::zeros(nrows, ncols), Csr::zeros(nrows, ncols));
         }
-        let sub = (c1 - c0).div_ceil(8).max(1024);
+        let sub = hp_sub_batch(c0, c1, work_hint, nc);
         let mut acc: Option<(Csr, Csr)> = None;
         let mut s0 = c0;
         loop {
@@ -196,7 +200,9 @@ where
             let mut coo_b = Coo::new(nrows, ncols);
             f(s0..s1, &mut coo_a, &mut coo_b);
             let part_a = coo_a.to_csr();
+            drop(coo_a);
             let part_b = coo_b.to_csr();
+            drop(coo_b);
             acc = Some(match acc {
                 None => (part_a, part_b),
                 Some((aa, bb)) => (aa.add_scaled(&part_a, 1.0), bb.add_scaled(&part_b, 1.0)),
@@ -1689,7 +1695,7 @@ where
         if c0 >= c1 {
             return (CCsr::zeros(nrows, ncols), CCsr::zeros(nrows, ncols));
         }
-        let sub = (c1 - c0).div_ceil(8).max(1024);
+        let sub = hp_sub_batch(c0, c1, work_hint, nc);
         let mut acc: Option<(CCsr, CCsr)> = None;
         let mut s0 = c0;
         loop {
@@ -1698,7 +1704,9 @@ where
             let mut coo_b = CCoo::new(nrows, ncols);
             f(s0..s1, &mut coo_a, &mut coo_b);
             let part_a = coo_a.to_csr();
+            drop(coo_a);
             let part_b = coo_b.to_csr();
+            drop(coo_b);
             acc = Some(match acc {
                 None => (part_a, part_b),
                 Some((aa, bb)) => (

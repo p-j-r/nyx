@@ -19,9 +19,12 @@ use crate::linalg::csr::Csr;
 use crate::linalg::dense::{hermitian_eig, Dense, DenseError};
 use crate::linalg::faer_glue::FaerScalar;
 use crate::linalg::linop::{LinearOperator, Preconditioner};
+use crate::linalg::par::for_chunks_mut;
 use crate::linalg::rng::random_vector;
 use crate::linalg::scalar::Scalar;
-use crate::linalg::vecops::{dotc, norm2};
+use crate::linalg::vecops::{self, dotc, norm2};
+
+const LOBPCG_PAR_MIN: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LobpcgWhich {
@@ -126,25 +129,47 @@ fn orth_column<T: Scalar>(v: &mut [T], bv: &mut [T], against: &[&Vec<(Vec<T>, Ve
     if n0 == 0.0 {
         return false;
     }
+    let nb0 = dotc(v, bv).re();
+    if !nb0.is_finite() || nb0 <= 0.0 {
+        return false;
+    }
+    let par = v.len() >= LOBPCG_PAR_MIN && crate::par::threads() > 1;
     for _ in 0..2 {
         for set in against {
             for (u, bu) in set.iter() {
                 let h = dotc(bu, v); // uᴴ B v
-                for ((vi, bvi), (ui, bui)) in v.iter_mut().zip(bv.iter_mut()).zip(u.iter().zip(bu))
-                {
-                    *vi -= h * *ui;
-                    *bvi -= h * *bui;
-                }
+                for_chunks_mut(v, vecops::CHUNK, par, |ci, vc| {
+                    let off = ci * vecops::CHUNK;
+                    let end = off + vc.len();
+                    for (vi, ui) in vc.iter_mut().zip(&u[off..end]) {
+                        *vi -= h * *ui;
+                    }
+                });
+                for_chunks_mut(bv, vecops::CHUNK, par, |ci, bvc| {
+                    let off = ci * vecops::CHUNK;
+                    let end = off + bvc.len();
+                    for (bvi, bui) in bvc.iter_mut().zip(&bu[off..end]) {
+                        *bvi -= h * *bui;
+                    }
+                });
             }
         }
     }
     let nb = dotc(v, bv).re();
-    if nb.is_nan() || nb <= 1e-20 * n0 * n0 {
+    if !nb.is_finite() || nb <= 1e-20 * nb0 {
         return false;
     }
     let s = 1.0 / nb.sqrt();
-    v.iter_mut().for_each(|x| *x = x.scale(s));
-    bv.iter_mut().for_each(|x| *x = x.scale(s));
+    for_chunks_mut(v, vecops::CHUNK, par, |_, vc| {
+        for x in vc {
+            *x = x.scale(s);
+        }
+    });
+    for_chunks_mut(bv, vecops::CHUNK, par, |_, bvc| {
+        for x in bvc {
+            *x = x.scale(s);
+        }
+    });
     true
 }
 
@@ -161,10 +186,26 @@ fn hybrid_pencil_residual(
     let vec_denom = ax_norm + lam_abs * bx_norm;
     let rg_scale = (a_fro + lam_abs * b_fro) * x_norm;
     if vec_denom < 1e-10 * rg_scale {
-        r_norm / (rg_scale + 1e-30)
+        r_norm / (rg_scale + 1e-300)
     } else {
-        r_norm / (vec_denom + 1e-30)
+        r_norm / (vec_denom + 1e-300)
     }
+}
+
+fn combine_rows<T: Scalar>(vecs: &[&Vec<T>], coef: &[T], from: usize, n: usize) -> Vec<T> {
+    let mut out = vec![T::ZERO; n];
+    let par = n >= LOBPCG_PAR_MIN && crate::par::threads() > 1;
+    for_chunks_mut(&mut out, vecops::CHUNK, par, |ci, oc| {
+        let off = ci * vecops::CHUNK;
+        let end = off + oc.len();
+        for (k, v) in vecs.iter().enumerate().skip(from) {
+            let c = coef[k];
+            for (o, vi) in oc.iter_mut().zip(&v[off..end]) {
+                *o += c * *vi;
+            }
+        }
+    });
+    out
 }
 
 /// LOBPCG. `x0`: optional starting block (`n`-vectors; random if absent). `constraints`: vectors (not
@@ -378,14 +419,7 @@ fn lobpcg_inner<T: FaerScalar>(
             .map(|c| (0..d).map(|i| q[(i, c)]).collect())
             .collect();
         let combine = |vecs: &[&Vec<T>], coef: &[T], from: usize| -> Vec<T> {
-            let mut out = vec![T::ZERO; n];
-            for (k, v) in vecs.iter().enumerate().skip(from) {
-                let c = coef[k];
-                for (o, vi) in out.iter_mut().zip(v.iter()) {
-                    *o += c * *vi;
-                }
-            }
-            out
+            combine_rows(vecs, coef, from, n)
         };
         let bs_vecs: Vec<&Vec<T>> = x
             .iter()
@@ -468,14 +502,8 @@ fn hermitise<T: FaerScalar>(g: &Dense<T>, sign: f64) -> Dense<T> {
 fn rotate<T: Scalar>(x: &mut [(Vec<T>, Vec<T>)], ax: &mut [Vec<T>], q: &Dense<T>, m: usize) {
     let n = x[0].0.len();
     fn mix<T: Scalar>(vecs: &[&Vec<T>], q: &Dense<T>, c: usize, n: usize) -> Vec<T> {
-        let mut out = vec![T::ZERO; n];
-        for (i, v) in vecs.iter().enumerate() {
-            let coef = q[(i, c)];
-            for (o, vi) in out.iter_mut().zip(v.iter()) {
-                *o += coef * *vi;
-            }
-        }
-        out
+        let coef: Vec<T> = (0..vecs.len()).map(|i| q[(i, c)]).collect();
+        combine_rows(vecs, &coef, 0, n)
     }
     let xs: Vec<&Vec<T>> = x.iter().map(|e| &e.0).collect();
     let bxs: Vec<&Vec<T>> = x.iter().map(|e| &e.1).collect();
@@ -551,6 +579,84 @@ mod tests {
                 "mode {k}: {} vs {}",
                 res.values[k],
                 evals[k]
+            );
+        }
+    }
+
+    #[test]
+    fn lobpcg_is_scale_invariant_for_microscale_mass_matrix() {
+        let n = 30usize;
+        let a_scale = 1e4;
+        let b_scale = 1e-22;
+        let mut a_tri = Vec::new();
+        let mut b_tri = Vec::new();
+        let mut a0 = Dense::<f64>::zeros(n, n);
+        let mut b0 = Dense::<f64>::zeros(n, n);
+        for i in 0..n {
+            let ad = a_scale * (2.0 + 0.1 * (i as f64));
+            let bd = 1.0 + 0.05 * ((i as f64) * 0.7).sin();
+            a0[(i, i)] = ad;
+            b0[(i, i)] = bd;
+            a_tri.push((i, i, ad));
+            b_tri.push((i, i, b_scale * bd));
+            if i + 1 < n {
+                let ao = -0.35 * a_scale;
+                let bo = 0.2;
+                a0[(i, i + 1)] = ao;
+                a0[(i + 1, i)] = ao;
+                b0[(i, i + 1)] = bo;
+                b0[(i + 1, i)] = bo;
+                a_tri.push((i, i + 1, ao));
+                a_tri.push((i + 1, i, ao));
+                b_tri.push((i, i + 1, b_scale * bo));
+                b_tri.push((i + 1, i, b_scale * bo));
+            }
+        }
+        let a = Csr::from_triplets(n, n, &a_tri).unwrap();
+        let b = Csr::from_triplets(n, n, &b_tri).unwrap();
+
+        // Dense reference for A_0 x = lam_0 B_0 x via B_0^{-1/2} A_0 B_0^{-1/2}.
+        let (bw, bu) = hermitian_eig(&b0).unwrap();
+        let b_inv_sqrt = Dense::from_fn(n, n, |i, j| {
+            let mut s = 0.0;
+            for k in 0..n {
+                s += bu[(i, k)] * (1.0 / bw[k].sqrt()) * bu[(j, k)];
+            }
+            s
+        });
+        let tmp = Dense::from_fn(n, n, |i, j| {
+            (0..n).map(|k| a0[(i, k)] * b_inv_sqrt[(k, j)]).sum::<f64>()
+        });
+        let sym = Dense::from_fn(n, n, |i, j| {
+            (0..n)
+                .map(|k| b_inv_sqrt[(k, i)] * tmp[(k, j)])
+                .sum::<f64>()
+        });
+        let (evals0, _) = hermitian_eig(&sym).unwrap();
+
+        let opts = LobpcgOptions {
+            nev: 4,
+            block: 6,
+            tol: 1e-10,
+            max_it: 500,
+            ..LobpcgOptions::new(4)
+        };
+        let res = lobpcg(&a, Some(&b), None, None, &[], &opts).unwrap();
+        assert_eq!(res.reason, LobpcgReason::Converged);
+        assert!(
+            res.residuals.iter().all(|&r| r <= 1e-10),
+            "residuals: {:?}",
+            res.residuals
+        );
+        for k in 0..4 {
+            let expected = evals0[k] / b_scale;
+            let rel_err = (res.values[k] - expected).abs() / expected.abs();
+            assert!(
+                rel_err < 1e-9,
+                "mode {k}: got {:.6e}, expected {:.6e}, rel_err={:.3e}",
+                res.values[k],
+                expected,
+                rel_err
             );
         }
     }

@@ -16,6 +16,7 @@ use crate::rom::build_tls_meta_mixed;
 use femcore::fem_mixed::{eval_facet_jacobian, lagrange_nloc, lagrange_ref_nodes, IsoparametricCell, LagrangeSpace};
 use femcore::fields::{node_average_mixed, CellFields};
 use femcore::hp::assemble::{assemble_hcurl_3d, assemble_hcurl_3d_complex, assemble_hcurl_3d_real_aniso};
+use femcore::hp::condense::{collect_cell_interior_blocks_from_reduction, CondensedShiftedSolver};
 use femcore::hp::dofmap::{hp_gradient_matrix, hp_periodic_relations, hp_periodic_vkey, HpDofMap};
 use femcore::hp::hcurl::eval_hcurl_into;
 use femcore::hp::quad::hp_quad_rule;
@@ -23,10 +24,11 @@ use femcore::hp::{hcurl_entity_counts, CellOrders, CellOrientation, HpOrderSpec,
 use femcore::linalg::amg_elastic::spmm;
 use femcore::linalg::arnoldi_real::EigOpts;
 use femcore::linalg::csr::{c, CCsr, RCsr as Csr, C};
-use femcore::linalg::direct::Definiteness;
+use femcore::linalg::direct::{Definiteness, ShiftedSolver};
 use femcore::linalg::driver::{
-    eigs_complex_projected, eigs_complex_projected_mixed, eigs_near, eigs_near_mixed, eigs_sym_indefinite,
-    eigs_sym_indefinite_mixed, DirectSolver, EigenOptions,
+    eigs_complex_projected, eigs_complex_projected_mixed, eigs_complex_projected_with_solver, eigs_near,
+    eigs_near_mixed, eigs_near_with_solver, eigs_sym_indefinite, eigs_sym_indefinite_mixed, eigs_sym_with_solver,
+    DirectSolver, EigenOptions,
 };
 use femcore::linalg::problem::Symmetry as EigSymmetry;
 use femcore::mesh::cells::CellType;
@@ -1183,6 +1185,7 @@ struct HpEigenOutput {
     restarts: usize,
     dim: usize,
     converged: bool,
+    condense_log: Option<String>,
 }
 
 enum HpOperator {
@@ -1190,9 +1193,11 @@ enum HpOperator {
     Complex { kc: CCsr, mc: CCsr, g_red: CCsr, g_h: CCsr, s_solver: Option<DirectSolver<C>>, hermitian: bool },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_hp_eigen_pass(
     op: &HpOperator,
     dc_seed_cols: &[Vec<C>],
+    interior_blocks: &[Vec<usize>],
     f0: f64,
     sigma: f64,
     n_ask: usize,
@@ -1226,29 +1231,48 @@ fn solve_hp_eigen_pass(
                     }
                 }
             };
-            let (dc_modes, pairs) = match catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
+            let (dc_modes, pairs, condense_log) = match catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
                 let dc_modes = extract_real_dc_modes_hp(dc_seed_cols, kr, mr, sigma, &proj_g);
-                let pairs = if s_solver.is_some() || !dc_modes.is_empty() {
-                    let project = |x: &mut Vec<f64>| {
-                        proj_g(x);
-                        for (q, mq) in &dc_modes {
-                            let alpha: f64 = mq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
-                            for (xi, qi) in x.iter_mut().zip(q) {
-                                *xi -= alpha * qi;
-                            }
+                let project = |x: &mut Vec<f64>| {
+                    proj_g(x);
+                    for (q, mq) in &dc_modes {
+                        let alpha: f64 = mq.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+                        for (xi, qi) in x.iter_mut().zip(q) {
+                            *xi -= alpha * qi;
                         }
-                    };
-                    if use_mixed_fp32 {
-                        eigs_sym_indefinite_mixed(kr, mr, sigma, n_ask, &EigOpts::default(), Some(&project))?
-                    } else {
-                        eigs_sym_indefinite(kr, mr, sigma, n_ask, &EigOpts::default(), Some(&project))?
                     }
-                } else if use_mixed_fp32 {
-                    eigs_sym_indefinite_mixed(kr, mr, sigma, n_ask, &EigOpts::default(), None)?
-                } else {
-                    eigs_sym_indefinite(kr, mr, sigma, n_ask, &EigOpts::default(), None)?
                 };
-                Ok((dc_modes, pairs))
+                let proj_opt = (s_solver.is_some() || !dc_modes.is_empty()).then_some(&project as _);
+                let (pairs, condense_log) = if use_mixed_fp32 {
+                    (eigs_sym_indefinite_mixed(kr, mr, sigma, n_ask, &EigOpts::default(), proj_opt)?, None)
+                } else if !interior_blocks.is_empty() {
+                    let mut cond =
+                        CondensedShiftedSolver::new(kr, Some(mr), interior_blocks.to_vec(), Definiteness::General)
+                            .map_err(|e| format!("static condensation failed: {e}"))?;
+                    let pairs = eigs_sym_with_solver(
+                        kr,
+                        mr,
+                        sigma,
+                        n_ask,
+                        EigSymmetry::Hermitian,
+                        &EigOpts::default(),
+                        proj_opt,
+                        &mut cond,
+                    )?;
+                    let note = (cond.n_eliminated() > 0 && cond.stats().factor_nnz > 0).then(|| {
+                        format!(
+                            "static condensation: eliminated {} cell-interior dofs ({} -> {}), condensed factor_nnz={}",
+                            cond.n_eliminated(),
+                            kr.nrows(),
+                            cond.n_interface(),
+                            cond.stats().factor_nnz
+                        )
+                    });
+                    (pairs, note)
+                } else {
+                    (eigs_sym_indefinite(kr, mr, sigma, n_ask, &EigOpts::default(), proj_opt)?, None)
+                };
+                Ok((dc_modes, pairs, condense_log))
             })) {
                 Ok(r) => r?,
                 Err(payload) => match payload.downcast::<HpProjUnwind>() {
@@ -1291,6 +1315,7 @@ fn solve_hp_eigen_pass(
                     restarts: pairs.restarts,
                     dim: pairs.dim,
                     converged: pairs.converged,
+                    condense_log,
                 },
                 dc_vecs,
             ))
@@ -1320,8 +1345,8 @@ fn solve_hp_eigen_pass(
                     }
                 }
             };
-            let (dc_modes, values, vectors, restarts, dim, converged) =
-                match catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
+            let (dc_modes, values, vectors, restarts, dim, converged, condense_log) = match catch_unwind(
+                AssertUnwindSafe(|| -> Result<_, String> {
                     let dc_modes = extract_complex_dc_modes_hp(dc_seed_cols, kc, mc, sigma, &proj_g);
                     let project = |x: &mut Vec<C>| {
                         proj_g(x);
@@ -1346,7 +1371,36 @@ fn solve_hp_eigen_pass(
                                 &c_opts,
                                 proj_opt,
                             )?;
-                            Ok((dc_modes, p.values, p.vectors, p.restarts, p.dim, p.converged))
+                            Ok((dc_modes, p.values, p.vectors, p.restarts, p.dim, p.converged, None))
+                        } else if !interior_blocks.is_empty() {
+                            let mut cond = CondensedShiftedSolver::new(
+                                kc,
+                                Some(mc),
+                                interior_blocks.to_vec(),
+                                Definiteness::General,
+                            )
+                            .map_err(|e| format!("static condensation failed: {e}"))?;
+                            let p = eigs_near_with_solver(
+                                kc,
+                                mc,
+                                c(sigma, 0.0),
+                                n_ask,
+                                EigSymmetry::Hermitian,
+                                &c_opts,
+                                None,
+                                proj_opt,
+                                &mut cond,
+                            )?;
+                            let note = (cond.n_eliminated() > 0 && cond.stats().factor_nnz > 0).then(|| {
+                                format!(
+                                    "static condensation: eliminated {} cell-interior dofs ({} -> {}), condensed factor_nnz={}",
+                                    cond.n_eliminated(),
+                                    kc.nrows(),
+                                    cond.n_interface(),
+                                    cond.stats().factor_nnz
+                                )
+                            });
+                            Ok((dc_modes, p.values, p.vectors, p.restarts, p.dim, p.converged, note))
                         } else {
                             let p = eigs_near(
                                 kc,
@@ -1358,22 +1412,47 @@ fn solve_hp_eigen_pass(
                                 &c_opts,
                                 proj_opt,
                             )?;
-                            Ok((dc_modes, p.values, p.vectors, p.restarts, p.dim, p.converged))
+                            Ok((dc_modes, p.values, p.vectors, p.restarts, p.dim, p.converged, None))
                         }
                     } else if use_mixed_fp32 {
                         let p = eigs_complex_projected_mixed(kc, mc, c(sigma, 0.0), n_ask, 1e-9, proj_opt)?;
-                        Ok((dc_modes, p.values, p.vectors, p.restarts, p.dim, p.converged))
+                        Ok((dc_modes, p.values, p.vectors, p.restarts, p.dim, p.converged, None))
+                    } else if !interior_blocks.is_empty() {
+                        let mut cond =
+                            CondensedShiftedSolver::new(kc, Some(mc), interior_blocks.to_vec(), Definiteness::General)
+                                .map_err(|e| format!("static condensation failed: {e}"))?;
+                        let p = eigs_complex_projected_with_solver(
+                            kc,
+                            mc,
+                            c(sigma, 0.0),
+                            n_ask,
+                            1e-9,
+                            500,
+                            proj_opt,
+                            &mut cond,
+                        )?;
+                        let note = (cond.n_eliminated() > 0 && cond.stats().factor_nnz > 0).then(|| {
+                            format!(
+                                "static condensation: eliminated {} cell-interior dofs ({} -> {}), condensed factor_nnz={}",
+                                cond.n_eliminated(),
+                                kc.nrows(),
+                                cond.n_interface(),
+                                cond.stats().factor_nnz
+                            )
+                        });
+                        Ok((dc_modes, p.values, p.vectors, p.restarts, p.dim, p.converged, note))
                     } else {
                         let p = eigs_complex_projected(kc, mc, c(sigma, 0.0), n_ask, 1e-9, 500, proj_opt)?;
-                        Ok((dc_modes, p.values, p.vectors, p.restarts, p.dim, p.converged))
+                        Ok((dc_modes, p.values, p.vectors, p.restarts, p.dim, p.converged, None))
                     }
-                })) {
-                    Ok(r) => r?,
-                    Err(payload) => match payload.downcast::<HpProjUnwind>() {
-                        Ok(u) => return Err(u.0),
-                        Err(payload) => resume_unwind(payload),
-                    },
-                };
+                }),
+            ) {
+                Ok(r) => r?,
+                Err(payload) => match payload.downcast::<HpProjUnwind>() {
+                    Ok(u) => return Err(u.0),
+                    Err(payload) => resume_unwind(payload),
+                },
+            };
             let dc_vecs: Vec<Vec<C>> = dc_modes.into_iter().map(|(q, _, _)| q).collect();
             let rg_res = rigal_gaches_complex(kc, mc, &values, &vectors);
             let mut grad_leaks = Vec::with_capacity(vectors.len());
@@ -1416,16 +1495,28 @@ fn solve_hp_eigen_pass(
                 "projected_shift_invert_complex"
             };
             Ok((
-                HpEigenOutput { freqs, vectors, residuals: rg_res, grad_leaks, solver_kind, restarts, dim, converged },
+                HpEigenOutput {
+                    freqs,
+                    vectors,
+                    residuals: rg_res,
+                    grad_leaks,
+                    solver_kind,
+                    restarts,
+                    dim,
+                    converged,
+                    condense_log,
+                },
                 dc_vecs,
             ))
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_hp_modes(
     op: &HpOperator,
     dc_seed_cols: &[Vec<C>],
+    interior_blocks: &[Vec<usize>],
     pec_components: usize,
     has_periodic: bool,
     f0: f64,
@@ -1443,8 +1534,17 @@ fn solve_hp_modes(
     let n_extra_static = if exclude_static && (has_periodic || pec_components > 1) { 3.max(n_dc_pec) } else { 0 };
     let n_ask = (n_modes + n_extra_fmin + n_extra_static).min(max_ask).max(n_modes.min(max_ask));
 
-    let (mut solved, dc_vecs) =
-        solve_hp_eigen_pass(op, dc_seed_cols, f0, sigma, n_ask, exclude_static, use_mixed_fp32, par_solve_min_n)?;
+    let (mut solved, dc_vecs) = solve_hp_eigen_pass(
+        op,
+        dc_seed_cols,
+        interior_blocks,
+        f0,
+        sigma,
+        n_ask,
+        exclude_static,
+        use_mixed_fp32,
+        par_solve_min_n,
+    )?;
 
     if let Some(f_cut) = f_min {
         solved.freqs.retain(|&(f, _)| f.re > f_cut);
@@ -1455,6 +1555,7 @@ fn solve_hp_modes(
                 let (mut retry, _) = solve_hp_eigen_pass(
                     op,
                     dc_seed_cols,
+                    interior_blocks,
                     f0,
                     sigma,
                     n_ask_retry,
@@ -1464,6 +1565,9 @@ fn solve_hp_modes(
                 )?;
                 retry.freqs.retain(|&(f, _)| f.re > f_cut);
                 retry.restarts += solved.restarts;
+                if retry.condense_log.is_none() {
+                    retry.condense_log = solved.condense_log.take();
+                }
                 solved = retry;
             }
         }
@@ -1678,9 +1782,16 @@ pub fn solve_cavity_hp(_mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Prob
     let par_solve_min_n =
         std::env::var("NYX_PAR_SOLVE_MIN_N").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(5000);
     let use_mixed_fp32 = problem.cavity_solver == "mixed_fp32";
+    let max_cell_order = hc_dm.spec.cell_orders.iter().copied().max().unwrap_or(order);
+    let interior_blocks = if max_cell_order >= 5 && !use_mixed_fp32 && std::env::var_os("NYX_NO_CONDENSE").is_none() {
+        collect_cell_interior_blocks_from_reduction(&hc_dm, 1, &bc.hc_red)
+    } else {
+        Vec::new()
+    };
     let solved = solve_hp_modes(
         &op,
         &bc.dc_seed_cols,
+        &interior_blocks,
         bc.pec_components,
         !problem.periodic.is_empty(),
         f0,
@@ -1996,6 +2107,7 @@ pub fn solve_cavity_hp(_mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Prob
         solved.dim,
         if solved.converged { "" } else { " (not every pair converged; those are omitted)" }
     )];
+    log.extend(solved.condense_log);
     if !problem.periodic.is_empty() {
         log.push(format!("{} Floquet-periodic pair(s)", problem.periodic.len()));
     }

@@ -29,6 +29,7 @@ const BOX_E_PA: f64 = 169.0e9;
 const BOX_NU: f64 = 0.28;
 const BOX_RHO: f64 = 2329.0;
 const BOX_H: f64 = 0.078e-6;
+const BOX_1M_H: f64 = 0.0605e-6;
 
 /// Sphere cavity radius (m) and target mesh size for ~10k order-2 DOFs.
 const SPHERE_R: f64 = 0.025;
@@ -70,7 +71,7 @@ const ALL_CASES: [&str; 6] = [
     "dielectric_block",
 ];
 
-const OPT_IN_CASES: [&str; 2] = ["dielectric_sphere_q", "dielectric_block_graded"];
+const OPT_IN_CASES: [&str; 3] = ["dielectric_sphere_q", "dielectric_block_graded", "elastic_box_1m"];
 
 #[derive(Debug, Clone, Serialize)]
 struct Timings {
@@ -145,6 +146,7 @@ struct ChanSection {
 struct Cli {
     case: String,
     order: u8,
+    explicit_order: bool,
     h_override: Option<f64>,
     curved_override: Option<bool>,
     phase_override: Option<f64>,
@@ -154,6 +156,7 @@ struct Cli {
 fn parse_cli(args: &[String]) -> Result<Cli, String> {
     let mut case = "all".to_string();
     let mut order: u8 = 2;
+    let mut explicit_order = false;
     let mut h_override: Option<f64> = None;
     let mut curved_override: Option<bool> = None;
     let mut phase_override: Option<f64> = None;
@@ -183,11 +186,13 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             "--order" => {
                 let next = args.get(i + 1).ok_or("--order requires a value")?;
                 order = next.parse::<u8>().map_err(|_| format!("invalid --order value: {next}"))?;
+                explicit_order = true;
                 i += 1;
             }
             s if s.starts_with("--order=") => {
                 let val = &s["--order=".len()..];
                 order = val.parse::<u8>().map_err(|_| format!("invalid --order value: {val}"))?;
+                explicit_order = true;
             }
             "--h" => {
                 let next = args.get(i + 1).ok_or("--h requires a value")?;
@@ -240,7 +245,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             OPT_IN_CASES.join(", ")
         ));
     }
-    Ok(Cli { case, order, h_override, curved_override, phase_override, pretty })
+    Ok(Cli { case, order, explicit_order, h_override, curved_override, phase_override, pretty })
 }
 
 fn cmd(e: &mut Engine, name: &str, args: Value) -> Value {
@@ -461,6 +466,87 @@ fn run_elastic_box(
         max_rel_error,
         timings_secs: timings,
         peak_rss_bytes: nyx_engine::process::peak_memory().map(|(ws, _)| ws),
+        curved_cells,
+        log,
+    })
+}
+
+fn run_elastic_box_1m(order_override: Option<u8>, h_override: Option<f64>) -> Result<BenchResult, String> {
+    let order = order_override.unwrap_or(4);
+    let h = h_override.unwrap_or(BOX_1M_H);
+    let mut e = Engine::new();
+    cmd(&mut e, "project_new", json!({ "title": "elastic_box_1m", "dim": 3 }));
+    cmd(&mut e, "add_box", json!({ "name": "box", "min": [0.0, 0.0, 0.0], "max": [BOX_LX, BOX_LY, BOX_LZ] }));
+    cmd(&mut e, "add_overlay", json!({ "regions": [{ "name": "solid", "input": "box" }] }));
+    cmd(&mut e, "set_mesh", json!({ "h": h }));
+    cmd(
+        &mut e,
+        "add_physics",
+        json!({
+            "physics": "sms",
+            "study": "eigenfrequency",
+            "order": order,
+            "study_params": { "n_modes": 6, "f_search": 0.0 }
+        }),
+    );
+    cmd(
+        &mut e,
+        "set_material",
+        json!({
+            "physics": "sms",
+            "region": "solid",
+            "material": { "E": BOX_E_PA, "nu": BOX_NU, "rho": BOX_RHO }
+        }),
+    );
+    let faces = [
+        "outer & plane(x = 0)".to_string(),
+        format!("outer & plane(x = {BOX_LX:e})"),
+        "outer & plane(y = 0)".to_string(),
+        format!("outer & plane(y = {BOX_LY:e})"),
+        "outer & plane(z = 0)".to_string(),
+        format!("outer & plane(z = {BOX_LZ:e})"),
+    ];
+    for face in &faces {
+        cmd(
+            &mut e,
+            "add_condition",
+            json!({ "physics": "sms", "on": face, "kind": "symmetry", "params": { "parity": "even" } }),
+        );
+    }
+
+    let SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log } = mesh_and_solve(&mut e, "sms")?;
+    let n_compare = 6usize.min(freqs.len());
+    let exact = exact_elastic_box_modes(BOX_LX, BOX_LY, BOX_LZ, BOX_E_PA, BOX_NU, BOX_RHO, n_compare);
+    let computed: Vec<f64> = freqs.iter().copied().take(n_compare).collect();
+    let (rel_errors, max_rel_error) = rel_error_stats(&computed, &exact);
+    let peak_mem = nyx_engine::process::peak_memory();
+
+    Ok(BenchResult {
+        case: "elastic_box_1m".to_string(),
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        computed: freqs,
+        computed_k0: None,
+        reference: exact,
+        reference_kind: "analytical_elastic_box_first_6_modes_hz".to_string(),
+        reference_extra: Some(json!({
+            "box_m": [BOX_LX, BOX_LY, BOX_LZ],
+            "E_pa": BOX_E_PA,
+            "nu": BOX_NU,
+            "rho_kg_m3": BOX_RHO,
+            "h_m": h,
+            "f_search_hz": 0.0,
+            "n_modes_requested": 6,
+            "n_modes_compared": n_compare,
+            "dofs_target": 1_000_000,
+            "peak_commit_bytes": peak_mem.map(|(_, commit)| commit),
+        })),
+        rel_errors,
+        max_rel_error,
+        timings_secs: timings,
+        peak_rss_bytes: peak_mem.map(|(ws, _)| ws),
         curved_cells,
         log,
     })
@@ -1287,6 +1373,7 @@ fn run_case(name: &str, cli: &Cli) -> Result<BenchResult, String> {
     match name {
         "elastic_box_shift0" => run_elastic_box(name, cli.order, 0.0, cli.h_override, cli.curved_override),
         "elastic_box_shift3ghz" => run_elastic_box(name, cli.order, 3.0e9, cli.h_override, cli.curved_override),
+        "elastic_box_1m" => run_elastic_box_1m(cli.explicit_order.then_some(cli.order), cli.h_override),
         "chan2012_mechanics" => {
             run_chan2012_mechanics(cli.order, cli.h_override, cli.curved_override, cli.phase_override)
         }
@@ -1332,7 +1419,7 @@ fn main() {
         arch: std::env::consts::ARCH,
         threads,
         factor_threads,
-        order: cli.order,
+        order: if cli.case == "elastic_box_1m" && !cli.explicit_order { 4 } else { cli.order },
         results,
     };
 

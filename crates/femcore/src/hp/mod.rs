@@ -18,10 +18,12 @@ use crate::mesh::mixed::{
 };
 
 pub mod assemble;
+pub mod condense;
 pub mod dofmap;
 pub mod geom;
 pub mod h1;
 pub mod hcurl;
+pub mod pmg;
 pub mod poly;
 pub mod quad;
 

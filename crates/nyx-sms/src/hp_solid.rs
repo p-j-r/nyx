@@ -5,19 +5,28 @@
 
 use crate::problem::{BcKind, Plane, Problem, Study};
 use femcore::fem_mixed::{lagrange_ref_nodes, LagrangeSpace, MixedLagrangeDofMap};
-use femcore::hp::assemble::{assemble_h1_elastic_3d, assemble_h1_scalar_mass, dirichlet_zero_submatrix};
+use femcore::hp::assemble::{assemble_h1_elastic_3d, assemble_h1_scalar_mass, free_dofs};
+use femcore::hp::condense::{
+    collect_cell_interior_blocks_from_free, collect_cell_interior_blocks_from_reduction, CondensedShiftedSolver,
+};
 use femcore::hp::dofmap::{hp_periodic_relations, hp_periodic_vkey, HpDofMap};
 use femcore::hp::h1::eval_h1_into;
+use femcore::hp::pmg::{ElasticPMultigrid, ShiftedElasticOp};
 use femcore::hp::{h1_entity_counts, CellOrders, CellOrientation, HpOrderSpec, HpSpace};
+use femcore::linalg::arnoldi_real::EigPairs;
 use femcore::linalg::csr::{c, RCsr as Csr, C};
-use femcore::linalg::direct::Definiteness;
+use femcore::linalg::direct::{Definiteness, ShiftedSolver};
 use femcore::linalg::driver::{
-    eigs_near, eigs_near_mixed, eigs_sym, eigs_sym_indefinite_mixed, CEigPairs, EigOpts, EigenOptions,
+    catching_cancel, eigs_near, eigs_near_mixed, eigs_near_with_solver, eigs_sym, eigs_sym_indefinite_mixed,
+    eigs_sym_with_solver, CEigPairs, EigOpts, EigenOptions,
 };
+use femcore::linalg::linop::{LinearOperator, Preconditioner};
+use femcore::linalg::lobpcg::{lobpcg, LobpcgError, LobpcgOptions, LobpcgReason};
 use femcore::linalg::problem::Symmetry;
 use femcore::mesh::cells::CellType;
 use femcore::mesh::mixed::{cell_local_edges, cell_local_quad_faces, cell_local_tri_faces, MixedDiscretisation};
 use femcore::periodic::Reduction;
+use femcore::props::LinearSolver;
 use nyx_physics::{
     CellField, Field, HpFieldSpace, HpModalData, HpModalSolution, Mesh, ModeScalarMeta, Scalar, Solution,
     SolveExtensions, SolveResult,
@@ -494,6 +503,28 @@ fn filter_modes_complex_periodic(
     Ok(kept.into_iter().map(|(_, i, f)| (i, f)).collect())
 }
 
+struct CancellableElasticOp<'a>(&'a ShiftedElasticOp<'a>);
+
+impl LinearOperator<f64> for CancellableElasticOp<'_> {
+    fn dim(&self) -> usize {
+        self.0.dim()
+    }
+
+    fn apply(&self, x: &[f64], y: &mut [f64]) {
+        femcore::linalg::driver::cancel_point();
+        self.0.apply(x, y);
+    }
+}
+
+struct CancellableElasticPc<'a>(&'a ElasticPMultigrid<'a>);
+
+impl Preconditioner<f64> for CancellableElasticPc<'_> {
+    fn apply(&self, r: &[f64], z: &mut [f64]) {
+        femcore::linalg::driver::cancel_point();
+        self.0.apply(r, z);
+    }
+}
+
 /// Solves a 3D linear elastic eigenfrequency problem at polynomial order `3..=8` using
 /// `femcore::hp` hierarchical `H¹` elements, storing full modal vectors in
 /// [`HpModalData`] and P2-sampled plot fields on [`SolveResult::solutions`].
@@ -577,11 +608,19 @@ pub(crate) fn solve_solid_hp_eigenfrequency(
     crate::solid::lap(&mut tl, "stiffness & mass assembly");
 
     let es = spec.eigen_solver.as_str();
+    let use_condense = (order >= 7 || (order >= 5 && !mixed.is_pure_simplex()))
+        && es != "mixed_fp32"
+        && std::env::var_os("NYX_NO_CONDENSE").is_none();
     let mut eig_note: Option<String> = None;
     if matches!(es, "amg_lobpcg" | "iterative") {
-        eig_note = Some(format!(
-            "solver '{es}' is not yet available for hierarchical hp elements (order {order}); using shift-invert factorisation"
-        ));
+        if !spec.periodic.is_empty() {
+            eig_note =
+                Some(format!("solver '{es}' requires non-periodic SPD lowest modes; using shift-invert factorisation"));
+        } else if f_search > 0.0 {
+            eig_note = Some(format!(
+                "solver '{es}' requires f_search = 0 (SPD lowest modes); using shift-invert factorisation near {f_search:.3e} Hz"
+            ));
+        }
     }
 
     let mut solutions = Vec::new();
@@ -591,7 +630,7 @@ pub(crate) fn solve_solid_hp_eigenfrequency(
     let mut log = Vec::new();
 
     let diag = if spec.periodic.is_empty() {
-        let (kff, mff, free) = dirichlet_zero_submatrix(&k, &m, n, &fixed);
+        let free = free_dofs(n, &fixed);
         crate::diag::check_mode_count_for_dofs(n_modes, free.len(), "free dofs")?;
         let nm_ask = if spec.min_freq_hz > 0.0 {
             let cap = if free.len() <= crate::diag::SMALL_DENSE_EIG_MAX_N {
@@ -603,21 +642,156 @@ pub(crate) fn solve_solid_hp_eigenfrequency(
         } else {
             n_modes
         };
-        let sigma = if f_search > 0.0 {
-            (2.0 * PI * f_search).powi(2)
-        } else if !(0..3).all(|comp| fixed.iter().filter(|&&dof| dof % 3 == comp).take(2).count() >= 2)
-            || crate::diag::estimate_omega2_scale(&kff, &mff) < 1e4
-        {
-            crate::diag::zero_search_shift(&kff, &mff)
-        } else {
-            -1.0
-        };
-        let (pairs, solver_kind) = if crate::diag::use_small_dense_gep(free.len(), nm_ask) {
-            (crate::diag::dense_gep_real_spd(&kff, &mff, sigma, nm_ask)?, "dense_gen_eigh")
-        } else if es == "mixed_fp32" {
-            (eigs_sym_indefinite_mixed(&kff, &mff, sigma, nm_ask, &EigOpts::default(), None)?, "mixed_fp32_real")
-        } else {
-            (eigs_sym(&kff, &mff, sigma, nm_ask, &EigOpts::default(), None)?, "shift_invert_lanczos")
+        let (pairs, solver_kind, condense_log) = {
+            let (kff, mff) = if fixed.is_empty() {
+                (k, m)
+            } else {
+                let kf = k.submatrix(&free, &free);
+                drop(k);
+                let mf = m.submatrix(&free, &free);
+                drop(m);
+                (kf, mf)
+            };
+            let is_spd = (0..3).all(|comp| fixed.iter().filter(|&&dof| dof % 3 == comp).take(2).count() >= 2)
+                && crate::diag::estimate_omega2_scale(&kff, &mff) >= 1e4;
+            let sigma = if f_search > 0.0 {
+                (2.0 * PI * f_search).powi(2)
+            } else if !is_spd {
+                crate::diag::zero_search_shift(&kff, &mff)
+            } else {
+                -1.0
+            };
+            let use_dense = crate::diag::use_small_dense_gep(free.len(), nm_ask);
+            let force_pmg = matches!(es, "amg_lobpcg" | "iterative") || spec.solver == LinearSolver::Iterative;
+            let want_pmg = f_search <= 0.0
+                && es != "mixed_fp32"
+                && es != "direct"
+                && spec.solver != LinearSolver::Direct
+                && (force_pmg || (es == "auto" && free.len() >= femcore::fem::LOBPCG_MIN_FREE.max(80_000)));
+
+            let pmg_pair = if want_pmg && !use_dense {
+                if 3 * nm_ask >= free.len() {
+                    eig_note = Some(format!(
+                        "LOBPCG requires 3*nev < free dofs ({} >= {}); using shift-invert factorisation",
+                        3 * nm_ask,
+                        free.len()
+                    ));
+                    None
+                } else {
+                    let neg_sigma = if is_spd { 0.0 } else { -crate::diag::zero_search_shift(&kff, &mff).min(-1.0) };
+                    let m_shift = (neg_sigma > 0.0).then_some(&mff);
+                    let pmg = ElasticPMultigrid::new(mixed, &dof_map, &kff, m_shift, neg_sigma, &free, &fixed)?;
+                    let op = ShiftedElasticOp { k: &kff, m: m_shift, neg_sigma };
+                    let cop = CancellableElasticOp(&op);
+                    let cpc = CancellableElasticPc(&pmg);
+                    let block = (nm_ask + nm_ask.div_ceil(4).max(2))
+                        .min(free.len().saturating_sub(1).max(nm_ask))
+                        .min((free.len().saturating_sub(1) / 3).max(nm_ask));
+                    let lob_opts = LobpcgOptions {
+                        nev: nm_ask,
+                        block,
+                        tol: 1e-8,
+                        max_it: 400,
+                        stall_window: if !force_pmg { 25 } else { 400 },
+                        stall_gain: if !force_pmg { 0.05 } else { 0.01 },
+                        ..LobpcgOptions::new(nm_ask)
+                    };
+                    let _stage = femcore::progress::stage(format!(
+                        "LOBPCG with p-multigrid + elastic AMG ({nm_ask} modes, {} unknowns)",
+                        free.len()
+                    ));
+                    let t_solve = Instant::now();
+                    let lob_res = catching_cancel(|| lobpcg(&cop, Some(&mff), Some(&cpc), None, &[], &lob_opts))?
+                        .map_err(|e| match e {
+                            LobpcgError::Solver(femcore::linalg::direct::SolverError::Cancelled) => {
+                                femcore::progress::CANCELLED.to_string()
+                            }
+                            other => format!("LOBPCG p-multigrid eigensolver failed: {other}"),
+                        })?;
+                    let solve_s = t_solve.elapsed().as_secs_f64();
+                    let converged = lob_res.reason == LobpcgReason::Converged;
+                    if converged || force_pmg || free.len() > 250_000 {
+                        let pairs = EigPairs {
+                            values: lob_res.values.into_iter().map(|v| v - neg_sigma).collect(),
+                            vectors: lob_res.vectors,
+                            residuals: lob_res.residuals,
+                            dim: lob_opts.block,
+                            restarts: lob_res.iterations,
+                            matvecs: lob_res.matvecs,
+                            converged,
+                            complex_found: false,
+                        };
+                        eig_note = Some(format!(
+                            "LOBPCG with p-multigrid + elastic AMG: p-levels {:?}, AMG {:?}, {} iterations, setup {:.2} s, solve {:.2} s{}",
+                            pmg.sizes(),
+                            pmg.amg_sizes(),
+                            lob_res.iterations,
+                            pmg.setup_seconds(),
+                            solve_s,
+                            if converged { "" } else { " (not fully converged)" }
+                        ));
+                        Some((pairs, "lobpcg_pmg"))
+                    } else {
+                        let why = match lob_res.reason {
+                            LobpcgReason::Stalled => "stalled",
+                            LobpcgReason::MaxIterations => "did not converge",
+                            LobpcgReason::Converged => unreachable!(),
+                        };
+                        eig_note = Some(format!(
+                            "LOBPCG with p-multigrid + elastic AMG {why} after {} iterations (setup {:.2} s, solve {:.2} s); used shift-invert factorisation instead",
+                            lob_res.iterations,
+                            pmg.setup_seconds(),
+                            solve_s
+                        ));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some((p, kind)) = pmg_pair {
+                (p, kind, None)
+            } else if use_dense {
+                (crate::diag::dense_gep_real_spd(&kff, &mff, sigma, nm_ask)?, "dense_gen_eigh", None)
+            } else if es == "mixed_fp32" {
+                (
+                    eigs_sym_indefinite_mixed(&kff, &mff, sigma, nm_ask, &EigOpts::default(), None)?,
+                    "mixed_fp32_real",
+                    None,
+                )
+            } else if use_condense {
+                let blocks = collect_cell_interior_blocks_from_free(&dof_map, 3, &free);
+                if !blocks.is_empty() {
+                    let mut cond =
+                        CondensedShiftedSolver::new(&kff, Some(&mff), blocks, Definiteness::PositiveDefinite)
+                            .map_err(|e| format!("static condensation failed: {e}"))?;
+                    let p = eigs_sym_with_solver(
+                        &kff,
+                        &mff,
+                        sigma,
+                        nm_ask,
+                        Symmetry::Hermitian,
+                        &EigOpts::default(),
+                        None,
+                        &mut cond,
+                    )?;
+                    let note = (cond.n_eliminated() > 0 && cond.stats().factor_nnz > 0).then(|| {
+                        format!(
+                            "static condensation: eliminated {} cell-interior dofs ({} -> {}), condensed factor_nnz={}",
+                            cond.n_eliminated(),
+                            free.len(),
+                            cond.n_interface(),
+                            cond.stats().factor_nnz
+                        )
+                    });
+                    (p, "shift_invert_lanczos", note)
+                } else {
+                    (eigs_sym(&kff, &mff, sigma, nm_ask, &EigOpts::default(), None)?, "shift_invert_lanczos", None)
+                }
+            } else {
+                (eigs_sym(&kff, &mff, sigma, nm_ask, &EigOpts::default(), None)?, "shift_invert_lanczos", None)
+            }
         };
         crate::solid::lap(&mut tl, "eigensolve");
 
@@ -669,6 +843,7 @@ pub(crate) fn solve_solid_hp_eigenfrequency(
                 if pairs.converged { "" } else { " (not fully converged)" }
             ));
         }
+        log.extend(condense_log);
         log.extend(eig_note);
         if fixed.is_empty() {
             log.push("no fixed boundary: the first six (3D) modes are rigid-body motions at ~0 Hz".into());
@@ -702,19 +877,54 @@ pub(crate) fn solve_solid_hp_eigenfrequency(
 
         if use_real {
             let kr = red.congruence_real(&k)?;
+            drop(k);
             let mr = red.congruence_real(&m)?;
+            drop(m);
             let sigma =
                 if f_search > 0.0 { (2.0 * PI * f_search).powi(2) } else { crate::diag::zero_search_shift(&kr, &mr) };
-            let (pairs, solver_kind) = if use_dense {
-                (crate::diag::dense_gep_real_spd(&kr, &mr, sigma, n_modes)?, "dense_gen_eigh")
+            let (pairs, solver_kind, condense_log) = if use_dense {
+                (crate::diag::dense_gep_real_spd(&kr, &mr, sigma, n_modes)?, "dense_gen_eigh", None)
             } else if es == "mixed_fp32" {
-                (eigs_sym_indefinite_mixed(&kr, &mr, sigma, n_modes, &EigOpts::default(), None)?, "mixed_fp32_real")
+                (
+                    eigs_sym_indefinite_mixed(&kr, &mr, sigma, n_modes, &EigOpts::default(), None)?,
+                    "mixed_fp32_real",
+                    None,
+                )
+            } else if use_condense {
+                let blocks = collect_cell_interior_blocks_from_reduction(&dof_map, 3, &red);
+                if !blocks.is_empty() {
+                    let mut cond = CondensedShiftedSolver::new(&kr, Some(&mr), blocks, Definiteness::PositiveDefinite)
+                        .map_err(|e| format!("static condensation failed: {e}"))?;
+                    let p = eigs_sym_with_solver(
+                        &kr,
+                        &mr,
+                        sigma,
+                        n_modes,
+                        Symmetry::Hermitian,
+                        &EigOpts::default(),
+                        None,
+                        &mut cond,
+                    )?;
+                    let note = (cond.n_eliminated() > 0 && cond.stats().factor_nnz > 0).then(|| {
+                        format!(
+                            "static condensation: eliminated {} cell-interior dofs ({} -> {}), condensed factor_nnz={}",
+                            cond.n_eliminated(),
+                            nred,
+                            cond.n_interface(),
+                            cond.stats().factor_nnz
+                        )
+                    });
+                    (p, "shift_invert_lanczos", note)
+                } else {
+                    (eigs_sym(&kr, &mr, sigma, n_modes, &EigOpts::default(), None)?, "shift_invert_lanczos", None)
+                }
             } else {
-                (eigs_sym(&kr, &mr, sigma, n_modes, &EigOpts::default(), None)?, "shift_invert_lanczos")
+                (eigs_sym(&kr, &mr, sigma, n_modes, &EigOpts::default(), None)?, "shift_invert_lanczos", None)
             };
             crate::solid::lap(&mut tl, "eigensolve");
 
             let rg_res = crate::diag::rigal_gaches_real_residuals(&kr, &mr, &pairs.values, &pairs.vectors);
+            drop((kr, mr));
             let kept = filter_modes_real_periodic(&pairs.values, &rg_res, n_modes, sigma, spec.min_freq_hz)?;
             let m1_l2 = assemble_h1_scalar_mass(mixed, &dof_map, &unit_mask);
             let sampler = P2PlotSampler::new(mixed, &dof_map, order, &spec.inactive);
@@ -762,29 +972,76 @@ pub(crate) fn solve_solid_hp_eigenfrequency(
                     " (not every pair converged; those are omitted)"
                 }
             ));
+            log.extend(condense_log);
             log.extend(eig_note);
             let mut d = crate::diag::SmsDiag::new(solver_kind);
             d.record_mode_residuals(solver_kind, residuals, converged, Some(pairs.restarts));
             d
         } else {
             let kc = red.congruence_fast(&k.to_complex());
+            drop(k);
             let mc = red.congruence_fast(&m.to_complex());
+            drop(m);
             let sigma =
                 if f_search > 0.0 { (2.0 * PI * f_search).powi(2) } else { crate::diag::zero_search_shift(&kc, &mc) };
             let par_solve_min_n =
                 std::env::var("NYX_PAR_SOLVE_MIN_N").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(5000);
             let c_opts = EigenOptions { tol: 1e-10, par_solve_min_n, ..EigenOptions::default() };
-            let (pairs, solver_kind) = if use_dense {
+            let (pairs, solver_kind, condense_log) = if use_dense {
                 (
                     crate::diag::dense_gep_complex(&kc, &mc, c(sigma, 0.0), n_modes, f_search <= 0.0)?,
                     "dense_gevd_complex",
+                    None,
                 )
             } else {
-                let (p, kind) = if es == "mixed_fp32" {
+                let (p, kind, c_note) = if es == "mixed_fp32" {
                     (
                         eigs_near_mixed(&kc, &mc, c(sigma, 0.0), n_modes, Symmetry::Hermitian, &c_opts, None)?,
                         "mixed_fp32_complex",
+                        None,
                     )
+                } else if use_condense {
+                    let blocks = collect_cell_interior_blocks_from_reduction(&dof_map, 3, &red);
+                    if !blocks.is_empty() {
+                        let mut cond = CondensedShiftedSolver::new(&kc, Some(&mc), blocks, Definiteness::General)
+                            .map_err(|e| format!("static condensation failed: {e}"))?;
+                        let p = eigs_near_with_solver(
+                            &kc,
+                            &mc,
+                            c(sigma, 0.0),
+                            n_modes,
+                            Symmetry::Hermitian,
+                            &c_opts,
+                            None,
+                            None,
+                            &mut cond,
+                        )?;
+                        let note = (cond.n_eliminated() > 0 && cond.stats().factor_nnz > 0).then(|| {
+                            format!(
+                                "static condensation: eliminated {} cell-interior dofs ({} -> {}), condensed factor_nnz={}",
+                                cond.n_eliminated(),
+                                nred,
+                                cond.n_interface(),
+                                cond.stats().factor_nnz
+                            )
+                        });
+                        (p, "shift_invert_hermitian", note)
+                    } else {
+                        (
+                            eigs_near(
+                                &kc,
+                                &mc,
+                                c(sigma, 0.0),
+                                n_modes,
+                                Symmetry::Hermitian,
+                                Definiteness::General,
+                                &c_opts,
+                                None,
+                            )?,
+                            "shift_invert_hermitian",
+                            None,
+                        )
+                    }
                 } else {
                     (
                         eigs_near(
@@ -798,6 +1055,7 @@ pub(crate) fn solve_solid_hp_eigenfrequency(
                             None,
                         )?,
                         "shift_invert_hermitian",
+                        None,
                     )
                 };
                 (
@@ -811,11 +1069,13 @@ pub(crate) fn solve_solid_hp_eigenfrequency(
                         converged: p.converged,
                     },
                     kind,
+                    c_note,
                 )
             };
             crate::solid::lap(&mut tl, "eigensolve");
 
             let rg_res = crate::diag::rigal_gaches_complex_residuals(&kc, &mc, &pairs.values, &pairs.vectors);
+            drop((kc, mc));
             let kept = filter_modes_complex_periodic(&pairs.values, &rg_res, n_modes, sigma, spec.min_freq_hz)?;
             let m1_l2 = assemble_h1_scalar_mass(mixed, &dof_map, &unit_mask);
             let sampler = P2PlotSampler::new(mixed, &dof_map, order, &spec.inactive);
@@ -861,6 +1121,7 @@ pub(crate) fn solve_solid_hp_eigenfrequency(
                     " (not every pair converged; those are omitted)"
                 }
             ));
+            log.extend(condense_log);
             log.extend(eig_note);
             let mut d = crate::diag::SmsDiag::new(solver_kind);
             d.record_mode_residuals(solver_kind, residuals, converged, Some(pairs.restarts));

@@ -563,17 +563,15 @@ pub fn eigs_near_mixed<T: LowPrecision>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eigs_near_capped<T: FaerScalar>(
+fn validate_or_dense_eigs<T: FaerScalar>(
     a: &Csr<T>,
     b: &Csr<T>,
     sigma: T,
     nev: usize,
     sym: Symmetry,
-    definiteness: Definiteness,
     opts: &EigenOptions,
-    max_dim: Option<usize>,
     project: Option<Projector<'_, T>>,
-) -> Result<Pairs<T>, String> {
+) -> Result<Option<Pairs<T>>, String> {
     let n = a.nrows();
     if n == 0 || a.ncols() != n || b.nrows() != n || b.ncols() != n {
         return Err("matrices must be square and of the same non-zero dimension".into());
@@ -595,17 +593,26 @@ fn eigs_near_capped<T: FaerScalar>(
         && project.is_none()
         && (nev >= n || n < nev + block_init + 1 || n < 2 * block_init + 1)
     {
-        return dense_eigs_near(a, b, sigma, nev, sym);
+        return dense_eigs_near(a, b, sigma, nev, sym).map(Some);
     }
-    progress::check()?;
-    let _stage = progress::stage(format!(
-        "shift-and-invert Krylov-Schur eigensolver ({nev} modes, {n} unknowns)"
-    ));
-    let mut fac = ShiftedFactorization::new(a, Some(b), definiteness)
-        .map_err(|e| format!("sparse factorisation failed: {e}"))?;
-    fac.ordering = fill_ordering(n);
-    fac.recovery = SingularRecovery::PerturbShift;
-    fac.accept_perturbed_shift = true;
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eigs_near_with_solver_inner<T: FaerScalar, S: ShiftedSolver<T> + Send + Sync>(
+    a: &Csr<T>,
+    b: &Csr<T>,
+    sigma: T,
+    nev: usize,
+    sym: Symmetry,
+    opts: &EigenOptions,
+    max_dim: Option<usize>,
+    project: Option<Projector<'_, T>>,
+    fac: &mut S,
+    effective_sigma_of: impl Fn(&S, T) -> T,
+    diagnostics_of: impl Fn(&S) -> Option<crate::linalg::direct::FactorDiagnostics>,
+) -> Result<Pairs<T>, String> {
+    let n = a.nrows();
     let a_fro = a.frobenius();
     let b_fro = b.frobenius();
     let char_eig = a_fro / b_fro.max(1e-30);
@@ -619,15 +626,17 @@ fn eigs_near_capped<T: FaerScalar>(
     };
     let p0_opt = match factor_res {
         Ok(()) => {
-            let effective_sigma = fac.factor_sigma();
-            let diag = fac.diagnostics();
-            let shift_delta = diag.shift_perturbation_re.hypot(diag.shift_perturbation_im);
-            if shift_delta > 1e-3 * sigma.modulus().max(1.0) {
-                let _w = progress::stage(format!(
-                    "shift-and-invert perturbed search shift by {shift_delta:.3e} due to near-singular pencil"
-                ));
+            let effective_sigma = effective_sigma_of(fac, sigma);
+            let mut had_perturbation = false;
+            if let Some(diag) = diagnostics_of(fac) {
+                let shift_delta = diag.shift_perturbation_re.hypot(diag.shift_perturbation_im);
+                if shift_delta > 1e-3 * sigma.modulus().max(1.0) {
+                    let _w = progress::stage(format!(
+                        "shift-and-invert perturbed search shift by {shift_delta:.3e} due to near-singular pencil"
+                    ));
+                }
+                had_perturbation = diag.has_shift_perturbation();
             }
-            let had_perturbation = diag.has_shift_perturbation();
             progress::check()?;
             let (mut p0, ratio_outlier) = eigs_near_with_solver_diag(
                 a,
@@ -640,7 +649,7 @@ fn eigs_near_capped<T: FaerScalar>(
                 opts,
                 max_dim,
                 project,
-                &fac,
+                fac,
             )?;
             let sigma_hit = p0.values.first().is_some_and(|&v0| {
                 (v0 - sigma.to_c64()).norm() <= 1e-7 * v0.norm().max(char_eig).max(1e-30)
@@ -681,8 +690,85 @@ fn eigs_near_capped<T: FaerScalar>(
         max_dim,
         project,
         p0_opt,
+        fac,
+        effective_sigma_of,
+    )
+}
+
+/// Shift-and-invert Krylov-Schur using a caller-supplied [`ShiftedSolver`] (for example static
+/// condensation on high-order `hp` discretisations).
+#[allow(clippy::too_many_arguments)]
+pub fn eigs_near_with_solver<T: FaerScalar, S: ShiftedSolver<T> + Send + Sync>(
+    a: &Csr<T>,
+    b: &Csr<T>,
+    sigma: T,
+    nev: usize,
+    sym: Symmetry,
+    opts: &EigenOptions,
+    max_dim: Option<usize>,
+    project: Option<Projector<'_, T>>,
+    fac: &mut S,
+) -> Result<Pairs<T>, String> {
+    if let Some(p) = validate_or_dense_eigs(a, b, sigma, nev, sym, opts, project)? {
+        return Ok(p);
+    }
+    progress::check()?;
+    let n = a.nrows();
+    let _stage = progress::stage(format!(
+        "shift-and-invert Krylov-Schur eigensolver ({nev} modes, {n} unknowns)"
+    ));
+    eigs_near_with_solver_inner(
+        a,
+        b,
+        sigma,
+        nev,
+        sym,
+        opts,
+        max_dim,
+        project,
+        fac,
+        |_, s_try| s_try,
+        |_| None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eigs_near_capped<T: FaerScalar>(
+    a: &Csr<T>,
+    b: &Csr<T>,
+    sigma: T,
+    nev: usize,
+    sym: Symmetry,
+    definiteness: Definiteness,
+    opts: &EigenOptions,
+    max_dim: Option<usize>,
+    project: Option<Projector<'_, T>>,
+) -> Result<Pairs<T>, String> {
+    if let Some(p) = validate_or_dense_eigs(a, b, sigma, nev, sym, opts, project)? {
+        return Ok(p);
+    }
+    progress::check()?;
+    let n = a.nrows();
+    let _stage = progress::stage(format!(
+        "shift-and-invert Krylov-Schur eigensolver ({nev} modes, {n} unknowns)"
+    ));
+    let mut fac = ShiftedFactorization::new(a, Some(b), definiteness)
+        .map_err(|e| format!("sparse factorisation failed: {e}"))?;
+    fac.ordering = fill_ordering(n);
+    fac.recovery = SingularRecovery::PerturbShift;
+    fac.accept_perturbed_shift = true;
+    eigs_near_with_solver_inner(
+        a,
+        b,
+        sigma,
+        nev,
+        sym,
+        opts,
+        max_dim,
+        project,
         &mut fac,
         |f, _| f.factor_sigma(),
+        |f| Some(f.diagnostics()),
     )
 }
 
@@ -1314,6 +1400,33 @@ fn real_pairs(p: Pairs<f64>) -> EigPairs {
     }
 }
 
+/// Real symmetric pencil `A x = lambda M x` solved with a caller-supplied [`ShiftedSolver`]
+/// (for example static condensation on high-order `hp` discretisations).
+#[allow(clippy::too_many_arguments)]
+pub fn eigs_sym_with_solver<S: ShiftedSolver<f64> + Send + Sync>(
+    a: &RCsr,
+    m: &RCsr,
+    sigma: f64,
+    nev: usize,
+    sym: Symmetry,
+    opts: &EigOpts,
+    project: Option<Projector<'_, f64>>,
+    fac: &mut S,
+) -> Result<EigPairs, String> {
+    let p = eigs_near_with_solver(
+        a,
+        m,
+        sigma,
+        nev,
+        sym,
+        &opts_of(opts.tol, opts.block),
+        None,
+        project,
+        fac,
+    )?;
+    Ok(real_pairs(p))
+}
+
 /// Real symmetric pencil `A x = lambda M x` with `M` positive definite, eigenvalues nearest `sigma`;
 /// tries Cholesky first and falls back to `LBL^H`/LU if `A - sigma M` is indefinite. `project` removes a known null space from every operator result.
 pub fn eigs_sym(
@@ -1403,6 +1516,42 @@ pub struct CEigPairs {
     pub restarts: usize,
     pub matvecs: usize,
     pub converged: bool,
+}
+
+/// Complex pencil solved with a caller-supplied [`ShiftedSolver`] (for example static
+/// condensation on high-order `hp` discretisations); `project` as in [`eigs_sym`].
+#[allow(clippy::too_many_arguments)]
+pub fn eigs_complex_projected_with_solver<S: ShiftedSolver<C64> + Send + Sync>(
+    a: &CCsr,
+    b: &CCsr,
+    sigma: C64,
+    nev: usize,
+    tol: f64,
+    max_dim: usize,
+    project: Option<Projector<'_, C64>>,
+    fac: &mut S,
+) -> Result<CEigPairs, String> {
+    let opts = opts_of(tol, 0);
+    let p = eigs_near_with_solver(
+        a,
+        b,
+        sigma,
+        nev,
+        Symmetry::General,
+        &opts,
+        (max_dim > 0).then_some(max_dim),
+        project,
+        fac,
+    )?;
+    Ok(CEigPairs {
+        values: p.values,
+        vectors: p.vectors,
+        residuals: p.residuals,
+        dim: p.dim,
+        restarts: p.restarts,
+        matvecs: p.matvecs,
+        converged: p.converged,
+    })
 }
 
 /// Complex pencil (PML, tilted crystals, Floquet phases), nearest the complex shift; `project` as in [`eigs_sym`].
