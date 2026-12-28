@@ -37,6 +37,7 @@ mod geomdesc;
 #[cfg(feature = "hdf5")]
 mod h5;
 mod hp_phase3_mechanics_gate;
+mod hp_phase4_optics_gate;
 mod import_gds;
 mod import_plc;
 mod jobs;

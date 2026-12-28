@@ -557,10 +557,16 @@ fn estimate_target_cold_start(
                         } else {
                             n_c.saturating_mul(3).saturating_add(n_v)
                         }
+                    } else if ord == 2 {
+                        if is_simplex {
+                            n_c.saturating_mul(6).saturating_add(n_v)
+                        } else {
+                            n_c.saturating_mul(14).saturating_add(n_v)
+                        }
                     } else if is_simplex {
-                        n_c.saturating_mul(6).saturating_add(n_v)
+                        n_v.saturating_add(ord.saturating_pow(3).saturating_mul(n_c) / 2)
                     } else {
-                        n_c.saturating_mul(14).saturating_add(n_v)
+                        n_v.saturating_add(2usize.saturating_mul(ord.saturating_pow(3)).saturating_mul(n_c))
                     };
 
                     match study {
@@ -1211,5 +1217,54 @@ mod tests {
         assert_eq!(est_p6_fb.runs, 4);
         // Legacy caller (target_order=0) uses all rows on chain "sms".
         assert_eq!(estimate(&rows, "sms", 3, 2_000).unwrap().runs, 4);
+    }
+
+    #[test]
+    fn phase4_ems_cavity_hp_order_dof_and_ram_scaling() {
+        let (n_v, n_c) = (200usize, 1_000usize);
+        let est_for = |order: u8, is_simplex: bool| {
+            let mut spec = nyx_physics::ProblemSpec::new("ems", order, "cavity");
+            spec.study.params = json!({ "solver": "direct" });
+            estimate_target_cold_start(&spec, 3, n_v, n_c, is_simplex)
+        };
+        let e2 = est_for(2, true);
+        let e3 = est_for(3, true);
+        let e4 = est_for(4, true);
+        let e6 = est_for(6, true);
+        let e8 = est_for(8, true);
+
+        // Order <= 2 preserved exactly.
+        assert_eq!(e2.dofs, n_c * 6 + n_v);
+        assert_eq!(e2.bytes_per_dof_typical, 80_000);
+        // Order >= 3 cubic H(curl) simplex scaling: n_v + p^3 * n_c / 2.
+        assert_eq!(e3.dofs, n_v + 27 * n_c / 2);
+        assert_eq!(e4.dofs, n_v + 64 * n_c / 2);
+        assert_eq!(e6.dofs, n_v + 216 * n_c / 2);
+        assert_eq!(e8.dofs, n_v + 512 * n_c / 2);
+        assert!(e2.dofs < e3.dofs && e3.dofs < e4.dofs && e4.dofs < e6.dofs && e6.dofs < e8.dofs);
+        assert!(
+            e2.typical_bytes < e3.typical_bytes
+                && e3.typical_bytes < e4.typical_bytes
+                && e4.typical_bytes < e6.typical_bytes
+                && e6.typical_bytes < e8.typical_bytes
+        );
+        assert!(e2.is_direct_lu && e3.is_direct_lu && e4.is_direct_lu && e6.is_direct_lu && e8.is_direct_lu);
+        assert_eq!(e4.bytes_per_dof_typical, 160_000);
+        assert_eq!(e6.bytes_per_dof_typical, 240_000);
+        assert_eq!(e8.bytes_per_dof_typical, 320_000);
+
+        // Non-simplex/mixed scaling: n_v + 2 * p^3 * n_c.
+        let m2 = est_for(2, false);
+        let m4 = est_for(4, false);
+        let m6 = est_for(6, false);
+        assert_eq!(m2.dofs, n_c * 14 + n_v);
+        assert_eq!(m4.dofs, n_v + 2 * 64 * n_c);
+        assert_eq!(m6.dofs, n_v + 2 * 216 * n_c);
+        assert!(m4.dofs > e4.dofs && m6.dofs > m4.dofs);
+
+        // Chain key convention remains intact at order >= 3.
+        let mut p = crate::project::Project::new("HPCavity", 3);
+        p.physics.push(nyx_physics::ProblemSpec::new("ems", 4, "cavity"));
+        assert_eq!(chain_key_for_project(&p, &["ems".into()]), "ems");
     }
 }

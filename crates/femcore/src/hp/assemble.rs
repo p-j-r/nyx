@@ -20,7 +20,7 @@ use crate::hp::h1::eval_h1_into;
 use crate::hp::hcurl::eval_hcurl_into;
 use crate::hp::quad::hp_quad_rule;
 use crate::hp::{h1_entity_counts, hcurl_entity_counts, CellOrders, CellOrientation, HpSpace};
-use crate::linalg::csr::RCsr as Csr;
+use crate::linalg::csr::{c, CCoo, CCsr, Coo, RCsr as Csr, C};
 use crate::material::isotropic_stiffness;
 use crate::mesh::cells::CellType;
 use crate::mesh::mixed::{
@@ -131,11 +131,97 @@ struct QuadKey {
 fn quad_degree_for(max_order: usize, geom_order: usize) -> usize {
     if geom_order <= 1 {
         2 * max_order + 2
-    } else if geom_order == 2 {
-        2 * max_order + 6
     } else {
-        (2 * max_order + 2 * geom_order + 2).max(2 * max_order + 6)
+        2 * max_order + geom_order.min(4) + 2
     }
+}
+
+#[inline]
+fn hp_assembly_nparts(nc: usize, work_hint: usize) -> usize {
+    if work_hint >= 200_000 {
+        nc.div_ceil(16).clamp(1, 16)
+    } else if nc >= 2000 {
+        nc.div_ceil(2048).min(16)
+    } else {
+        1
+    }
+}
+
+fn hp_work_hint(slots: &[CellSlot], dof_map: &HpDofMap, scale: usize) -> usize {
+    let nc = slots.len();
+    let mut n_quad_cells = 0usize;
+    let mut max_nloc = 0usize;
+    for (c, slot) in slots.iter().enumerate() {
+        if matches!(slot, CellSlot::Quad(_)) {
+            n_quad_cells += 1;
+        }
+        max_nloc = max_nloc.max(dof_map.cell_dofs(c).len().saturating_mul(scale));
+    }
+    n_quad_cells
+        .saturating_mul(max_nloc.saturating_mul(max_nloc))
+        .saturating_add((nc - n_quad_cells).saturating_mul(max_nloc))
+}
+
+/// Deterministic work-aware parallel dual-matrix assembler for high-order real CSR outputs.
+/// Partition count depends purely on `(nc, work_hint)` (never on thread count) so ADR-11
+/// 0-ULP determinism across `NYX_THREADS` is preserved.
+fn assemble_pair_parallel_hp<F>(
+    nc: usize,
+    work_hint: usize,
+    nrows: usize,
+    ncols: usize,
+    f: F,
+) -> (Csr, Csr)
+where
+    F: Fn(std::ops::Range<usize>, &mut Coo, &mut Coo) + Sync,
+{
+    let nt = crate::par::threads_up_to(16);
+    let nparts = hp_assembly_nparts(nc, work_hint);
+    let chunk = nc.div_ceil(nparts).max(1);
+    let _stage = crate::progress::stage(format!(
+        "assembling paired hp element matrices ({nc} cells, {nparts} parts, {nt} threads)"
+    ));
+    let mut tl = std::time::Instant::now();
+    let build_part = |t: usize| -> (Csr, Csr) {
+        let (c0, c1) = ((t * chunk).min(nc), ((t + 1) * chunk).min(nc));
+        if c0 >= c1 {
+            return (Csr::zeros(nrows, ncols), Csr::zeros(nrows, ncols));
+        }
+        let sub = (c1 - c0).div_ceil(8).max(1024);
+        let mut acc: Option<(Csr, Csr)> = None;
+        let mut s0 = c0;
+        loop {
+            let s1 = (s0 + sub).min(c1);
+            let mut coo_a = Coo::new(nrows, ncols);
+            let mut coo_b = Coo::new(nrows, ncols);
+            f(s0..s1, &mut coo_a, &mut coo_b);
+            let part_a = coo_a.to_csr();
+            let part_b = coo_b.to_csr();
+            acc = Some(match acc {
+                None => (part_a, part_b),
+                Some((aa, bb)) => (aa.add_scaled(&part_a, 1.0), bb.add_scaled(&part_b, 1.0)),
+            });
+            if s1 >= c1 {
+                break;
+            }
+            s0 = s1;
+        }
+        acc.unwrap()
+    };
+    let parts: Vec<(Csr, Csr)> = crate::par::chunk_map(nparts, nt > 1 && nparts > 1, build_part);
+    crate::progress::lap_since(
+        &mut tl,
+        "    assembly: fused hp element loops and per-thread CSR",
+    );
+    let mut parts_a = Vec::with_capacity(parts.len());
+    let mut parts_b = Vec::with_capacity(parts.len());
+    for (pa, pb) in parts {
+        parts_a.push(pa);
+        parts_b.push(pb);
+    }
+    let out = (Csr::sum_all(parts_a), Csr::sum_all(parts_b));
+    crate::progress::lap_since(&mut tl, "    assembly: merge");
+    out
 }
 
 #[inline]
@@ -154,11 +240,6 @@ fn vec_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 #[inline]
 fn vec_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-#[inline]
-fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 fn cell_edge_scale(ct: CellType, nodes: &[[f64; 3]]) -> f64 {
@@ -937,8 +1018,8 @@ pub fn assemble_h1_elastic_3d(
         crate::par::chunk_map(quad_keys.len(), quad_keys.len() > 1, |i| {
             H1QuadEval::compute(&quad_keys[i])
         });
-
-    assemble_pair_parallel(nc, n, n, |range, coo_k, coo_m| {
+    let work_hint = hp_work_hint(&slots, dof_map, 3);
+    assemble_pair_parallel_hp(nc, work_hint, n, n, |range, coo_k, coo_m| {
         let mut sn = Vec::new();
         let mut sdn = Vec::new();
         let mut det_w_buf: Vec<f64> = Vec::new();
@@ -1306,6 +1387,432 @@ pub fn assemble_h1_elastic_3d(
     })
 }
 
+/// Caps per-thread `(nloc, 3 * q_block)` vector buffer size at ~4 MiB (8 MiB for `v_buf + vw_buf`)
+/// so peak scratch memory stays flat at `p = 6, 8`.
+const MAX_HCURL_VBUF_LEN: usize = 512 * 1024;
+
+#[inline]
+fn is_sym_3x3_exact(m: &[[f64; 3]; 3]) -> bool {
+    m[0][1] == m[1][0] && m[0][2] == m[2][0] && m[1][2] == m[2][1]
+}
+
+#[inline]
+fn is_zero_3x3(m: &[[f64; 3]; 3]) -> bool {
+    m.iter().flatten().all(|&v| v == 0.0)
+}
+
+#[inline]
+fn split_c3(m: &[[C; 3]; 3]) -> ([[f64; 3]; 3], [[f64; 3]; 3]) {
+    let mut re = [[0.0; 3]; 3];
+    let mut im = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            re[i][j] = m[i][j].re;
+            im[i][j] = m[i][j].im;
+        }
+    }
+    (re, im)
+}
+
+/// Computes `scale * A^T * T * A` for a 3x3 Jacobian/Piola matrix `A` and tensor `T`.
+#[inline]
+fn pullback_3x3(a: &[[f64; 3]; 3], t: &[[f64; 3]; 3], scale: f64) -> [[f64; 3]; 3] {
+    let mut ta = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for beta in 0..3 {
+            ta[i][beta] = t[i][0] * a[0][beta] + t[i][1] * a[1][beta] + t[i][2] * a[2][beta];
+        }
+    }
+    let mut out = [[0.0; 3]; 3];
+    for alpha in 0..3 {
+        for beta in 0..3 {
+            out[alpha][beta] = scale
+                * (a[0][alpha] * ta[0][beta]
+                    + a[1][alpha] * ta[1][beta]
+                    + a[2][alpha] * ta[2][beta]);
+        }
+    }
+    out
+}
+
+/// Contracts a 3x3 reference metric tensor `coeff` against precomputed `HCurlRefBlocks3D` blocks
+/// (supporting both symmetric and non-symmetric tensors).
+fn contract_hcurl_ref_blocks(
+    blocks: &[f64],
+    nloc: usize,
+    coeff: &[[f64; 3]; 3],
+    sym: bool,
+    out: &mut Vec<f64>,
+) {
+    let nn = nloc * nloc;
+    out.clear();
+    out.resize(nn, 0.0);
+    for (p, &(alpha, beta)) in SYM_PAIRS_3D.iter().enumerate() {
+        let blk = &blocks[p * nn..(p + 1) * nn];
+        if alpha == beta {
+            let ca = coeff[alpha][alpha];
+            if ca == 0.0 {
+                continue;
+            }
+            if sym {
+                for a in 0..nloc {
+                    let row = a * nloc;
+                    for b in a..nloc {
+                        out[row + b] += ca * blk[row + b];
+                    }
+                }
+            } else {
+                for idx in 0..nn {
+                    out[idx] += ca * blk[idx];
+                }
+            }
+        } else if sym {
+            let ca = 0.5 * (coeff[alpha][beta] + coeff[beta][alpha]);
+            if ca == 0.0 {
+                continue;
+            }
+            for a in 0..nloc {
+                let row = a * nloc;
+                for b in a..nloc {
+                    out[row + b] += ca * (blk[row + b] + blk[b * nloc + a]);
+                }
+            }
+        } else {
+            let c_ab = coeff[alpha][beta];
+            let c_ba = coeff[beta][alpha];
+            if c_ab == 0.0 && c_ba == 0.0 {
+                continue;
+            }
+            for a in 0..nloc {
+                let row = a * nloc;
+                for b in 0..nloc {
+                    out[row + b] += c_ab * blk[row + b] + c_ba * blk[b * nloc + a];
+                }
+            }
+        }
+    }
+    if sym {
+        mirror_upper(out, nloc);
+    }
+}
+
+/// Fills column-major `(nloc, 3 * q_len)` buffer `out_v` with physical contravariant curls
+/// `(1 / det J) * J * curl_ref` for quadrature points `q_start..q_start + q_len`.
+fn fill_hcurl_curl_buf(
+    qe: &HCurlQuadEval,
+    q_start: usize,
+    nloc: usize,
+    j_buf: &[[[f64; 3]; 3]],
+    det_buf: &[f64],
+    out_v: &mut [f64],
+) {
+    for (ql, (j, &det)) in j_buf.iter().zip(det_buf).enumerate() {
+        let inv_det = 1.0 / det;
+        let q = q_start + ql;
+        let src = &qe.curls[q * nloc..(q + 1) * nloc];
+        let off = ql * 3 * nloc;
+        let (d0, d12) = out_v[off..off + 3 * nloc].split_at_mut(nloc);
+        let (d1, d2) = d12.split_at_mut(nloc);
+        let (j00, j01, j02) = (inv_det * j[0][0], inv_det * j[0][1], inv_det * j[0][2]);
+        let (j10, j11, j12) = (inv_det * j[1][0], inv_det * j[1][1], inv_det * j[1][2]);
+        let (j20, j21, j22) = (inv_det * j[2][0], inv_det * j[2][1], inv_det * j[2][2]);
+        for a in 0..nloc {
+            let cr = src[a];
+            d0[a] = j00 * cr[0] + j01 * cr[1] + j02 * cr[2];
+            d1[a] = j10 * cr[0] + j11 * cr[1] + j12 * cr[2];
+            d2[a] = j20 * cr[0] + j21 * cr[1] + j22 * cr[2];
+        }
+    }
+}
+
+/// Fills column-major `(nloc, 3 * q_len)` buffer `out_v` with physical covariant Piola values
+/// `J^{-T} * w_ref` for quadrature points `q_start..q_start + q_len`.
+fn fill_hcurl_val_buf(
+    qe: &HCurlQuadEval,
+    q_start: usize,
+    nloc: usize,
+    jit_buf: &[[[f64; 3]; 3]],
+    out_v: &mut [f64],
+) {
+    for (ql, m) in jit_buf.iter().enumerate() {
+        let q = q_start + ql;
+        let src = &qe.vals[q * nloc..(q + 1) * nloc];
+        let off = ql * 3 * nloc;
+        let (d0, d12) = out_v[off..off + 3 * nloc].split_at_mut(nloc);
+        let (d1, d2) = d12.split_at_mut(nloc);
+        let (m00, m01, m02) = (m[0][0], m[0][1], m[0][2]);
+        let (m10, m11, m12) = (m[1][0], m[1][1], m[1][2]);
+        let (m20, m21, m22) = (m[2][0], m[2][1], m[2][2]);
+        for a in 0..nloc {
+            let wr = src[a];
+            d0[a] = m00 * wr[0] + m01 * wr[1] + m02 * wr[2];
+            d1[a] = m10 * wr[0] + m11 * wr[1] + m12 * wr[2];
+            d2[a] = m20 * wr[0] + m21 * wr[1] + m22 * wr[2];
+        }
+    }
+}
+
+fn apply_const_scalar_to_vec_buf(
+    v_buf: &[f64],
+    nloc: usize,
+    det_w: &[f64],
+    coeff: f64,
+    vw_buf: &mut [f64],
+) {
+    let stride = 3 * nloc;
+    for (ql, &dw) in det_w.iter().enumerate() {
+        let w = dw * coeff;
+        let off = ql * stride;
+        let src = &v_buf[off..off + stride];
+        let dst = &mut vw_buf[off..off + stride];
+        for i in 0..stride {
+            dst[i] = w * src[i];
+        }
+    }
+}
+
+fn apply_const_tensor_to_vec_buf(
+    v_buf: &[f64],
+    nloc: usize,
+    det_w: &[f64],
+    t: &[[f64; 3]; 3],
+    vw_buf: &mut [f64],
+) {
+    let stride = 3 * nloc;
+    for (ql, &dw) in det_w.iter().enumerate() {
+        let off = ql * stride;
+        let (v0, v12) = v_buf[off..off + stride].split_at(nloc);
+        let (v1, v2) = v12.split_at(nloc);
+        let (w0, w12) = vw_buf[off..off + stride].split_at_mut(nloc);
+        let (w1, w2) = w12.split_at_mut(nloc);
+        let (t00, t01, t02) = (dw * t[0][0], dw * t[0][1], dw * t[0][2]);
+        let (t10, t11, t12) = (dw * t[1][0], dw * t[1][1], dw * t[1][2]);
+        let (t20, t21, t22) = (dw * t[2][0], dw * t[2][1], dw * t[2][2]);
+        for a in 0..nloc {
+            let (x0, x1, x2) = (v0[a], v1[a], v2[a]);
+            w0[a] = t00 * x0 + t01 * x1 + t02 * x2;
+            w1[a] = t10 * x0 + t11 * x1 + t12 * x2;
+            w2[a] = t20 * x0 + t21 * x1 + t22 * x2;
+        }
+    }
+}
+
+fn apply_qp_tensor_to_vec_buf(
+    v_buf: &[f64],
+    nloc: usize,
+    det_w: &[f64],
+    tensors: &[[[f64; 3]; 3]],
+    vw_buf: &mut [f64],
+) {
+    let stride = 3 * nloc;
+    for (ql, (&dw, t)) in det_w.iter().zip(tensors).enumerate() {
+        let off = ql * stride;
+        let (v0, v12) = v_buf[off..off + stride].split_at(nloc);
+        let (v1, v2) = v12.split_at(nloc);
+        let (w0, w12) = vw_buf[off..off + stride].split_at_mut(nloc);
+        let (w1, w2) = w12.split_at_mut(nloc);
+        let (t00, t01, t02) = (dw * t[0][0], dw * t[0][1], dw * t[0][2]);
+        let (t10, t11, t12) = (dw * t[1][0], dw * t[1][1], dw * t[1][2]);
+        let (t20, t21, t22) = (dw * t[2][0], dw * t[2][1], dw * t[2][2]);
+        for a in 0..nloc {
+            let (x0, x1, x2) = (v0[a], v1[a], v2[a]);
+            w0[a] = t00 * x0 + t01 * x1 + t02 * x2;
+            w1[a] = t10 * x0 + t11 * x1 + t12 * x2;
+            w2[a] = t20 * x0 + t21 * x1 + t22 * x2;
+        }
+    }
+}
+
+/// Computes `out[a * nloc + b] (+)= sum_q det_w[q] * v_a(q)^T * T(q) * v_b(q)` via a single
+/// zero-copy column-major `faer` DGEMM `out_mat = vw_mat * v_mat^T` (where `out_mat[(b, a)]`
+/// maps directly to row-major slice index `a * nloc + b`).
+#[inline]
+fn dgemm_hcurl_block(
+    v_buf: &[f64],
+    vw_buf: &[f64],
+    nloc: usize,
+    n_cols: usize,
+    accum: Accum,
+    out: &mut [f64],
+) {
+    let nn = nloc * nloc;
+    let len = nloc * n_cols;
+    let v_mat = MatRef::from_column_major_slice(&v_buf[..len], nloc, n_cols);
+    let vw_mat = MatRef::from_column_major_slice(&vw_buf[..len], nloc, n_cols);
+    let out_mat = MatMut::from_column_major_slice_mut(&mut out[..nn], nloc, nloc);
+    faer::linalg::matmul::matmul(out_mat, accum, vw_mat, v_mat.transpose(), 1.0_f64, Par::Seq);
+}
+
+fn push_complex_block(
+    coo: &mut CCoo,
+    dofs: &[usize],
+    re_opt: Option<&[f64]>,
+    im_opt: Option<&[f64]>,
+) {
+    if re_opt.is_none() && im_opt.is_none() {
+        return;
+    }
+    let nloc = dofs.len();
+    for (a, &r) in dofs.iter().enumerate() {
+        let row = a * nloc;
+        for (b, &col) in dofs.iter().enumerate() {
+            let vr = re_opt.map_or(0.0, |s| s[row + b]);
+            let vi = im_opt.map_or(0.0, |s| s[row + b]);
+            if vr != 0.0 || vi != 0.0 {
+                coo.push(r, col, c(vr, vi));
+            }
+        }
+    }
+}
+
+/// Deterministic work-aware parallel dual-matrix assembler for complex CSR outputs, matching
+/// [`assemble_pair_parallel_hp`]'s fixed-partition and sub-range reduction order.
+fn assemble_pair_parallel_complex<F>(
+    nc: usize,
+    work_hint: usize,
+    nrows: usize,
+    ncols: usize,
+    f: F,
+) -> (CCsr, CCsr)
+where
+    F: Fn(std::ops::Range<usize>, &mut CCoo, &mut CCoo) + Sync,
+{
+    let nt = crate::par::threads_up_to(16);
+    let nparts = hp_assembly_nparts(nc, work_hint);
+    let chunk = nc.div_ceil(nparts).max(1);
+    let _stage = crate::progress::stage(format!(
+        "assembling paired complex element matrices ({nc} cells, {nt} threads)"
+    ));
+    let mut tl = std::time::Instant::now();
+    let build_part = |t: usize| -> (CCsr, CCsr) {
+        let (c0, c1) = ((t * chunk).min(nc), ((t + 1) * chunk).min(nc));
+        if c0 >= c1 {
+            return (CCsr::zeros(nrows, ncols), CCsr::zeros(nrows, ncols));
+        }
+        let sub = (c1 - c0).div_ceil(8).max(1024);
+        let mut acc: Option<(CCsr, CCsr)> = None;
+        let mut s0 = c0;
+        loop {
+            let s1 = (s0 + sub).min(c1);
+            let mut coo_a = CCoo::new(nrows, ncols);
+            let mut coo_b = CCoo::new(nrows, ncols);
+            f(s0..s1, &mut coo_a, &mut coo_b);
+            let part_a = coo_a.to_csr();
+            let part_b = coo_b.to_csr();
+            acc = Some(match acc {
+                None => (part_a, part_b),
+                Some((aa, bb)) => (
+                    aa.add_scaled(&part_a, c(1.0, 0.0)),
+                    bb.add_scaled(&part_b, c(1.0, 0.0)),
+                ),
+            });
+            if s1 >= c1 {
+                break;
+            }
+            s0 = s1;
+        }
+        acc.unwrap()
+    };
+    let parts: Vec<(CCsr, CCsr)> = crate::par::chunk_map(nparts, nt > 1 && nparts > 1, build_part);
+    crate::progress::lap_since(
+        &mut tl,
+        "    assembly: fused complex element loops and per-thread CSR",
+    );
+    let mut parts_a = Vec::with_capacity(parts.len());
+    let mut parts_b = Vec::with_capacity(parts.len());
+    for (pa, pb) in parts {
+        parts_a.push(pa);
+        parts_b.push(pb);
+    }
+    let out = (CCsr::sum_all(parts_a), CCsr::sum_all(parts_b));
+    crate::progress::lap_since(&mut tl, "    assembly: merge");
+    out
+}
+
+/// Classifies cells for complex Maxwell assembly, forcing quadrature integration with
+/// `(quad_degree_for(max_order, geom_order) + extra_pml_quad_deg).min(24)` on PML cells.
+fn plan_cell_caches_with_pml(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    is_pml_cell: &[bool],
+    extra_pml_quad_deg: usize,
+) -> (Vec<CellSlot>, Vec<RefKey>, Vec<QuadKey>) {
+    let nc = mesh.n_cells();
+    let mut slots = Vec::with_capacity(nc);
+    let mut affine_map: HashMap<RefKey, usize> = HashMap::new();
+    let mut affine_keys = Vec::new();
+    let mut quad_map: HashMap<QuadKey, usize> = HashMap::new();
+    let mut quad_keys = Vec::new();
+
+    for (c, &is_pml) in is_pml_cell.iter().enumerate() {
+        let ct = mesh.cell_type(c);
+        let ord = dof_map.cell_orders(mesh, c);
+        let orient = dof_map.cell_orientation(c);
+        let ref_key = RefKey::new(ct, &ord, orient);
+        let iso = IsoparametricCell::from_mesh(mesh, c);
+        if !is_pml && is_affine_cell(&iso) {
+            let idx = *affine_map.entry(ref_key).or_insert_with(|| {
+                let id = affine_keys.len();
+                affine_keys.push(ref_key);
+                id
+            });
+            slots.push(CellSlot::Affine(idx));
+        } else {
+            let base = quad_degree_for(ref_key.max_order(), iso.geom_order());
+            let q_deg = if is_pml {
+                base.saturating_add(extra_pml_quad_deg).min(24)
+            } else {
+                base
+            };
+            let qk = QuadKey { ref_key, q_deg };
+            let idx = *quad_map.entry(qk).or_insert_with(|| {
+                let id = quad_keys.len();
+                quad_keys.push(qk);
+                id
+            });
+            slots.push(CellSlot::Quad(idx));
+        }
+    }
+
+    (slots, affine_keys, quad_keys)
+}
+
+/// Reusable per-thread scratch storage for chunked `H(curl)` quadrature DGEMM assembly.
+#[derive(Default)]
+struct HCurlQuadScratch {
+    sn: Vec<f64>,
+    sdn: Vec<[f64; 3]>,
+    det_buf: Vec<f64>,
+    det_w_buf: Vec<f64>,
+    j_buf: Vec<[[f64; 3]; 3]>,
+    jit_buf: Vec<[[f64; 3]; 3]>,
+    v_buf: Vec<f64>,
+    vw_buf: Vec<f64>,
+}
+
+impl HCurlQuadScratch {
+    fn eval_chunk(
+        &mut self,
+        iso: &IsoparametricCell,
+        qe: &HCurlQuadEval,
+        q_start: usize,
+        q_len: usize,
+    ) {
+        self.det_buf.resize(q_len, 0.0);
+        self.det_w_buf.resize(q_len, 0.0);
+        self.j_buf.resize(q_len, [[0.0; 3]; 3]);
+        self.jit_buf.resize(q_len, [[0.0; 3]; 3]);
+        for ql in 0..q_len {
+            let q = q_start + ql;
+            let jac = iso.eval_into(&qe.pts[q], &mut self.sn, &mut self.sdn);
+            self.det_buf[ql] = jac.det;
+            self.det_w_buf[ql] = qe.w[q] * jac.det.abs();
+            self.j_buf[ql] = jac.j;
+            self.jit_buf[ql] = jac.j_inv_t;
+        }
+    }
+}
+
 /// Assembles 3D `H(curl)` curl-curl stiffness
 /// `S_{ab} = \int \mu_c^{-1} (\nabla \times \mathbf{w}_a) \cdot (\nabla \times \mathbf{w}_b) \, dx`
 /// and mass `M_{ab} = \int \varepsilon_c \mathbf{w}_a \cdot \mathbf{w}_b \, dx`
@@ -1339,11 +1846,9 @@ pub fn assemble_hcurl_3d(
             HCurlQuadEval::compute(&quad_keys[i])
         });
 
-    assemble_pair_parallel(nc, n, n, |range, coo_s, coo_m| {
-        let mut sn = Vec::new();
-        let mut sdn = Vec::new();
-        let mut w_phys: Vec<[f64; 3]> = Vec::new();
-        let mut curl_phys: Vec<[f64; 3]> = Vec::new();
+    let work_hint = hp_work_hint(&slots, dof_map, 1);
+    assemble_pair_parallel_hp(nc, work_hint, n, n, |range, coo_s, coo_m| {
+        let mut qs = HCurlQuadScratch::default();
         let mut se = Vec::new();
         let mut me = Vec::new();
 
@@ -1352,18 +1857,22 @@ pub fn assemble_hcurl_3d(
             let dofs = dof_map.cell_dofs(c);
             let nloc = dofs.len();
             let nn = nloc * nloc;
+            let imu_c = inv_mu[c];
+            let eps_c = eps[c];
+            if imu_c == 0.0 && eps_c == 0.0 {
+                continue;
+            }
             se.clear();
             se.resize(nn, 0.0);
             me.clear();
             me.resize(nn, 0.0);
-            let imu_c = inv_mu[c];
-            let eps_c = eps[c];
 
             match slots[c] {
                 CellSlot::Affine(idx) => {
                     let rb = &affine_cache[idx];
                     debug_assert_eq!(rb.nloc, nloc);
-                    let jac = iso.eval_into(&cell_ref_center(iso.cell_type), &mut sn, &mut sdn);
+                    let jac =
+                        iso.eval_into(&cell_ref_center(iso.cell_type), &mut qs.sn, &mut qs.sdn);
                     let abs_det = jac.det.abs();
                     let w_s = imu_c / abs_det;
                     let w_m = eps_c * abs_det;
@@ -1418,35 +1927,543 @@ pub fn assemble_hcurl_3d(
                 CellSlot::Quad(idx) => {
                     let qe = &quad_cache[idx];
                     debug_assert_eq!(qe.nloc, nloc);
-                    w_phys.resize(nloc, [0.0; 3]);
-                    curl_phys.resize(nloc, [0.0; 3]);
+                    let nq = qe.pts.len();
+                    let q_block = (MAX_HCURL_VBUF_LEN / (3 * nloc).max(1)).clamp(1, nq.max(1));
+                    let v_cap = q_block * 3 * nloc;
+                    qs.v_buf.resize(v_cap, 0.0);
+                    qs.vw_buf.resize(v_cap, 0.0);
 
-                    for (q, (xi, &wq)) in qe.pts.iter().zip(&qe.w).enumerate() {
-                        let jac = iso.eval_into(xi, &mut sn, &mut sdn);
-                        let base = q * nloc;
-                        for a in 0..nloc {
-                            w_phys[a] = jac.covariant_piola(qe.vals[base + a]);
-                            curl_phys[a] = jac.contravariant_curl_3d(qe.curls[base + a]);
+                    let mut has_s = false;
+                    let mut has_m = false;
+                    let mut q_start = 0;
+                    while q_start < nq {
+                        let q_len = (nq - q_start).min(q_block);
+                        let n_cols = 3 * q_len;
+                        qs.eval_chunk(&iso, qe, q_start, q_len);
+                        if imu_c != 0.0 {
+                            fill_hcurl_curl_buf(
+                                qe,
+                                q_start,
+                                nloc,
+                                &qs.j_buf[..q_len],
+                                &qs.det_buf[..q_len],
+                                &mut qs.v_buf,
+                            );
+                            apply_const_scalar_to_vec_buf(
+                                &qs.v_buf,
+                                nloc,
+                                &qs.det_w_buf[..q_len],
+                                imu_c,
+                                &mut qs.vw_buf,
+                            );
+                            let acc = if has_s { Accum::Add } else { Accum::Replace };
+                            dgemm_hcurl_block(&qs.v_buf, &qs.vw_buf, nloc, n_cols, acc, &mut se);
+                            has_s = true;
                         }
-                        let det_w = wq * jac.det.abs();
-                        let ws = det_w * imu_c;
-                        let wm = det_w * eps_c;
-                        for a in 0..nloc {
-                            let row = a * nloc;
-                            let wa = w_phys[a];
-                            let ca = curl_phys[a];
-                            for b in a..nloc {
-                                se[row + b] += ws * dot3(ca, curl_phys[b]);
-                                me[row + b] += wm * dot3(wa, w_phys[b]);
-                            }
+                        if eps_c != 0.0 {
+                            fill_hcurl_val_buf(
+                                qe,
+                                q_start,
+                                nloc,
+                                &qs.jit_buf[..q_len],
+                                &mut qs.v_buf,
+                            );
+                            apply_const_scalar_to_vec_buf(
+                                &qs.v_buf,
+                                nloc,
+                                &qs.det_w_buf[..q_len],
+                                eps_c,
+                                &mut qs.vw_buf,
+                            );
+                            let acc = if has_m { Accum::Add } else { Accum::Replace };
+                            dgemm_hcurl_block(&qs.v_buf, &qs.vw_buf, nloc, n_cols, acc, &mut me);
+                            has_m = true;
                         }
+                        q_start += q_len;
                     }
-                    mirror_upper(&mut se, nloc);
-                    mirror_upper(&mut me, nloc);
+                    if has_s {
+                        mirror_upper(&mut se, nloc);
+                    }
+                    if has_m {
+                        mirror_upper(&mut me, nloc);
+                    }
                 }
             }
-            coo_s.push_block(dofs, dofs, &se);
-            coo_m.push_block(dofs, dofs, &me);
+            if imu_c != 0.0 {
+                coo_s.push_block(dofs, dofs, &se);
+            }
+            if eps_c != 0.0 {
+                coo_m.push_block(dofs, dofs, &me);
+            }
+        }
+    })
+}
+
+/// Assembles 3D `H(curl)` curl-curl stiffness
+/// `S_{ab} = \int (\nabla \times \mathbf{w}_a)^T \mu_c^{-1} (\nabla \times \mathbf{w}_b) \, dx`
+/// and mass `M_{ab} = \int \mathbf{w}_a^T \varepsilon_c \mathbf{w}_b \, dx`
+/// with full real 3x3 (symmetric or non-symmetric) cell-constant material tensors.
+pub fn assemble_hcurl_3d_real_aniso(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    inv_mu: &[[[f64; 3]; 3]],
+    eps: &[[[f64; 3]; 3]],
+) -> (Csr, Csr) {
+    assert_eq!(
+        mesh.dim, 3,
+        "assemble_hcurl_3d_real_aniso requires a 3D mesh"
+    );
+    assert_eq!(
+        dof_map.space,
+        HpSpace::HCurl,
+        "assemble_hcurl_3d_real_aniso requires HpSpace::HCurl dofmap"
+    );
+    let nc = mesh.n_cells();
+    assert_eq!(inv_mu.len(), nc, "inv_mu length must equal mesh.n_cells()");
+    assert_eq!(eps.len(), nc, "eps length must equal mesh.n_cells()");
+    let n = dof_map.n_dofs;
+
+    let (slots, affine_keys, quad_keys) = plan_cell_caches(mesh, dof_map);
+    let affine_cache: Vec<HCurlRefBlocks3D> =
+        crate::par::chunk_map(affine_keys.len(), affine_keys.len() > 1, |i| {
+            HCurlRefBlocks3D::compute(&affine_keys[i])
+        });
+    let quad_cache: Vec<HCurlQuadEval> =
+        crate::par::chunk_map(quad_keys.len(), quad_keys.len() > 1, |i| {
+            HCurlQuadEval::compute(&quad_keys[i])
+        });
+
+    let work_hint = hp_work_hint(&slots, dof_map, 1);
+    assemble_pair_parallel_hp(nc, work_hint, n, n, |range, coo_s, coo_m| {
+        let mut qs = HCurlQuadScratch::default();
+        let mut se = Vec::new();
+        let mut me = Vec::new();
+
+        for c in range {
+            let iso = IsoparametricCell::from_mesh(mesh, c);
+            let dofs = dof_map.cell_dofs(c);
+            let nloc = dofs.len();
+            let nn = nloc * nloc;
+            let imu_c = &inv_mu[c];
+            let eps_c = &eps[c];
+            let s_nz = !is_zero_3x3(imu_c);
+            let m_nz = !is_zero_3x3(eps_c);
+            if !s_nz && !m_nz {
+                continue;
+            }
+            let sym_s = is_sym_3x3_exact(imu_c);
+            let sym_m = is_sym_3x3_exact(eps_c);
+
+            match slots[c] {
+                CellSlot::Affine(idx) => {
+                    let rb = &affine_cache[idx];
+                    debug_assert_eq!(rb.nloc, nloc);
+                    let jac =
+                        iso.eval_into(&cell_ref_center(iso.cell_type), &mut qs.sn, &mut qs.sdn);
+                    let abs_det = jac.det.abs();
+                    if s_nz {
+                        let a_tilde = pullback_3x3(&jac.j, imu_c, 1.0 / abs_det);
+                        contract_hcurl_ref_blocks(&rb.s_blocks, nloc, &a_tilde, sym_s, &mut se);
+                    }
+                    if m_nz {
+                        let b_tilde = pullback_3x3(&jac.j_inv_t, eps_c, abs_det);
+                        contract_hcurl_ref_blocks(&rb.m_blocks, nloc, &b_tilde, sym_m, &mut me);
+                    }
+                }
+                CellSlot::Quad(idx) => {
+                    let qe = &quad_cache[idx];
+                    debug_assert_eq!(qe.nloc, nloc);
+                    let nq = qe.pts.len();
+                    let q_block = (MAX_HCURL_VBUF_LEN / (3 * nloc).max(1)).clamp(1, nq.max(1));
+                    let v_cap = q_block * 3 * nloc;
+                    qs.v_buf.resize(v_cap, 0.0);
+                    qs.vw_buf.resize(v_cap, 0.0);
+                    if s_nz {
+                        se.clear();
+                        se.resize(nn, 0.0);
+                    }
+                    if m_nz {
+                        me.clear();
+                        me.resize(nn, 0.0);
+                    }
+
+                    let mut has_s = false;
+                    let mut has_m = false;
+                    let mut q_start = 0;
+                    while q_start < nq {
+                        let q_len = (nq - q_start).min(q_block);
+                        let n_cols = 3 * q_len;
+                        qs.eval_chunk(&iso, qe, q_start, q_len);
+                        if s_nz {
+                            fill_hcurl_curl_buf(
+                                qe,
+                                q_start,
+                                nloc,
+                                &qs.j_buf[..q_len],
+                                &qs.det_buf[..q_len],
+                                &mut qs.v_buf,
+                            );
+                            apply_const_tensor_to_vec_buf(
+                                &qs.v_buf,
+                                nloc,
+                                &qs.det_w_buf[..q_len],
+                                imu_c,
+                                &mut qs.vw_buf,
+                            );
+                            let acc = if has_s { Accum::Add } else { Accum::Replace };
+                            dgemm_hcurl_block(&qs.v_buf, &qs.vw_buf, nloc, n_cols, acc, &mut se);
+                            has_s = true;
+                        }
+                        if m_nz {
+                            fill_hcurl_val_buf(
+                                qe,
+                                q_start,
+                                nloc,
+                                &qs.jit_buf[..q_len],
+                                &mut qs.v_buf,
+                            );
+                            apply_const_tensor_to_vec_buf(
+                                &qs.v_buf,
+                                nloc,
+                                &qs.det_w_buf[..q_len],
+                                eps_c,
+                                &mut qs.vw_buf,
+                            );
+                            let acc = if has_m { Accum::Add } else { Accum::Replace };
+                            dgemm_hcurl_block(&qs.v_buf, &qs.vw_buf, nloc, n_cols, acc, &mut me);
+                            has_m = true;
+                        }
+                        q_start += q_len;
+                    }
+                    if has_s && sym_s {
+                        mirror_upper(&mut se, nloc);
+                    }
+                    if has_m && sym_m {
+                        mirror_upper(&mut me, nloc);
+                    }
+                }
+            }
+            if s_nz {
+                coo_s.push_block(dofs, dofs, &se);
+            }
+            if m_nz {
+                coo_m.push_block(dofs, dofs, &me);
+            }
+        }
+    })
+}
+
+/// Assembles 3D `H(curl)` complex curl-curl stiffness
+/// `S_{ab} = \int (\nabla \times \mathbf{w}_a)^T \mu^{-1} (\nabla \times \mathbf{w}_b) \, dx`
+/// and mass `M_{ab} = \int \mathbf{w}_a^T \varepsilon \mathbf{w}_b \, dx`
+/// with real basis functions (no conjugation), supporting full complex 3x3 (symmetric or
+/// non-symmetric) anisotropic tensors and spatially varying PML cells.
+///
+/// - For non-PML affine cells, `eval_mats(cell, world_cell_center)` is evaluated once and
+///   contracted against cached [`HCurlRefBlocks3D`] blocks.
+/// - For non-PML curved/warped cells, `quad_degree_for(max_order, geom_order)` is used.
+/// - For PML cells (`is_pml_cell[c] == true`), quadrature is forced with degree
+///   `(quad_degree_for(max_order, geom_order) + extra_pml_quad_deg).min(24)`, evaluating
+///   `eval_mats(cell, jac.x)` at every quadrature point and accumulating real/imaginary blocks
+///   via factored real `faer` DGEMMs.
+pub fn assemble_hcurl_3d_complex<F>(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    is_pml_cell: &[bool],
+    extra_pml_quad_deg: usize,
+    eval_mats: F,
+) -> (CCsr, CCsr)
+where
+    F: Fn(usize, [f64; 3]) -> ([[C; 3]; 3], [[C; 3]; 3]) + Sync,
+{
+    assert_eq!(mesh.dim, 3, "assemble_hcurl_3d_complex requires a 3D mesh");
+    assert_eq!(
+        dof_map.space,
+        HpSpace::HCurl,
+        "assemble_hcurl_3d_complex requires HpSpace::HCurl dofmap"
+    );
+    let nc = mesh.n_cells();
+    assert_eq!(
+        is_pml_cell.len(),
+        nc,
+        "is_pml_cell length must equal mesh.n_cells()"
+    );
+    let n = dof_map.n_dofs;
+
+    let (slots, affine_keys, quad_keys) =
+        plan_cell_caches_with_pml(mesh, dof_map, is_pml_cell, extra_pml_quad_deg);
+    let affine_cache: Vec<HCurlRefBlocks3D> =
+        crate::par::chunk_map(affine_keys.len(), affine_keys.len() > 1, |i| {
+            HCurlRefBlocks3D::compute(&affine_keys[i])
+        });
+    let quad_cache: Vec<HCurlQuadEval> =
+        crate::par::chunk_map(quad_keys.len(), quad_keys.len() > 1, |i| {
+            HCurlQuadEval::compute(&quad_keys[i])
+        });
+
+    let work_hint = hp_work_hint(&slots, dof_map, 1);
+    assemble_pair_parallel_complex(nc, work_hint, n, n, |range, coo_s, coo_m| {
+        let mut qs = HCurlQuadScratch::default();
+        let mut imu_re_buf: Vec<[[f64; 3]; 3]> = Vec::new();
+        let mut imu_im_buf: Vec<[[f64; 3]; 3]> = Vec::new();
+        let mut eps_re_buf: Vec<[[f64; 3]; 3]> = Vec::new();
+        let mut eps_im_buf: Vec<[[f64; 3]; 3]> = Vec::new();
+        let mut se_re = Vec::new();
+        let mut se_im = Vec::new();
+        let mut me_re = Vec::new();
+        let mut me_im = Vec::new();
+
+        for c in range {
+            let iso = IsoparametricCell::from_mesh(mesh, c);
+            let dofs = dof_map.cell_dofs(c);
+            let nloc = dofs.len();
+            let nn = nloc * nloc;
+            let mut has_s_re = false;
+            let mut has_s_im = false;
+            let mut has_m_re = false;
+            let mut has_m_im = false;
+
+            match slots[c] {
+                CellSlot::Affine(idx) => {
+                    let rb = &affine_cache[idx];
+                    debug_assert_eq!(rb.nloc, nloc);
+                    let jac =
+                        iso.eval_into(&cell_ref_center(iso.cell_type), &mut qs.sn, &mut qs.sdn);
+                    let abs_det = jac.det.abs();
+                    let (imu_c, eps_c) = eval_mats(c, jac.x);
+                    let (imu_re, imu_im) = split_c3(&imu_c);
+                    let (eps_re, eps_im) = split_c3(&eps_c);
+
+                    if !is_zero_3x3(&imu_re) {
+                        let a_re = pullback_3x3(&jac.j, &imu_re, 1.0 / abs_det);
+                        contract_hcurl_ref_blocks(
+                            &rb.s_blocks,
+                            nloc,
+                            &a_re,
+                            is_sym_3x3_exact(&imu_re),
+                            &mut se_re,
+                        );
+                        has_s_re = true;
+                    }
+                    if !is_zero_3x3(&imu_im) {
+                        let a_im = pullback_3x3(&jac.j, &imu_im, 1.0 / abs_det);
+                        contract_hcurl_ref_blocks(
+                            &rb.s_blocks,
+                            nloc,
+                            &a_im,
+                            is_sym_3x3_exact(&imu_im),
+                            &mut se_im,
+                        );
+                        has_s_im = true;
+                    }
+                    if !is_zero_3x3(&eps_re) {
+                        let b_re = pullback_3x3(&jac.j_inv_t, &eps_re, abs_det);
+                        contract_hcurl_ref_blocks(
+                            &rb.m_blocks,
+                            nloc,
+                            &b_re,
+                            is_sym_3x3_exact(&eps_re),
+                            &mut me_re,
+                        );
+                        has_m_re = true;
+                    }
+                    if !is_zero_3x3(&eps_im) {
+                        let b_im = pullback_3x3(&jac.j_inv_t, &eps_im, abs_det);
+                        contract_hcurl_ref_blocks(
+                            &rb.m_blocks,
+                            nloc,
+                            &b_im,
+                            is_sym_3x3_exact(&eps_im),
+                            &mut me_im,
+                        );
+                        has_m_im = true;
+                    }
+                }
+                CellSlot::Quad(idx) => {
+                    let qe = &quad_cache[idx];
+                    debug_assert_eq!(qe.nloc, nloc);
+                    let nq = qe.pts.len();
+                    let q_block = (MAX_HCURL_VBUF_LEN / (3 * nloc).max(1)).clamp(1, nq.max(1));
+                    let v_cap = q_block * 3 * nloc;
+                    qs.v_buf.resize(v_cap, 0.0);
+                    qs.vw_buf.resize(v_cap, 0.0);
+                    qs.det_buf.resize(q_block, 0.0);
+                    qs.det_w_buf.resize(q_block, 0.0);
+                    qs.j_buf.resize(q_block, [[0.0; 3]; 3]);
+                    qs.jit_buf.resize(q_block, [[0.0; 3]; 3]);
+                    imu_re_buf.resize(q_block, [[0.0; 3]; 3]);
+                    imu_im_buf.resize(q_block, [[0.0; 3]; 3]);
+                    eps_re_buf.resize(q_block, [[0.0; 3]; 3]);
+                    eps_im_buf.resize(q_block, [[0.0; 3]; 3]);
+
+                    let mut sym_s_re = true;
+                    let mut sym_s_im = true;
+                    let mut sym_m_re = true;
+                    let mut sym_m_im = true;
+
+                    let mut q_start = 0;
+                    while q_start < nq {
+                        let q_len = (nq - q_start).min(q_block);
+                        let n_cols = 3 * q_len;
+                        let mut any_s_re = false;
+                        let mut any_s_im = false;
+                        let mut any_m_re = false;
+                        let mut any_m_im = false;
+
+                        for ql in 0..q_len {
+                            let q = q_start + ql;
+                            let jac = iso.eval_into(&qe.pts[q], &mut qs.sn, &mut qs.sdn);
+                            qs.det_buf[ql] = jac.det;
+                            qs.det_w_buf[ql] = qe.w[q] * jac.det.abs();
+                            qs.j_buf[ql] = jac.j;
+                            qs.jit_buf[ql] = jac.j_inv_t;
+                            let (imu_q, eps_q) = eval_mats(c, jac.x);
+                            let (sr, si) = split_c3(&imu_q);
+                            let (mr, mi) = split_c3(&eps_q);
+                            imu_re_buf[ql] = sr;
+                            imu_im_buf[ql] = si;
+                            eps_re_buf[ql] = mr;
+                            eps_im_buf[ql] = mi;
+                            if !is_zero_3x3(&sr) {
+                                any_s_re = true;
+                                sym_s_re &= is_sym_3x3_exact(&sr);
+                            }
+                            if !is_zero_3x3(&si) {
+                                any_s_im = true;
+                                sym_s_im &= is_sym_3x3_exact(&si);
+                            }
+                            if !is_zero_3x3(&mr) {
+                                any_m_re = true;
+                                sym_m_re &= is_sym_3x3_exact(&mr);
+                            }
+                            if !is_zero_3x3(&mi) {
+                                any_m_im = true;
+                                sym_m_im &= is_sym_3x3_exact(&mi);
+                            }
+                        }
+
+                        if any_s_re || any_s_im {
+                            fill_hcurl_curl_buf(
+                                qe,
+                                q_start,
+                                nloc,
+                                &qs.j_buf[..q_len],
+                                &qs.det_buf[..q_len],
+                                &mut qs.v_buf,
+                            );
+                            if any_s_re {
+                                if !has_s_re {
+                                    se_re.clear();
+                                    se_re.resize(nn, 0.0);
+                                }
+                                apply_qp_tensor_to_vec_buf(
+                                    &qs.v_buf,
+                                    nloc,
+                                    &qs.det_w_buf[..q_len],
+                                    &imu_re_buf[..q_len],
+                                    &mut qs.vw_buf,
+                                );
+                                let acc = if has_s_re { Accum::Add } else { Accum::Replace };
+                                dgemm_hcurl_block(
+                                    &qs.v_buf, &qs.vw_buf, nloc, n_cols, acc, &mut se_re,
+                                );
+                                has_s_re = true;
+                            }
+                            if any_s_im {
+                                if !has_s_im {
+                                    se_im.clear();
+                                    se_im.resize(nn, 0.0);
+                                }
+                                apply_qp_tensor_to_vec_buf(
+                                    &qs.v_buf,
+                                    nloc,
+                                    &qs.det_w_buf[..q_len],
+                                    &imu_im_buf[..q_len],
+                                    &mut qs.vw_buf,
+                                );
+                                let acc = if has_s_im { Accum::Add } else { Accum::Replace };
+                                dgemm_hcurl_block(
+                                    &qs.v_buf, &qs.vw_buf, nloc, n_cols, acc, &mut se_im,
+                                );
+                                has_s_im = true;
+                            }
+                        }
+
+                        if any_m_re || any_m_im {
+                            fill_hcurl_val_buf(
+                                qe,
+                                q_start,
+                                nloc,
+                                &qs.jit_buf[..q_len],
+                                &mut qs.v_buf,
+                            );
+                            if any_m_re {
+                                if !has_m_re {
+                                    me_re.clear();
+                                    me_re.resize(nn, 0.0);
+                                }
+                                apply_qp_tensor_to_vec_buf(
+                                    &qs.v_buf,
+                                    nloc,
+                                    &qs.det_w_buf[..q_len],
+                                    &eps_re_buf[..q_len],
+                                    &mut qs.vw_buf,
+                                );
+                                let acc = if has_m_re { Accum::Add } else { Accum::Replace };
+                                dgemm_hcurl_block(
+                                    &qs.v_buf, &qs.vw_buf, nloc, n_cols, acc, &mut me_re,
+                                );
+                                has_m_re = true;
+                            }
+                            if any_m_im {
+                                if !has_m_im {
+                                    me_im.clear();
+                                    me_im.resize(nn, 0.0);
+                                }
+                                apply_qp_tensor_to_vec_buf(
+                                    &qs.v_buf,
+                                    nloc,
+                                    &qs.det_w_buf[..q_len],
+                                    &eps_im_buf[..q_len],
+                                    &mut qs.vw_buf,
+                                );
+                                let acc = if has_m_im { Accum::Add } else { Accum::Replace };
+                                dgemm_hcurl_block(
+                                    &qs.v_buf, &qs.vw_buf, nloc, n_cols, acc, &mut me_im,
+                                );
+                                has_m_im = true;
+                            }
+                        }
+                        q_start += q_len;
+                    }
+
+                    if has_s_re && sym_s_re {
+                        mirror_upper(&mut se_re, nloc);
+                    }
+                    if has_s_im && sym_s_im {
+                        mirror_upper(&mut se_im, nloc);
+                    }
+                    if has_m_re && sym_m_re {
+                        mirror_upper(&mut me_re, nloc);
+                    }
+                    if has_m_im && sym_m_im {
+                        mirror_upper(&mut me_im, nloc);
+                    }
+                }
+            }
+
+            push_complex_block(
+                coo_s,
+                dofs,
+                has_s_re.then_some(se_re.as_slice()),
+                has_s_im.then_some(se_im.as_slice()),
+            );
+            push_complex_block(
+                coo_m,
+                dofs,
+                has_m_re.then_some(me_re.as_slice()),
+                has_m_im.then_some(me_im.as_slice()),
+            );
         }
     })
 }
@@ -1459,6 +2476,11 @@ mod tests {
     use crate::linalg::csr::Coo;
     use crate::mesh::cells::CellMesh;
     use crate::mesh::mixed::HEX_QUAD_FACES;
+
+    #[inline]
+    fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
 
     fn csr_inf_norm(m: &Csr) -> f64 {
         (0..m.nrows())
@@ -1998,5 +3020,271 @@ mod tests {
         );
         assert_eq!(me.nnz(), 0);
         assert_eq!(med.nnz(), 0);
+    }
+
+    fn ccsr_inf_norm(m: &CCsr) -> f64 {
+        (0..m.nrows())
+            .map(|r| m.row(r).1.iter().map(|v| v.norm()).sum::<f64>())
+            .fold(0.0, f64::max)
+    }
+
+    fn ccsr_max_diff(a: &CCsr, b: &CCsr) -> f64 {
+        let d = a.add_scaled(b, c(-1.0, 0.0));
+        ccsr_inf_norm(&d)
+    }
+
+    fn direct_quad_hcurl_3d_complex<F>(
+        mesh: &MixedDiscretisation,
+        dof_map: &HpDofMap,
+        is_pml_cell: &[bool],
+        extra_pml_quad_deg: usize,
+        eval_mats: F,
+    ) -> (CCsr, CCsr)
+    where
+        F: Fn(usize, [f64; 3]) -> ([[C; 3]; 3], [[C; 3]; 3]),
+    {
+        let n = dof_map.n_dofs;
+        let mut cs = CCoo::new(n, n);
+        let mut cm = CCoo::new(n, n);
+        let mut sn = Vec::new();
+        let mut sdn = Vec::new();
+        for (c_idx, &is_pml) in is_pml_cell.iter().enumerate() {
+            let iso = IsoparametricCell::from_mesh(mesh, c_idx);
+            let ord = dof_map.cell_orders(mesh, c_idx);
+            let orient = dof_map.cell_orientation(c_idx);
+            let dofs = dof_map.cell_dofs(c_idx);
+            let nloc = dofs.len();
+            let rk = RefKey::new(iso.cell_type, &ord, orient);
+            let base = quad_degree_for(rk.max_order(), iso.geom_order());
+            let q_deg = if is_pml {
+                base.saturating_add(extra_pml_quad_deg).min(24)
+            } else {
+                base
+            };
+            let rule = hp_quad_rule(iso.cell_type, q_deg);
+            let mut val = vec![[0.0; 3]; nloc];
+            let mut curl = vec![[0.0; 3]; nloc];
+            let mut se = vec![c(0.0, 0.0); nloc * nloc];
+            let mut me = vec![c(0.0, 0.0); nloc * nloc];
+            for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                eval_hcurl_into(iso.cell_type, &ord, orient, *xi, &mut val, &mut curl);
+                let wp: Vec<[f64; 3]> = val.iter().map(|&v| jac.covariant_piola(v)).collect();
+                let cp: Vec<[f64; 3]> =
+                    curl.iter().map(|&v| jac.contravariant_curl_3d(v)).collect();
+                let (imu_q, eps_q) = eval_mats(c_idx, jac.x);
+                let dw = wq * jac.det.abs();
+                let mu_cp: Vec<[C; 3]> = cp
+                    .iter()
+                    .map(|&vb| {
+                        [
+                            imu_q[0][0] * vb[0] + imu_q[0][1] * vb[1] + imu_q[0][2] * vb[2],
+                            imu_q[1][0] * vb[0] + imu_q[1][1] * vb[1] + imu_q[1][2] * vb[2],
+                            imu_q[2][0] * vb[0] + imu_q[2][1] * vb[1] + imu_q[2][2] * vb[2],
+                        ]
+                    })
+                    .collect();
+                let ep_wp: Vec<[C; 3]> = wp
+                    .iter()
+                    .map(|&vb| {
+                        [
+                            eps_q[0][0] * vb[0] + eps_q[0][1] * vb[1] + eps_q[0][2] * vb[2],
+                            eps_q[1][0] * vb[0] + eps_q[1][1] * vb[1] + eps_q[1][2] * vb[2],
+                            eps_q[2][0] * vb[0] + eps_q[2][1] * vb[1] + eps_q[2][2] * vb[2],
+                        ]
+                    })
+                    .collect();
+                for a in 0..nloc {
+                    let ca = cp[a];
+                    let wa = wp[a];
+                    let row = a * nloc;
+                    for b in 0..nloc {
+                        let mb = mu_cp[b];
+                        let eb = ep_wp[b];
+                        se[row + b] += (mb[0] * ca[0] + mb[1] * ca[1] + mb[2] * ca[2]) * dw;
+                        me[row + b] += (eb[0] * wa[0] + eb[1] * wa[1] + eb[2] * wa[2]) * dw;
+                    }
+                }
+            }
+            cs.push_block(dofs, dofs, &se);
+            cm.push_block(dofs, dofs, &me);
+        }
+        (cs.to_csr(), cm.to_csr())
+    }
+
+    fn direct_quad_hcurl_3d_real_aniso(
+        mesh: &MixedDiscretisation,
+        dof_map: &HpDofMap,
+        imu: [[f64; 3]; 3],
+        eps: [[f64; 3]; 3],
+    ) -> (Csr, Csr) {
+        let imu_c = imu.map(|r| r.map(|v| c(v, 0.0)));
+        let eps_c = eps.map(|r| r.map(|v| c(v, 0.0)));
+        let (sc, mc) =
+            direct_quad_hcurl_3d_complex(mesh, dof_map, &[false], 0, |_, _| (imu_c, eps_c));
+        let to_real = |m: &CCsr| m.map(|v| v.re);
+        (to_real(&sc), to_real(&mc))
+    }
+
+    #[test]
+    fn hcurl_3d_dgemm_real_aniso_and_complex_pml_match_direct_quadrature() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let imu_sym = [[1.3, 0.2, -0.1], [0.2, 0.9, 0.15], [-0.1, 0.15, 1.1]];
+        let eps_nonsym = [[2.4, 0.35, -0.2], [-0.15, 3.1, 0.25], [0.4, -0.3, 2.7]];
+        // Complex anisotropic non-symmetric tensors (e.g. gyrotropic + lossy PML-like).
+        let imu_cplx_const = [
+            [c(1.1, -0.2), c(0.15, 0.3), c(-0.08, 0.05)],
+            [c(-0.05, -0.25), c(0.95, -0.18), c(0.12, -0.09)],
+            [c(0.11, 0.04), c(-0.07, 0.14), c(1.25, -0.22)],
+        ];
+        let eps_cplx_const = [
+            [c(2.6, -0.4), c(0.2, 0.55), c(-0.1, 0.12)],
+            [c(-0.18, -0.45), c(3.2, -0.35), c(0.22, -0.15)],
+            [c(0.09, -0.08), c(-0.14, 0.21), c(2.9, -0.5)],
+        ];
+        let spatial_eval = |_cell: usize, x: [f64; 3]| -> ([[C; 3]; 3], [[C; 3]; 3]) {
+            let fx = 1.0 + 0.35 * x[0] - 0.2 * x[1] + 0.15 * x[2] * x[2];
+            let fy = 1.0 - 0.25 * x[0] * x[1] + 0.3 * x[2];
+            let imu = [
+                [
+                    c(1.1 * fx, -0.2 * fy),
+                    c(0.15 * fy, 0.3 * fx),
+                    c(-0.08, 0.05 * x[0]),
+                ],
+                [
+                    c(-0.05 * x[1], -0.25 * fy),
+                    c(0.95 * fy, -0.18 * fx),
+                    c(0.12, -0.09),
+                ],
+                [
+                    c(0.11 * x[2], 0.04),
+                    c(-0.07, 0.14 * fx),
+                    c(1.25 * fx, -0.22 * fy),
+                ],
+            ];
+            let eps = [
+                [
+                    c(2.6 * fy, -0.4 * fx),
+                    c(0.2 * x[0], 0.55 * fy),
+                    c(-0.1, 0.12 * x[2]),
+                ],
+                [
+                    c(-0.18, -0.45 * fx),
+                    c(3.2 * fx, -0.35 * fy),
+                    c(0.22 * x[1], -0.15),
+                ],
+                [
+                    c(0.09 * x[0], -0.08 * fy),
+                    c(-0.14, 0.21 * x[2]),
+                    c(2.9 * fy, -0.5 * fx),
+                ],
+            ];
+            (imu, eps)
+        };
+
+        for ct in [CellType::Tet, CellType::Prism, CellType::Hex] {
+            for curved in [false, true] {
+                let md = single_cell_mesh(ct, false, curved);
+                for p in [3u8, 4] {
+                    let dm = HpDofMap::uniform(&md, HpSpace::HCurl, p);
+
+                    // 1. Isotropic DGEMM path (curved cells hit CellSlot::Quad DGEMM).
+                    let (s_iso, m_iso) = assemble_hcurl_3d(&md, &dm, &[0.85], &[2.35]);
+                    let (s_iso_d, m_iso_d) = direct_quad_hcurl_3d(&md, &dm, 0.85, 2.35);
+                    let s_sc = csr_inf_norm(&s_iso_d).max(1.0);
+                    let m_sc = csr_inf_norm(&m_iso_d).max(1.0);
+                    assert!(
+                        csr_max_diff(&s_iso, &s_iso_d) < 1e-13 * s_sc,
+                        "{ct:?} curved={curved} p={p} iso S mismatch"
+                    );
+                    assert!(
+                        csr_max_diff(&m_iso, &m_iso_d) < 1e-13 * m_sc,
+                        "{ct:?} curved={curved} p={p} iso M mismatch"
+                    );
+                    assert!(s_iso.is_symmetric(0.0));
+                    assert!(m_iso.is_symmetric(0.0));
+
+                    // 2. Real anisotropic (symmetric inv_mu, non-symmetric eps).
+                    let (s_a, m_a) =
+                        assemble_hcurl_3d_real_aniso(&md, &dm, &[imu_sym], &[eps_nonsym]);
+                    let (s_ad, m_ad) =
+                        direct_quad_hcurl_3d_real_aniso(&md, &dm, imu_sym, eps_nonsym);
+                    assert!(
+                        csr_max_diff(&s_a, &s_ad) < 1e-13 * csr_inf_norm(&s_ad).max(1.0),
+                        "{ct:?} curved={curved} p={p} real_aniso S mismatch"
+                    );
+                    assert!(
+                        csr_max_diff(&m_a, &m_ad) < 1e-13 * csr_inf_norm(&m_ad).max(1.0),
+                        "{ct:?} curved={curved} p={p} real_aniso M mismatch"
+                    );
+                    assert!(s_a.is_symmetric(0.0));
+                    assert!(!m_a.is_symmetric(1e-3));
+
+                    // 3. Complex cell-constant (affine non-PML evaluates eval_mats ONCE).
+                    let calls = AtomicUsize::new(0);
+                    let (sc_c, mc_c) = assemble_hcurl_3d_complex(&md, &dm, &[false], 0, |_, _| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        (imu_cplx_const, eps_cplx_const)
+                    });
+                    if !curved {
+                        assert_eq!(
+                            calls.load(Ordering::Relaxed),
+                            1,
+                            "{ct:?} affine non-PML p={p} must evaluate eval_mats once"
+                        );
+                    }
+                    let (sc_cd, mc_cd) =
+                        direct_quad_hcurl_3d_complex(&md, &dm, &[false], 0, |_, _| {
+                            (imu_cplx_const, eps_cplx_const)
+                        });
+                    assert!(
+                        ccsr_max_diff(&sc_c, &sc_cd) < 1e-13 * ccsr_inf_norm(&sc_cd).max(1.0),
+                        "{ct:?} curved={curved} p={p} cplx const S mismatch"
+                    );
+                    assert!(
+                        ccsr_max_diff(&mc_c, &mc_cd) < 1e-13 * ccsr_inf_norm(&mc_cd).max(1.0),
+                        "{ct:?} curved={curved} p={p} cplx const M mismatch"
+                    );
+
+                    // 4. Complex spatially varying PML cell with extra_pml_quad_deg = 4.
+                    let pml_calls = AtomicUsize::new(0);
+                    let (sc_p, mc_p) = assemble_hcurl_3d_complex(&md, &dm, &[true], 4, |ci, x| {
+                        pml_calls.fetch_add(1, Ordering::Relaxed);
+                        spatial_eval(ci, x)
+                    });
+                    let iso = IsoparametricCell::from_mesh(&md, 0);
+                    let expected_q = hp_quad_rule(
+                        ct,
+                        (quad_degree_for(p as usize, iso.geom_order()) + 4).min(24),
+                    )
+                    .pts
+                    .len();
+                    assert_eq!(pml_calls.load(Ordering::Relaxed), expected_q);
+                    let (sc_pd, mc_pd) =
+                        direct_quad_hcurl_3d_complex(&md, &dm, &[true], 4, spatial_eval);
+                    assert!(
+                        ccsr_max_diff(&sc_p, &sc_pd) < 1e-13 * ccsr_inf_norm(&sc_pd).max(1.0),
+                        "{ct:?} curved={curved} p={p} cplx PML S mismatch"
+                    );
+                    assert!(
+                        ccsr_max_diff(&mc_p, &mc_pd) < 1e-13 * ccsr_inf_norm(&mc_pd).max(1.0),
+                        "{ct:?} curved={curved} p={p} cplx PML M mismatch"
+                    );
+                }
+            }
+        }
+
+        // Verify zero-skip and high extra_pml_quad_deg clamp at 24.
+        let md = single_cell_mesh(CellType::Tet, false, false);
+        let dm = HpDofMap::uniform(&md, HpSpace::HCurl, 3);
+        let (sz, mz) = assemble_hcurl_3d_real_aniso(&md, &dm, &[[[0.0; 3]; 3]], &[[[0.0; 3]; 3]]);
+        assert_eq!(sz.nnz(), 0);
+        assert_eq!(mz.nnz(), 0);
+        let (scz, mcz) = assemble_hcurl_3d_complex(&md, &dm, &[true], 100, |_, _| {
+            ([[c(0.0, 0.0); 3]; 3], [[c(0.0, 0.0); 3]; 3])
+        });
+        assert_eq!(scz.nnz(), 0);
+        assert_eq!(mcz.nnz(), 0);
     }
 }

@@ -1131,7 +1131,9 @@ pub fn vertex_sizes3(
     let mut face_h = vec![f64::INFINITY; cx.facet_count()];
     for i in 0..cx.facet_count() {
         if let Some(r) = cx.facet_radius(i as u32) {
-            face_h[i] = face_h[i].min(2.0 * (2.0 * r * max_dev).sqrt());
+            if !curved_45deg || opts.max_dev.is_some() {
+                face_h[i] = face_h[i].min(2.0 * (2.0 * r * max_dev).sqrt());
+            }
             if curved_45deg {
                 face_h[i] = face_h[i].min(crate::meshing::geomdrive::curved_ho_chord_cap(r));
             }

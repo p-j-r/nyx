@@ -203,7 +203,24 @@ pub(super) enum HpModalPart {
     ReComp(usize),
     ImComp(usize),
     Norm,
+    EComp(usize),
+    EReComp(usize),
+    EImComp(usize),
+    ENorm,
+    HComp(usize),
+    HReComp(usize),
+    HImComp(usize),
+    HNorm,
 }
+
+const HCURL_FIELD_NAMES: [&str; 20] = [
+    "Ex", "Ey", "Ez", "|E|", "Re Ex", "Re Ey", "Re Ez", "Im Ex", "Im Ey", "Im Ez", "Hx", "Hy", "Hz", "|H|", "Re Hx",
+    "Re Hy", "Re Hz", "Im Hx", "Im Hy", "Im Hz",
+];
+
+type MuInvMat = [[C; 3]; 3];
+type MuInvTable = Arc<Vec<MuInvMat>>;
+type SrcHpRef<'a> = (&'a HpModalSolution, &'a HpDofMap, Option<&'a [MuInvMat]>);
 
 fn hp_modal_base_name(names: &[String]) -> Option<&str> {
     if names.len() == 1 {
@@ -244,9 +261,46 @@ fn hp_modal_part(hp_sol: &HpModalSolution, name: &str) -> Option<(HpModalPart, b
     None
 }
 
+/// Returns `(part, is_complex, is_magnetic)` for an `HpFieldSpace::HCurl` field/component name.
+fn hp_modal_hcurl_part(hp_sol: &HpModalSolution, name: &str) -> Option<(HpModalPart, bool, bool)> {
+    let e_cx = !hp_sol.im.is_empty();
+    match name {
+        "Ex" => Some((HpModalPart::EComp(0), e_cx, false)),
+        "Ey" => Some((HpModalPart::EComp(1), e_cx, false)),
+        "Ez" => Some((HpModalPart::EComp(2), e_cx, false)),
+        "|E|" => Some((HpModalPart::ENorm, false, false)),
+        "Re Ex" => Some((HpModalPart::EReComp(0), false, false)),
+        "Re Ey" => Some((HpModalPart::EReComp(1), false, false)),
+        "Re Ez" => Some((HpModalPart::EReComp(2), false, false)),
+        "Im Ex" => Some((HpModalPart::EImComp(0), false, false)),
+        "Im Ey" => Some((HpModalPart::EImComp(1), false, false)),
+        "Im Ez" => Some((HpModalPart::EImComp(2), false, false)),
+        "Hx" => Some((HpModalPart::HComp(0), true, true)),
+        "Hy" => Some((HpModalPart::HComp(1), true, true)),
+        "Hz" => Some((HpModalPart::HComp(2), true, true)),
+        "|H|" => Some((HpModalPart::HNorm, false, true)),
+        "Re Hx" => Some((HpModalPart::HReComp(0), false, true)),
+        "Re Hy" => Some((HpModalPart::HReComp(1), false, true)),
+        "Re Hz" => Some((HpModalPart::HReComp(2), false, true)),
+        "Im Hx" => Some((HpModalPart::HImComp(0), false, true)),
+        "Im Hy" => Some((HpModalPart::HImComp(1), false, true)),
+        "Im Hz" => Some((HpModalPart::HImComp(2), false, true)),
+        _ => None,
+    }
+}
+
+fn hp_modal_freq_hz(res: &SolveResult, sol_idx: usize) -> Option<f64> {
+    let sol = res.solutions.get(sol_idx)?;
+    sol.value.or_else(|| sol.eigenvalue.map(|e| e[0])).filter(|f| f.is_finite() && *f > 0.0)
+}
+
 fn hp_modal_valid(res: &SolveResult, sol_idx: usize) -> Option<(&HpModalData, &HpModalSolution)> {
     let hp = HpModalData::of(res)?;
-    if hp.space != HpFieldSpace::H1 || hp.n_comp == 0 {
+    let valid_space = match hp.space {
+        HpFieldSpace::H1 => hp.n_comp > 0,
+        HpFieldSpace::HCurl => hp.n_comp == 1,
+    };
+    if !valid_space {
         return None;
     }
     let hp_sol = hp.solutions.get(sol_idx)?;
@@ -263,8 +317,16 @@ fn hp_dof_map_order(hp: &HpModalData, dm: &HpDofMap) -> usize {
 enum Kind {
     /// index into `Solution::cell_fields`
     Cell(usize),
-    /// full-coefficient arbitrary-order `H¹` modal vector stored on `SolveExtensions::hp_modes`
-    HpModal { dm_idx: usize, n_comp: usize, order: usize, part: HpModalPart },
+    /// full-coefficient arbitrary-order `H¹` or `H(curl)` modal vector stored on `SolveExtensions::hp_modes`
+    HpModal {
+        dm_idx: usize,
+        space: HpFieldSpace,
+        n_comp: usize,
+        order: usize,
+        part: HpModalPart,
+        h_prefactor: C,
+        mu_inv_idx: Option<usize>,
+    },
     /// analytically evaluated on an [`EmeFieldBasis`] without 3D volumetric cell fields
     EmeBasis(EmeFieldComp),
     /// the node-averaged values of the field, one per dof
@@ -321,6 +383,7 @@ pub(crate) struct Prep {
     nloc: usize,
     dof_map: Option<MixedLagrangeDofMap>,
     hp_dof_maps: Vec<Arc<HpDofMap>>,
+    hp_mu_inv: Vec<MuInvTable>,
     hp_max_geom_order: usize,
     physics: Vec<String>,
     /// some leaf was solved on another mesh and was transferred onto this one (ADR 135), with the nodes snapped to their region and the
@@ -354,7 +417,7 @@ fn same_mesh(a: &MixedDiscretisation, b: &MixedDiscretisation) -> bool {
 fn transfer_leaf(
     kind: Kind,
     sol: &nyx_physics::Solution,
-    src_hp: Option<(&HpModalSolution, &HpDofMap)>,
+    src_hp: Option<SrcHpRef<'_>>,
     src_model: &MeshedModel,
     src_mesh: &MixedDiscretisation,
     src_order: usize,
@@ -381,8 +444,8 @@ fn transfer_leaf(
         Ok((q.cell_offsets, q.sampled.values, n.values))
     };
     match kind {
-        Kind::HpModal { n_comp, order, part, .. } => {
-            let (hp_sol, dm) =
+        Kind::HpModal { space, n_comp, order, part, h_prefactor, .. } => {
+            let (hp_sol, dm, mu_inv) =
                 src_hp.ok_or_else(|| Error::invalid("source hp modal payload missing during cross-mesh transfer"))?;
             let q_rules = femcore::fem_mixed::quad_rules_mixed_table(4);
             let nloc_base = base_mesh.max_lagrange_nloc(base_space);
@@ -390,7 +453,8 @@ fn transfer_leaf(
             let mut quad_offsets = Vec::with_capacity(nc_base + 1);
             quad_offsets.push(0);
             let mut quad_re = Vec::new();
-            let has_im = !hp_sol.im.is_empty() && matches!(part, HpModalPart::Comp(_));
+            let has_im = (!hp_sol.im.is_empty() && matches!(part, HpModalPart::Comp(_) | HpModalPart::EComp(_)))
+                || matches!(part, HpModalPart::HComp(_));
             let mut quad_im = Vec::new();
             let mut node_re = vec![0.0; nc_base * nloc_base];
             let mut node_im = if has_im { vec![0.0; nc_base * nloc_base] } else { Vec::new() };
@@ -413,9 +477,12 @@ fn transfer_leaf(
                                 src_mesh,
                                 dm,
                                 0,
+                                space,
                                 hp_sol,
                                 n_comp,
                                 part,
+                                h_prefactor,
+                                mu_inv,
                                 hit.cell,
                                 [hit.coords[0], hit.coords[1], hit.coords[2]],
                                 &mut hp_sc,
@@ -440,9 +507,12 @@ fn transfer_leaf(
                             src_mesh,
                             dm,
                             0,
+                            space,
                             hp_sol,
                             n_comp,
                             part,
+                            h_prefactor,
+                            mu_inv,
                             hit.cell,
                             [hit.coords[0], hit.coords[1], hit.coords[2]],
                             &mut hp_sc,
@@ -963,7 +1033,55 @@ impl Engine {
         Ok((v, desc.unit.clone()))
     }
 
-    /// The names a solution offers: its `HpModalData` names (when `H¹`), cell fields, flat fields, and on-demand EME basis fields.
+    /// Resolves per-cell inverse relative permeability tensors `mu_r^-1` (defaulting to identity when absent).
+    fn resolve_mu_inv_cells(
+        &self,
+        physics_key: &str,
+        model: &Arc<MeshedModel>,
+        mesh: &MixedDiscretisation,
+    ) -> Result<Option<MuInvTable>, Error> {
+        let Some((stored, stashed_spec)) = self.stored_result_with_spec(physics_key) else {
+            return Ok(None);
+        };
+        let phys_id = stored.result.physics.as_str();
+        let Some(spec) = stashed_spec.or_else(|| self.project.spec(phys_id)) else {
+            return Ok(None);
+        };
+        let Ok(p) = crate::physics_for(&self.registry, phys_id) else {
+            return Ok(None);
+        };
+        let props = p.properties();
+        let mut ctx = nyx_physics::Ctx::new(model.as_ref());
+        ctx.library = Some(self.library()?);
+        ctx.wavelength = crate::materials::study_wavelength(p, spec);
+        let m = nyx_physics::decode::materials_by_label(spec, &ctx, &props)?;
+        let has_tensor_mu = m.has_tensor(femcore::props::TensorKind::Permeability)
+            || m.has_tensor(femcore::props::TensorKind::PermeabilityIm)
+            || m.aniso.values().any(|a| a.mu_gyrotropy.is_some() || a.mu_gyrotropy_im.is_some());
+        let cells = if has_tensor_mu {
+            let tbl =
+                m.domain_full_complex_permeability_inv_table(&mesh.cell_labels, Some(1.0)).map_err(Error::invalid)?;
+            (0..mesh.n_cells()).map(|ci| *tbl.get_cell(&mesh.cell_labels, ci)).collect()
+        } else {
+            let mur = m.cell_values_labels(&mesh.cell_labels, "mu_r", Some(1.0)).map_err(Error::invalid)?;
+            let mut out = Vec::with_capacity(mur.len());
+            for mu in mur {
+                if !mu.is_finite() || mu == 0.0 {
+                    return invalid(format!("'{physics_key}' has invalid relative permeability mu_r = {mu}"));
+                }
+                let inv = 1.0 / mu;
+                out.push([
+                    [C::new(inv, 0.0), C::new(0.0, 0.0), C::new(0.0, 0.0)],
+                    [C::new(0.0, 0.0), C::new(inv, 0.0), C::new(0.0, 0.0)],
+                    [C::new(0.0, 0.0), C::new(0.0, 0.0), C::new(inv, 0.0)],
+                ]);
+            }
+            out
+        };
+        Ok(Some(Arc::new(cells)))
+    }
+
+    /// The names a solution offers: its `HpModalData` names (`H¹` or `H(curl)`), cell fields, flat fields, and on-demand EME basis fields.
     fn field_names(res: &SolveResult, sol: &nyx_physics::Solution, sol_idx: usize) -> Vec<String> {
         let mut v: Vec<String> = sol.cell_fields.iter().map(|f| f.name.clone()).collect();
         for (n, _, _) in sol.flat_fields() {
@@ -971,27 +1089,35 @@ impl Engine {
                 v.push(n);
             }
         }
-        if let Some((_, hp_sol)) = hp_modal_valid(res, sol_idx) {
-            for n in &hp_sol.names {
-                if !v.contains(n) {
-                    v.push(n.clone());
+        if let Some((hp, hp_sol)) = hp_modal_valid(res, sol_idx) {
+            if hp.space == HpFieldSpace::HCurl {
+                for n in HCURL_FIELD_NAMES {
+                    if !v.iter().any(|x| x == n) {
+                        v.push(n.to_string());
+                    }
                 }
-            }
-            if let Some(base) = hp_modal_base_name(&hp_sol.names) {
-                let norm_name = format!("|{base}|");
-                if !v.contains(&norm_name) {
-                    v.push(norm_name);
+            } else {
+                for n in &hp_sol.names {
+                    if !v.contains(n) {
+                        v.push(n.clone());
+                    }
                 }
-            }
-            for n in &hp_sol.names {
-                let re_name = format!("Re {n}");
-                if !v.contains(&re_name) {
-                    v.push(re_name);
+                if let Some(base) = hp_modal_base_name(&hp_sol.names) {
+                    let norm_name = format!("|{base}|");
+                    if !v.contains(&norm_name) {
+                        v.push(norm_name);
+                    }
                 }
-                if !hp_sol.im.is_empty() {
-                    let im_name = format!("Im {n}");
-                    if !v.contains(&im_name) {
-                        v.push(im_name);
+                for n in &hp_sol.names {
+                    let re_name = format!("Re {n}");
+                    if !v.contains(&re_name) {
+                        v.push(re_name);
+                    }
+                    if !hp_sol.im.is_empty() {
+                        let im_name = format!("Im {n}");
+                        if !v.contains(&im_name) {
+                            v.push(im_name);
+                        }
                     }
                 }
             }
@@ -1018,6 +1144,8 @@ impl Engine {
         let mut physics: Vec<String> = vec![];
         let mut hp_dof_maps: Vec<Arc<HpDofMap>> = vec![];
         let mut hp_dm_owners: Vec<(Arc<SolveResult>, usize)> = vec![];
+        let mut hp_mu_inv: Vec<MuInvTable> = vec![];
+        let mut hp_mu_owners: Vec<(String, Option<usize>)> = vec![];
         let mut cross = false;
         let mut stats = (0usize, 0usize);
         for s in specs {
@@ -1050,7 +1178,7 @@ impl Engine {
                 Some((m, b, _, _)) => !Arc::ptr_eq(m, &stored.model) && !same_mesh(b, &mesh),
                 None => false,
             };
-            let mut foreign_hp: Option<(&HpModalSolution, Arc<HpDofMap>)> = None;
+            let mut foreign_hp: Option<(&HpModalSolution, Arc<HpDofMap>, Option<MuInvTable>)> = None;
             let (kind, space, complex, unit) = match &s.what {
                 What::Coord(a) => (Kind::Coord(*a), infer_default_space(), false, "m".to_string()),
                 What::Normal(a) => (Kind::Normal(*a), infer_default_space(), false, String::new()),
@@ -1074,10 +1202,45 @@ impl Engine {
                 }
                 What::Field => {
                     let hp_hit = hp_modal_valid(res, s.solution).and_then(|(hp, hp_sol)| {
-                        let (part, is_cx) = hp_modal_part(hp_sol, &s.name)?;
-                        Some((hp, hp_sol, part, is_cx))
+                        let (part, is_cx, is_mag) = match hp.space {
+                            HpFieldSpace::H1 => {
+                                let (p, cx) = hp_modal_part(hp_sol, &s.name)?;
+                                (p, cx, false)
+                            }
+                            HpFieldSpace::HCurl => hp_modal_hcurl_part(hp_sol, &s.name)?,
+                        };
+                        Some((hp, hp_sol, part, is_cx, is_mag))
                     });
-                    if let Some((hp, hp_sol, part, is_cx)) = hp_hit {
+                    if let Some((hp, hp_sol, part, is_cx, is_mag)) = hp_hit {
+                        let (h_prefactor, foreign_mu, mu_inv_idx) = if is_mag {
+                            let freq_hz = hp_modal_freq_hz(res, s.solution).ok_or_else(|| {
+                                let got = res
+                                    .solutions
+                                    .get(s.solution)
+                                    .and_then(|x| x.value.or_else(|| x.eigenvalue.map(|e| e[0])));
+                                Error::invalid(format!(
+                                    "magnetic field '{}' of '{}' solution {} requires a positive eigenfrequency (got {got:?})",
+                                    s.name, s.physics, s.solution
+                                ))
+                            })?;
+                            let h_pre =
+                                C::new(0.0, 1.0 / (2.0 * std::f64::consts::PI * freq_hz * femcore::optical::MU0));
+                            if foreign {
+                                (h_pre, self.resolve_mu_inv_cells(&s.physics, &stored.model, &mesh)?, None)
+                            } else if let Some((_, idx_opt)) = hp_mu_owners.iter().find(|(k, _)| k == &s.physics) {
+                                (h_pre, None, *idx_opt)
+                            } else {
+                                let idx_opt = self.resolve_mu_inv_cells(&s.physics, &stored.model, &mesh)?.map(|tbl| {
+                                    let id = hp_mu_inv.len();
+                                    hp_mu_inv.push(tbl);
+                                    id
+                                });
+                                hp_mu_owners.push((s.physics.clone(), idx_opt));
+                                (h_pre, None, idx_opt)
+                            }
+                        } else {
+                            (C::new(0.0, 0.0), None, None)
+                        };
                         let dm = if foreign {
                             Arc::new(hp.reconstruct_dof_map(&mesh))
                         } else if let Some((_, idx)) = hp_dm_owners.iter().find(|(r, _)| Arc::ptr_eq(r, res)) {
@@ -1103,16 +1266,25 @@ impl Engine {
                         }
                         let hp_order = hp_dof_map_order(hp, &dm);
                         let dm_idx = if foreign {
-                            foreign_hp = Some((hp_sol, dm));
+                            foreign_hp = Some((hp_sol, dm, foreign_mu));
                             0
                         } else {
                             hp_dm_owners.iter().find(|(r, _)| Arc::ptr_eq(r, res)).expect("hp dof map cached").1
                         };
+                        let unit = if is_mag { "A/m".to_string() } else { hp_sol.unit.clone() };
                         (
-                            Kind::HpModal { dm_idx, n_comp: hp.n_comp, order: hp_order, part },
+                            Kind::HpModal {
+                                dm_idx,
+                                space: hp.space,
+                                n_comp: hp.n_comp,
+                                order: hp_order,
+                                part,
+                                h_prefactor,
+                                mu_inv_idx,
+                            },
                             infer_default_space(),
                             is_cx,
-                            hp_sol.unit.clone(),
+                            unit,
                         )
                     } else if let Some(i) = sol.cell_fields.iter().position(|f| f.name == s.name) {
                         let f = &sol.cell_fields[i];
@@ -1195,7 +1367,9 @@ impl Engine {
                         let kind = if matches!(s.what, What::Region) {
                             kind
                         } else {
-                            let src_hp_ref = foreign_hp.as_ref().map(|(hs, dm)| (*hs, dm.as_ref()));
+                            let src_hp_ref = foreign_hp
+                                .as_ref()
+                                .map(|(hs, dm, mu)| (*hs, dm.as_ref(), mu.as_deref().map(Vec::as_slice)));
                             transfer_leaf(
                                 kind,
                                 sol,
@@ -1245,6 +1419,7 @@ impl Engine {
             nloc,
             dof_map,
             hp_dof_maps,
+            hp_mu_inv,
             hp_max_geom_order,
             physics,
             cross_mesh: cross.then_some(stats),
@@ -3298,5 +3473,459 @@ mod tests {
             .unwrap();
         // At vertex (0, 0, 1), Re ux = 1.2 * 1^2 + 0.4 = 1.6 (larger than 1.4 at (1, 0, 0)).
         assert!((ext["value"].as_f64().unwrap() - 1.6).abs() < 1e-12, "ext = {ext}");
+    }
+
+    fn project_hp_hcurl_3d(
+        mesh: &MixedDiscretisation,
+        dm: &HpDofMap,
+        order: u8,
+        f: impl Fn(f64, f64, f64) -> [C; 3],
+    ) -> (Vec<f64>, Vec<f64>) {
+        let n = dm.n_dofs;
+        let nc = mesh.n_cells();
+        let zeros = vec![0.0; nc];
+        let ones = vec![1.0; nc];
+        let (_, m_csr) = femcore::hp::assemble::assemble_hcurl_3d(mesh, dm, &zeros, &ones);
+        let mut m_dense = vec![0.0; n * n];
+        for r in 0..n {
+            let (cols, vals_r) = m_csr.row(r);
+            for (&col, &val) in cols.iter().zip(vals_r) {
+                m_dense[r * n + col as usize] = val;
+            }
+        }
+        let mut rhs_re = vec![0.0; n];
+        let mut rhs_im = vec![0.0; n];
+        let qrule = femcore::hp::quad::hp_quad_rule(CellType::Tet, (2 * order + 2) as usize);
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        let (mut wv, mut cv) = (Vec::new(), Vec::new());
+        for ci in 0..nc {
+            let iso = femcore::fem_mixed::IsoparametricCell::from_mesh(mesh, ci);
+            let dofs = dm.cell_dofs(ci);
+            let ord = dm.cell_orders(mesh, ci);
+            let orient = dm.cell_orientation(ci);
+            wv.resize(dofs.len(), [0.0; 3]);
+            cv.resize(dofs.len(), [0.0; 3]);
+            for (&xi, &wq) in qrule.pts.iter().zip(&qrule.w) {
+                let jac = iso.eval_safe_into(&xi, &mut sn, &mut sdn);
+                let w = wq * jac.det.abs();
+                let ev = f(jac.x[0], jac.x[1], jac.x[2]);
+                femcore::hp::hcurl::eval_hcurl_into(mesh.cell_type(ci), &ord, orient, xi, &mut wv, &mut cv);
+                for (a, &gd) in dofs.iter().enumerate() {
+                    let wp = jac.covariant_piola(wv[a]);
+                    rhs_re[gd] += w * (wp[0] * ev[0].re + wp[1] * ev[1].re + wp[2] * ev[2].re);
+                    rhs_im[gd] += w * (wp[0] * ev[0].im + wp[1] * ev[1].im + wp[2] * ev[2].im);
+                }
+            }
+        }
+        let diag_inv_sqrt: Vec<f64> = (0..n).map(|i| 1.0 / m_dense[i * n + i].sqrt()).collect();
+        let mut m_scaled = vec![0.0; n * n];
+        for r in 0..n {
+            for col in 0..n {
+                m_scaled[r * n + col] = diag_inv_sqrt[r] * m_dense[r * n + col] * diag_inv_sqrt[col];
+            }
+        }
+        let solve_ref = |b: &[f64]| -> Vec<f64> {
+            let bs: Vec<f64> = (0..n).map(|i| diag_inv_sqrt[i] * b[i]).collect();
+            let mut y = dense_solve(&m_scaled, &bs, n);
+            let mut res = vec![0.0; n];
+            for r in 0..n {
+                let mut acc = bs[r];
+                for col in 0..n {
+                    acc -= m_scaled[r * n + col] * y[col];
+                }
+                res[r] = acc;
+            }
+            let dy = dense_solve(&m_scaled, &res, n);
+            for i in 0..n {
+                y[i] += dy[i];
+            }
+            (0..n).map(|i| diag_inv_sqrt[i] * y[i]).collect()
+        };
+        (solve_ref(&rhs_re), solve_ref(&rhs_im))
+    }
+
+    #[test]
+    fn hp_modal_hcurl_order4_e_and_h_probe_line_cut_and_integrals_exact() {
+        use femcore::mesh::cells::CellMesh;
+        use nyx_physics::{CellField, Field, SolveExtensions};
+
+        let mut cm = CellMesh::<3>::new();
+        cm.points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
+        cm.push_cell(CellType::Tet, &[0, 1, 2, 3], 1);
+        cm.push_cell(CellType::Tet, &[1, 2, 4, 3], 2);
+        cm.push_facet(&[0, 1, 2], 1);
+        cm.push_facet(&[1, 2, 3], 2);
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+
+        let freq_hz = 1.0e9_f64;
+        let omega = 2.0 * std::f64::consts::PI * freq_hz;
+        let mu_core = 2.5_f64;
+        let mu_clad = 1.0_f64;
+        let h_fac = C::new(0.0, 1.0 / (omega * femcore::optical::MU0));
+
+        // Exact complex degree-3 polynomial E(x, y, z) in P_3^3 subset N_4(Tet), with non-zero curl.
+        let ex_re: &[(f64, u32, u32, u32)] = &[(1.2, 3, 0, 0), (-0.8, 0, 2, 1), (0.5, 0, 0, 2), (0.4, 0, 0, 0)];
+        let ex_im: &[(f64, u32, u32, u32)] = &[(0.6, 1, 2, 0), (-0.3, 0, 0, 3), (0.2, 0, 0, 0)];
+        let ey_re: &[(f64, u32, u32, u32)] = &[(0.9, 0, 3, 0), (1.1, 2, 0, 1), (-0.7, 1, 0, 0), (0.3, 0, 0, 0)];
+        let ey_im: &[(f64, u32, u32, u32)] = &[(-0.5, 3, 0, 0), (0.4, 0, 1, 1), (0.1, 0, 0, 0)];
+        let ez_re: &[(f64, u32, u32, u32)] = &[(-0.7, 0, 0, 3), (1.3, 1, 1, 1), (0.6, 2, 0, 0), (-0.2, 0, 0, 0)];
+        let ez_im: &[(f64, u32, u32, u32)] = &[(0.8, 0, 3, 0), (-0.6, 1, 1, 0), (0.3, 0, 0, 0)];
+
+        type Poly = Vec<(f64, u32, u32, u32)>;
+        let eval_p = |p: &[(f64, u32, u32, u32)], x: f64, y: f64, z: f64| -> f64 {
+            p.iter().map(|&(c0, a, b, d)| c0 * x.powi(a as i32) * y.powi(b as i32) * z.powi(d as i32)).sum()
+        };
+        let deriv_p = |p: &[(f64, u32, u32, u32)], ax: usize| -> Poly {
+            p.iter()
+                .filter_map(|&(c0, a, b, d)| match ax {
+                    0 if a > 0 => Some((c0 * a as f64, a - 1, b, d)),
+                    1 if b > 0 => Some((c0 * b as f64, a, b - 1, d)),
+                    2 if d > 0 => Some((c0 * d as f64, a, b, d - 1)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let sub_p = |a: &[(f64, u32, u32, u32)], b: &[(f64, u32, u32, u32)]| -> Poly {
+            let mut out = a.to_vec();
+            out.extend(b.iter().map(|&(c0, i, j, k)| (-c0, i, j, k)));
+            out
+        };
+        let mul_p = |a: &[(f64, u32, u32, u32)], b: &[(f64, u32, u32, u32)]| -> Poly {
+            let mut out = Vec::with_capacity(a.len() * b.len());
+            for &(c1, a1, b1, d1) in a {
+                for &(c2, a2, b2, d2) in b {
+                    out.push((c1 * c2, a1 + a2, b1 + b2, d1 + d2));
+                }
+            }
+            out
+        };
+        let int_tet = |p: &[(f64, u32, u32, u32)]| -> f64 {
+            p.iter().map(|&(c0, a, b, d)| c0 * simplex_3d_monomial(a, b, d)).sum()
+        };
+        let int_bot = |p: &[(f64, u32, u32, u32)]| -> f64 {
+            p.iter().filter(|&&(_, _, _, d)| d == 0).map(|&(c0, a, b, _)| c0 * simplex_2d_monomial(a, b)).sum()
+        };
+
+        let cx_re = sub_p(&deriv_p(ez_re, 1), &deriv_p(ey_re, 2));
+        let cx_im = sub_p(&deriv_p(ez_im, 1), &deriv_p(ey_im, 2));
+        let cy_re = sub_p(&deriv_p(ex_re, 2), &deriv_p(ez_re, 0));
+        let cy_im = sub_p(&deriv_p(ex_im, 2), &deriv_p(ez_im, 0));
+        let cz_re = sub_p(&deriv_p(ey_re, 0), &deriv_p(ex_re, 1));
+        let cz_im = sub_p(&deriv_p(ey_im, 0), &deriv_p(ex_im, 1));
+
+        let exact_e = |x: f64, y: f64, z: f64| -> [C; 3] {
+            [
+                C::new(eval_p(ex_re, x, y, z), eval_p(ex_im, x, y, z)),
+                C::new(eval_p(ey_re, x, y, z), eval_p(ey_im, x, y, z)),
+                C::new(eval_p(ez_re, x, y, z), eval_p(ez_im, x, y, z)),
+            ]
+        };
+        let exact_h = |x: f64, y: f64, z: f64, mu_r: f64| -> [C; 3] {
+            let scale = h_fac * (1.0 / mu_r);
+            [
+                C::new(eval_p(&cx_re, x, y, z), eval_p(&cx_im, x, y, z)) * scale,
+                C::new(eval_p(&cy_re, x, y, z), eval_p(&cy_im, x, y, z)) * scale,
+                C::new(eval_p(&cz_re, x, y, z), eval_p(&cz_im, x, y, z)) * scale,
+            ]
+        };
+
+        let exact_core_e2: f64 = [ex_re, ex_im, ey_re, ey_im, ez_re, ez_im].iter().map(|p| int_tet(&mul_p(p, p))).sum();
+        let h_scale_core = 1.0 / (omega * femcore::optical::MU0 * mu_core);
+        let exact_core_h2: f64 = [&cx_re, &cx_im, &cy_re, &cy_im, &cz_re, &cz_im]
+            .iter()
+            .map(|p| int_tet(&mul_p(p, p)) * h_scale_core * h_scale_core)
+            .sum();
+
+        // On core_bot (z = 0), outward normal is [0, 0, -1], so:
+        //   ((Re E) x conj(H)) . n = -(Re Ex * conj(Hy) - Re Ey * conj(Hx))
+        // with H = i * s * curl E => conj(H) = -i * s * (curl_re - i curl_im) = s * (-curl_im - i curl_re).
+        let poynting_re_poly = sub_p(&mul_p(ey_re, &cx_im), &mul_p(ex_re, &cy_im));
+        let poynting_im_poly = sub_p(&mul_p(ey_re, &cx_re), &mul_p(ex_re, &cy_re));
+        // Sign check: -((ex_re * conj(hy)) - (ey_re * conj(hx)))
+        //   Re: -(ex_re * (-s cy_im) - ey_re * (-s cx_im)) = s * (ex_re * cy_im - ey_re * cx_im)
+        //   Im: -(ex_re * (-s cy_re) - ey_re * (-s cx_re)) = s * (ex_re * cy_re - ey_re * cx_re)
+        let exact_poynt_re = -h_scale_core * int_bot(&poynting_re_poly);
+        let exact_poynt_im = -h_scale_core * int_bot(&poynting_im_poly);
+
+        let hp_dm = HpDofMap::uniform(&md, femcore::hp::HpSpace::HCurl, 4);
+        let (hp_re, hp_im) = project_hp_hcurl_3d(&md, &hp_dm, 4, exact_e);
+
+        // Coarse P2-sampled cell fields matching hp_cavity.rs.
+        let p2_space = LagrangeSpace::Order2Serendipity;
+        let p2_dm = MixedLagrangeDofMap::new(&md, p2_space);
+        let stride = md.max_lagrange_nloc(p2_space);
+        let nc = md.n_cells();
+        let mut cf_re = [vec![0.0; nc * stride], vec![0.0; nc * stride], vec![0.0; nc * stride]];
+        let mut cf_im = [vec![0.0; nc * stride], vec![0.0; nc * stride], vec![0.0; nc * stride]];
+        let (mut sn, mut sdn) = (Vec::new(), Vec::new());
+        for c in 0..nc {
+            let iso = femcore::fem_mixed::IsoparametricCell::from_mesh(&md, c);
+            let refs = femcore::fem_mixed::lagrange_ref_nodes(md.cell_type(c), p2_space);
+            for (a, xi) in refs.iter().enumerate() {
+                let x = iso.eval_into(xi, &mut sn, &mut sdn).x;
+                let ev = exact_e(x[0], x[1], x[2]);
+                for comp in 0..3 {
+                    cf_re[comp][c * stride + a] = ev[comp].re;
+                    cf_im[comp][c * stride + a] = ev[comp].im;
+                }
+            }
+        }
+        let make_sol = |val: Option<f64>| nyx_physics::Solution {
+            label: "mode 1".into(),
+            fields: vec![Field::scalar("Re Ex", "a.u.", vec![0.0; p2_dm.n_dofs]).with_sample_order(2)],
+            value: val,
+            eigenvalue: val.map(|f| [f, 0.0]),
+            cell_fields: ["Ex", "Ey", "Ez"]
+                .iter()
+                .enumerate()
+                .map(|(k, nm)| CellField {
+                    name: (*nm).into(),
+                    unit: "a.u.".into(),
+                    nloc: stride,
+                    re: cf_re[k].clone(),
+                    im: cf_im[k].clone(),
+                    sample_order: Some(2),
+                })
+                .collect(),
+        };
+
+        let hp_data = HpModalData {
+            space: HpFieldSpace::HCurl,
+            order: 4,
+            n_comp: 1,
+            cell_orders: Vec::new(),
+            vkey: Vec::new(),
+            solutions: vec![HpModalSolution { names: vec!["E".into()], unit: "a.u.".into(), re: hp_re, im: hp_im }],
+        };
+
+        let res_hp = SolveResult {
+            physics: "ems".into(),
+            study: "cavity".into(),
+            order: 4,
+            dim: 3,
+            dofs: hp_dm.n_dofs,
+            solutions: vec![make_sol(Some(freq_hz))],
+            extensions: Some(SolveExtensions { hp_modes: Some(hp_data.clone()), ..Default::default() }),
+            ..Default::default()
+        };
+        let res_hp_nofreq = SolveResult {
+            physics: "ems".into(),
+            study: "cavity".into(),
+            order: 4,
+            dim: 3,
+            dofs: hp_dm.n_dofs,
+            solutions: vec![make_sol(None)],
+            extensions: Some(SolveExtensions { hp_modes: Some(hp_data), ..Default::default() }),
+            ..Default::default()
+        };
+        let res_p2 = SolveResult {
+            physics: "ems".into(),
+            study: "cavity".into(),
+            order: 2,
+            dim: 3,
+            dofs: p2_dm.n_dofs,
+            solutions: vec![make_sol(Some(freq_hz))],
+            ..Default::default()
+        };
+
+        let mut e = Engine::new();
+        e.call("project_new", &json!({ "title": "hp_hcurl_reduce_test", "dim": 3, "h": 1.0 })).unwrap();
+        e.call("add_box", &json!({ "name": "box", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0] })).unwrap();
+        e.call("add_box", &json!({ "name": "box_clad", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0] })).unwrap();
+        e.call(
+            "add_overlay",
+            &json!({ "regions": [{ "name": "core", "input": "box" }, { "name": "clad", "input": "box_clad" }] }),
+        )
+        .unwrap();
+        e.call("add_physics", &json!({ "physics": "ems", "study": "cavity", "order": 4 })).unwrap();
+        e.call("set_material", &json!({ "physics": "ems", "region": "core", "material": { "mu_r": mu_core } }))
+            .unwrap();
+        e.call("set_material", &json!({ "physics": "ems", "region": "clad", "material": { "mu_r": mu_clad } }))
+            .unwrap();
+        let ev = Arc::new(
+            geom::eval::Evaluator::new()
+                .eval_with_assets(&e.project.geometry, geom::eval::Tier::Complex, &e.project.plc_assets)
+                .unwrap(),
+        );
+        let labels = geom::labels::LabelMap {
+            domains: vec![
+                geom::labels::DomainLabel {
+                    id: 1,
+                    name: "core".into(),
+                    region: 0,
+                    kind: geom::model::RegionKind::Material,
+                    pinned: false,
+                },
+                geom::labels::DomainLabel {
+                    id: 2,
+                    name: "clad".into(),
+                    region: 1,
+                    kind: geom::model::RegionKind::Material,
+                    pinned: false,
+                },
+            ],
+            boundaries: vec![
+                geom::labels::BoundaryLabel { id: 1, name: "core_bot".into(), entities: vec![0], pinned: false },
+                geom::labels::BoundaryLabel { id: 2, name: "core_diag".into(), entities: vec![1], pinned: false },
+            ],
+            groups: Vec::new(),
+            sheet_thickness_m: Default::default(),
+            sheet_etch_depth_m: Default::default(),
+            boundary_layers: Default::default(),
+        };
+        let model = Arc::new(MeshedModel::from_mixed_swept(md, ev, labels, None).unwrap());
+        let insert_res = |eng: &mut Engine, key: &str, r: SolveResult| {
+            eng.results.insert(
+                key.into(),
+                crate::engine::Stored {
+                    result: Arc::new(r),
+                    key: String::new(),
+                    job: 0,
+                    at: std::time::Instant::now(),
+                    model: model.clone(),
+                    run: None,
+                },
+            );
+        };
+        insert_res(&mut e, "ems_hp", res_hp);
+        insert_res(&mut e, "ems_hp_nofreq", res_hp_nofreq);
+        insert_res(&mut e, "ems_p2", res_p2);
+
+        // 0. field metadata for E, Re E, Im E, H, Re H, Im H, |E|, |H|.
+        for vec_name in ["E", "Re E", "Im E", "H", "Re H", "Im H"] {
+            let meta = e.call("field", &json!({ "physics": "ems_hp", "name": vec_name })).unwrap();
+            assert!(meta["components"]["x"].is_object(), "missing x component for {vec_name}: {meta}");
+            assert!(meta["components"]["y"].is_object(), "missing y component for {vec_name}: {meta}");
+            assert!(meta["components"]["z"].is_object(), "missing z component for {vec_name}: {meta}");
+            assert_eq!(meta["components"]["x"]["source"], json!("hp_modal"));
+            assert_eq!(meta["components"]["x"]["order"], json!(4));
+        }
+        let mag_e_meta = e.call("field", &json!({ "physics": "ems_hp", "name": "|E|" })).unwrap();
+        assert_eq!(mag_e_meta["source"], json!("hp_modal"));
+        let mag_h_meta = e.call("field", &json!({ "physics": "ems_hp", "name": "|H|" })).unwrap();
+        assert_eq!(mag_h_meta["unit"], json!("A/m"));
+
+        // Missing frequency cleanly errors for H*.
+        let h_err = e.call("field", &json!({ "physics": "ems_hp_nofreq", "name": "Hx" })).unwrap_err().to_string();
+        assert!(h_err.contains("eigenfrequency"), "unexpected error: {h_err}");
+
+        // 1. probe E and H on both tets (core has mu_r=2.5, clad has mu_r=1.0).
+        let pts = vec![vec![0.35, 0.25, 0.15], vec![0.12, 0.61, 0.18], vec![0.55, 0.50, 0.45]];
+        let mus = [mu_core, mu_core, mu_clad];
+        let pr_ex = e.call("probe", &json!({ "physics": "ems_hp", "expr": "Ex", "points": pts })).unwrap();
+        let pr_ex_p2 = e.call("probe", &json!({ "physics": "ems_p2", "expr": "Ex", "points": pts })).unwrap();
+        let pr_ne = e.call("probe", &json!({ "physics": "ems_hp", "expr": "|E|", "points": pts })).unwrap();
+        let pr_re_ex = e.call("probe", &json!({ "physics": "ems_hp", "expr": "Re Ex", "points": pts })).unwrap();
+        let pr_im_ex = e.call("probe", &json!({ "physics": "ems_hp", "expr": "Im Ex", "points": pts })).unwrap();
+        let pr_hx = e.call("probe", &json!({ "physics": "ems_hp", "expr": "Hx", "points": pts })).unwrap();
+        let pr_nh = e.call("probe", &json!({ "physics": "ems_hp", "expr": "|H|", "points": pts })).unwrap();
+        let pr_re_hx = e.call("probe", &json!({ "physics": "ems_hp", "expr": "Re Hx", "points": pts })).unwrap();
+        let pr_im_hx = e.call("probe", &json!({ "physics": "ems_hp", "expr": "Im Hx", "points": pts })).unwrap();
+        let mut max_p2_err = 0.0_f64;
+        for (i, pt) in pts.iter().enumerate() {
+            let ee = exact_e(pt[0], pt[1], pt[2]);
+            let hh = exact_h(pt[0], pt[1], pt[2], mus[i]);
+            let ee_norm = (ee[0].norm_sqr() + ee[1].norm_sqr() + ee[2].norm_sqr()).sqrt();
+            let hh_norm = (hh[0].norm_sqr() + hh[1].norm_sqr() + hh[2].norm_sqr()).sqrt();
+            assert!((pr_ex["values"][i].as_f64().unwrap() - ee[0].re).abs() < 1e-12);
+            assert!((pr_ex["im"][i].as_f64().unwrap() - ee[0].im).abs() < 1e-12);
+            assert!((pr_re_ex["values"][i].as_f64().unwrap() - ee[0].re).abs() < 1e-12);
+            assert!((pr_im_ex["values"][i].as_f64().unwrap() - ee[0].im).abs() < 1e-12);
+            assert!((pr_ne["values"][i].as_f64().unwrap() - ee_norm).abs() < 1e-12);
+            let h_tol = 1e-12 * hh_norm.max(1.0);
+            assert!((pr_hx["values"][i].as_f64().unwrap() - hh[0].re).abs() < h_tol);
+            assert!((pr_hx["im"][i].as_f64().unwrap() - hh[0].im).abs() < h_tol);
+            assert!((pr_re_hx["values"][i].as_f64().unwrap() - hh[0].re).abs() < h_tol);
+            assert!((pr_im_hx["values"][i].as_f64().unwrap() - hh[0].im).abs() < h_tol);
+            assert!((pr_nh["values"][i].as_f64().unwrap() - hh_norm).abs() < h_tol);
+            max_p2_err = max_p2_err.max((pr_ex_p2["values"][i].as_f64().unwrap() - ee[0].re).abs());
+        }
+        assert!(max_p2_err > 1e-2, "expected P2 Ex error > 1e-2, got {max_p2_err}");
+
+        // 2. line_cut on Ez and Hy.
+        let lc_e = e
+            .call(
+                "line_cut",
+                &json!({ "physics": "ems_hp", "expr": "Ez", "from": [0.1, 0.1, 0.1], "to": [0.6, 0.5, 0.5], "n": 11 }),
+            )
+            .unwrap();
+        let lc_h = e
+            .call(
+                "line_cut",
+                &json!({ "physics": "ems_hp", "expr": "Hy", "from": [0.1, 0.1, 0.1], "to": [0.4, 0.3, 0.2], "n": 7 }),
+            )
+            .unwrap();
+        for i in 0..11 {
+            if lc_e["inside"][i].as_bool().unwrap() {
+                let t = i as f64 / 10.0;
+                let ee = exact_e(0.1 + 0.5 * t, 0.1 + 0.4 * t, 0.1 + 0.4 * t)[2];
+                assert!((lc_e["values"][i].as_f64().unwrap() - ee.re).abs() < 1e-12);
+                assert!((lc_e["im"][i].as_f64().unwrap() - ee.im).abs() < 1e-12);
+            }
+        }
+        for i in 0..7 {
+            if lc_h["inside"][i].as_bool().unwrap() {
+                let t = i as f64 / 6.0;
+                let hh = exact_h(0.1 + 0.3 * t, 0.1 + 0.2 * t, 0.1 + 0.1 * t, mu_core)[1];
+                let h_tol = 1e-12 * hh.norm().max(1.0);
+                assert!((lc_h["values"][i].as_f64().unwrap() - hh.re).abs() < h_tol);
+                assert!((lc_h["im"][i].as_f64().unwrap() - hh.im).abs() < h_tol);
+            }
+        }
+
+        // 3. slice_grid on z = 0.2.
+        let sg = e
+            .call(
+                "slice_grid",
+                &json!({
+                    "physics": "ems_hp", "expr": "Ey", "plane": "xy", "offset": 0.2,
+                    "bounds": [[0.05, 0.05], [0.65, 0.65]], "nx": 4, "ny": 4
+                }),
+            )
+            .unwrap();
+        let uc = sg["u_coords"].as_array().unwrap();
+        let vc = sg["v_coords"].as_array().unwrap();
+        for (j, yv) in vc.iter().enumerate() {
+            for (i, xv) in uc.iter().enumerate() {
+                let idx = j * 4 + i;
+                if sg["inside"][idx].as_bool().unwrap() {
+                    let ee = exact_e(xv.as_f64().unwrap(), yv.as_f64().unwrap(), 0.2)[1];
+                    assert!((sg["values"][idx].as_f64().unwrap() - ee.re).abs() < 1e-12);
+                    assert!((sg["im"][idx].as_f64().unwrap() - ee.im).abs() < 1e-12);
+                }
+            }
+        }
+
+        // 4. Volume integrate of |E|^2 and |H|^2 on core (exact to < 1e-12 while P2 has > 1e-2 error on |E|^2).
+        let int_e2_hp =
+            e.call("integrate", &json!({ "physics": "ems_hp", "expr": "norm2(E)", "region": "core" })).unwrap();
+        let int_e2_p2 =
+            e.call("integrate", &json!({ "physics": "ems_p2", "expr": "norm2(E)", "region": "core" })).unwrap();
+        let int_h2_hp =
+            e.call("integrate", &json!({ "physics": "ems_hp", "expr": "norm2(H)", "region": "core" })).unwrap();
+        let rel_e2 = (int_e2_hp["value"].as_f64().unwrap() - exact_core_e2).abs() / exact_core_e2;
+        let rel_h2 = (int_h2_hp["value"].as_f64().unwrap() - exact_core_h2).abs() / exact_core_h2;
+        let p2_rel_e2 = (int_e2_p2["value"].as_f64().unwrap() - exact_core_e2).abs() / exact_core_e2;
+        assert!(rel_e2 < 1e-12, "|E|^2 rel err = {rel_e2:e}");
+        assert!(rel_h2 < 1e-12, "|H|^2 rel err = {rel_h2:e}");
+        assert!(p2_rel_e2 > 1e-2, "expected P2 |E|^2 rel err > 1e-2, got {p2_rel_e2:e}");
+
+        // 5. Boundary integrate of Poynting flux (Re E x conj(H)) . n on core_bot.
+        let poynt_expr = "(re(Ey) * conj(Hz) - re(Ez) * conj(Hy)) * nx + (re(Ez) * conj(Hx) - re(Ex) * conj(Hz)) * ny + (re(Ex) * conj(Hy) - re(Ey) * conj(Hx)) * nz";
+        let b_poynt =
+            e.call("integrate", &json!({ "physics": "ems_hp", "expr": poynt_expr, "boundary": "core_bot" })).unwrap();
+        let p_scale = exact_poynt_re.hypot(exact_poynt_im).max(1.0);
+        let got_pr = b_poynt["value"][0].as_f64().unwrap();
+        let got_pi = b_poynt["value"][1].as_f64().unwrap();
+        assert!(
+            (got_pr - exact_poynt_re).abs() / p_scale < 1e-12,
+            "Poynting Re err = {:e} ({got_pr} vs {exact_poynt_re})",
+            (got_pr - exact_poynt_re).abs() / p_scale
+        );
+        assert!(
+            (got_pi - exact_poynt_im).abs() / p_scale < 1e-12,
+            "Poynting Im err = {:e} ({got_pi} vs {exact_poynt_im})",
+            (got_pi - exact_poynt_im).abs() / p_scale
+        );
     }
 }

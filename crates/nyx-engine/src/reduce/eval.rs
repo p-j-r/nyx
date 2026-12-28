@@ -7,11 +7,12 @@ use super::{cell_vol_simplex, interp, invalid, Face, HpModalPart, Kind, Leaf, Pr
 use femcore::fem::{facet_rule, facet_rule_degree, quad_rule, shape, RefElement};
 use femcore::fem_mixed::{
     eval_facet_jacobian_verts, facet_rule_mixed, facet_vertices_to_cell_ref, lagrange_nloc, lagrange_ref_nodes,
-    lagrange_shape_into, quad_rules_mixed_table, IsoparametricCell, MixedFacetRule,
+    lagrange_shape_into, quad_rules_mixed_table, IsoparametricCell, JacobianEval, MixedFacetRule,
 };
 use femcore::fieldexpr::Tree;
 use femcore::hp::dofmap::HpDofMap;
 use femcore::hp::h1::eval_h1_into;
+use femcore::hp::hcurl::eval_hcurl_into;
 use femcore::hp::quad::{gauss_legendre_1d, hp_quad_rule};
 use femcore::hp::HpQuadRule;
 use femcore::linalg::csr::C;
@@ -19,18 +20,106 @@ use femcore::mesh::cells::CellType;
 use femcore::mesh::mixed::{cell_local_edges, cell_local_quad_faces, cell_local_tri_faces, FacetType};
 use femcore::mesh::MixedDiscretisation;
 use nyx_physics::eme_basis::{EmeFieldBasis, EmeFieldEvaluator};
-use nyx_physics::{Error, HpModalData, HpModalSolution, LabelResolver};
+use nyx_physics::{Error, HpFieldSpace, HpModalData, HpModalSolution, LabelResolver};
 use rayon::prelude::*;
 
 /// Maximum quadrature degree used for high-order `hp` reductions (keeps Gauss-Jacobi nodes within tested accuracy).
 const MAX_HP_QUAD_DEGREE: usize = 24;
 
-/// Zero-allocation scratch buffer for evaluating `femcore::hp` `H¹` basis functions at arbitrary cell points.
+/// Zero-allocation scratch buffer for evaluating `femcore::hp` `H¹` and `H(curl)` basis functions at arbitrary cell points.
 #[derive(Default)]
 pub(super) struct HpEvalScratch {
     vals: Vec<f64>,
     grads: Vec<[f64; 3]>,
+    vec_vals: Vec<[f64; 3]>,
+    vec_curls: Vec<[f64; 3]>,
+    sn: Vec<f64>,
+    sdn: Vec<[f64; 3]>,
     last_key: Option<(usize, usize, [u64; 3])>,
+    last_vec_key: Option<(usize, usize, [u64; 3])>,
+    last_jac: Option<JacobianEval>,
+}
+
+/// Evaluates an `HpModalSolution` `H(curl)` electric field `E` or magnetic field
+/// `H = (+i / (omega * MU0)) * mu_r^-1 * curl E` at reference coordinates `xi` in `cell`.
+#[allow(clippy::too_many_arguments)]
+fn eval_hp_hcurl_vec(
+    mesh: &MixedDiscretisation,
+    dm: &HpDofMap,
+    dm_idx: usize,
+    sol: &HpModalSolution,
+    cell: usize,
+    xi: [f64; 3],
+    need_curl: bool,
+    h_prefactor: C,
+    mu_inv: Option<&[[[C; 3]; 3]]>,
+    sc: &mut HpEvalScratch,
+) -> [C; 3] {
+    let dofs = dm.cell_dofs(cell);
+    let nloc = dofs.len();
+    let key = (dm_idx, cell, [xi[0].to_bits(), xi[1].to_bits(), xi[2].to_bits()]);
+    if sc.last_vec_key != Some(key) || sc.vec_vals.len() < nloc {
+        if sc.vec_vals.len() < nloc {
+            sc.vec_vals.resize(nloc, [0.0; 3]);
+            sc.vec_curls.resize(nloc, [0.0; 3]);
+        }
+        let ord = dm.cell_orders(mesh, cell);
+        let orient = dm.cell_orientation(cell);
+        eval_hcurl_into(mesh.cell_type(cell), &ord, orient, xi, &mut sc.vec_vals[..nloc], &mut sc.vec_curls[..nloc]);
+        sc.last_jac = Some(IsoparametricCell::from_mesh(mesh, cell).eval_safe_into(&xi, &mut sc.sn, &mut sc.sdn));
+        sc.last_vec_key = Some(key);
+    }
+    let jac = sc.last_jac.expect("jacobian cached for hp hcurl evaluation");
+    let has_im = !sol.im.is_empty();
+    if !need_curl {
+        let mut e_ref_re = [0.0_f64; 3];
+        let mut e_ref_im = [0.0_f64; 3];
+        let basis = &sc.vec_vals[..nloc];
+        for (a, &gd) in dofs.iter().enumerate() {
+            let wr = basis[a];
+            let cr = sol.re[gd];
+            e_ref_re[0] += cr * wr[0];
+            e_ref_re[1] += cr * wr[1];
+            e_ref_re[2] += cr * wr[2];
+            if has_im {
+                let ci = sol.im[gd];
+                e_ref_im[0] += ci * wr[0];
+                e_ref_im[1] += ci * wr[1];
+                e_ref_im[2] += ci * wr[2];
+            }
+        }
+        let er = jac.covariant_piola(e_ref_re);
+        let ei = if has_im { jac.covariant_piola(e_ref_im) } else { [0.0; 3] };
+        return [C::new(er[0], ei[0]), C::new(er[1], ei[1]), C::new(er[2], ei[2])];
+    }
+    let mut c_ref_re = [0.0_f64; 3];
+    let mut c_ref_im = [0.0_f64; 3];
+    let curls = &sc.vec_curls[..nloc];
+    for (a, &gd) in dofs.iter().enumerate() {
+        let cr_vec = curls[a];
+        let cr = sol.re[gd];
+        c_ref_re[0] += cr * cr_vec[0];
+        c_ref_re[1] += cr * cr_vec[1];
+        c_ref_re[2] += cr * cr_vec[2];
+        if has_im {
+            let ci = sol.im[gd];
+            c_ref_im[0] += ci * cr_vec[0];
+            c_ref_im[1] += ci * cr_vec[1];
+            c_ref_im[2] += ci * cr_vec[2];
+        }
+    }
+    let cur_r = jac.contravariant_curl_3d(c_ref_re);
+    let cur_i = if has_im { jac.contravariant_curl_3d(c_ref_im) } else { [0.0; 3] };
+    let curl_e = [C::new(cur_r[0], cur_i[0]), C::new(cur_r[1], cur_i[1]), C::new(cur_r[2], cur_i[2])];
+    let mce = match mu_inv.and_then(|tbl| tbl.get(cell)) {
+        Some(mui) => [
+            mui[0][0] * curl_e[0] + mui[0][1] * curl_e[1] + mui[0][2] * curl_e[2],
+            mui[1][0] * curl_e[0] + mui[1][1] * curl_e[1] + mui[1][2] * curl_e[2],
+            mui[2][0] * curl_e[0] + mui[2][1] * curl_e[1] + mui[2][2] * curl_e[2],
+        ],
+        None => curl_e,
+    };
+    [mce[0] * h_prefactor, mce[1] * h_prefactor, mce[2] * h_prefactor]
 }
 
 /// Evaluates one scalar component / real part / imaginary part / vector norm of an `HpModalSolution`
@@ -40,13 +129,34 @@ pub(super) fn eval_hp_modal_at(
     mesh: &MixedDiscretisation,
     dm: &HpDofMap,
     dm_idx: usize,
+    space: HpFieldSpace,
     sol: &HpModalSolution,
     n_comp: usize,
     part: HpModalPart,
+    h_prefactor: C,
+    mu_inv: Option<&[[[C; 3]; 3]]>,
     cell: usize,
     xi: [f64; 3],
     sc: &mut HpEvalScratch,
 ) -> C {
+    if space == HpFieldSpace::HCurl {
+        let need_curl = matches!(
+            part,
+            HpModalPart::HComp(_) | HpModalPart::HReComp(_) | HpModalPart::HImComp(_) | HpModalPart::HNorm
+        );
+        let vec = eval_hp_hcurl_vec(mesh, dm, dm_idx, sol, cell, xi, need_curl, h_prefactor, mu_inv, sc);
+        return match part {
+            HpModalPart::EComp(k) | HpModalPart::HComp(k) => vec[k],
+            HpModalPart::EReComp(k) | HpModalPart::HReComp(k) => C::new(vec[k].re, 0.0),
+            HpModalPart::EImComp(k) | HpModalPart::HImComp(k) => C::new(vec[k].im, 0.0),
+            HpModalPart::ENorm | HpModalPart::HNorm => {
+                C::new((vec[0].norm_sqr() + vec[1].norm_sqr() + vec[2].norm_sqr()).sqrt(), 0.0)
+            }
+            HpModalPart::Comp(_) | HpModalPart::ReComp(_) | HpModalPart::ImComp(_) | HpModalPart::Norm => {
+                C::new(0.0, 0.0)
+            }
+        };
+    }
     let dofs = dm.cell_dofs(cell);
     let nloc = dofs.len();
     let key = (dm_idx, cell, [xi[0].to_bits(), xi[1].to_bits(), xi[2].to_bits()]);
@@ -110,6 +220,14 @@ pub(super) fn eval_hp_modal_at(
             }
             C::new(sum_sq.sqrt(), 0.0)
         }
+        HpModalPart::EComp(_)
+        | HpModalPart::EReComp(_)
+        | HpModalPart::EImComp(_)
+        | HpModalPart::ENorm
+        | HpModalPart::HComp(_)
+        | HpModalPart::HReComp(_)
+        | HpModalPart::HImComp(_)
+        | HpModalPart::HNorm => C::new(0.0, 0.0),
     }
 }
 
@@ -343,12 +461,26 @@ impl Prep {
     }
 
     pub(super) fn eval_hp_leaf(&self, l: &Leaf, c: usize, xi: [f64; 3], sc: &mut HpEvalScratch) -> C {
-        let Kind::HpModal { dm_idx, n_comp, part, .. } = l.kind else {
+        let Kind::HpModal { dm_idx, space, n_comp, part, h_prefactor, mu_inv_idx, .. } = l.kind else {
             return C::new(0.0, 0.0);
         };
         let hp = HpModalData::of(&l.res).expect("hp modal data present for Kind::HpModal");
         let sol = &hp.solutions[l.sol];
-        eval_hp_modal_at(&self.mesh, &self.hp_dof_maps[dm_idx], dm_idx, sol, n_comp, part, c, xi, sc)
+        let mu_inv = mu_inv_idx.map(|i| self.hp_mu_inv[i].as_slice());
+        eval_hp_modal_at(
+            &self.mesh,
+            &self.hp_dof_maps[dm_idx],
+            dm_idx,
+            space,
+            sol,
+            n_comp,
+            part,
+            h_prefactor,
+            mu_inv,
+            c,
+            xi,
+            sc,
+        )
     }
 
     /// Evaluates every leaf at one point (`n.len() == cloc`), using full `hp` modal coefficients for `Kind::HpModal`.

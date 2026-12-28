@@ -46,8 +46,16 @@ pub(super) fn expr_poly_degree(tree: &Tree, prep: &Prep) -> Option<usize> {
             Some(Kind::Coord(_)) => Some(1),
             Some(Kind::Cell(_) | Kind::Dof(_) | Kind::EmeBasis(_)) => Some(prep.order),
             Some(Kind::HpModal { order, part, .. }) => match part {
-                HpModalPart::Norm => None,
-                HpModalPart::Comp(_) | HpModalPart::ReComp(_) | HpModalPart::ImComp(_) => Some(*order),
+                HpModalPart::Norm | HpModalPart::ENorm | HpModalPart::HNorm => None,
+                HpModalPart::Comp(_)
+                | HpModalPart::ReComp(_)
+                | HpModalPart::ImComp(_)
+                | HpModalPart::EComp(_)
+                | HpModalPart::EReComp(_)
+                | HpModalPart::EImComp(_)
+                | HpModalPart::HComp(_)
+                | HpModalPart::HReComp(_)
+                | HpModalPart::HImComp(_) => Some(*order),
             },
             Some(Kind::Transferred { order, .. }) => Some(*order),
             None => None,
