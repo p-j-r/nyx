@@ -1471,6 +1471,39 @@ pub fn eigs_complex(
     eigs_complex_projected(a, b, sigma, nev, tol, max_dim, None)
 }
 
+/// Complex Hermitian pencil `A x = lambda B x` (`A = A^H`, `B = B^H > 0`) nearest real `sigma`
+/// using `B`-orthogonal Hermitian Krylov-Schur (`Symmetry::Hermitian`).
+pub fn eigs_complex_hermitian(
+    a: &CCsr,
+    b: &CCsr,
+    sigma: f64,
+    nev: usize,
+    tol: f64,
+    max_dim: usize,
+) -> Result<CEigPairs, String> {
+    let opts = opts_of(tol, 0);
+    let p = eigs_near_capped(
+        a,
+        b,
+        C64::new(sigma, 0.0),
+        nev,
+        Symmetry::Hermitian,
+        Definiteness::General,
+        &opts,
+        (max_dim > 0).then_some(max_dim),
+        None,
+    )?;
+    Ok(CEigPairs {
+        values: p.values,
+        vectors: p.vectors,
+        residuals: p.residuals,
+        dim: p.dim,
+        restarts: p.restarts,
+        matvecs: p.matvecs,
+        converged: p.converged,
+    })
+}
+
 /// Resumable linear shift-and-invert eigensolver session for complex general pencils
 /// `(A - sigma B) x = (1 / theta) B x`, keeping both the sparse LU factorisation and the
 /// locked Krylov-Schur Schur basis alive across incremental `nev` retries.

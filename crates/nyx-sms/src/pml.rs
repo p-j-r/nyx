@@ -1686,7 +1686,7 @@ pub fn solve_pml_modes(asm: &PmlAssembly) -> Result<PmlSolve, String> {
             (i, f)
         })
         .collect();
-    freqs.sort_by(|a, b| a.1.re.partial_cmp(&b.1.re).unwrap());
+    crate::solid::sort_and_truncate_by_shift(&mut freqs, asm.n_modes, asm.f_search, |x| x.1.re);
     if freqs.is_empty() {
         return Err("no eigenfrequencies converged near the shift".into());
     }
