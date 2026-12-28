@@ -534,6 +534,360 @@ impl HpDofMap {
         debug_assert!(out.windows(2).all(|w| w[0] < w[1]));
         out
     }
+
+    /// Returns the hierarchical polynomial degree (`1..=p`) of each global DOF `0..self.n_dofs`
+    /// in exact [`HpDofMap`] layout order:
+    /// `[vertices (H¹ only) | edges | tri_faces | quad_faces | cell_interiors]`.
+    ///
+    /// For [`HpSpace::H1`], `{ d | dof_orders[d] <= target_p }` matches
+    /// [`Self::h1_subspace_scalar_dofs`] exactly. For [`HpSpace::HCurl`], lowest-order Whitney
+    /// edge functions have degree `1`, higher-order edge/face/cell gradients inherit their `H¹`
+    /// polynomial order, and rotational bubbles carry their exact-sequence `N_p` order (`2..=p`
+    /// on faces, `2..=p` / `3..=p` on cell interiors matching [`eval_hcurl_into`]).
+    pub fn dof_orders(&self, mesh: &MixedDiscretisation) -> Vec<u8> {
+        assert_eq!(
+            self.spec.edge_orders.len(),
+            mesh.n_edges(),
+            "dofmap edge count must match mesh.n_edges()"
+        );
+        assert_eq!(
+            self.spec.tri_face_orders.len(),
+            mesh.n_tri_faces(),
+            "dofmap tri-face count must match mesh.n_tri_faces()"
+        );
+        assert_eq!(
+            self.spec.quad_face_orders.len(),
+            mesh.n_quad_faces(),
+            "dofmap quad-face count must match mesh.n_quad_faces()"
+        );
+        assert_eq!(
+            self.spec.cell_orders.len(),
+            mesh.n_cells(),
+            "dofmap cell count must match mesh.n_cells()"
+        );
+
+        let push_tri_rot = |orders: &mut [u8], cur: &mut usize, pf: usize, k_floor: usize| {
+            if pf >= 2 {
+                for m in 0..=(pf - 2) {
+                    for j in 1..=(pf - 1 - m) {
+                        orders[*cur] = (m + j + 1).max(k_floor) as u8;
+                        *cur += 1;
+                    }
+                }
+                for m in 0..=(pf - 2) {
+                    orders[*cur] = (m + 2).max(k_floor) as u8;
+                    *cur += 1;
+                }
+            }
+        };
+
+        let mut orders = vec![1u8; self.n_dofs];
+
+        // 1. Vertices (H1 only): already initialized to 1.
+
+        // 2. Edges.
+        for e in 0..self.n_edges {
+            let pe = self.spec.edge_orders[e] as usize;
+            let mut cur = self.edge_dof_offsets[e];
+            match self.space {
+                HpSpace::H1 => {
+                    for i in 2..=pe {
+                        orders[cur] = i as u8;
+                        cur += 1;
+                    }
+                }
+                HpSpace::HCurl => {
+                    for k in 1..=pe {
+                        orders[cur] = k as u8;
+                        cur += 1;
+                    }
+                }
+            }
+            debug_assert_eq!(cur, self.edge_dof_offsets[e + 1]);
+        }
+
+        // 3. Triangular faces.
+        for tf in 0..self.n_tri_faces {
+            let pf = self.spec.tri_face_orders[tf] as usize;
+            let mut cur = self.tri_face_dof_offsets[tf];
+            if pf >= 3 {
+                for i in 2..pf {
+                    for j in 1..=(pf - i) {
+                        orders[cur] = (i + j) as u8;
+                        cur += 1;
+                    }
+                }
+            }
+            if self.space == HpSpace::HCurl {
+                push_tri_rot(&mut orders, &mut cur, pf, 0);
+            }
+            debug_assert_eq!(cur, self.tri_face_dof_offsets[tf + 1]);
+        }
+
+        // 4. Quadrilateral faces.
+        for qf in 0..self.n_quad_faces {
+            let pf = self.spec.quad_face_orders[qf] as usize;
+            let mut cur = self.quad_face_dof_offsets[qf];
+            if pf >= 2 {
+                match self.space {
+                    HpSpace::H1 => {
+                        for i in 2..=pf {
+                            for j in 2..=pf {
+                                orders[cur] = i.max(j) as u8;
+                                cur += 1;
+                            }
+                        }
+                    }
+                    HpSpace::HCurl => {
+                        // Family 0: exact gradients of H1 quad bubbles.
+                        for i in 2..=pf {
+                            for j in 2..=pf {
+                                orders[cur] = i.max(j) as u8;
+                                cur += 1;
+                            }
+                        }
+                        // Family 1: u-direction Whitney * L_j(v).
+                        for j in 2..=pf {
+                            orders[cur] = j as u8;
+                            cur += 1;
+                        }
+                        // Family 2: v-direction Whitney * L_i(u).
+                        for i in 2..=pf {
+                            orders[cur] = i as u8;
+                            cur += 1;
+                        }
+                        // Family 3: rotational skew pairs.
+                        for i in 2..=pf {
+                            for j in 2..=pf {
+                                orders[cur] = i.max(j) as u8;
+                                cur += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            debug_assert_eq!(cur, self.quad_face_dof_offsets[qf + 1]);
+        }
+
+        // 5. Cell interiors.
+        for c in 0..mesh.n_cells() {
+            let pc = self.spec.cell_orders[c] as usize;
+            let ct = mesh.cell_type(c);
+            let mut cur = self.cell_interior_offsets[c];
+            match (self.space, ct) {
+                (HpSpace::H1, CellType::Tri) => {
+                    if pc >= 3 {
+                        for i in 2..pc {
+                            for j in 1..=(pc - i) {
+                                orders[cur] = (i + j) as u8;
+                                cur += 1;
+                            }
+                        }
+                    }
+                }
+                (HpSpace::H1, CellType::Quad) => {
+                    if pc >= 2 {
+                        for i in 2..=pc {
+                            for j in 2..=pc {
+                                orders[cur] = i.max(j) as u8;
+                                cur += 1;
+                            }
+                        }
+                    }
+                }
+                (HpSpace::H1, CellType::Tet) => {
+                    if pc >= 4 {
+                        for i in 2..(pc - 1) {
+                            for j in 1..=(pc - 1 - i) {
+                                for k in 1..=(pc - i - j) {
+                                    orders[cur] = (i + j + k) as u8;
+                                    cur += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                (HpSpace::H1, CellType::Prism) => {
+                    if pc >= 3 {
+                        for i in 2..pc {
+                            for j in 1..=(pc - i) {
+                                for k in 2..=pc {
+                                    orders[cur] = (i + j).max(k) as u8;
+                                    cur += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                (HpSpace::H1, CellType::Hex) => {
+                    if pc >= 2 {
+                        for i in 2..=pc {
+                            for j in 2..=pc {
+                                for k in 2..=pc {
+                                    orders[cur] = i.max(j).max(k) as u8;
+                                    cur += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                (HpSpace::HCurl, CellType::Tri) => {
+                    if pc >= 3 {
+                        for i in 2..pc {
+                            for j in 1..=(pc - i) {
+                                orders[cur] = (i + j) as u8;
+                                cur += 1;
+                            }
+                        }
+                    }
+                    push_tri_rot(&mut orders, &mut cur, pc, 0);
+                }
+                (HpSpace::HCurl, CellType::Quad) => {
+                    if pc >= 2 {
+                        for i in 2..=pc {
+                            for j in 2..=pc {
+                                orders[cur] = i.max(j) as u8;
+                                cur += 1;
+                            }
+                        }
+                        for j in 2..=pc {
+                            orders[cur] = j as u8;
+                            cur += 1;
+                        }
+                        for i in 2..=pc {
+                            orders[cur] = i as u8;
+                            cur += 1;
+                        }
+                        for i in 2..=pc {
+                            for j in 2..=pc {
+                                orders[cur] = i.max(j) as u8;
+                                cur += 1;
+                            }
+                        }
+                    }
+                }
+                (HpSpace::HCurl, CellType::Tet) => {
+                    if pc >= 3 {
+                        // Family 0: exact gradients of H1 Tet interior bubbles.
+                        if pc >= 4 {
+                            for i in 2..(pc - 1) {
+                                for j in 1..=(pc - 1 - i) {
+                                    for k in 1..=(pc - i - j) {
+                                        orders[cur] = (i + j + k) as u8;
+                                        cur += 1;
+                                    }
+                                }
+                            }
+                        }
+                        // Family 1: P_{pc-3}(l2, l3) * l2 * l3 * E_{01}.
+                        let d_max = pc - 3;
+                        for j in 0..=d_max {
+                            for k in 0..=(d_max - j) {
+                                orders[cur] = (j + k + 3) as u8;
+                                cur += 1;
+                            }
+                        }
+                        // Families 2 & 3: tet_dubiner_vec.
+                        for _ in 0..2 {
+                            for a in 0..=d_max {
+                                let b_max = d_max - a;
+                                for b in 0..=b_max {
+                                    let c_max = b_max - b;
+                                    for c_idx in 0..=c_max {
+                                        orders[cur] = (a + b + c_idx + 3) as u8;
+                                        cur += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (HpSpace::HCurl, CellType::Prism) => {
+                    if pc >= 2 {
+                        if pc >= 3 {
+                            // Family 0: exact gradients of H1 Prism interior bubbles.
+                            for i in 2..pc {
+                                for j in 1..=(pc - i) {
+                                    for k in 2..=pc {
+                                        orders[cur] = (i + j).max(k) as u8;
+                                        cur += 1;
+                                    }
+                                }
+                            }
+                            // Family 1: rotational skew companions.
+                            for i in 2..pc {
+                                for j in 1..=(pc - i) {
+                                    for k in 2..=pc {
+                                        orders[cur] = (i + j).max(k) as u8;
+                                        cur += 1;
+                                    }
+                                }
+                            }
+                        }
+                        // Family 2: L_k(mu_z) * tri_rot_bubbles(pc).
+                        for k in 2..=pc {
+                            push_tri_rot(&mut orders, &mut cur, pc, k);
+                        }
+                        // Family 3: vertical lowest-order dz bubbles.
+                        if pc >= 3 {
+                            for i in 2..pc {
+                                for j in 1..=(pc - i) {
+                                    orders[cur] = (i + j) as u8;
+                                    cur += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                (HpSpace::HCurl, CellType::Hex) => {
+                    if pc >= 2 {
+                        // Family 0: exact gradients of H1 Hex interior bubbles.
+                        for i in 2..=pc {
+                            for j in 2..=pc {
+                                for k in 2..=pc {
+                                    orders[cur] = i.max(j).max(k) as u8;
+                                    cur += 1;
+                                }
+                            }
+                        }
+                        // Family 1: two rotational companions per (i, j, k).
+                        for i in 2..=pc {
+                            for j in 2..=pc {
+                                for k in 2..=pc {
+                                    let deg = i.max(j).max(k) as u8;
+                                    orders[cur] = deg;
+                                    orders[cur + 1] = deg;
+                                    cur += 2;
+                                }
+                            }
+                        }
+                        // Family 2: P_0-along-axis bubbles.
+                        for j in 2..=pc {
+                            for k in 2..=pc {
+                                orders[cur] = j.max(k) as u8;
+                                cur += 1;
+                            }
+                        }
+                        for i in 2..=pc {
+                            for k in 2..=pc {
+                                orders[cur] = i.max(k) as u8;
+                                cur += 1;
+                            }
+                        }
+                        for i in 2..=pc {
+                            for j in 2..=pc {
+                                orders[cur] = i.max(j) as u8;
+                                cur += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            debug_assert_eq!(cur, self.cell_interior_offsets[c + 1]);
+        }
+
+        orders
+    }
 }
 
 /// Builds a deterministic periodic vertex-key array (`vkey[v] = min_class_vertex_id`) from one or more
@@ -2138,6 +2492,98 @@ mod tests {
                 ek < 1e-13 && em < 1e-13,
                 "2D scalar p=4->{target_p}: ek={ek:.3e}, em={em:.3e}"
             );
+        }
+    }
+
+    #[test]
+    fn dof_orders_matches_entity_degrees_and_subspaces_uniform_and_variable() {
+        let md3 = mixed_3d_hex_prism_tet();
+        let md2 = mixed_2d_tri_quad();
+
+        // Uniform 3D and 2D checks for both H1 and HCurl.
+        for p in 1..=6u8 {
+            let h1_3 = HpDofMap::uniform(&md3, HpSpace::H1, p);
+            let ord_h1_3 = h1_3.dof_orders(&md3);
+            assert_eq!(ord_h1_3.len(), h1_3.n_dofs);
+            assert!(ord_h1_3[..h1_3.n_vertices].iter().all(|&d| d == 1));
+            assert_eq!(ord_h1_3.iter().copied().max().unwrap(), p);
+            for tp in 1..=p {
+                let from_ord: Vec<usize> = ord_h1_3
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &d)| (d <= tp).then_some(i))
+                    .collect();
+                assert_eq!(from_ord, h1_3.h1_subspace_scalar_dofs(&md3, tp));
+            }
+
+            let hc_3 = HpDofMap::uniform(&md3, HpSpace::HCurl, p);
+            let ord_hc_3 = hc_3.dof_orders(&md3);
+            assert_eq!(ord_hc_3.len(), hc_3.n_dofs);
+            assert_eq!(ord_hc_3.iter().copied().min().unwrap(), 1);
+            assert_eq!(ord_hc_3.iter().copied().max().unwrap(), p);
+            for e in 0..md3.n_edges() {
+                let r = hc_3.edge_dofs(e);
+                let expected: Vec<u8> = (1..=p).collect();
+                assert_eq!(&ord_hc_3[r], expected.as_slice());
+            }
+
+            let h1_2 = HpDofMap::uniform(&md2, HpSpace::H1, p);
+            let ord_h1_2 = h1_2.dof_orders(&md2);
+            assert_eq!(ord_h1_2.len(), h1_2.n_dofs);
+            assert_eq!(ord_h1_2.iter().copied().max().unwrap(), p);
+            for tp in 1..=p {
+                let from_ord: Vec<usize> = ord_h1_2
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &d)| (d <= tp).then_some(i))
+                    .collect();
+                assert_eq!(from_ord, h1_2.h1_subspace_scalar_dofs(&md2, tp));
+            }
+
+            let hc_2 = HpDofMap::uniform(&md2, HpSpace::HCurl, p);
+            let ord_hc_2 = hc_2.dof_orders(&md2);
+            assert_eq!(ord_hc_2.len(), hc_2.n_dofs);
+            assert_eq!(ord_hc_2.iter().copied().max().unwrap(), p);
+        }
+
+        // Variable-order 3D mesh (Tet=3, Prism=4, Hex=5 or cycling 3..=5).
+        let cell_orders: Vec<u8> = (0..md3.n_cells()).map(|c| 3 + (c % 3) as u8).collect();
+        let spec3 = HpOrderSpec::from_cell_orders(&md3, cell_orders.clone());
+        for space in [HpSpace::H1, HpSpace::HCurl] {
+            let dm = HpDofMap::new(&md3, space, spec3.clone());
+            let ord = dm.dof_orders(&md3);
+            assert_eq!(ord.len(), dm.n_dofs);
+            assert_eq!(
+                ord.iter().copied().max().unwrap(),
+                *cell_orders.iter().max().unwrap()
+            );
+            for e in 0..md3.n_edges() {
+                let pe = spec3.edge_orders[e];
+                for &d in &ord[dm.edge_dofs(e)] {
+                    assert!((1..=pe).contains(&d));
+                }
+                if !dm.edge_dofs(e).is_empty() {
+                    assert_eq!(*ord[dm.edge_dofs(e)].iter().max().unwrap(), pe);
+                }
+            }
+            for tf in 0..md3.n_tri_faces() {
+                let pf = spec3.tri_face_orders[tf];
+                if !dm.tri_face_dofs(tf).is_empty() {
+                    assert_eq!(*ord[dm.tri_face_dofs(tf)].iter().max().unwrap(), pf);
+                }
+            }
+            for qf in 0..md3.n_quad_faces() {
+                let pf = spec3.quad_face_orders[qf];
+                if !dm.quad_face_dofs(qf).is_empty() {
+                    assert_eq!(*ord[dm.quad_face_dofs(qf)].iter().max().unwrap(), pf);
+                }
+            }
+            for (c, &pc) in cell_orders.iter().enumerate() {
+                let cr = dm.cell_interior_dofs(c);
+                if !cr.is_empty() {
+                    assert_eq!(*ord[cr].iter().max().unwrap(), pc);
+                }
+            }
         }
     }
 }

@@ -5,7 +5,7 @@
 //! Emits a single structured JSON object to stdout (progress lines, if `NYX_PROFILE=1`, go to stderr):
 //!
 //!   cargo build --release -p nyx-engine --example bench3d
-//!   target/release/examples/bench3d [--case <name>] [--order <1..=8>] [--h <m>] [--curved|--no-curved] [--phase <rad>] [--pretty]
+//!   target/release/examples/bench3d [--case <name>] [--order <1..=8|auto>] [--target-error <f64>] [--h <m>] [--curved|--no-curved] [--phase <rad>] [--pretty]
 
 use nyx_engine::Engine;
 use serde::{Deserialize, Serialize};
@@ -99,11 +99,48 @@ struct BenchResult {
     reference_extra: Option<Value>,
     rel_errors: Vec<f64>,
     max_rel_error: f64,
+    estimated_rel_error: Option<f64>,
+    estimated_error_method: Option<String>,
     timings_secs: Timings,
     peak_rss_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     curved_cells: Option<usize>,
     log: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrderArg {
+    Fixed(u8),
+    Auto,
+}
+
+impl OrderArg {
+    fn to_json(self) -> Value {
+        match self {
+            OrderArg::Fixed(p) => json!(p),
+            OrderArg::Auto => json!("auto"),
+        }
+    }
+}
+
+fn default_target_error(case_name: &str) -> f64 {
+    match case_name {
+        "elastic_box_shift0" | "elastic_box_shift3ghz" | "elastic_box_1m" => 2.5e-5,
+        "chan2012_mechanics" => 3.0e-5,
+        "chan2012_optics" => 2.0e-5,
+        "metal_sphere" => 1.0e-6,
+        "dielectric_block" | "dielectric_block_graded" => 1.0e-4,
+        "dielectric_sphere_q" => 2.0e-3,
+        _ => 1.0e-3,
+    }
+}
+
+fn add_physics_order_args(mut args: Value, order_arg: OrderArg, target_error: Option<f64>, case_name: &str) -> Value {
+    args["order"] = order_arg.to_json();
+    if order_arg == OrderArg::Auto {
+        args["target_error"] = json!(target_error.unwrap_or_else(|| default_target_error(case_name)));
+    }
+    args
 }
 
 #[derive(Debug, Serialize)]
@@ -113,7 +150,7 @@ struct BenchSuite {
     arch: &'static str,
     threads: usize,
     factor_threads: usize,
-    order: u8,
+    order: Value,
     results: Vec<BenchResult>,
 }
 
@@ -145,18 +182,39 @@ struct ChanSection {
 
 struct Cli {
     case: String,
-    order: u8,
+    order: OrderArg,
     explicit_order: bool,
+    target_error: Option<f64>,
     h_override: Option<f64>,
     curved_override: Option<bool>,
     phase_override: Option<f64>,
     pretty: bool,
 }
 
+fn parse_order_cli(raw: &str) -> Result<OrderArg, String> {
+    if raw == "auto" {
+        return Ok(OrderArg::Auto);
+    }
+    let p = raw.parse::<u8>().map_err(|_| format!("invalid --order value: {raw} (expected 1..=8 or auto)"))?;
+    if !(1..=8).contains(&p) {
+        return Err(format!("unsupported --order {p} (expected 1..=8 or auto)"));
+    }
+    Ok(OrderArg::Fixed(p))
+}
+
+fn parse_target_error_cli(raw: &str) -> Result<f64, String> {
+    let val = raw.parse::<f64>().map_err(|_| format!("invalid --target-error value: {raw}"))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!("invalid --target-error value: {raw} (must be finite and > 0)"));
+    }
+    Ok(val)
+}
+
 fn parse_cli(args: &[String]) -> Result<Cli, String> {
     let mut case = "all".to_string();
-    let mut order: u8 = 2;
+    let mut order = OrderArg::Fixed(2);
     let mut explicit_order = false;
+    let mut target_error: Option<f64> = None;
     let mut h_override: Option<f64> = None;
     let mut curved_override: Option<bool> = None;
     let mut phase_override: Option<f64> = None;
@@ -166,7 +224,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         match args[i].as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Usage: bench3d [--case <name>] [--order <1..=8>] [--h <m>] [--curved|--no-curved] [--phase <rad>] [--pretty]\n\n\
+                    "Usage: bench3d [--case <name>] [--order <1..=8|auto>] [--target-error <f64>] [--h <m>] [--curved|--no-curved] [--phase <rad>] [--pretty]\n\n\
                      Cases: all, {}\n\
                      Opt-in cases: {}\n\
                      Default: --case all --order 2",
@@ -185,14 +243,22 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             }
             "--order" => {
                 let next = args.get(i + 1).ok_or("--order requires a value")?;
-                order = next.parse::<u8>().map_err(|_| format!("invalid --order value: {next}"))?;
+                order = parse_order_cli(next)?;
                 explicit_order = true;
                 i += 1;
             }
             s if s.starts_with("--order=") => {
                 let val = &s["--order=".len()..];
-                order = val.parse::<u8>().map_err(|_| format!("invalid --order value: {val}"))?;
+                order = parse_order_cli(val)?;
                 explicit_order = true;
+            }
+            "--target-error" => {
+                let next = args.get(i + 1).ok_or("--target-error requires a value")?;
+                target_error = Some(parse_target_error_cli(next)?);
+                i += 1;
+            }
+            s if s.starts_with("--target-error=") => {
+                target_error = Some(parse_target_error_cli(&s["--target-error=".len()..])?);
             }
             "--h" => {
                 let next = args.get(i + 1).ok_or("--h requires a value")?;
@@ -235,9 +301,6 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         }
         i += 1;
     }
-    if !(1..=8).contains(&order) {
-        return Err(format!("unsupported --order {order} (expected 1..=8)"));
-    }
     if case != "all" && !ALL_CASES.contains(&case.as_str()) && !OPT_IN_CASES.contains(&case.as_str()) {
         return Err(format!(
             "unknown --case '{case}' (expected all or one of: {}, {})",
@@ -245,7 +308,7 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             OPT_IN_CASES.join(", ")
         ));
     }
-    Ok(Cli { case, order, explicit_order, h_override, curved_override, phase_override, pretty })
+    Ok(Cli { case, order, explicit_order, target_error, h_override, curved_override, phase_override, pretty })
 }
 
 fn cmd(e: &mut Engine, name: &str, args: Value) -> Value {
@@ -336,11 +399,14 @@ fn rel_error_stats(computed: &[f64], reference: &[f64]) -> (Vec<f64>, f64) {
 }
 
 struct SolveSummary {
+    order: u8,
     cells: usize,
     dofs: usize,
     solver_kind: Option<String>,
     curved_cells: Option<usize>,
     freqs: Vec<f64>,
+    estimated_rel_error: Option<f64>,
+    estimated_error_method: Option<String>,
     timings: Timings,
     log: Vec<String>,
 }
@@ -361,9 +427,13 @@ fn mesh_and_solve(e: &mut Engine, physics: &str) -> Result<SolveSummary, String>
     let job_log = e.jobs().log(job_id);
 
     let (res, _stale) = e.result(physics).ok_or_else(|| format!("no result for physics '{physics}'"))?;
+    let order = res.order;
     let dofs = res.dofs;
     let solve_reported = res.seconds;
     let solver_kind = res.diagnostics.as_ref().map(|d| d.solver_kind.clone());
+    let sp_est = res.error_budget.as_ref().and_then(|b| b.spatial_discretization.as_ref());
+    let estimated_rel_error = sp_est.map(|s| s.rel_bound);
+    let estimated_error_method = sp_est.map(|s| s.method.clone());
 
     let mut freqs: Vec<f64> =
         res.solutions.iter().filter_map(|s| s.value.or_else(|| s.eigenvalue.map(|ev| ev[0]))).collect();
@@ -381,12 +451,24 @@ fn mesh_and_solve(e: &mut Engine, physics: &str) -> Result<SolveSummary, String>
     let stages = parse_stage_timings(&combined_log);
 
     let timings = Timings { mesh: mesh_secs, solve: solve_secs, solve_reported, total: mesh_secs + solve_secs, stages };
-    Ok(SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log: combined_log })
+    Ok(SolveSummary {
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        curved_cells,
+        freqs,
+        estimated_rel_error,
+        estimated_error_method,
+        timings,
+        log: combined_log,
+    })
 }
 
 fn run_elastic_box(
     case_name: &str,
-    order: u8,
+    order_arg: OrderArg,
+    target_error: Option<f64>,
     f_search: f64,
     h_override: Option<f64>,
     curved_override: Option<bool>,
@@ -404,12 +486,16 @@ fn run_elastic_box(
     cmd(
         &mut e,
         "add_physics",
-        json!({
-            "physics": "sms",
-            "study": "eigenfrequency",
-            "order": order,
-            "study_params": { "n_modes": 13, "f_search": f_search }
-        }),
+        add_physics_order_args(
+            json!({
+                "physics": "sms",
+                "study": "eigenfrequency",
+                "study_params": { "n_modes": 13, "f_search": f_search }
+            }),
+            order_arg,
+            target_error,
+            case_name,
+        ),
     );
     cmd(
         &mut e,
@@ -436,7 +522,18 @@ fn run_elastic_box(
         );
     }
 
-    let SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log } = mesh_and_solve(&mut e, "sms")?;
+    let SolveSummary {
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        curved_cells,
+        freqs,
+        estimated_rel_error,
+        estimated_error_method,
+        timings,
+        log,
+    } = mesh_and_solve(&mut e, "sms")?;
     let n_compare = 12usize.min(freqs.len());
     let exact = exact_elastic_box_modes(BOX_LX, BOX_LY, BOX_LZ, BOX_E_PA, BOX_NU, BOX_RHO, n_compare);
     let computed: Vec<f64> = freqs.iter().copied().take(n_compare).collect();
@@ -464,6 +561,8 @@ fn run_elastic_box(
         })),
         rel_errors,
         max_rel_error,
+        estimated_rel_error,
+        estimated_error_method,
         timings_secs: timings,
         peak_rss_bytes: nyx_engine::process::peak_memory().map(|(ws, _)| ws),
         curved_cells,
@@ -471,8 +570,12 @@ fn run_elastic_box(
     })
 }
 
-fn run_elastic_box_1m(order_override: Option<u8>, h_override: Option<f64>) -> Result<BenchResult, String> {
-    let order = order_override.unwrap_or(4);
+fn run_elastic_box_1m(
+    order_override: Option<OrderArg>,
+    target_error: Option<f64>,
+    h_override: Option<f64>,
+) -> Result<BenchResult, String> {
+    let order_arg = order_override.unwrap_or(OrderArg::Fixed(4));
     let h = h_override.unwrap_or(BOX_1M_H);
     let mut e = Engine::new();
     cmd(&mut e, "project_new", json!({ "title": "elastic_box_1m", "dim": 3 }));
@@ -482,12 +585,16 @@ fn run_elastic_box_1m(order_override: Option<u8>, h_override: Option<f64>) -> Re
     cmd(
         &mut e,
         "add_physics",
-        json!({
-            "physics": "sms",
-            "study": "eigenfrequency",
-            "order": order,
-            "study_params": { "n_modes": 6, "f_search": 0.0 }
-        }),
+        add_physics_order_args(
+            json!({
+                "physics": "sms",
+                "study": "eigenfrequency",
+                "study_params": { "n_modes": 6, "f_search": 0.0 }
+            }),
+            order_arg,
+            target_error,
+            "elastic_box_1m",
+        ),
     );
     cmd(
         &mut e,
@@ -514,7 +621,18 @@ fn run_elastic_box_1m(order_override: Option<u8>, h_override: Option<f64>) -> Re
         );
     }
 
-    let SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log } = mesh_and_solve(&mut e, "sms")?;
+    let SolveSummary {
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        curved_cells,
+        freqs,
+        estimated_rel_error,
+        estimated_error_method,
+        timings,
+        log,
+    } = mesh_and_solve(&mut e, "sms")?;
     let n_compare = 6usize.min(freqs.len());
     let exact = exact_elastic_box_modes(BOX_LX, BOX_LY, BOX_LZ, BOX_E_PA, BOX_NU, BOX_RHO, n_compare);
     let computed: Vec<f64> = freqs.iter().copied().take(n_compare).collect();
@@ -545,6 +663,8 @@ fn run_elastic_box_1m(order_override: Option<u8>, h_override: Option<f64>) -> Re
         })),
         rel_errors,
         max_rel_error,
+        estimated_rel_error,
+        estimated_error_method,
         timings_secs: timings,
         peak_rss_bytes: peak_mem.map(|(ws, _)| ws),
         curved_cells,
@@ -588,7 +708,8 @@ fn chan_cell(c: &ChanSection, h_si: f64, with_air: bool, curved_override: Option
 }
 
 fn run_chan2012_mechanics(
-    order: u8,
+    order_arg: OrderArg,
+    target_error: Option<f64>,
     h_override: Option<f64>,
     curved_override: Option<bool>,
     phase_override: Option<f64>,
@@ -607,7 +728,12 @@ fn run_chan2012_mechanics(
     cmd(
         &mut e,
         "add_physics",
-        json!({ "physics": "sms", "study": "eigenfrequency", "order": order, "study_params": { "n_modes": 3, "f_search": 2.0e9 } }),
+        add_physics_order_args(
+            json!({ "physics": "sms", "study": "eigenfrequency", "study_params": { "n_modes": 3, "f_search": 2.0e9 } }),
+            order_arg,
+            target_error,
+            "chan2012_mechanics",
+        ),
     );
     cmd(&mut e, "set_material", json!({ "physics": "sms", "region": "si", "material": "beam_si" }));
     for plane in ["outer & plane(x = 0)", "zmin"] {
@@ -624,7 +750,18 @@ fn run_chan2012_mechanics(
         json!({ "physics": "sms", "on": side(half_a), "kind": "periodic", "params": { "dest": side(-half_a), "phase": "phase" } }),
     );
 
-    let SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log } = mesh_and_solve(&mut e, "sms")?;
+    let SolveSummary {
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        curved_cells,
+        freqs,
+        estimated_rel_error,
+        estimated_error_method,
+        timings,
+        log,
+    } = mesh_and_solve(&mut e, "sms")?;
     let compared: Vec<f64> = if freqs.len() >= 3 { vec![freqs[1], freqs[2]] } else { freqs.clone() };
     let reference = CHAN_MECH_NGSOLVE_REF.to_vec();
     let (rel_errors, max_rel_error) = rel_error_stats(&compared, &reference);
@@ -648,6 +785,8 @@ fn run_chan2012_mechanics(
         })),
         rel_errors,
         max_rel_error,
+        estimated_rel_error,
+        estimated_error_method,
         timings_secs: timings,
         peak_rss_bytes: nyx_engine::process::peak_memory().map(|(ws, _)| ws),
         curved_cells,
@@ -656,7 +795,8 @@ fn run_chan2012_mechanics(
 }
 
 fn run_chan2012_optics(
-    order: u8,
+    order_arg: OrderArg,
+    target_error: Option<f64>,
     h_override: Option<f64>,
     curved_override: Option<bool>,
     phase_override: Option<f64>,
@@ -669,7 +809,12 @@ fn run_chan2012_optics(
     cmd(
         &mut e,
         "add_physics",
-        json!({ "physics": "ems", "study": "cavity", "order": order, "study_params": { "f_search": 1.8e14, "n_modes": 4 } }),
+        add_physics_order_args(
+            json!({ "physics": "ems", "study": "cavity", "study_params": { "f_search": 1.8e14, "n_modes": 4 } }),
+            order_arg,
+            target_error,
+            "chan2012_optics",
+        ),
     );
     for (region, eps) in [("air", 1.0), ("si", c.n_si * c.n_si)] {
         cmd(&mut e, "set_material", json!({ "physics": "ems", "region": region, "material": { "eps_r": eps } }));
@@ -681,7 +826,18 @@ fn run_chan2012_optics(
         json!({ "physics": "ems", "on": side(half_a), "kind": "periodic", "params": { "dest": side(-half_a), "phase": phase } }),
     );
 
-    let SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log } = mesh_and_solve(&mut e, "ems")?;
+    let SolveSummary {
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        curved_cells,
+        freqs,
+        estimated_rel_error,
+        estimated_error_method,
+        timings,
+        log,
+    } = mesh_and_solve(&mut e, "ems")?;
     let compared: Vec<f64> = freqs.iter().copied().take(2).collect();
     let reference: Vec<f64> = c.optical_targets.iter().map(|t| t.reference_value).collect();
     let (rel_errors, max_rel_error) = rel_error_stats(&compared, &reference);
@@ -703,6 +859,8 @@ fn run_chan2012_optics(
         })),
         rel_errors,
         max_rel_error,
+        estimated_rel_error,
+        estimated_error_method,
         timings_secs: timings,
         peak_rss_bytes: nyx_engine::process::peak_memory().map(|(ws, _)| ws),
         curved_cells,
@@ -710,7 +868,12 @@ fn run_chan2012_optics(
     })
 }
 
-fn run_metal_sphere(order: u8, h_override: Option<f64>, curved_override: Option<bool>) -> Result<BenchResult, String> {
+fn run_metal_sphere(
+    order_arg: OrderArg,
+    target_error: Option<f64>,
+    h_override: Option<f64>,
+    curved_override: Option<bool>,
+) -> Result<BenchResult, String> {
     let f_tm11 = C0 * SPHERE_TM11_X / (2.0 * PI * SPHERE_R);
     let f_search = 0.9 * f_tm11;
     let h = h_override.unwrap_or(SPHERE_H);
@@ -724,12 +887,16 @@ fn run_metal_sphere(order: u8, h_override: Option<f64>, curved_override: Option<
     cmd(
         &mut e,
         "add_physics",
-        json!({
-            "physics": "ems",
-            "study": "cavity",
-            "order": order,
-            "study_params": { "f_search": f_search, "n_modes": 4 }
-        }),
+        add_physics_order_args(
+            json!({
+                "physics": "ems",
+                "study": "cavity",
+                "study_params": { "f_search": f_search, "n_modes": 4 }
+            }),
+            order_arg,
+            target_error,
+            "metal_sphere",
+        ),
     );
     cmd(
         &mut e,
@@ -737,7 +904,18 @@ fn run_metal_sphere(order: u8, h_override: Option<f64>, curved_override: Option<
         json!({ "physics": "ems", "region": "air", "material": { "eps_r": 1.0, "mu_r": 1.0 } }),
     );
 
-    let SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log } = mesh_and_solve(&mut e, "ems")?;
+    let SolveSummary {
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        curved_cells,
+        freqs,
+        estimated_rel_error,
+        estimated_error_method,
+        timings,
+        log,
+    } = mesh_and_solve(&mut e, "ems")?;
     let compared: Vec<f64> = freqs.iter().copied().take(3).collect();
     let reference = vec![f_tm11; compared.len()];
     let (rel_errors, max_rel_error) = rel_error_stats(&compared, &reference);
@@ -761,6 +939,8 @@ fn run_metal_sphere(order: u8, h_override: Option<f64>, curved_override: Option<
         })),
         rel_errors,
         max_rel_error,
+        estimated_rel_error,
+        estimated_error_method,
         timings_secs: timings,
         peak_rss_bytes: nyx_engine::process::peak_memory().map(|(ws, _)| ws),
         curved_cells,
@@ -769,7 +949,8 @@ fn run_metal_sphere(order: u8, h_override: Option<f64>, curved_override: Option<
 }
 
 fn run_dielectric_block(
-    order: u8,
+    order_arg: OrderArg,
+    target_error: Option<f64>,
     h_override: Option<f64>,
     curved_override: Option<bool>,
 ) -> Result<BenchResult, String> {
@@ -816,12 +997,16 @@ fn run_dielectric_block(
     cmd(
         &mut e,
         "add_physics",
-        json!({
-            "physics": "ems",
-            "study": "cavity",
-            "order": order,
-            "study_params": { "f_search": f_search, "n_modes": 4 }
-        }),
+        add_physics_order_args(
+            json!({
+                "physics": "ems",
+                "study": "cavity",
+                "study_params": { "f_search": f_search, "n_modes": 4 }
+            }),
+            order_arg,
+            target_error,
+            "dielectric_block",
+        ),
     );
     cmd(
         &mut e,
@@ -834,7 +1019,18 @@ fn run_dielectric_block(
         json!({ "physics": "ems", "region": "dielectric", "material": { "eps_r": BLOCK_EPS_R, "mu_r": 1.0 } }),
     );
 
-    let SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log } = mesh_and_solve(&mut e, "ems")?;
+    let SolveSummary {
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        curved_cells,
+        freqs,
+        estimated_rel_error,
+        estimated_error_method,
+        timings,
+        log,
+    } = mesh_and_solve(&mut e, "ems")?;
     let k0s: Vec<f64> = freqs.iter().map(|f| 2.0 * PI * f / C0).collect();
     let compared: Vec<f64> = freqs.iter().copied().take(1).collect();
     let reference = vec![f_ref];
@@ -863,6 +1059,8 @@ fn run_dielectric_block(
         })),
         rel_errors,
         max_rel_error,
+        estimated_rel_error,
+        estimated_error_method,
         timings_secs: timings,
         peak_rss_bytes: nyx_engine::process::peak_memory().map(|(ws, _)| ws),
         curved_cells,
@@ -871,7 +1069,8 @@ fn run_dielectric_block(
 }
 
 fn run_dielectric_block_graded(
-    order: u8,
+    order_arg: OrderArg,
+    target_error: Option<f64>,
     h_override: Option<f64>,
     curved_override: Option<bool>,
 ) -> Result<BenchResult, String> {
@@ -926,12 +1125,16 @@ fn run_dielectric_block_graded(
     cmd(
         &mut e,
         "add_physics",
-        json!({
-            "physics": "ems",
-            "study": "cavity",
-            "order": order,
-            "study_params": { "f_search": f_search, "n_modes": 4 }
-        }),
+        add_physics_order_args(
+            json!({
+                "physics": "ems",
+                "study": "cavity",
+                "study_params": { "f_search": f_search, "n_modes": 4 }
+            }),
+            order_arg,
+            target_error,
+            "dielectric_block_graded",
+        ),
     );
     cmd(
         &mut e,
@@ -944,7 +1147,18 @@ fn run_dielectric_block_graded(
         json!({ "physics": "ems", "region": "dielectric", "material": { "eps_r": BLOCK_EPS_R, "mu_r": 1.0 } }),
     );
 
-    let SolveSummary { cells, dofs, solver_kind, curved_cells, freqs, timings, log } = mesh_and_solve(&mut e, "ems")?;
+    let SolveSummary {
+        order,
+        cells,
+        dofs,
+        solver_kind,
+        curved_cells,
+        freqs,
+        estimated_rel_error,
+        estimated_error_method,
+        timings,
+        log,
+    } = mesh_and_solve(&mut e, "ems")?;
     let k0s: Vec<f64> = freqs.iter().map(|f| 2.0 * PI * f / C0).collect();
     let compared: Vec<f64> = freqs.iter().copied().take(1).collect();
     let reference = vec![f_ref];
@@ -972,6 +1186,8 @@ fn run_dielectric_block_graded(
         })),
         rel_errors,
         max_rel_error,
+        estimated_rel_error,
+        estimated_error_method,
         timings_secs: timings,
         peak_rss_bytes: nyx_engine::process::peak_memory().map(|(ws, _)| ws),
         curved_cells,
@@ -1127,7 +1343,8 @@ fn exact_scalar_num(res: &nyx_physics::SolveResult, name: &str) -> Option<f64> {
 }
 
 fn run_dielectric_sphere_q(
-    order: u8,
+    order_arg: OrderArg,
+    target_error: Option<f64>,
     h_override: Option<f64>,
     curved_override: Option<bool>,
 ) -> Result<BenchResult, String> {
@@ -1174,12 +1391,16 @@ fn run_dielectric_sphere_q(
     cmd(
         &mut e,
         "add_physics",
-        json!({
-            "physics": "ems",
-            "study": "cavity",
-            "order": order,
-            "study_params": { "f_search": f_exact, "n_modes": DIEL_SPHERE_N_MODES }
-        }),
+        add_physics_order_args(
+            json!({
+                "physics": "ems",
+                "study": "cavity",
+                "study_params": { "f_search": f_exact, "n_modes": DIEL_SPHERE_N_MODES }
+            }),
+            order_arg,
+            target_error,
+            "dielectric_sphere_q",
+        ),
     );
     cmd(
         &mut e,
@@ -1246,9 +1467,13 @@ fn run_dielectric_sphere_q(
     let job_log = e.jobs().log(job_id);
 
     let (res, _stale) = e.result("ems").ok_or("no result for physics 'ems'")?;
+    let order = res.order;
     let dofs = res.dofs;
     let solve_reported = res.seconds;
     let solver_kind = res.diagnostics.as_ref().map(|d| d.solver_kind.clone());
+    let sp_est = res.error_budget.as_ref().and_then(|b| b.spatial_discretization.as_ref());
+    let estimated_rel_error = sp_est.map(|s| s.rel_bound);
+    let estimated_error_method = sp_est.map(|s| s.method.clone());
 
     let mut combined_log = res.log.clone();
     for line in &job_log {
@@ -1362,6 +1587,8 @@ fn run_dielectric_sphere_q(
         })),
         rel_errors,
         max_rel_error,
+        estimated_rel_error,
+        estimated_error_method,
         timings_secs: timings,
         peak_rss_bytes: nyx_engine::process::peak_memory().map(|(ws, _)| ws),
         curved_cells,
@@ -1371,17 +1598,29 @@ fn run_dielectric_sphere_q(
 
 fn run_case(name: &str, cli: &Cli) -> Result<BenchResult, String> {
     match name {
-        "elastic_box_shift0" => run_elastic_box(name, cli.order, 0.0, cli.h_override, cli.curved_override),
-        "elastic_box_shift3ghz" => run_elastic_box(name, cli.order, 3.0e9, cli.h_override, cli.curved_override),
-        "elastic_box_1m" => run_elastic_box_1m(cli.explicit_order.then_some(cli.order), cli.h_override),
-        "chan2012_mechanics" => {
-            run_chan2012_mechanics(cli.order, cli.h_override, cli.curved_override, cli.phase_override)
+        "elastic_box_shift0" => {
+            run_elastic_box(name, cli.order, cli.target_error, 0.0, cli.h_override, cli.curved_override)
         }
-        "chan2012_optics" => run_chan2012_optics(cli.order, cli.h_override, cli.curved_override, cli.phase_override),
-        "metal_sphere" => run_metal_sphere(cli.order, cli.h_override, cli.curved_override),
-        "dielectric_block" => run_dielectric_block(cli.order, cli.h_override, cli.curved_override),
-        "dielectric_block_graded" => run_dielectric_block_graded(cli.order, cli.h_override, cli.curved_override),
-        "dielectric_sphere_q" => run_dielectric_sphere_q(cli.order, cli.h_override, cli.curved_override),
+        "elastic_box_shift3ghz" => {
+            run_elastic_box(name, cli.order, cli.target_error, 3.0e9, cli.h_override, cli.curved_override)
+        }
+        "elastic_box_1m" => {
+            run_elastic_box_1m(cli.explicit_order.then_some(cli.order), cli.target_error, cli.h_override)
+        }
+        "chan2012_mechanics" => {
+            run_chan2012_mechanics(cli.order, cli.target_error, cli.h_override, cli.curved_override, cli.phase_override)
+        }
+        "chan2012_optics" => {
+            run_chan2012_optics(cli.order, cli.target_error, cli.h_override, cli.curved_override, cli.phase_override)
+        }
+        "metal_sphere" => run_metal_sphere(cli.order, cli.target_error, cli.h_override, cli.curved_override),
+        "dielectric_block" => run_dielectric_block(cli.order, cli.target_error, cli.h_override, cli.curved_override),
+        "dielectric_block_graded" => {
+            run_dielectric_block_graded(cli.order, cli.target_error, cli.h_override, cli.curved_override)
+        }
+        "dielectric_sphere_q" => {
+            run_dielectric_sphere_q(cli.order, cli.target_error, cli.h_override, cli.curved_override)
+        }
         other => Err(format!("unknown case: {other}")),
     }
 }
@@ -1419,7 +1658,7 @@ fn main() {
         arch: std::env::consts::ARCH,
         threads,
         factor_threads,
-        order: if cli.case == "elastic_box_1m" && !cli.explicit_order { 4 } else { cli.order },
+        order: if cli.case == "elastic_box_1m" && !cli.explicit_order { json!(4) } else { cli.order.to_json() },
         results,
     };
 

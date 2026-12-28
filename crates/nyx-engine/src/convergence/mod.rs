@@ -73,7 +73,7 @@ fn force_single_adapt_pass(p: &mut Project) {
 /// already applies `adapt_scale` onto `h`, `Op::Size`, and `wave_size` (multiplying `adapt_scale` too would refine by `factor^2`).
 /// When `scale_sizes` is true (the default), non-suppressed `add_size` (`Op::Size`) features on the scratch copy also scale `h` and
 /// `max_deviation` by `factor` and `min_layers` by `1 / factor`.
-fn refined(p: &Project, factor: f64, scale_sizes: bool, sizing_order: Option<u8>) -> Project {
+pub(crate) fn refined(p: &Project, factor: f64, scale_sizes: bool, sizing_order: Option<u8>) -> Project {
     use geom::expr::Expr;
     use geom::model::Op;
 

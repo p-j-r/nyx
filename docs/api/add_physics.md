@@ -8,10 +8,11 @@ Adds a problem for a physics (a project loads one to three). The study defaults 
 
 | Argument | Type | Required | Default | What it is |
 |---|---|---|---|---|
-| `order` | integer | no |  | element order, default 1 |
+| `order` | integer or text | no |  | element order (1..=8) or "auto" (automatic order/refinement selection), default 1 |
 | `physics` | text: `dfs`, `ems`, `sms` | yes |  | the three-letter code of the physics |
 | `study` | text | no |  | study kind (see describe_physics) |
 | `study_params` | object | no |  | study parameters |
+| `target_error` | number | no |  | optional target relative error (> 0) for order = "auto" |
 
 Lengths are in metres and every unit is SI unless the argument says otherwise.
 

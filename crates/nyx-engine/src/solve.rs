@@ -528,6 +528,10 @@ fn solve_spec_with_inputs_opts(
             diag.pml_regions = pml_regions;
         }
     }
+    if result.error_budget.as_ref().and_then(|b| b.spatial_discretization.as_ref()).is_none() {
+        let diag_m = crate::auto_order::model_bbox_diag_m(model);
+        crate::auto_order::attach_estimated_error(&mut result, model.mesh(), diag_m);
+    }
     Ok(result)
 }
 
@@ -2092,7 +2096,20 @@ fn run_chain_core_opts(
             let use_ems_amr = amr && crate::amr::project_uses_ems_cavity_amr(view, targets);
             let use_ems_driven_amr = amr && crate::amr::project_uses_ems_driven_amr(view, targets);
             let use_sms_amr = amr && crate::amr::project_uses_sms_amr(view, targets);
-            if id == "dfs" && use_electro_amr {
+            let spec_auto = view.spec(id).is_some_and(|s| s.auto_order);
+            if spec_auto {
+                let spec = view.spec(id).expect("checked is_some");
+                crate::auto_order::solve_auto_order(
+                    registry, view, &target, spec, library, &progress, &done, &models, compute_cf,
+                )
+                .map(|(m, mut r)| {
+                    if !retain_amr_data {
+                        nyx_physics::ElectroAmrData::strip_from(&mut r);
+                        nyx_physics::CellErrorIndicator::strip_from(&mut r);
+                    }
+                    (m, r)
+                })
+            } else if id == "dfs" && use_electro_amr {
                 crate::amr::solve_dfs_with_amr_opts(
                     registry,
                     view,
@@ -2366,6 +2383,32 @@ pub(crate) fn solve_one_single(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_spec_fixed_opts(
+    registry: &Registry,
+    project: &Project,
+    model: &MeshedModel,
+    spec: &ProblemSpec,
+    library: &Arc<femcore::material::Library>,
+    progress: &Arc<Progress>,
+    done: &[(String, SolveResult)],
+    chain_models: &BTreeMap<String, Arc<MeshedModel>>,
+    compute_cell_fields: bool,
+) -> Result<SolveResult, Error> {
+    solve_spec_with_inputs_opts(
+        registry,
+        project,
+        model,
+        spec,
+        library,
+        progress,
+        done,
+        chain_models,
+        &[],
+        compute_cell_fields,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_one_single_opts(
     registry: &Registry,
     project: &Project,
@@ -2397,6 +2440,20 @@ pub(crate) fn solve_one_single_opts(
                 "flux_bounds / prager_synge cannot be combined with singular_edges='quarter_point': contravariant Piola-mapped Raviart-Thomas fluxes have divergent L^2 energy on singular quarter-point (det J -> 0) CurvedTets",
             ));
         }
+    }
+    if spec.auto_order {
+        return crate::auto_order::solve_auto_order(
+            registry,
+            project,
+            &Arc::new(model.shallow_clone()),
+            spec,
+            library,
+            progress,
+            done,
+            chain_models,
+            compute_cell_fields,
+        )
+        .map(|(_, r)| r);
     }
     solve_spec_with_inputs_opts(
         registry,

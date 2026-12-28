@@ -325,31 +325,35 @@ class Session:
 
         physics: the three-letter code of the physics"""
         ...
-    def add_physics(self, *, physics: Any, order: Any = ..., study: Any = ..., study_params: Any = ...) -> Any:
+    def add_physics(self, *, physics: Any, order: Any = ..., study: Any = ..., study_params: Any = ..., target_error: Any = ...) -> Any:
         """Add a physics to the project
 
         Adds a problem for a physics (a project loads one to three). The study defaults to the first the physics lists. For `ems` `study = "fdtd"`, pass a JSON-encoded `FdtdStudyConfig` string in `study_params.config_json` (`grid`, `boundaries.faces`, `sources` with `kind`: `mode_source` | `plane_wave` | `gaussian_beam` | `tfsf` | `point_dipole` and `waveform.kind`: `gaussian_pulse` | `ricker` | `continuous_wave`, `monitors` with `kind`: `field_monitor` | `flux_monitor` | `mode_monitor` | `diffraction_monitor` | `field_time_monitor`, `run_time_s`, `dispersive_domains`, `resonance_finder`; see `docs/FDTD.md`).
 
-        order: element order, default 1
+        order: element order (1..=8) or "auto" (automatic order/refinement selection), default 1
 
         physics: the three-letter code of the physics
 
         study: study kind (see describe_physics)
 
-        study_params: study parameters"""
+        study_params: study parameters
+
+        target_error: optional target relative error (> 0) for order = "auto" """
         ...
-    def set_study(self, *, kind: Any, physics: Any, order: Any = ..., params: Any = ...) -> Any:
+    def set_study(self, *, kind: Any, physics: Any, order: Any = ..., params: Any = ..., target_error: Any = ...) -> Any:
         """Set the study of a physics
 
         Sets the active study kind, parameters, and element order of a loaded physics. For `ems` `kind = "fdtd"`, pass a JSON-encoded `FdtdStudyConfig` string in `params.config_json` (top-level keys `run_time_s`, `max_steps`, `courant`, `shutoff_energy_ratio`, `grid`, `boundaries`, `sources`, `monitors`, `dispersive_domains`, `resonance_finder`, with `sources[].kind` in `mode_source` | `plane_wave` | `gaussian_beam` | `tfsf` | `point_dipole` and `monitors[].kind` in `field_monitor` | `flux_monitor` | `mode_monitor` | `diffraction_monitor` | `field_time_monitor`; see `docs/FDTD.md`).
 
         kind: study kind
 
-        order: element order
+        order: element order (1..=8) or "auto" (omit to leave unchanged)
 
         params: study parameters
 
-        physics: the three-letter code of the physics"""
+        physics: the three-letter code of the physics
+
+        target_error: optional target relative error (> 0) for order = "auto" (null clears)"""
         ...
     def set_material(self, *, material: Any, physics: Any, region: Any) -> Any:
         """Assign a material to a region

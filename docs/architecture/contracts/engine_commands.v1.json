@@ -642,7 +642,10 @@
       "additionalProperties": false,
       "properties": {
         "order": {
-          "type": "integer"
+          "type": [
+            "integer",
+            "string"
+          ]
         },
         "physics": {
           "enum": [
@@ -657,6 +660,9 @@
         },
         "study_params": {
           "type": "object"
+        },
+        "target_error": {
+          "type": "number"
         }
       },
       "required": [
@@ -676,7 +682,10 @@
           "type": "string"
         },
         "order": {
-          "type": "integer"
+          "type": [
+            "integer",
+            "string"
+          ]
         },
         "params": {
           "type": "object"
@@ -688,6 +697,12 @@
             "sms"
           ],
           "type": "string"
+        },
+        "target_error": {
+          "type": [
+            "number",
+            "null"
+          ]
         }
       },
       "required": [
