@@ -176,6 +176,7 @@ fn prager_synge_flux_bounds_elevate_to_bound_certified_even_when_refinement_unaf
             peak_working_set: bytes,
             peak_commit: bytes,
             seconds: 0.5,
+            order: 0,
         };
         e.history().add(row(cells / 2, 1_000_000_000));
         e.history().add(row(cells, 2_000_000_000));

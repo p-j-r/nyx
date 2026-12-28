@@ -636,6 +636,7 @@ impl ConvergenceJob {
                             peak_working_set,
                             peak_commit,
                             seconds: result.seconds,
+                            order: crate::estimate::chain_order_for_project(&project, targets),
                         });
                     }
                     return Ok((model, Arc::new(result), true));

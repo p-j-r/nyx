@@ -1436,7 +1436,12 @@ fn extensions_eme_and_dgtd_round_trip_v4_h5_with_and_without_save_fields() {
         dim: 3,
         dofs: 100,
         seconds: 0.05,
-        extensions: Some(SolveExtensions { eme: Some(eme.clone()), eme_basis: None, dgtd: Some(dgtd.clone()) }),
+        extensions: Some(SolveExtensions {
+            eme: Some(eme.clone()),
+            eme_basis: None,
+            dgtd: Some(dgtd.clone()),
+            hp_modes: None,
+        }),
         ..Default::default()
     };
 

@@ -894,10 +894,17 @@ fn try_mesh_3d_via_cdt_raw(
     }
     let mut face_h: std::collections::BTreeMap<u32, f64> = std::collections::BTreeMap::new();
     let cx = ev.complex();
-    if let Some(md) = plan.opts.max_dev {
+    let curved_45deg = geomdrive::is_curved_ho(&plan.opts);
+    if plan.opts.max_dev.is_some() || curved_45deg {
         for fi in 0..cx.faces.len() as u32 {
             if let Some(rad) = cx.facet_radius(fi) {
-                let hc = 2.0 * (2.0 * rad * md).sqrt();
+                let mut hc = f64::INFINITY;
+                if let Some(md) = plan.opts.max_dev {
+                    hc = hc.min(2.0 * (2.0 * rad * md).sqrt());
+                }
+                if curved_45deg {
+                    hc = hc.min(geomdrive::curved_ho_chord_cap(rad));
+                }
                 if hc.is_finite() && hc > 0.0 {
                     face_h
                         .entry(fi)
@@ -908,7 +915,13 @@ fn try_mesh_3d_via_cdt_raw(
         }
         for (ei, e3) in cx.edges3.iter().enumerate() {
             if let Some(rad) = geomdrive3::edge3_radius(cx, ei) {
-                let hc = 2.0 * (2.0 * rad * md).sqrt();
+                let mut hc = f64::INFINITY;
+                if let Some(md) = plan.opts.max_dev {
+                    hc = hc.min(2.0 * (2.0 * rad * md).sqrt());
+                }
+                if curved_45deg {
+                    hc = hc.min(geomdrive::curved_ho_chord_cap(rad));
+                }
                 if hc.is_finite() && hc > 0.0 {
                     for &fi in &e3.faces {
                         face_h
@@ -1737,12 +1750,16 @@ fn vertex_sizes(
     let constrained = constrained_vertices(m);
     let (lo, hi) = m.bbox();
     let tol = 1e-6 * (hi[0] - lo[0]).max(hi[1] - lo[1]).max(opts.h * 1e-3);
+    let curved_45deg = geomdrive::is_curved_ho(opts);
     for (i, ed) in ev.edges().iter().enumerate() {
         let curved = ev.min_radius_of_curvature(i as u32).is_finite();
         let mut h_edge = sizes.edge_rule[i].unwrap_or(f64::INFINITY);
         if curved {
             let r = ev.min_radius_of_curvature(i as u32);
             h_edge = h_edge.min(2.0 * (2.0 * r * max_dev).sqrt());
+            if curved_45deg {
+                h_edge = h_edge.min(geomdrive::curved_ho_chord_cap(r));
+            }
         }
         if !h_edge.is_finite() {
             continue;

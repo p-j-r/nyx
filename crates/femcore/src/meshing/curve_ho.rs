@@ -1012,9 +1012,114 @@ fn apply_swept_ho_geom_from_2d(
     cm3.set_ho_geom(ho);
 }
 
+/// Synchronizes periodic curved edge/face nodes on a swept native 3D [`CellMesh<3>`]
+/// using the extruded 2D periodic pairs extracted from `ev_labels`.
+fn sync_periodic_swept_cell_mesh_3d(
+    cm3: &mut CellMesh<3>,
+    periodic3: &[(Vec<i32>, Vec<i32>, [f64; 3])],
+) {
+    if periodic3.is_empty() || (!cm3.has_high_order_geom() && cm3.edge_nodes.is_empty()) {
+        return;
+    }
+    let mut edge_set: BTreeSet<[u32; 2]> = BTreeSet::new();
+    let mut tri_facets_pair: Vec<[u32; 3]> = Vec::new();
+    let mut tri_facet_labs_pair: Vec<i32> = Vec::new();
+    for f in 0..cm3.n_facets() {
+        let fv = cm3.facet(f);
+        let lab = cm3.facet_label[f];
+        let n = fv.len();
+        if n < 3 {
+            continue;
+        }
+        for k in 0..n {
+            edge_set.insert(pair(fv[k], fv[(k + 1) % n]));
+        }
+        if n == 3 {
+            tri_facets_pair.push([fv[0], fv[1], fv[2]]);
+            tri_facet_labs_pair.push(lab);
+        } else if n == 4 {
+            tri_facets_pair.push([fv[0], fv[1], fv[2]]);
+            tri_facet_labs_pair.push(lab);
+            tri_facets_pair.push([fv[0], fv[2], fv[3]]);
+            tri_facet_labs_pair.push(lab);
+        }
+    }
+    if edge_set.is_empty() || tri_facets_pair.is_empty() {
+        return;
+    }
+    let edge_keys: Vec<[u32; 2]> = edge_set.into_iter().collect();
+    let (root_v, _e_map) = curve3::periodic_edge_parent_map_from_facets(
+        &|v| cm3.points[v as usize],
+        &tri_facets_pair,
+        &tri_facet_labs_pair,
+        &edge_keys,
+        periodic3,
+    );
+    if root_v.iter().all(|x| x.is_none()) {
+        return;
+    }
+    if let Some(ref mut ho) = cm3.ho_geom {
+        let mut edge_map: BTreeMap<[u32; 2], (u8, Vec<[f64; 3]>)> = ho
+            .edge_nodes
+            .iter()
+            .map(|(k, o, v)| (*k, (*o, v.clone())))
+            .collect();
+        let mut tri_map: BTreeMap<[u32; 3], (u8, Vec<[f64; 3]>)> = ho
+            .tri_face_nodes
+            .iter()
+            .map(|(k, o, v)| (*k, (*o, v.clone())))
+            .collect();
+        let mut quad_map: BTreeMap<[u32; 4], (u8, Vec<[f64; 3]>)> = ho
+            .quad_face_nodes
+            .iter()
+            .map(|(k, o, v)| (*k, (*o, v.clone())))
+            .collect();
+        sync_periodic_ho_entities(
+            &cm3.points,
+            &root_v,
+            &mut edge_map,
+            &mut tri_map,
+            &mut quad_map,
+        );
+        ho.edge_nodes = edge_map.into_iter().map(|(k, (o, v))| (k, o, v)).collect();
+        ho.tri_face_nodes = tri_map.into_iter().map(|(k, (o, v))| (k, o, v)).collect();
+        ho.quad_face_nodes = quad_map.into_iter().map(|(k, (o, v))| (k, o, v)).collect();
+        ho.recompute_max_order();
+    } else if !cm3.edge_nodes.is_empty() {
+        let mut edge_map: BTreeMap<[u32; 2], (u8, Vec<[f64; 3]>)> = cm3
+            .edge_nodes
+            .iter()
+            .map(|&(k, p)| (k, (2u8, vec![p])))
+            .collect();
+        let mut tri_map: BTreeMap<[u32; 3], (u8, Vec<[f64; 3]>)> = BTreeMap::new();
+        let mut quad_map: BTreeMap<[u32; 4], (u8, Vec<[f64; 3]>)> = cm3
+            .quad_face_nodes
+            .iter()
+            .map(|&(k, p)| (k, (2u8, vec![p])))
+            .collect();
+        sync_periodic_ho_entities(
+            &cm3.points,
+            &root_v,
+            &mut edge_map,
+            &mut tri_map,
+            &mut quad_map,
+        );
+        cm3.edge_nodes = edge_map
+            .into_iter()
+            .filter_map(|(k, (_, v))| v.first().copied().map(|p| (k, p)))
+            .collect();
+        cm3.quad_face_nodes = quad_map
+            .into_iter()
+            .filter_map(|(k, (_, v))| v.first().copied().map(|p| (k, p)))
+            .collect();
+    }
+}
+
 /// Extrudes a 2D mixed [`CellMesh<2>`] (`Tri` and/or `Quad`, straight, quadratic, or high-order)
 /// along `axis` through `layers`, emitting native right-handed `CellType::Prism` and
 /// `CellType::Hex` cells (never split into tets) with lifted high-order curved geometry.
+/// Preserves the exact boundary/interface/cap labels and periodic twin pairing of
+/// `extrude_axis_with_remap_periodic` when `ev_labels` is provided.
 pub fn extrude_cell_mesh_3d_ho(
     m2: &CellMesh<2>,
     layers: &[RemappedLayer],
@@ -1221,9 +1326,21 @@ pub fn extrude_cell_mesh_3d_ho(
 
     let target_order = m2.geom_order();
     apply_swept_ho_geom_from_2d(m2, &mut cm3, &sweep_planes, &vid, &place);
+    if let Some((ev, labels)) = ev_labels {
+        let periodic3: Vec<(Vec<i32>, Vec<i32>, [f64; 3])> =
+            curve2::periodic_pairs_from_eval_2d(ev, labels)
+                .into_iter()
+                .map(|(src, dst, s2)| {
+                    let mut s3 = [0.0; 3];
+                    s3[perm[0]] = s2[0];
+                    s3[perm[1]] = s2[1];
+                    (src, dst, s3)
+                })
+                .collect();
+        sync_periodic_swept_cell_mesh_3d(&mut cm3, &periodic3);
+    }
     cm3.check()?;
 
-    let _ = ev_labels;
     let report = if cm3.has_high_order_geom() || !cm3.edge_nodes.is_empty() {
         validate_and_fix_high_order_mesh(&mut cm3, target_order.max(2), false)
     } else {
@@ -1273,7 +1390,9 @@ pub fn sweep_model_3d_cells_ho(
         p
     };
 
-    let dom = GeomDomain3::new_with(ev, labels, h_global, sizes)?.with_max_dev(max_dev);
+    let curved_45deg = curved && geom_order >= 3;
+    let dom = GeomDomain3::new_with(ev, labels, h_global, sizes)?
+        .with_max_dev_and_curved_ho(max_dev, curved_45deg);
     let nr = ev.regions().len();
     let sweep_start = (0..nr)
         .filter(|&r| dom.is_meshed(r as u32))
@@ -1512,6 +1631,7 @@ pub fn sweep_model_3d_cells_ho(
             &mut edge_h_opt,
             md_chord,
             ov_ext,
+            curved_45deg,
         )
         .chains;
         let _ = DiscretizeOpts {
@@ -3785,5 +3905,164 @@ mod tests {
         assert!((rev_pts[2][0] - (left_pts[0][0] + 1.0)).abs() < 1e-14);
         assert!((rev_pts[2][1] - left_pts[0][1]).abs() < 1e-14);
         let _ = raw_edges;
+    }
+
+    #[test]
+    fn extrude_cell_mesh_3d_ho_preserves_labels_and_syncs_periodic_twins() {
+        let mut m = Model::new_2d();
+        let box_r = m.rect("box", (-0.5, -0.5), (0.5, 0.5));
+        let hole = m.circle("hole", (0.0, 0.0), 0.2);
+        let cell = m.difference("cell", box_r, &[hole]);
+        m.overlay(&[("core", cell)]);
+        m.periodic(
+            "px",
+            geom::select::Selector::parse("plane(x = -0.5)").unwrap(),
+            geom::select::Selector::parse("plane(x = 0.5)").unwrap(),
+            (1.0, 0.0, 0.0),
+        );
+        let ev = crate::meshing::evaluate(&m.list).unwrap();
+        let mut opts = crate::meshing::geomdrive::GeomMeshOpts::new(0.25);
+        opts.curved = true;
+        opts.geom_order = Some(4);
+        let g2 = crate::meshing::geomdrive::mesh_geom_2d(ev, &opts).unwrap();
+        let labels = g2.labels.clone();
+        let ev_ref = g2.eval.as_ref();
+        let mut cm2 = match crate::mesh::Mesh::from_solver_mesh(&g2.mesh).unwrap() {
+            crate::mesh::Mesh::D2(c) => c,
+            _ => panic!("expected 2D CellMesh"),
+        };
+        let rep2 = curve_high_order_2d(&mut cm2, ev_ref, &labels, 4);
+        assert_eq!(rep2.geom_order, 4);
+        let layers = vec![(
+            crate::meshing::mesher::Layer {
+                thickness: 0.4,
+                n: 2,
+                domain_offset: 0,
+                fill: None,
+            },
+            BTreeMap::new(),
+        )];
+        let (cm3, rep3) =
+            extrude_cell_mesh_3d_ho(&cm2, &layers, 0.0, Axis::Z, Some((ev_ref, &labels))).unwrap();
+        assert_eq!(rep3.geom_order, 4);
+        assert_eq!(rep3.inverted_cells, 0);
+        let nb = cm2.facet_label.iter().copied().max().unwrap_or(0);
+        assert!(
+            cm3.facet_label.contains(&(nb + 1)),
+            "bottom cap label nb+1 missing"
+        );
+        assert!(
+            cm3.facet_label.contains(&(nb + 2)),
+            "top cap label nb+2 missing"
+        );
+        for &fl in &cm2.facet_label {
+            assert!(
+                cm3.facet_label.contains(&fl),
+                "extruded 3D mesh missing 2D boundary label {fl}"
+            );
+        }
+        // Verify sync_periodic_swept_cell_mesh_3d locks curved periodic twin edge nodes when drift exists.
+        let periodic3: Vec<(Vec<i32>, Vec<i32>, [f64; 3])> =
+            curve2::periodic_pairs_from_eval_2d(ev_ref, &labels)
+                .into_iter()
+                .map(|(s, d, s2)| (s, d, [s2[0], s2[1], 0.0]))
+                .collect();
+        assert!(
+            !periodic3.is_empty(),
+            "periodic pair must be extracted from ev_labels"
+        );
+        let (src_labs, dst_labs, sh) = &periodic3[0];
+        let mut src_e: Option<[u32; 2]> = None;
+        let mut dst_e: Option<[u32; 2]> = None;
+        for f in 0..cm3.n_facets() {
+            let fv = cm3.facet(f);
+            let fl = cm3.facet_label[f];
+            if fv.len() == 4 && src_labs.contains(&fl) && src_e.is_none() {
+                for k in 0..4 {
+                    let (a, b) = (fv[k], fv[(k + 1) % 4]);
+                    if (cm3.points[a as usize][2] - cm3.points[b as usize][2]).abs() < 1e-12 {
+                        src_e = Some(pair(a, b));
+                        break;
+                    }
+                }
+            }
+        }
+        let se = src_e.expect("source periodic horizontal edge");
+        let (spa, spb) = (cm3.points[se[0] as usize], cm3.points[se[1] as usize]);
+        for f in 0..cm3.n_facets() {
+            let fv = cm3.facet(f);
+            let fl = cm3.facet_label[f];
+            if fv.len() == 4 && dst_labs.contains(&fl) {
+                for k in 0..4 {
+                    let (a, b) = (fv[k], fv[(k + 1) % 4]);
+                    let ek = pair(a, b);
+                    let (dpa, dpb) = (cm3.points[ek[0] as usize], cm3.points[ek[1] as usize]);
+                    let fwd = dist3(dpa, [spa[0] + sh[0], spa[1] + sh[1], spa[2] + sh[2]])
+                        + dist3(dpb, [spb[0] + sh[0], spb[1] + sh[1], spb[2] + sh[2]]);
+                    let rev = dist3(dpa, [spb[0] + sh[0], spb[1] + sh[1], spb[2] + sh[2]])
+                        + dist3(dpb, [spa[0] + sh[0], spa[1] + sh[1], spa[2] + sh[2]]);
+                    if fwd.min(rev) < 1e-9 {
+                        dst_e = Some(ek);
+                        break;
+                    }
+                }
+            }
+        }
+        let de = dst_e.expect("destination periodic twin horizontal edge");
+        let mut cm3_sync = cm3.clone();
+        if let Some(ref mut ho) = cm3_sync.ho_geom {
+            let ts = edge_interior_nodes_01(4);
+            let src_pts: Vec<[f64; 3]> = ts
+                .iter()
+                .map(|&t| {
+                    let mut p = lerp3(
+                        cm3_sync.points[se[0] as usize],
+                        cm3_sync.points[se[1] as usize],
+                        t,
+                    );
+                    p[0] += 1e-3 * t * (1.0 - t);
+                    p
+                })
+                .collect();
+            let dst_pts: Vec<[f64; 3]> = ts
+                .iter()
+                .map(|&t| {
+                    lerp3(
+                        cm3_sync.points[de[0] as usize],
+                        cm3_sync.points[de[1] as usize],
+                        t,
+                    )
+                })
+                .collect();
+            ho.edge_nodes.push((se, 4, src_pts));
+            ho.edge_nodes.push((de, 4, dst_pts));
+        }
+        sync_periodic_swept_cell_mesh_3d(&mut cm3_sync, &periodic3);
+        let ho = cm3_sync.ho_geom.as_ref().unwrap();
+        let (_, sp) = ho.edge_node(se[0], se[1]).unwrap();
+        let (_, dp) = ho.edge_node(de[0], de[1]).unwrap();
+        let (spa, spb) = (
+            cm3_sync.points[se[0] as usize],
+            cm3_sync.points[se[1] as usize],
+        );
+        let (dpa, dpb) = (
+            cm3_sync.points[de[0] as usize],
+            cm3_sync.points[de[1] as usize],
+        );
+        let d_fwd = dist3(dpa, [spa[0] + sh[0], spa[1] + sh[1], spa[2] + sh[2]])
+            + dist3(dpb, [spb[0] + sh[0], spb[1] + sh[1], spb[2] + sh[2]]);
+        let d_rev = dist3(dpa, [spb[0] + sh[0], spb[1] + sh[1], spb[2] + sh[2]])
+            + dist3(dpb, [spa[0] + sh[0], spa[1] + sh[1], spa[2] + sh[2]]);
+        for (i, &q) in sp.iter().enumerate() {
+            let j = if d_rev < d_fwd { sp.len() - 1 - i } else { i };
+            let target = [q[0] + sh[0], q[1] + sh[1], q[2] + sh[2]];
+            assert!(
+                dist3(dp[j], target) <= 1e-12,
+                "periodic twin node {i} drifted after sync: {:?} vs {:?}",
+                dp[j],
+                target
+            );
+        }
+        cm3.check().unwrap();
     }
 }

@@ -404,6 +404,7 @@ fn qmc_sampling_checks_admission_and_respects_adr86_and_isolate_locked() {
             peak_working_set: (gb * 1e9) as u64,
             peak_commit: (gb * 1.2e9) as u64,
             seconds: 10.0,
+            order: 0,
         });
     }
     e.set_memory_probe(Arc::new(|| Some((4_000_000_000, 4_000_000_000))));

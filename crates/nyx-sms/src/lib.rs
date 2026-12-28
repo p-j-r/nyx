@@ -12,6 +12,7 @@ pub mod cross_section;
 mod diag;
 pub mod dwr;
 pub mod floquet;
+pub mod hp_solid;
 pub mod lrb;
 pub mod piezo;
 pub mod piezo_asm;
@@ -214,6 +215,19 @@ fn infinite_element_params() -> Vec<ParamDesc> {
         ),
     ]);
     out
+}
+
+fn check_sms_order_and_study(order: u8, dim: usize, study_kind: &str) -> Result<(), Error> {
+    if (1..=2).contains(&order) {
+        return Ok(());
+    }
+    if dim == 3 && study_kind == "eigenfrequency" && hp_solid::is_supported_hp_order(order) {
+        return Ok(());
+    }
+    Err(Error::Unsupported(format!(
+        "sms supports element order > 2 only for 3D eigenfrequency studies (orders 3..={}), not order {order} on {dim}D '{study_kind}'",
+        hp_solid::MAX_SMS_HP_ORDER
+    )))
 }
 
 impl Physics for Sms {
@@ -755,9 +769,7 @@ impl Physics for Sms {
 
     fn validate(&self, spec: &ProblemSpec, mesh: &Mesh) -> Result<(), Error> {
         problem::sanitize_spec_for_validate(spec)?;
-        if !(1..=2).contains(&spec.order) {
-            return Err(Error::Unsupported(format!("sms supports element order 1 and 2, not {}", spec.order)));
-        }
+        check_sms_order_and_study(spec.order, mesh.dim(), &spec.study.kind)?;
         check_mesh(mesh)?;
         if mesh_has_qp(mesh) {
             return Err(Error::Unsupported(
@@ -784,9 +796,7 @@ impl Physics for Sms {
 
     fn validate_prepared(&self, spec: &ProblemSpec, mesh: &PreparedMesh) -> Result<(), Error> {
         problem::sanitize_spec_for_validate(spec)?;
-        if !(1..=2).contains(&spec.order) {
-            return Err(Error::Unsupported(format!("sms supports element order 1 and 2, not {}", spec.order)));
-        }
+        check_sms_order_and_study(spec.order, mesh.dim(), &spec.study.kind)?;
         mesh.check()?;
         if mesh_has_qp(mesh.mesh()) {
             return Err(Error::Unsupported(
@@ -926,8 +936,24 @@ pub fn run_prepared(
 ) -> Result<SolveResult, Error> {
     let _installed = progress::install(progress);
     let first_line = progress.log().len();
-    if !(1..=2).contains(&problem.order) {
+    if problem.order == 0 {
         return Err(Error::invalid("element order must be 1 or 2"));
+    }
+    if problem.order > 2 {
+        let order_u8 = u8::try_from(problem.order).unwrap_or(u8::MAX);
+        if prepared.dim() != 3
+            || !matches!(problem.study, Study::Eigenfrequency { .. })
+            || !hp_solid::is_supported_hp_order(order_u8)
+            || problem.plane == Plane::Generalized
+        {
+            return Err(Error::Unsupported(format!(
+                "sms supports element order > 2 only for 3D eigenfrequency studies (orders 3..={}), not order {} on {}D '{}'",
+                hp_solid::MAX_SMS_HP_ORDER,
+                problem.order,
+                prepared.dim(),
+                problem.study.kind()
+            )));
+        }
     }
     if progress.is_cancelled() {
         return Err(Error::Cancelled);
@@ -958,7 +984,9 @@ pub fn run_prepared(
         problem.check_wafer(mixed.dim).map_err(Error::invalid)?;
         let use_mixed = !mixed.is_pure_simplex() || mixed.has_curved() || problem.has_infinite_elements();
         let map_err = |text: String| kernel_err_for_problem(problem, text);
-        let res = if matches!(problem.study, Study::AxisymmetricStatic) {
+        let res = if problem.order > 2 {
+            hp_solid::solve_solid_hp_eigenfrequency(mesh, &mixed, problem).map_err(map_err)?
+        } else if matches!(problem.study, Study::AxisymmetricStatic) {
             if mixed.dim != 2 {
                 return Err(Error::invalid("the axisymmetric_static study needs a 2D mesh (the (r, z) half plane)"));
             }

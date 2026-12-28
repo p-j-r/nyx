@@ -388,14 +388,30 @@ pub fn mesh_geom_2d(ev: Evaluated, opts: &GeomMeshOpts) -> Result<MeshedGeom, St
     mesh_geom_2d_with_skip(ev, opts, &[])
 }
 
+/// Maximum circular arc angle per curved element when `curved && geom_order >= 3` (45° = 8 cells per circle).
+pub(crate) const CURVED_HO_MAX_ARC_RAD: f64 = std::f64::consts::FRAC_PI_4;
+
+/// True when high-order curving (`curved && geom_order >= 3`) is active.
+#[inline]
+pub(crate) fn is_curved_ho(opts: &GeomMeshOpts) -> bool {
+    opts.curved && opts.geom_order.is_some_and(|g| g >= 3)
+}
+
+/// Chord length upper bound corresponding to a 45° arc (`2 * R * sin(pi / 8)`).
+#[inline]
+pub(crate) fn curved_ho_chord_cap(r: f64) -> f64 {
+    2.0 * r * (std::f64::consts::PI / 8.0).sin()
+}
+
 /// Discretizes parameter interval `[t0, t1]` of `c` with chord length `<= max_len` and curve deviation `<= max_dev`,
-/// returning points in 2D via `to2`.
+/// returning points in 2D via `to2`. When `curved_45deg` is true, circular arcs use at least 1 segment per 45°.
 fn discretize_curve_interval_2d(
     c: &geom::curve::Curve,
     t0: f64,
     t1: f64,
     max_len: f64,
     max_dev: f64,
+    curved_45deg: bool,
     mut to2: impl FnMut([f64; 3]) -> [f64; 2],
 ) -> Vec<[f64; 2]> {
     let sweep = t1 - t0;
@@ -422,9 +438,14 @@ fn discretize_curve_interval_2d(
         geom::curve::Curve::Line { .. } => {}
         geom::curve::Curve::Circle { r, .. } => {
             let half = (1.0 - max_dev / r.max(1e-30)).clamp(-1.0, 1.0).acos();
+            let arc_cap = if curved_45deg {
+                CURVED_HO_MAX_ARC_RAD
+            } else {
+                std::f64::consts::FRAC_PI_2
+            };
             n = n
                 .max((sweep.abs() / (2.0 * half).max(1e-3)).ceil() as usize)
-                .max((sweep.abs() / std::f64::consts::FRAC_PI_2).ceil() as usize);
+                .max((sweep.abs() / arc_cap).ceil() as usize);
         }
         geom::curve::Curve::Ellipse { .. } => {
             n = n.max((sweep.abs() / (std::f64::consts::PI / 8.0)).ceil() as usize)
@@ -487,6 +508,7 @@ pub(crate) fn synchronize_periodic_chains_2d(
     edge_h: &mut [Option<f64>],
     max_dev: f64,
     b_extent: f64,
+    curved_45deg: bool,
 ) -> SynchronizedPeriodicChains2d {
     let PeriodicFrame2d {
         vert_to2,
@@ -771,6 +793,11 @@ pub(crate) fn synchronize_periodic_chains_2d(
         }
     }
 
+    let arc_cap = if curved_45deg {
+        CURVED_HO_MAX_ARC_RAD
+    } else {
+        std::f64::consts::FRAC_PI_2
+    };
     let mut chain_pts_by_edge: Vec<Option<Vec<[f64; 2]>>> = vec![None; ne];
     for (i, ed) in cx.edges.iter().enumerate() {
         if periodic_copy[i].is_some() || is_asym_edge[i] {
@@ -778,12 +805,13 @@ pub(crate) fn synchronize_periodic_chains_2d(
         }
         let Some(h) = edge_h[i] else { continue };
         let mut pts: Vec<[f64; 2]> = cx
-            .discretize_edge(
+            .discretize_edge_with_max_arc(
                 i as u32,
                 DiscretizeOpts {
                     max_dev,
                     max_len: h,
                 },
+                arc_cap,
             )
             .into_iter()
             .map(|(_, p)| curve_to2(cx, p))
@@ -873,9 +901,15 @@ pub(crate) fn synchronize_periodic_chains_2d(
                         }
                     }
                 }
-                let sub = discretize_curve_interval_2d(curve, ta, tb, h_piece, max_dev, |p| {
-                    curve_to2(cx, p)
-                });
+                let sub = discretize_curve_interval_2d(
+                    curve,
+                    ta,
+                    tb,
+                    h_piece,
+                    max_dev,
+                    curved_45deg,
+                    |p| curve_to2(cx, p),
+                );
                 if full_pts.is_empty() {
                     full_pts.extend(sub.iter().copied());
                 } else {
@@ -943,7 +977,9 @@ pub(crate) fn synchronize_periodic_chains_2d(
                     }
                 } else {
                     let hb = edge_h[eb_u].unwrap_or(max_dev * 50.0);
-                    discretize_curve_interval_2d(curve, ta, tb, hb, max_dev, |p| curve_to2(cx, p))
+                    discretize_curve_interval_2d(curve, ta, tb, hb, max_dev, curved_45deg, |p| {
+                        curve_to2(cx, p)
+                    })
                 };
                 if full_pts.is_empty() {
                     full_pts.extend(sub);
@@ -1186,6 +1222,7 @@ pub fn mesh_geom_2d_with_skip(
             ));
         }
     }
+    let curved_45deg = is_curved_ho(opts);
     let crate::meshing::geomdrive::SynchronizedPeriodicChains2d {
         chains: mut chain_pts_by_edge,
         periodic_copy,
@@ -1200,6 +1237,7 @@ pub fn mesh_geom_2d_with_skip(
         &mut edge_h,
         max_dev,
         b_extent,
+        curved_45deg,
     );
     let box_dist2 = |p: [f64; 2], blo: [f64; 2], bhi: [f64; 2]| -> f64 {
         let dx = (blo[0] - p[0]).max(p[0] - bhi[0]).max(0.0);
@@ -1893,6 +1931,41 @@ mod tests {
             assert!(
                 min_d <= 1e-12,
                 "asymmetric periodic drifted by {min_d:e} for {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn curved_ho_enforces_45deg_arc_floor_without_changing_order2() {
+        let c = geom::curve::Curve::Circle {
+            c: [0.0, 0.0],
+            r: 1.0,
+        };
+        let pts_p2 =
+            discretize_curve_interval_2d(&c, 0.0, std::f64::consts::TAU, 10.0, 10.0, false, |p| {
+                [p[0], p[1]]
+            });
+        assert_eq!(
+            pts_p2.len() - 1,
+            4,
+            "legacy order <= 2 stays at 90 deg (4 chords)"
+        );
+
+        let pts_p4 =
+            discretize_curve_interval_2d(&c, 0.0, std::f64::consts::TAU, 10.0, 10.0, true, |p| {
+                [p[0], p[1]]
+            });
+        assert_eq!(
+            pts_p4.len() - 1,
+            8,
+            "curved && geom_order >= 3 enforces 45 deg (8 chords)"
+        );
+        let chord_cap = curved_ho_chord_cap(1.0);
+        for w in pts_p4.windows(2) {
+            let chord = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+            assert!(
+                chord <= chord_cap * (1.0 + 1e-12),
+                "chord {chord} exceeded 45-deg cap {chord_cap}"
             );
         }
     }

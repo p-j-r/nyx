@@ -2,7 +2,7 @@
 
 **Set the mesh settings** · access `edit`: changes the project
 
-Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `boundary_layers`, `first_layer`, `growth_ratio`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default "Y") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `curved: true`, quadratic isoparametric geometry is applied to 2D curved arcs (`Circle`, `Ellipse`, `RoundedRect`, `Polygon`), 2D-to-3D swept cross-sections, 3D curved surfaces (`ems::cavity`, `dfs`, `sheet3d`), and fitted sheet arc rims. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing), and `active_domains` keeps only some regions of a mesh.
+Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_cells`, `max_cells`, `dz_min`, `max_z_slabs`, `z_growth_ratio`, `max_steiner_multiplier`, `singular_edges`, `quarter_point_xi`, `pml_mode`, `structured_pml`, `geom_order`, `boundary_layers`, `first_layer`, `growth_ratio`, `sweep`, or `sweep_axis` set to null return to their defaults. `sweep` extrudes a 2D cross-section or a 3D geometry model along `sweep_axis` (default "Y") through layered intervals with optional `fill` or per-layer `regions` remap and creates end-cap boundary names (`ymin`/`ymax`, `xmin`/`xmax`, or `zmin`/`zmax` listed by `geometry_names`). With `physics_sizing: true`, default points per wavelength scale with physics order as `ppw = 12 / p` (12 at p=1, 6 at p=2, 4 at p=3, 3 at p=4, 2 at p=6, 1.5 at p=8). With `curved: true`, quadratic isoparametric geometry is applied for order `<= 2`, and high-order curving (`geom_order` in `3..=8`, auto-matched to the highest active physics order `>= 3` when `geom_order` is null) enforces at least 1 curved cell per 45 degrees of arc across 2D curved edges, 3D curved faces/edges, and native `Prism`/`Hex` swept extrusions. With `physics` the settings that physics is meshed with on its own are edited instead (per-physics meshing), and `active_domains` keeps only some regions of a mesh.
 
 ## Arguments
 
@@ -20,11 +20,12 @@ Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_ce
 | `allow_inactive_materials` | true or false or null | no |  | allow material assignments on regions excluded by active_domains (default false) |
 | `boundary_layers` | integer or null | no |  | 3D boundary-layer inflation: global number of prism layers (>= 1) applied to exterior boundaries; null disables global BL unless per-boundary Size rules set it |
 | `corner_grading` | true or false | no |  | 3D sheet stack: radical Morrison-Lewis corner grading toward sharp 2D sheet corners, default false |
-| `curved` | true or false | no |  | curved (quadratic) isoparametric geometry for 2D curved arcs, 2D-to-3D swept cross-sections, 3D curved surfaces (ems::cavity, dfs, sheet3d), and fitted sheet arc rims, default false |
+| `curved` | true or false | no |  | curved (quadratic or high-order isoparametric) geometry for 2D curved arcs, 2D-to-3D swept cross-sections, 3D curved surfaces (ems::cavity, dfs, sheet3d), and fitted sheet arc rims, default false |
 | `dz_min` | number or null | no |  | 3D sheet stack: floor on initial vertical z-slab thickness near sheet planes in metres; null disables the floor |
 | `exclude_domains` | list of text or null | no |  | regions explicitly excluded from active_domains without triggering unintentional_inactive_hole; null clears |
 | `first_layer` | number or null | no |  | 3D boundary-layer inflation: global first prism layer thickness in metres (> 0); null defaults to h / 20 when boundary_layers is set |
 | `gap_cells` | number or null | no |  | 3D sheet stack: target minimum number of 2D triangles across narrow coplanar gaps between conductor sheets (positive number, e.g. 2.5); null disables automatic gap clamping |
+| `geom_order` | integer or null | no |  | high-order geometric polynomial order (1..=8) when curved is true; null auto-matches the highest active physics order >= 3 (otherwise keeps legacy order <= 2 curving) |
 | `growth_ratio` | number or null | no |  | 3D boundary-layer inflation: global layer thickness growth ratio (>= 1.0); null defaults to 1.2 |
 | `h` | number | no |  | global element size in metres |
 | `max_cells` | integer or null | no |  | maximum number of mesh cells allowed before aborting meshing (overrides the default 2,000,000 cap on adaptive meshing and enforces pre-allocation guard on 3D sheet stacks); null restores default |
@@ -33,9 +34,9 @@ Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_ce
 | `max_z_slabs` | integer or null | no |  | 3D sheet stack: maximum total number of horizontal z-slabs across active stack layers (must be >= active stack layers); null disables the cap |
 | `own` | true or false | no |  | with physics: false drops the physics' own mesh settings so it uses the project mesh again |
 | `physics` | text | no |  | edit the settings this physics is meshed with on its own (per-physics meshing; it starts from the project mesh settings); fields of physics on different meshes are transferred by region name |
-| `physics_sizing` | true or false | no |  | size the elements from the waves of the physics (points per wavelength) |
+| `physics_sizing` | true or false | no |  | size the elements from the waves of the physics (points per wavelength: default 12 / p) |
 | `pml_mode` | text or null: `auto`, `structured`, `inline`, `null` | no |  | how absorbing layers are meshed: "auto" (default, structured native Quad/Prism/Hex layers when PML regions exist), "structured", or "inline" (legacy unstructured simplices) |
-| `points_per_wavelength` | number or null | no |  | points per shortest wavelength when physics_sizing is on; null: 12 for order 1, 6 for order 2 |
+| `points_per_wavelength` | number or null | no |  | points per shortest wavelength when physics_sizing is on; null: 12 / p (12 for p=1, 6 for p=2, 4 for p=3, 3 for p=4, 2 for p=6, 1.5 for p=8) |
 | `quarter_point_xi` | number or null | no |  | 3D sheet stack: Barsoum quarter-point mid-edge parameter xi_QP in [0.25, 0.50]; null uses 0.25 |
 | `retain_amr_data` | true or false | no |  | retain transient cellwise ElectroAmrData / CellErrorIndicator data on SolveResult instead of stripping them after solve, default false |
 | `singular_edges` | text or null: `none`, `quarter_point`, `null` | no |  | 3D sheet stack: edge singularity enrichment on zero-thickness conductor rims ("none" or "quarter_point"); null uses study defaults |

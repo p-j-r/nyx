@@ -710,7 +710,8 @@ impl<const D: usize> CellMesh<D> {
     }
 
     /// Validity check: positive measure of every cell (and of every sub-simplex of a split cell),
-    /// every face shared by at most two cells, labelled facets lie on the boundary.
+    /// every face shared by at most two cells, labelled facets lie on the boundary or separate
+    /// two distinct domain labels.
     pub fn check(&self) -> Result<(), String> {
         let np = self.n_points() as u32;
         for c in 0..self.n_cells() {
@@ -753,6 +754,9 @@ impl<const D: usize> CellMesh<D> {
         for f in 0..self.n_facets() {
             match fc.get(&facet_key(self.facet(f))) {
                 Some(cs) if cs.len() == 1 => {}
+                Some(cs)
+                    if cs.len() == 2
+                        && self.label[cs[0] as usize] != self.label[cs[1] as usize] => {}
                 Some(_) => return Err(format!("labelled facet {f} is interior")),
                 None => return Err(format!("labelled facet {f} not in any cell")),
             }

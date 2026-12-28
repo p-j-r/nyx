@@ -609,6 +609,7 @@ fn fr05_pt1_fr07_fr10_pt1_fr21_fr23_mesh_guards_admission_timeout_lossless_ibc_a
         peak_working_set: 100 * mib,
         peak_commit: 100 * mib,
         seconds: 0.1,
+        order: 0,
     });
     e_adm.history().add(Row {
         chain: "dfs".into(),
@@ -618,6 +619,7 @@ fn fr05_pt1_fr07_fr10_pt1_fr21_fr23_mesh_guards_admission_timeout_lossless_ibc_a
         peak_working_set: 400 * mib,
         peak_commit: 400 * mib,
         seconds: 0.2,
+        order: 0,
     });
     let low_ram_probe: MemoryProbe = Arc::new(move || Some((2000 * mib, 4 * mib)));
     e_adm.set_memory_probe(low_ram_probe);

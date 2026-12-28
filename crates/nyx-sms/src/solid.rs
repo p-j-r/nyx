@@ -681,7 +681,7 @@ pub(crate) fn quad_energy_ccsr_complex(k: &CCsr, u: &[C]) -> f64 {
     0.5 * u.iter().zip(&ku).map(|(ui, kui)| (ui.conj() * kui).re).sum::<f64>()
 }
 
-fn emit_directional_shares(
+pub(crate) fn emit_directional_shares(
     scalars: &mut Vec<(String, Scalar)>,
     mode_scalars: &mut Vec<ModeScalarMeta>,
     mode_index: usize,
@@ -5624,7 +5624,7 @@ pub(crate) fn sort_and_truncate_by_shift<T>(
     items.truncate(n_modes);
 }
 
-fn filter_real_modes_by_min_freq(
+pub(crate) fn filter_real_modes_by_min_freq(
     values: &[f64],
     nm: usize,
     min_freq_hz: f64,

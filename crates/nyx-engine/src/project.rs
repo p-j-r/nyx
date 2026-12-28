@@ -56,7 +56,7 @@ pub struct MeshSettings {
     /// every physics of the project for its `Sizing` and the mesher resolves the waves (`femcore::meshing::request`, ADR 50, 54)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub physics_sizing: bool,
-    /// points per shortest wavelength when `physics_sizing` is on; absent: 12 for order 1, 6 for order 2
+    /// points per shortest wavelength when `physics_sizing` is on; absent: `12 / order` (12 for order 1, 6 for order 2, 4 for order 3, 3 for order 4, 2 for order 6, 1.5 for order 8)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub points_per_wavelength: Option<f64>,
     /// how absorbing layers of the model are meshed (`"auto"` [default], `"structured"`, or `"inline"`)
@@ -72,6 +72,9 @@ pub struct MeshSettings {
     /// instead of a polyhedron; used by `ems`, `dfs`, and `sheet3d`
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub curved: bool,
+    /// Optional high-order geometric polynomial order (`1..=8`); when `None` and `curved` is true, automatically matches the highest physics order `>= 3` on the project (otherwise keeps legacy `order <= 2` curving)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geom_order: Option<u8>,
     /// 3D sheet stack (`sheet3d`): target minimum number of 2D triangles across narrow coplanar gaps between conductor sheets; `None` uses
     /// only `h` and explicit `add_size` rules
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +172,7 @@ impl Default for MeshSettings {
             structured_pml: None,
             max_dev: None,
             curved: false,
+            geom_order: None,
             gap_cells: None,
             z_coarsen: false,
             adapt_grade: None,
@@ -247,6 +251,9 @@ fn check_mesh_settings(s: &MeshSettings) -> Result<(), String> {
     }
     if s.growth_ratio.is_some_and(|gr| !(gr >= 1.0 && gr.is_finite())) {
         return Err("`growth_ratio` must be a finite number >= 1.0".into());
+    }
+    if s.geom_order.is_some_and(|g| !(1..=8).contains(&g)) {
+        return Err("`geom_order` must be an integer in 1..=8".into());
     }
     if let Some(a) = &s.active_domains {
         if a.is_empty() || a.iter().any(|n| n.trim().is_empty()) {

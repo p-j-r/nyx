@@ -1127,13 +1127,24 @@ pub fn vertex_sizes3(
     let cx = g.eval.complex();
 
     // Collect explicit 3D `Size` rules for Faces, Edges, and Vertices (`F0.5`) alongside global curvature limits.
+    let curved_45deg = crate::meshing::geomdrive::is_curved_ho(opts);
     let mut face_h = vec![f64::INFINITY; cx.facet_count()];
     for i in 0..cx.facet_count() {
         if let Some(r) = cx.facet_radius(i as u32) {
             face_h[i] = face_h[i].min(2.0 * (2.0 * r * max_dev).sqrt());
+            if curved_45deg {
+                face_h[i] = face_h[i].min(crate::meshing::geomdrive::curved_ho_chord_cap(r));
+            }
         }
     }
     let mut edge3_h = vec![f64::INFINITY; cx.edges3.len()];
+    if curved_45deg {
+        for i in 0..cx.edges3.len() {
+            if let Some(r) = edge3_radius(cx, i) {
+                edge3_h[i] = edge3_h[i].min(crate::meshing::geomdrive::curved_ho_chord_cap(r));
+            }
+        }
+    }
     let mut vert_h = vec![f64::INFINITY; g.eval.vertices().len()];
     let mut box_rules: Vec<([f64; 3], [f64; 3], f64)> = Vec::new();
     for rule in g.eval.size_rules() {

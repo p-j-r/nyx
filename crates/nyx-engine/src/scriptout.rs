@@ -63,6 +63,7 @@ fn mesh_args(m: &MeshSettings) -> Value {
     put("structured_pml", json!(m.structured_pml), json!(d.structured_pml));
     put("max_dev", json!(m.max_dev), json!(d.max_dev));
     put("curved", json!(m.curved), json!(d.curved));
+    put("geom_order", json!(m.geom_order), json!(d.geom_order));
     put("gap_cells", json!(m.gap_cells), json!(d.gap_cells));
     put("z_coarsen", json!(m.z_coarsen), json!(d.z_coarsen));
     put("adapt_grade", json!(m.adapt_grade), json!(d.adapt_grade));

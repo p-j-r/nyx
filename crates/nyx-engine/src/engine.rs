@@ -803,13 +803,14 @@ impl Engine {
     /// The hash of the geometry, the mesh settings and the sizing: what a mesh depends on.
     pub fn mesh_key(&self) -> String {
         let geom = crate::meshing::effective_geometry_for_mesh(&self.project, &self.project.mesh);
+        let eff_mesh = crate::meshing::effective_mesh_settings(&self.project, &self.project.mesh);
         let v = if self.project.plc_assets.is_empty() {
-            json!({ "geometry": geom.as_ref(), "mesh": self.project.mesh, "sizing": self.sizing() })
+            json!({ "geometry": geom.as_ref(), "mesh": eff_mesh.as_ref(), "sizing": self.sizing() })
         } else {
             json!({
                 "geometry": geom.as_ref(),
                 "plc_assets": self.project.plc_assets,
-                "mesh": self.project.mesh,
+                "mesh": eff_mesh.as_ref(),
                 "sizing": self.sizing()
             })
         };
@@ -1283,7 +1284,7 @@ impl Engine {
             self.mesher.clone(),
             self.project.geometry.clone(),
             self.project.plc_assets.clone(),
-            self.project.mesh.clone(),
+            crate::meshing::effective_mesh_settings(&self.project, &self.project.mesh).into_owned(),
             self.sizing(),
         );
         let stages = self.stages.clone();
@@ -1563,7 +1564,13 @@ impl Engine {
                 }
                 // what this solve is expected to cost, from the solves this machine has run; else an analytical cold-start guard
                 let chain_key = crate::estimate::chain_key_for_project(&project, &chain);
-                let est = history.estimate(&chain_key, model.mesh().dim() as u8, model.mesh().n_cells() as u64);
+                let chain_order = crate::estimate::chain_order_for_project(&project, &chain);
+                let est = history.estimate_for_order(
+                    &chain_key,
+                    model.mesh().dim() as u8,
+                    model.mesh().n_cells() as u64,
+                    chain_order,
+                );
                 if let Some(est) = &est {
                     *slot.lock().expect("estimate") = Some(est.clone());
                     crate::estimate::admit_with_ceiling(est, force, &probe, &progress, wait_timeout, memory_ceiling)?;
@@ -2502,6 +2509,7 @@ impl Engine {
             peak_working_set: ws,
             peak_commit: worker.as_ref().and_then(|w| w.peak_commit).unwrap_or(0),
             seconds: results.iter().map(|r| r.seconds).sum(),
+            order: crate::estimate::chain_order_for_project(project, &chain),
         });
     }
 
@@ -3074,9 +3082,10 @@ impl SharedSolve {
                     // the queue worker has appended rows since this engine read the file
                     self.history.reload();
                     let chain_key = crate::estimate::chain_key_for_project(&self.project, &self.chain);
+                    let chain_order = crate::estimate::chain_order_for_project(&self.project, &self.chain);
                     let mesh_dim = model.mesh().dim() as u8;
                     let mesh_cells = model.mesh().n_cells() as u64;
-                    let est = self.history.estimate_for_queue(&chain_key, mesh_dim, mesh_cells);
+                    let est = self.history.estimate_for_queue_for_order(&chain_key, mesh_dim, mesh_cells, chain_order);
                     if let Some(est) = &est {
                         *self.slot.lock().expect("estimate") = Some(est.clone());
                         if !self.force {
@@ -3256,5 +3265,41 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         let msg = warnings[0].as_str().unwrap_or("");
         assert!(msg.contains("large problem warning") && msg.contains("80 kB/dof"), "unexpected warning: {msg}");
+    }
+
+    #[test]
+    fn effective_geom_order_and_mesh_key_preserve_order2_and_distinguish_ho() {
+        let mut e = Engine::new();
+        e.call("project_new", &json!({ "title": "go-key", "dim": 2, "h": 0.25 })).unwrap();
+        e.call("add_rect", &json!({ "name": "core", "min": [0.0, 0.0], "max": [1.0, 1.0] })).unwrap();
+        e.call("add_overlay", &json!({ "regions": [{ "name": "core", "input": "core" }] })).unwrap();
+        e.call("add_physics", &json!({ "physics": "sms", "study": "modes", "order": 1 })).unwrap();
+        e.call("set_mesh", &json!({ "curved": true })).unwrap();
+
+        assert!(e.project().mesh.geom_order.is_none());
+        let mesh_json = serde_json::to_value(&e.project().mesh).unwrap();
+        assert!(mesh_json.get("geom_order").is_none());
+        assert_eq!(crate::meshing::effective_geom_order(e.project(), &e.project().mesh), None);
+        let key_p1 = e.mesh_key();
+
+        e.project.physics[0].order = 2;
+        assert_eq!(crate::meshing::effective_geom_order(e.project(), &e.project().mesh), None);
+        assert_eq!(e.mesh_key(), key_p1, "order 1 and 2 must keep identical mesh_key");
+
+        e.project.physics[0].order = 4;
+        assert_eq!(crate::meshing::effective_geom_order(e.project(), &e.project().mesh), Some(4));
+        let key_p4_auto = e.mesh_key();
+        assert_ne!(key_p4_auto, key_p1);
+
+        e.call("set_mesh", &json!({ "geom_order": 4 })).unwrap();
+        assert_eq!(e.mesh_key(), key_p4_auto, "auto and explicit geom_order=4 share mesh_key");
+
+        e.call("set_mesh", &json!({ "geom_order": 6 })).unwrap();
+        assert_ne!(e.mesh_key(), key_p4_auto);
+
+        assert!(e.call("set_mesh", &json!({ "geom_order": 0 })).is_err());
+        assert!(e.call("set_mesh", &json!({ "geom_order": 9 })).is_err());
+        e.call("set_mesh", &json!({ "geom_order": null })).unwrap();
+        assert!(e.project().mesh.geom_order.is_none());
     }
 }

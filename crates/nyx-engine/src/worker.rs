@@ -716,6 +716,7 @@ fn run_job_dir(dir: &Path, state: &mut LoopState) -> Result<Value, String> {
             "cells": s.model.mesh().n_cells(),
             "dofs": s.results.iter().map(|(_, r)| r.dofs).max().unwrap_or(0),
             "seconds": s.results.iter().map(|(_, r)| r.seconds).sum::<f64>(),
+            "order": crate::estimate::chain_order_for_project(&s.project, &chain),
         })
     });
     Ok(json!({

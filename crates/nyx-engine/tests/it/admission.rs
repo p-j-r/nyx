@@ -44,6 +44,7 @@ fn engine_with_history(name: &str, gb_small: f64, gb_large: f64) -> (Engine, Str
             peak_working_set: (gb * 1e9) as u64,
             peak_commit: (gb * 1.2e9) as u64,
             seconds: 10.0,
+            order: 0,
         });
     }
     (e, chain, dim, cells)
@@ -75,6 +76,7 @@ fn a_solve_with_no_estimate_starts_at_once() {
         peak_working_set: 900_000_000_000,
         peak_commit: 1,
         seconds: 1.0,
+        order: 0,
     });
     // still one size
     assert_eq!(e.call("solve_run", &json!({ "isolate": false })).unwrap()["state"], "done");
@@ -189,6 +191,7 @@ fn the_history_file_is_written_beside_the_caller_in_order() {
         peak_working_set: 1 << 20,
         peak_commit: 1 << 20,
         seconds: 0.1,
+        order: 0,
     };
     let h = History::default();
     h.set_file(&file);

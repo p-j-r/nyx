@@ -2818,6 +2818,7 @@ pub fn same_mixed_mesh(a: &MixedDiscretisation, b: &MixedDiscretisation) -> bool
         && a.edge_nodes == b.edge_nodes
         && a.quad_face_nodes == b.quad_face_nodes
         && a.qp_edges == b.qp_edges
+        && a.ho_geom == b.ho_geom
 }
 
 fn restrict_cells<const D: usize>(m: &CellMesh<D>, keep: &[i32]) -> CellMesh<D> {

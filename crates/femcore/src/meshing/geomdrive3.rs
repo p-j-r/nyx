@@ -665,25 +665,54 @@ impl<'a> GeomDomain3<'a> {
 
     /// Adds the chord limit `max_dev` (metres) of the request to every curved face: the element size at which a chord stays within it
     /// (ADR 83). `None`: no limit, so a mesh without face rules is the mesh it always was.
-    pub fn with_max_dev(mut self, max_dev: Option<f64>) -> Self {
-        if let Some(md) = max_dev {
-            let cx = self.ev.complex();
-            for i in 0..self.face_h.len() {
-                if let Some(r) = cx.facet_radius(i as u32) {
-                    self.face_h[i] = self.face_h[i].min(chord_size(r, md));
+    pub fn with_max_dev(self, max_dev: Option<f64>) -> Self {
+        self.with_max_dev_and_curved_ho(max_dev, false)
+    }
+
+    /// Adds the chord limit `max_dev` (if `Some`) and, when `curved_45deg` is true (`curved && geom_order >= 3`),
+    /// caps curved face and edge sizes at `2 * R * sin(pi / 8)` (>= 1 curved cell per 45° of arc).
+    pub fn with_max_dev_and_curved_ho(mut self, max_dev: Option<f64>, curved_45deg: bool) -> Self {
+        if max_dev.is_none() && !curved_45deg {
+            return self;
+        }
+        let cx = self.ev.complex();
+        let mut changed = false;
+        for i in 0..self.face_h.len() {
+            if let Some(r) = cx.facet_radius(i as u32) {
+                let mut hc = f64::INFINITY;
+                if let Some(md) = max_dev {
+                    hc = hc.min(chord_size(r, md));
+                }
+                if curved_45deg {
+                    hc = hc.min(crate::meshing::geomdrive::curved_ho_chord_cap(r));
+                }
+                if hc.is_finite() {
+                    self.face_h[i] = self.face_h[i].min(hc);
+                    changed = true;
                 }
             }
-            for i in 0..self.edge3_h.len() {
-                if let Some(r) = edge3_radius(cx, i) {
-                    let hc = chord_size(r, md);
+        }
+        for i in 0..self.edge3_h.len() {
+            if let Some(r) = edge3_radius(cx, i) {
+                let mut hc = f64::INFINITY;
+                if let Some(md) = max_dev {
+                    hc = hc.min(chord_size(r, md));
+                }
+                if curved_45deg {
+                    hc = hc.min(crate::meshing::geomdrive::curved_ho_chord_cap(r));
+                }
+                if hc.is_finite() {
                     self.edge3_h[i] = self.edge3_h[i].min(hc);
                     for &fi in &cx.edges3[i].faces {
                         if let Some(fh) = self.face_h.get_mut(fi as usize) {
                             *fh = fh.min(hc);
                         }
                     }
+                    changed = true;
                 }
             }
+        }
+        if changed {
             self.rebuild_size_bvhs();
         }
         self
@@ -1251,7 +1280,9 @@ pub fn mesh_geom_3d_with(
     let eff_max_cells = effective_simple_max_cells(opts.max_cells);
     let labels = ev.label_map().map_err(|e| e.to_string())?;
     let (cells, report, ho_warnings) = {
-        let dom = GeomDomain3::new_with(&ev, &labels, opts.h, sizes)?.with_max_dev(opts.max_dev);
+        let curved_45deg = crate::meshing::geomdrive::is_curved_ho(opts);
+        let dom = GeomDomain3::new_with(&ev, &labels, opts.h, sizes)?
+            .with_max_dev_and_curved_ho(opts.max_dev, curved_45deg);
         dom.check_periodic_faces()?;
         let h_lattice = if sizes.region_h.iter().any(|h| h.is_finite() && *h > 0.0) {
             dom.coarsest_meshed_size().min(opts.h)
@@ -1786,6 +1817,36 @@ mod tests {
         assert!(
             (vol - drawn_vol).abs() <= 1e-9 * drawn_vol,
             "film volume {vol:e} != drawn {drawn_vol:e}"
+        );
+    }
+
+    #[test]
+    fn with_max_dev_and_curved_ho_caps_curved_faces_and_edges_at_45deg() {
+        let mut m = geom::model::Model::new_3d();
+        let cyl = m.cylinder("cyl", (0.0, 0.0, 0.0), 1.0, 2.0);
+        m.overlay(&[("Cyl", cyl)]);
+        let ev = crate::meshing::evaluate(&m.list).unwrap();
+        let labels = ev.label_map().unwrap();
+        let dom_legacy = GeomDomain3::new(&ev, &labels, 10.0)
+            .unwrap()
+            .with_max_dev(None);
+        assert!(
+            dom_legacy.face_h.iter().all(|h| !h.is_finite()),
+            "legacy with_max_dev(None) must leave face_h unconstrained"
+        );
+        let dom_ho = GeomDomain3::new(&ev, &labels, 10.0)
+            .unwrap()
+            .with_max_dev_and_curved_ho(None, true);
+        let cap = crate::meshing::geomdrive::curved_ho_chord_cap(1.0);
+        let min_face = dom_ho.face_h.iter().copied().fold(f64::INFINITY, f64::min);
+        let min_edge = dom_ho.edge3_h.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(
+            (min_face - cap).abs() <= 1e-12,
+            "curved face_h={min_face} should equal 45-deg chord cap {cap}"
+        );
+        assert!(
+            (min_edge - cap).abs() <= 1e-12,
+            "curved edge3_h={min_edge} should equal 45-deg chord cap {cap}"
         );
     }
 }

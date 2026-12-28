@@ -15,7 +15,7 @@
 //! of numbers, never the mesh a solve uses. "No mesh or solve without a request" (plan P3) is kept: the caller asks, the answer is a value.
 
 use crate::engine::Engine;
-use crate::estimate::{chain_key, chain_key_for_project, Estimate, History};
+use crate::estimate::{chain_key, chain_key_for_project, chain_order_for_project, Estimate, History};
 use crate::meshing::Mesher;
 use crate::project::{MeshSettings, Project};
 use nyx_analysis::ModeAnalysis;
@@ -49,8 +49,18 @@ const HEAVY_CELLS: (u64, u64) = (15_000, 100_000);
 /// carries it): `solve` is `null` while there are too few runs (no number is invented), `warning` is there for a mesh that is large for the way it is
 /// used (L3).
 pub(crate) fn cost_of_chain(history: &History, chain: String, dim: u8, cells: u64) -> serde_json::Value {
+    cost_of_chain_for_order(history, chain, dim, cells, 0)
+}
+
+pub(crate) fn cost_of_chain_for_order(
+    history: &History,
+    chain: String,
+    dim: u8,
+    cells: u64,
+    target_order: u8,
+) -> serde_json::Value {
     use serde_json::json;
-    let solve = history.estimate(&chain, dim, cells).map(
+    let solve = history.estimate_for_order(&chain, dim, cells, target_order).map(
         |e| json!({ "seconds": e.seconds, "memory_bytes": e.bytes, "runs": e.runs, "extrapolated": e.extrapolated }),
     );
     let mut v = json!({ "chain": chain, "dim": dim, "cells": cells, "solve": solve });
@@ -72,7 +82,13 @@ pub(crate) fn cost_of_project(
     dim: u8,
     cells: u64,
 ) -> serde_json::Value {
-    cost_of_chain(history, chain_key_for_project(project, targets), dim, cells)
+    cost_of_chain_for_order(
+        history,
+        chain_key_for_project(project, targets),
+        dim,
+        cells,
+        chain_order_for_project(project, targets),
+    )
 }
 
 fn heavy_warning(dim: u8, cells: u64) -> Option<String> {
@@ -93,6 +109,7 @@ pub struct SizeTask {
     sizing: Option<Sizing>,
     history: Arc<History>,
     chain: String,
+    order: u8,
     sweep_dim: u8,
 }
 
@@ -110,7 +127,7 @@ impl SizeTask {
         let cells = model.mesh().n_cells() as u64;
         let dim = model.mesh().dim() as u8;
         debug_assert!(dim == self.sweep_dim, "the dimension the task expected is the one the mesher made");
-        let estimate = self.history.estimate(&self.chain, dim, cells);
+        let estimate = self.history.estimate_for_order(&self.chain, dim, cells, self.order);
         Ok(SizePreview { dim, cells, mesh_seconds, chain: self.chain, estimate })
     }
 }
@@ -145,15 +162,18 @@ impl Engine {
         let sizing = scratch.sizing();
         let targets = scratch.default_targets();
         let chain = chain_key_for_project(&scratch.project, &targets);
+        let order = chain_order_for_project(&scratch.project, &targets);
+        let eff_mesh = crate::meshing::effective_mesh_settings(&scratch.project, &mesh).into_owned();
         let sweep_dim = if mesh.sweep.is_some() { 3 } else { geometry.dim };
         Ok(SizeTask {
             mesher: self.mesher.clone(),
             geometry,
             plc_assets: self.project.plc_assets.clone(),
-            settings: mesh,
+            settings: eff_mesh,
             sizing,
             history: self.history.clone(),
             chain,
+            order,
             sweep_dim,
         })
     }

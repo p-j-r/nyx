@@ -2983,6 +2983,7 @@ fn mixed_cell_mesh_v4_round_trip_xdmf_and_budget_checks() -> Result<()> {
         facet_offsets: vec![0, 2, 4],
         quad_face_node_keys: vec![[1, 2, 3, 4]],
         quad_face_node_points: vec![[1.51, 0.52, 0.0]],
+        ho_geom_json: None,
     };
     let rec_2d = ResultsFileRecord {
         project_json: "{\"format\":1,\"title\":\"mixed-2d\"}".into(),
@@ -3075,6 +3076,7 @@ fn mixed_cell_mesh_v4_round_trip_xdmf_and_budget_checks() -> Result<()> {
         facet_offsets: vec![0, 3, 7],
         quad_face_node_keys: vec![[4, 5, 10, 11]],
         quad_face_node_points: vec![[0.25, 0.25, 0.03]],
+        ho_geom_json: None,
     };
     let mut cf_re = vec![0.0; 3 * 20];
     let mut cf_im = vec![0.0; 3 * 20];

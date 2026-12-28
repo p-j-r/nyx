@@ -409,6 +409,7 @@ fn fr33_driven_blr_ams_fgmres_and_backend_memory_calibration_through_engine_call
                 peak_working_set: (gb * 1.0e9) as u64,
                 peak_commit: (gb * 1.2e9) as u64,
                 seconds: 25.0,
+                order: 0,
             });
         }
     }

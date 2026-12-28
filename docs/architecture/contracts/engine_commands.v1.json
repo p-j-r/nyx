@@ -1597,6 +1597,14 @@
             "null"
           ]
         },
+        "geom_order": {
+          "maximum": 8,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "growth_ratio": {
           "minimum": 1.0,
           "type": [

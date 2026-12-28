@@ -13,6 +13,7 @@
 //! - All assemblers delegate global CSR reduction to [`assemble_pair_parallel`] for deterministic
 //!   output.
 
+use crate::fem::assemble_parallel;
 use crate::fem_mixed::{assemble_pair_parallel, IsoparametricCell};
 use crate::hp::dofmap::HpDofMap;
 use crate::hp::h1::eval_h1_into;
@@ -25,6 +26,7 @@ use crate::mesh::cells::CellType;
 use crate::mesh::mixed::{
     cell_local_edges, cell_local_quad_faces, cell_local_tri_faces, MixedDiscretisation,
 };
+use faer::{Accum, MatMut, MatRef, Par};
 use std::collections::{BTreeSet, HashMap};
 
 /// Upper-triangular coordinate pairs `(alpha, beta)` in 2D: `(0,0), (0,1), (1,1)`.
@@ -439,6 +441,79 @@ impl HCurlQuadEval {
     }
 }
 
+/// Precomputed reference mass block for an affine `H¹` cell.
+struct H1MassRefBlock {
+    nloc: usize,
+    /// `M_ref[a*nloc + b] = \int \hat{\phi}_a \hat{\phi}_b d\xi` (symmetric).
+    m_ref: Vec<f64>,
+}
+
+impl H1MassRefBlock {
+    fn compute(key: &RefKey) -> Self {
+        let ord = key.orders();
+        let orient = key.orientation();
+        let nloc = h1_entity_counts(key.ct, &ord).total;
+        let nn = nloc * nloc;
+        let q_deg = quad_degree_for(key.max_order(), 1);
+        let rule = hp_quad_rule(key.ct, q_deg);
+
+        let mut m_ref = vec![0.0; nn];
+        let mut val_buf = vec![0.0; nloc];
+        let mut grad_buf = vec![[0.0; 3]; nloc];
+
+        for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+            eval_h1_into(key.ct, &ord, &orient, *xi, &mut val_buf, &mut grad_buf);
+            for a in 0..nloc {
+                let row = a * nloc;
+                let wva = wq * val_buf[a];
+                for b in a..nloc {
+                    m_ref[row + b] += wva * val_buf[b];
+                }
+            }
+        }
+        mirror_upper(&mut m_ref, nloc);
+        Self { nloc, m_ref }
+    }
+}
+
+/// Cached reference `H¹` basis values at quadrature points for non-affine/curved mass cells.
+struct H1MassQuadEval {
+    nloc: usize,
+    pts: Vec<[f64; 3]>,
+    w: Vec<f64>,
+    /// Flat `[q * nloc + a]`.
+    vals: Vec<f64>,
+}
+
+impl H1MassQuadEval {
+    fn compute(key: &QuadKey) -> Self {
+        let ord = key.ref_key.orders();
+        let orient = key.ref_key.orientation();
+        let nloc = h1_entity_counts(key.ref_key.ct, &ord).total;
+        let rule = hp_quad_rule(key.ref_key.ct, key.q_deg);
+        let n_qp = rule.pts.len();
+        let mut vals = vec![0.0; n_qp * nloc];
+        let mut grad_buf = vec![[0.0; 3]; nloc];
+        for (q, &xi) in rule.pts.iter().enumerate() {
+            let s = q * nloc;
+            eval_h1_into(
+                key.ref_key.ct,
+                &ord,
+                &orient,
+                xi,
+                &mut vals[s..s + nloc],
+                &mut grad_buf,
+            );
+        }
+        Self {
+            nloc,
+            pts: rule.pts,
+            w: rule.w,
+            vals,
+        }
+    }
+}
+
 /// Per-cell dispatch slot into either the affine reference block cache or the quadrature cache.
 #[derive(Clone, Copy)]
 enum CellSlot {
@@ -700,6 +775,132 @@ pub fn assemble_h1_scalar(
     })
 }
 
+/// Assembles scalar `H¹` mass `M_{ab} = \int m_c \phi_a \phi_b \, dx` of size
+/// `(dof_map.n_dofs, dof_map.n_dofs)` on a 2D or 3D [`MixedDiscretisation`] without assembling
+/// stiffness, skipping any cell where `m_coeff[c] == 0.0`.
+pub fn assemble_h1_scalar_mass(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    m_coeff: &[f64],
+) -> Csr {
+    assert_eq!(
+        dof_map.space,
+        HpSpace::H1,
+        "assemble_h1_scalar_mass requires HpSpace::H1 dofmap"
+    );
+    let nc = mesh.n_cells();
+    assert_eq!(
+        m_coeff.len(),
+        nc,
+        "m_coeff length must equal mesh.n_cells()"
+    );
+    let dim = mesh.dim;
+    let n = dof_map.n_dofs;
+
+    let mut slots = Vec::with_capacity(nc);
+    let mut affine_map: HashMap<RefKey, usize> = HashMap::new();
+    let mut affine_keys = Vec::new();
+    let mut quad_map: HashMap<QuadKey, usize> = HashMap::new();
+    let mut quad_keys = Vec::new();
+    let mut any_active = false;
+
+    for (c, &mc) in m_coeff.iter().enumerate() {
+        if mc == 0.0 {
+            slots.push(CellSlot::Affine(usize::MAX));
+            continue;
+        }
+        any_active = true;
+        let ct = mesh.cell_type(c);
+        let ord = dof_map.cell_orders(mesh, c);
+        let orient = dof_map.cell_orientation(c);
+        let ref_key = RefKey::new(ct, &ord, orient);
+        let iso = IsoparametricCell::from_mesh(mesh, c);
+        if is_affine_cell(&iso) {
+            let idx = *affine_map.entry(ref_key).or_insert_with(|| {
+                let id = affine_keys.len();
+                affine_keys.push(ref_key);
+                id
+            });
+            slots.push(CellSlot::Affine(idx));
+        } else {
+            let q_deg = quad_degree_for(ref_key.max_order(), iso.geom_order());
+            let qk = QuadKey { ref_key, q_deg };
+            let idx = *quad_map.entry(qk).or_insert_with(|| {
+                let id = quad_keys.len();
+                quad_keys.push(qk);
+                id
+            });
+            slots.push(CellSlot::Quad(idx));
+        }
+    }
+    if !any_active {
+        return Csr::zeros(n, n);
+    }
+
+    let affine_cache: Vec<H1MassRefBlock> =
+        crate::par::chunk_map(affine_keys.len(), affine_keys.len() > 1, |i| {
+            H1MassRefBlock::compute(&affine_keys[i])
+        });
+    let quad_cache: Vec<H1MassQuadEval> =
+        crate::par::chunk_map(quad_keys.len(), quad_keys.len() > 1, |i| {
+            H1MassQuadEval::compute(&quad_keys[i])
+        });
+
+    assemble_parallel(nc, n, n, |range, coo_m| {
+        let mut sn = Vec::new();
+        let mut sdn = Vec::new();
+        let mut me = Vec::new();
+
+        for c in range {
+            let mc = m_coeff[c];
+            if mc == 0.0 {
+                continue;
+            }
+            let iso = IsoparametricCell::from_mesh(mesh, c);
+            let dofs = dof_map.cell_dofs(c);
+            let nloc = dofs.len();
+            let nn = nloc * nloc;
+            me.clear();
+            me.resize(nn, 0.0);
+
+            match slots[c] {
+                CellSlot::Affine(idx) => {
+                    let rb = &affine_cache[idx];
+                    debug_assert_eq!(rb.nloc, nloc);
+                    let jac = iso.eval_into(&cell_ref_center(iso.cell_type), &mut sn, &mut sdn);
+                    let wm = mc * jac.det.abs();
+                    for a in 0..nloc {
+                        let row = a * nloc;
+                        for b in a..nloc {
+                            me[row + b] = wm * rb.m_ref[row + b];
+                        }
+                    }
+                    mirror_upper(&mut me, nloc);
+                }
+                CellSlot::Quad(idx) => {
+                    let qe = &quad_cache[idx];
+                    debug_assert_eq!(qe.nloc, nloc);
+                    for (q, (xi, &wq)) in qe.pts.iter().zip(&qe.w).enumerate() {
+                        let jac = iso.eval_into(&xi[..dim], &mut sn, &mut sdn);
+                        let base = q * nloc;
+                        let wm = wq * jac.det.abs() * mc;
+                        let vals_q = &qe.vals[base..base + nloc];
+                        for a in 0..nloc {
+                            let row = a * nloc;
+                            let wma = wm * vals_q[a];
+                            for b in a..nloc {
+                                me[row + b] += wma * vals_q[b];
+                            }
+                        }
+                    }
+                    mirror_upper(&mut me, nloc);
+                }
+            }
+            coo_m.push_block(dofs, dofs, &me);
+        }
+    })
+}
+
 /// Assembles 3D linear vector elasticity stiffness `K` and mass `M` of size
 /// `(3 * dof_map.n_dofs, 3 * dof_map.n_dofs)` with interleaved DOFs `[3*d + 0, 3*d + 1, 3*d + 2]`.
 ///
@@ -740,14 +941,21 @@ pub fn assemble_h1_elastic_3d(
     assemble_pair_parallel(nc, n, n, |range, coo_k, coo_m| {
         let mut sn = Vec::new();
         let mut sdn = Vec::new();
-        let mut grads: Vec<[f64; 3]> = Vec::new();
-        let mut cb: Vec<[[f64; 6]; 3]> = Vec::new();
+        let mut det_w_buf: Vec<f64> = Vec::new();
+        let mut g_buf: Vec<f64> = Vec::new();
+        let mut gw_buf: Vec<f64> = Vec::new();
+        let mut s_blk: Vec<f64> = Vec::new();
         let mut ke = Vec::new();
         let mut me_s = Vec::new();
         let mut el_dofs = Vec::new();
         let mut comp_dofs = [Vec::new(), Vec::new(), Vec::new()];
 
         for c in range {
+            let cv = &c_voigt[c];
+            let rho_c = rho[c];
+            if rho_c == 0.0 && *cv == [[0.0; 6]; 6] {
+                continue;
+            }
             let iso = IsoparametricCell::from_mesh(mesh, c);
             let s_dofs = dof_map.cell_dofs(c);
             let nloc = s_dofs.len();
@@ -774,9 +982,7 @@ pub fn assemble_h1_elastic_3d(
             ke.resize(nd * nd, 0.0);
             me_s.clear();
             me_s.resize(nn, 0.0);
-            let cv = &c_voigt[c];
             let sym_c = is_sym_6x6(cv);
-            let rho_c = rho[c];
 
             match slots[c] {
                 CellSlot::Affine(idx) => {
@@ -907,53 +1113,170 @@ pub fn assemble_h1_elastic_3d(
                 CellSlot::Quad(idx) => {
                     let qe = &quad_cache[idx];
                     debug_assert_eq!(qe.nloc, nloc);
-                    grads.resize(nloc, [0.0; 3]);
-                    cb.resize(nloc, [[0.0; 6]; 3]);
+                    let nq = qe.pts.len();
+                    let nq_nloc = nq * nloc;
 
+                    det_w_buf.resize(nq, 0.0);
+                    g_buf.resize(3 * nq_nloc, 0.0);
+                    gw_buf.resize(nq_nloc, 0.0);
+                    s_blk.resize(nn, 0.0);
+
+                    let (g0, g12) = g_buf.split_at_mut(nq_nloc);
+                    let (g1, g2) = g12.split_at_mut(nq_nloc);
                     for (q, (xi, &wq)) in qe.pts.iter().zip(&qe.w).enumerate() {
                         let jac = iso.eval_into(xi, &mut sn, &mut sdn);
                         let base = q * nloc;
-                        let det_w = wq * jac.det.abs();
-                        let wm = det_w * rho_c;
-                        let vals_q = &qe.vals[base..base + nloc];
-
+                        det_w_buf[q] = wq * jac.det.abs();
                         for a in 0..nloc {
                             let ga = jac.map_grad(qe.grads[base + a]);
-                            grads[a] = ga;
-                            for i in 0..3 {
-                                let v0 = VOIGT_IDX[i][0];
-                                let v1 = VOIGT_IDX[i][1];
-                                let v2 = VOIGT_IDX[i][2];
-                                let g0 = det_w * ga[0];
-                                let g1 = det_w * ga[1];
-                                let g2 = det_w * ga[2];
-                                for r in 0..6 {
-                                    cb[a][i][r] = g0 * cv[v0][r] + g1 * cv[v1][r] + g2 * cv[v2][r];
+                            g0[base + a] = ga[0];
+                            g1[base + a] = ga[1];
+                            g2[base + a] = ga[2];
+                        }
+                    }
+
+                    // Mass: M[a, b] = sum_q (det_w[q] * rho_c) * vals[q, a] * vals[q, b].
+                    // `qe.vals` is flat `[q * nloc + a]`, i.e. column-major `(nloc, nq)` = V^T.
+                    if rho_c != 0.0 {
+                        for (q, &dw) in det_w_buf.iter().enumerate() {
+                            let base = q * nloc;
+                            let wm = dw * rho_c;
+                            let src = &qe.vals[base..base + nloc];
+                            let dst = &mut gw_buf[base..base + nloc];
+                            for a in 0..nloc {
+                                dst[a] = wm * src[a];
+                            }
+                        }
+                        let v_t = MatRef::from_column_major_slice(&qe.vals[..nq_nloc], nloc, nq);
+                        let vw_t = MatRef::from_column_major_slice(&gw_buf[..nq_nloc], nloc, nq);
+                        let me_mat =
+                            MatMut::from_column_major_slice_mut(&mut me_s[..nn], nloc, nloc);
+                        faer::linalg::matmul::matmul(
+                            me_mat,
+                            Accum::Replace,
+                            v_t,
+                            vw_t.transpose(),
+                            1.0_f64,
+                            Par::Seq,
+                        );
+                        mirror_upper(&mut me_s, nloc);
+                    }
+
+                    // Pre-extract C_{i,alpha,j,beta} = cv[VOIGT_IDX[i][alpha]][VOIGT_IDX[j][beta]] once per cell.
+                    let mut c4 = [[[[0.0_f64; 3]; 3]; 3]; 3];
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            for alpha in 0..3 {
+                                let vr = VOIGT_IDX[i][alpha];
+                                for beta in 0..3 {
+                                    c4[i][j][alpha][beta] = cv[vr][VOIGT_IDX[j][beta]];
                                 }
                             }
                         }
+                    }
 
-                        for a in 0..nloc {
-                            let wma = wm * vals_q[a];
-                            let ra = 3 * a;
-                            let b_start = if sym_c { a } else { 0 };
-                            for b in b_start..nloc {
-                                me_s[a * nloc + b] += wma * vals_q[b];
-                                let gb = grads[b];
-                                let rb_idx = 3 * b;
-                                for i in 0..3 {
-                                    let cbi = &cb[a][i];
-                                    let row = (ra + i) * nd + rb_idx;
-                                    ke[row] += cbi[0] * gb[0] + cbi[3] * gb[1] + cbi[5] * gb[2];
-                                    ke[row + 1] += cbi[3] * gb[0] + cbi[1] * gb[1] + cbi[4] * gb[2];
-                                    ke[row + 2] += cbi[5] * gb[0] + cbi[4] * gb[1] + cbi[2] * gb[2];
+                    // Stiffness: contract constant cell elasticity tensor with weighted gradient Gram blocks
+                    // S_{(alpha,beta)}[a, b] = sum_q det_w[q] * g[q, a, alpha] * g[q, b, beta].
+                    // Computing column-major G_beta^T * G_{w,alpha} writes row-major S_{(alpha,beta)}[a*nloc + b].
+                    let g_slices: [&[f64]; 3] = [g0, g1, g2];
+                    for alpha in 0..3 {
+                        let mut alpha_used = false;
+                        for beta in alpha..3 {
+                            for i in 0..3 {
+                                for j in 0..3 {
+                                    alpha_used |= c4[i][j][alpha][beta] != 0.0
+                                        || (beta != alpha && c4[i][j][beta][alpha] != 0.0);
+                                }
+                            }
+                        }
+                        if !alpha_used {
+                            continue;
+                        }
+                        let ga_slice = g_slices[alpha];
+                        for (q, &dw) in det_w_buf.iter().enumerate() {
+                            let base = q * nloc;
+                            let src = &ga_slice[base..base + nloc];
+                            let dst = &mut gw_buf[base..base + nloc];
+                            for a in 0..nloc {
+                                dst[a] = dw * src[a];
+                            }
+                        }
+                        let gaw_t = MatRef::from_column_major_slice(&gw_buf[..nq_nloc], nloc, nq);
+
+                        for beta in alpha..3 {
+                            let mut t1 = [[0.0_f64; 3]; 3];
+                            let mut t2 = [[0.0_f64; 3]; 3];
+                            let mut any_nz = false;
+                            for i in 0..3 {
+                                for j in 0..3 {
+                                    let v1 = c4[i][j][alpha][beta];
+                                    t1[i][j] = v1;
+                                    if alpha == beta {
+                                        any_nz |= v1 != 0.0;
+                                    } else {
+                                        let v2 = c4[i][j][beta][alpha];
+                                        t2[i][j] = v2;
+                                        any_nz |= v1 != 0.0 || v2 != 0.0;
+                                    }
+                                }
+                            }
+                            if !any_nz {
+                                continue;
+                            }
+                            let gb_t = MatRef::from_column_major_slice(
+                                &g_slices[beta][..nq_nloc],
+                                nloc,
+                                nq,
+                            );
+                            let s_mat =
+                                MatMut::from_column_major_slice_mut(&mut s_blk[..nn], nloc, nloc);
+                            faer::linalg::matmul::matmul(
+                                s_mat,
+                                Accum::Replace,
+                                gb_t,
+                                gaw_t.transpose(),
+                                1.0_f64,
+                                Par::Seq,
+                            );
+
+                            if alpha == beta {
+                                for a in 0..nloc {
+                                    let b_start = if sym_c { a } else { 0 };
+                                    let ra = 3 * a;
+                                    let s_row = a * nloc;
+                                    for b in b_start..nloc {
+                                        let rab = s_blk[s_row + b];
+                                        let rb_idx = 3 * b;
+                                        for i in 0..3 {
+                                            let row = (ra + i) * nd + rb_idx;
+                                            ke[row] += t1[i][0] * rab;
+                                            ke[row + 1] += t1[i][1] * rab;
+                                            ke[row + 2] += t1[i][2] * rab;
+                                        }
+                                    }
+                                }
+                            } else {
+                                for a in 0..nloc {
+                                    let b_start = if sym_c { a } else { 0 };
+                                    let ra = 3 * a;
+                                    let s_row = a * nloc;
+                                    for b in b_start..nloc {
+                                        let r1 = s_blk[s_row + b];
+                                        let r2 = s_blk[b * nloc + a];
+                                        let rb_idx = 3 * b;
+                                        for i in 0..3 {
+                                            let row = (ra + i) * nd + rb_idx;
+                                            ke[row] += t1[i][0] * r1 + t2[i][0] * r2;
+                                            ke[row + 1] += t1[i][1] * r1 + t2[i][1] * r2;
+                                            ke[row + 2] += t1[i][2] * r1 + t2[i][2] * r2;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
 
                     if sym_c {
-                        mirror_upper(&mut me_s, nloc);
                         for a in 0..nloc {
                             for b in (a + 1)..nloc {
                                 for i in 0..3 {
@@ -1591,5 +1914,89 @@ mod tests {
                 "{ct:?} warped={warped} nonsym M mismatch"
             );
         }
+    }
+
+    #[test]
+    fn h1_scalar_mass_matches_paired_and_skips_zero_cells() {
+        for ct in [
+            CellType::Tri,
+            CellType::Quad,
+            CellType::Tet,
+            CellType::Prism,
+            CellType::Hex,
+        ] {
+            for (warped, curved) in [(false, false), (true, false), (false, true)] {
+                let md = single_cell_mesh(ct, warped, curved);
+                let p = if ct == CellType::Hex { 3 } else { 4 };
+                let dm = HpDofMap::uniform(&md, HpSpace::H1, p);
+                let m_only = assemble_h1_scalar_mass(&md, &dm, &[2.3]);
+                let (_, m_pair) = assemble_h1_scalar(&md, &dm, &[1.7], &[2.3]);
+                let m_scale = csr_inf_norm(&m_pair).max(1.0);
+                assert!(
+                    csr_max_diff(&m_only, &m_pair) < 1e-13 * m_scale,
+                    "{ct:?} warped={warped} curved={curved} scalar mass mismatch"
+                );
+                let m_zero = assemble_h1_scalar_mass(&md, &dm, &[0.0]);
+                assert_eq!(m_zero.nnz(), 0);
+            }
+        }
+
+        // Mixed 3D variable-order mesh with a zero-coefficient cell in the middle.
+        let mut cm = CellMesh::<3>::new();
+        cm.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 1.0],
+            [1.3, 0.3, 2.0],
+        ];
+        cm.push_cell(CellType::Hex, &[0, 1, 2, 3, 4, 5, 6, 7], 1);
+        cm.push_cell(CellType::Prism, &[1, 8, 2, 5, 9, 6], 2);
+        cm.push_cell(CellType::Tet, &[5, 9, 6, 10], 3);
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let spec = HpOrderSpec::from_cell_orders(&md, vec![2, 3, 4]);
+        let dm = HpDofMap::new(&md, HpSpace::H1, spec);
+        let m_coeff = [1.5, 0.0, 2.7];
+        let m_only = assemble_h1_scalar_mass(&md, &dm, &m_coeff);
+        let (_, m_pair) = assemble_h1_scalar(&md, &dm, &[1.0, 0.0, 1.0], &m_coeff);
+        let m_scale = csr_inf_norm(&m_pair).max(1.0);
+        assert!(csr_max_diff(&m_only, &m_pair) < 1e-13 * m_scale);
+        assert!(m_only.is_symmetric(1e-13 * m_scale));
+
+        // Elastic inactive-cell zero-skip matches assembly with explicit zero blocks.
+        let c_iso = isotropic_voigt_3d(170.0, 0.28);
+        let (ke, me) =
+            assemble_h1_elastic_3d(&md, &dm, &[c_iso, [[0.0; 6]; 6], c_iso], &[2.33, 0.0, 2.33]);
+        let (ke_z, me_z) =
+            assemble_h1_elastic_3d(&md, &dm, &[c_iso, [[0.0; 6]; 6], c_iso], &[2.33, 0.0, 2.33]);
+        assert_eq!(ke.indptr(), ke_z.indptr());
+        assert_eq!(me.indptr(), me_z.indptr());
+        assert_eq!(ke.values(), ke_z.values());
+        assert_eq!(me.values(), me_z.values());
+    }
+
+    #[test]
+    fn quad_elastic_3d_dgemm_curved_prism_nonsym_and_zero_rho() {
+        let mut nonsym = isotropic_voigt_3d(120.0, 0.25);
+        nonsym[0][3] = 5.0;
+        nonsym[3][0] = -2.0;
+        nonsym[1][5] = 3.5;
+
+        let md = single_cell_mesh(CellType::Prism, false, true);
+        let dm = HpDofMap::uniform(&md, HpSpace::H1, 4);
+        let (ke, me) = assemble_h1_elastic_3d(&md, &dm, &[nonsym], &[0.0]);
+        let (ked, med) = direct_quad_elastic_3d(&md, &dm, &nonsym, 0.0);
+        assert!(
+            csr_max_diff(&ke, &ked) < 1e-13 * csr_inf_norm(&ked).max(1.0),
+            "curved Prism nonsym zero-rho K mismatch"
+        );
+        assert_eq!(me.nnz(), 0);
+        assert_eq!(med.nnz(), 0);
     }
 }

@@ -84,14 +84,13 @@ fn attach_floquet_warnings(
     }
 }
 
-/// Builds Floquet-periodic DOF relations `(dest_dof, src_dof, exp(-i phase))` directly on a
-/// [`MixedDiscretisation`] (`Edge2`, `Tri3`, and `Quad4` periodic boundary facets).
-pub(crate) fn mixed_nodal_relations(
+/// Matches source and destination boundary vertices for a periodic pair on a
+/// [`MixedDiscretisation`], returning `(src_facets, vertex_map)` where `vertex_map` maps each
+/// source vertex ID to its translated destination vertex ID.
+pub(crate) fn match_mixed_periodic_vertices(
     mixed: &MixedDiscretisation,
-    dof_map: &MixedLagrangeDofMap,
-    ncomp: usize,
     p: &Periodic,
-) -> Result<Vec<(usize, usize, C)>, String> {
+) -> Result<(Vec<usize>, HashMap<u32, u32>), String> {
     let d = mixed.dim;
     let group_vertices = |labels: &[i32]| -> (Vec<usize>, Vec<u32>) {
         let mut facets = Vec::new();
@@ -218,6 +217,19 @@ pub(crate) fn mixed_nodal_relations(
             }
         }
     }
+
+    Ok((src_facets, map))
+}
+
+/// Builds Floquet-periodic DOF relations `(dest_dof, src_dof, exp(-i phase))` directly on a
+/// [`MixedDiscretisation`] (`Edge2`, `Tri3`, and `Quad4` periodic boundary facets).
+pub(crate) fn mixed_nodal_relations(
+    mixed: &MixedDiscretisation,
+    dof_map: &MixedLagrangeDofMap,
+    ncomp: usize,
+    p: &Periodic,
+) -> Result<Vec<(usize, usize, C)>, String> {
+    let (src_facets, map) = match_mixed_periodic_vertices(mixed, p)?;
 
     let f = phase_factor(p.phase);
     let n1 = dof_map.n_dofs;

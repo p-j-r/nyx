@@ -1515,6 +1515,7 @@ fn execute_slot(
                         peak_working_set: ws,
                         peak_commit: s.peak_commit.unwrap_or(0),
                         seconds: sz["seconds"].as_f64().unwrap_or(0.0),
+                        order: sz["order"].as_u64().unwrap_or(0).min(u8::MAX as u64) as u8,
                     });
                 }
             }

@@ -127,6 +127,7 @@ fn a_check_that_cannot_fit_the_machine_is_called_that_and_a_verdict_beats_it() {
         peak_working_set: bytes,
         peak_commit: bytes,
         seconds: 1.0,
+        order: 0,
     };
     e.history().add(row(cells / 2, 2_000_000_000));
     e.history().add(row(cells, 4_000_000_000));
