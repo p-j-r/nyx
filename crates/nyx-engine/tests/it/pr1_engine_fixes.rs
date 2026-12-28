@@ -751,13 +751,13 @@ fn pr3_step_a1_fixes_ux_s3_3_s3_4_g2_1_g2a_5_h6_1_h2_5_and_p2_4() {
     );
 
     let mut e_p24_ems = Engine::new();
-    e_p24_ems.call("project_new", &json!({ "title": "P24Ems", "dim": 3, "h": 0.038, "ephemeral": true })).unwrap();
+    e_p24_ems.call("project_new", &json!({ "title": "P24Ems", "dim": 3, "h": 0.055, "ephemeral": true })).unwrap();
     e_p24_ems.call("add_box", &json!({ "name": "cav", "min": [0.0, 0.0, 0.0], "max": [0.1, 0.1, 0.1] })).unwrap();
     e_p24_ems.call("add_overlay", &json!({ "regions": [{ "name": "vac", "input": "cav" }] })).unwrap();
     e_p24_ems
         .call(
             "add_physics",
-            &json!({ "physics": "ems", "study": "cavity", "order": 1, "study_params": { "n_modes": 7, "f_search": 2.2e9, "f_min": 2.75e9 } }),
+            &json!({ "physics": "ems", "study": "cavity", "order": 1, "study_params": { "n_modes": 7, "f_search": 2.2e9, "f_min": 3.5e9 } }),
         )
         .unwrap();
     e_p24_ems
@@ -768,6 +768,11 @@ fn pr3_step_a1_fixes_ux_s3_3_s3_4_g2_1_g2a_5_h6_1_h2_5_and_p2_4() {
     let ems_warns = sr_ems["results"][0]["diagnostics"]["warnings"]
         .as_array()
         .unwrap_or_else(|| panic!("missing diagnostics warnings in EMS solve_run: {sr_ems}"));
+    let n_found = sr_ems["results"][0]["solutions"].as_u64().unwrap_or(0);
+    assert!(
+        (1..7).contains(&n_found),
+        "expected 1..7 converged modes in coarse cavity P2-4 check, got {n_found}: {sr_ems}"
+    );
     assert!(
         ems_warns.iter().any(|w| w["code"] == "fewer_modes_found"),
         "expected P2-4 fewer_modes_found in 3D EMS eigenfrequency, got: {ems_warns:?}"
