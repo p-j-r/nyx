@@ -56,7 +56,7 @@ pub(crate) fn cell_sigma_tensors_simplex(mesh: &Discretisation, materials: &Mate
     Ok(plane_tensors(mesh, mesh.cell_labels.iter().map(|l| by_domain[l]).collect()))
 }
 
-fn cell_sigma_tensors_mixed(mesh: &MixedDiscretisation, materials: &Materials) -> Result<Vec<M3>, String> {
+pub(crate) fn cell_sigma_tensors_mixed(mesh: &MixedDiscretisation, materials: &Materials) -> Result<Vec<M3>, String> {
     let mut by_domain: BTreeMap<i32, M3> = BTreeMap::new();
     for d in mesh.domain_labels() {
         let t = match materials.aniso.get(&d).and_then(|a| a.conductivity.as_ref()) {

@@ -64,7 +64,10 @@ fn reject_curved_simplex(mesh: &Discretisation) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_cell_perfusion(cell_labels: &[i32], spec: &Problem) -> Result<(Vec<f64>, Vec<f64>, bool), String> {
+pub(crate) fn resolve_cell_perfusion(
+    cell_labels: &[i32],
+    spec: &Problem,
+) -> Result<(Vec<f64>, Vec<f64>, bool), String> {
     let nc = cell_labels.len();
     let mut wb = Vec::with_capacity(nc);
     let mut wb_tb = Vec::with_capacity(nc);
@@ -95,7 +98,7 @@ fn resolve_cell_perfusion(cell_labels: &[i32], spec: &Problem) -> Result<(Vec<f6
     Ok((wb, wb_tb, any_pos))
 }
 
-fn push_flux_power_map(scalars: &mut Vec<(String, Scalar)>, flux_by_label: BTreeMap<i32, f64>) {
+pub(crate) fn push_flux_power_map(scalars: &mut Vec<(String, Scalar)>, flux_by_label: BTreeMap<i32, f64>) {
     if flux_by_label.is_empty() {
         return;
     }

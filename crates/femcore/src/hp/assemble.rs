@@ -711,6 +711,30 @@ pub fn dirichlet_zero_submatrix(
     (kf, mf, free)
 }
 
+enum H1StiffCoeff<'a> {
+    Scalar(&'a [f64]),
+    Tensor(&'a [[[f64; 3]; 3]]),
+}
+
+#[inline]
+fn is_sym_3x3(k: &[[f64; 3]; 3], dim: usize) -> bool {
+    let mut max_entry = 0.0_f64;
+    for row in k.iter().take(dim) {
+        for &v in row.iter().take(dim) {
+            max_entry = max_entry.max(v.abs());
+        }
+    }
+    let tol = 1e-12 * max_entry.max(1e-300);
+    for i in 0..dim {
+        for j in (i + 1)..dim {
+            if (k[i][j] - k[j][i]).abs() > tol {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Assembles scalar `H¹` stiffness `K_{ab} = \int k_c \nabla \phi_a \cdot \nabla \phi_b \, dx`
 /// and mass `M_{ab} = \int m_c \phi_a \phi_b \, dx` of size `(dof_map.n_dofs, dof_map.n_dofs)`
 /// on a 2D or 3D [`MixedDiscretisation`] with uniform or variable [`CellOrders`].
@@ -720,23 +744,60 @@ pub fn assemble_h1_scalar(
     k_coeff: &[f64],
     m_coeff: &[f64],
 ) -> (Csr, Csr) {
+    assemble_h1_scalar_inner(mesh, dof_map, H1StiffCoeff::Scalar(k_coeff), m_coeff)
+}
+
+/// Assembles anisotropic scalar `H¹` stiffness
+/// `K_{ab} = \int (\nabla \phi_a)^T k_c (\nabla \phi_b) \, dx` (for symmetric `k_tensor[c]`)
+/// and mass `M_{ab} = \int m_c \phi_a \phi_b \, dx` of size `(dof_map.n_dofs, dof_map.n_dofs)`
+/// on a 2D or 3D [`MixedDiscretisation`] with uniform or variable [`CellOrders`].
+pub fn assemble_h1_scalar_aniso(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    k_tensor: &[[[f64; 3]; 3]],
+    m_coeff: &[f64],
+) -> (Csr, Csr) {
+    assemble_h1_scalar_inner(mesh, dof_map, H1StiffCoeff::Tensor(k_tensor), m_coeff)
+}
+
+fn assemble_h1_scalar_inner(
+    mesh: &MixedDiscretisation,
+    dof_map: &HpDofMap,
+    stiff: H1StiffCoeff<'_>,
+    m_coeff: &[f64],
+) -> (Csr, Csr) {
     assert_eq!(
         dof_map.space,
         HpSpace::H1,
         "assemble_h1_scalar requires HpSpace::H1 dofmap"
     );
     let nc = mesh.n_cells();
-    assert_eq!(
-        k_coeff.len(),
-        nc,
-        "k_coeff length must equal mesh.n_cells()"
-    );
+    let dim = mesh.dim;
+    match stiff {
+        H1StiffCoeff::Scalar(k_coeff) => assert_eq!(
+            k_coeff.len(),
+            nc,
+            "k_coeff length must equal mesh.n_cells()"
+        ),
+        H1StiffCoeff::Tensor(k_tensor) => {
+            assert_eq!(
+                k_tensor.len(),
+                nc,
+                "k_tensor length must equal mesh.n_cells()"
+            );
+            for (c, kt) in k_tensor.iter().enumerate() {
+                assert!(
+                    is_sym_3x3(kt, dim),
+                    "assemble_h1_scalar_aniso requires symmetric k_tensor[{c}]"
+                );
+            }
+        }
+    }
     assert_eq!(
         m_coeff.len(),
         nc,
         "m_coeff length must equal mesh.n_cells()"
     );
-    let dim = mesh.dim;
     let n = dof_map.n_dofs;
     let pairs: &[(usize, usize)] = if dim == 2 {
         &SYM_PAIRS_2D
@@ -770,7 +831,6 @@ pub fn assemble_h1_scalar(
             ke.resize(nn, 0.0);
             me.clear();
             me.resize(nn, 0.0);
-            let kc = k_coeff[c];
             let mc = m_coeff[c];
 
             match slots[c] {
@@ -780,16 +840,35 @@ pub fn assemble_h1_scalar(
                     let jac = iso.eval_into(&cell_ref_center(iso.cell_type), &mut sn, &mut sdn);
                     let abs_det = jac.det.abs();
                     let wm = mc * abs_det;
-                    let wk = kc * abs_det;
                     let g = &jac.j_inv_t;
 
                     let mut coeffs = [0.0; 6];
-                    for (p, &(alpha, beta)) in pairs.iter().enumerate() {
-                        let mut dot = 0.0;
-                        for i in 0..dim {
-                            dot += g[i][alpha] * g[i][beta];
+                    match stiff {
+                        H1StiffCoeff::Scalar(k_coeff) => {
+                            let wk = k_coeff[c] * abs_det;
+                            for (p, &(alpha, beta)) in pairs.iter().enumerate() {
+                                let mut dot = 0.0;
+                                for i in 0..dim {
+                                    dot += g[i][alpha] * g[i][beta];
+                                }
+                                coeffs[p] = wk * dot;
+                            }
                         }
-                        coeffs[p] = wk * dot;
+                        H1StiffCoeff::Tensor(k_tensor) => {
+                            let kt = &k_tensor[c];
+                            for (p, &(alpha, beta)) in pairs.iter().enumerate() {
+                                let mut acc = 0.0;
+                                for i in 0..dim {
+                                    let ga = g[i][alpha];
+                                    let mut row = 0.0;
+                                    for j in 0..dim {
+                                        row += kt[i][j] * g[j][beta];
+                                    }
+                                    acc += ga * row;
+                                }
+                                coeffs[p] = abs_det * acc;
+                            }
+                        }
                     }
 
                     for a in 0..nloc {
@@ -834,21 +913,50 @@ pub fn assemble_h1_scalar(
                             grads[a] = jac.map_grad(qe.grads[base + a]);
                         }
                         let det_w = wq * jac.det.abs();
-                        let wk = det_w * kc;
                         let wm = det_w * mc;
                         let vals_q = &qe.vals[base..base + nloc];
-                        for a in 0..nloc {
-                            let row = a * nloc;
-                            let wma = wm * vals_q[a];
-                            let ga = grads[a];
-                            for b in a..nloc {
-                                let gb = grads[b];
-                                let mut dot = 0.0;
-                                for i in 0..dim {
-                                    dot += ga[i] * gb[i];
+                        match stiff {
+                            H1StiffCoeff::Scalar(k_coeff) => {
+                                let wk = det_w * k_coeff[c];
+                                for a in 0..nloc {
+                                    let row = a * nloc;
+                                    let wma = wm * vals_q[a];
+                                    let ga = grads[a];
+                                    for b in a..nloc {
+                                        let gb = grads[b];
+                                        let mut dot = 0.0;
+                                        for i in 0..dim {
+                                            dot += ga[i] * gb[i];
+                                        }
+                                        ke[row + b] += wk * dot;
+                                        me[row + b] += wma * vals_q[b];
+                                    }
                                 }
-                                ke[row + b] += wk * dot;
-                                me[row + b] += wma * vals_q[b];
+                            }
+                            H1StiffCoeff::Tensor(k_tensor) => {
+                                let kt = &k_tensor[c];
+                                for a in 0..nloc {
+                                    let row = a * nloc;
+                                    let wma = wm * vals_q[a];
+                                    let ga = grads[a];
+                                    let mut kga = [0.0; 3];
+                                    for i in 0..dim {
+                                        let mut s = 0.0;
+                                        for j in 0..dim {
+                                            s += kt[i][j] * ga[j];
+                                        }
+                                        kga[i] = s;
+                                    }
+                                    for b in a..nloc {
+                                        let gb = grads[b];
+                                        let mut dot = 0.0;
+                                        for i in 0..dim {
+                                            dot += kga[i] * gb[i];
+                                        }
+                                        ke[row + b] += det_w * dot;
+                                        me[row + b] += wma * vals_q[b];
+                                    }
+                                }
                             }
                         }
                     }
@@ -3294,5 +3402,246 @@ mod tests {
         });
         assert_eq!(scz.nnz(), 0);
         assert_eq!(mcz.nnz(), 0);
+    }
+
+    #[test]
+    fn h1_scalar_aniso_matches_isotropic_and_converges_3d_mms() {
+        // 1. Isotropic equivalence across Tet, Prism, Hex (affine, warped, curved) at p = 3, 4.
+        let kc = 2.75_f64;
+        let mc = 1.4_f64;
+        let k_iso = [[kc, 0.0, 0.0], [0.0, kc, 0.0], [0.0, 0.0, kc]];
+        for ct in [CellType::Tet, CellType::Prism, CellType::Hex] {
+            for (warped, curved) in [(false, false), (true, false), (false, true)] {
+                if ct == CellType::Tet && warped {
+                    continue;
+                }
+                let md = single_cell_mesh(ct, warped, curved);
+                for p in [3u8, 4u8] {
+                    let dm = HpDofMap::uniform(&md, HpSpace::H1, p);
+                    let (k_s, m_s) = assemble_h1_scalar(&md, &dm, &[kc], &[mc]);
+                    let (k_a, m_a) = assemble_h1_scalar_aniso(&md, &dm, &[k_iso], &[mc]);
+                    let k_rel = csr_max_diff(&k_s, &k_a) / csr_inf_norm(&k_s).max(1.0);
+                    let m_rel = csr_max_diff(&m_s, &m_a) / csr_inf_norm(&m_s).max(1.0);
+                    assert!(
+                        k_rel < 1e-14,
+                        "{ct:?} warped={warped} curved={curved} p={p}: K rel diff={k_rel:.3e}"
+                    );
+                    assert!(
+                        m_rel < 1e-14,
+                        "{ct:?} warped={warped} curved={curved} p={p}: M rel diff={m_rel:.3e}"
+                    );
+                    assert!(k_a.is_symmetric(1e-14 * csr_inf_norm(&k_a).max(1.0)));
+                }
+            }
+        }
+
+        // 2. Rotated full anisotropic SPD tensor 3D MMS on [0, 1]^3 Hex mesh at p = 3, 4.
+        // K = R * diag(3.0, 1.2, 0.6) * R^T with non-zero off-diagonals in all 3 planes.
+        let r = crate::material::rotation([27.0, 41.0, -19.0]);
+        let d_eig = [3.0_f64, 1.2, 0.6];
+        let mut kt = [[0.0_f64; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                for l in 0..3 {
+                    kt[i][j] += r[i][l] * d_eig[l] * r[j][l];
+                }
+            }
+        }
+        assert!(kt[0][1].abs() > 0.1 && kt[0][2].abs() > 0.1 && kt[1][2].abs() > 0.1);
+
+        let n_seg = 2usize;
+        let mut cm = CellMesh::<3>::new();
+        let idx = |i: usize, j: usize, k: usize| -> u32 {
+            ((k * (n_seg + 1) + j) * (n_seg + 1) + i) as u32
+        };
+        for k in 0..=n_seg {
+            for j in 0..=n_seg {
+                for i in 0..=n_seg {
+                    cm.points.push([
+                        i as f64 / n_seg as f64,
+                        j as f64 / n_seg as f64,
+                        k as f64 / n_seg as f64,
+                    ]);
+                }
+            }
+        }
+        for k in 0..n_seg {
+            for j in 0..n_seg {
+                for i in 0..n_seg {
+                    cm.push_cell(
+                        CellType::Hex,
+                        &[
+                            idx(i, j, k),
+                            idx(i + 1, j, k),
+                            idx(i + 1, j + 1, k),
+                            idx(i, j + 1, k),
+                            idx(i, j, k + 1),
+                            idx(i + 1, j, k + 1),
+                            idx(i + 1, j + 1, k + 1),
+                            idx(i, j + 1, k + 1),
+                        ],
+                        1,
+                    );
+                }
+            }
+        }
+        for k in 0..n_seg {
+            for j in 0..n_seg {
+                cm.push_facet(
+                    &[
+                        idx(0, j, k),
+                        idx(0, j, k + 1),
+                        idx(0, j + 1, k + 1),
+                        idx(0, j + 1, k),
+                    ],
+                    1,
+                );
+                cm.push_facet(
+                    &[
+                        idx(n_seg, j, k),
+                        idx(n_seg, j + 1, k),
+                        idx(n_seg, j + 1, k + 1),
+                        idx(n_seg, j, k + 1),
+                    ],
+                    1,
+                );
+            }
+        }
+        for k in 0..n_seg {
+            for i in 0..n_seg {
+                cm.push_facet(
+                    &[
+                        idx(i, 0, k),
+                        idx(i + 1, 0, k),
+                        idx(i + 1, 0, k + 1),
+                        idx(i, 0, k + 1),
+                    ],
+                    1,
+                );
+                cm.push_facet(
+                    &[
+                        idx(i, n_seg, k),
+                        idx(i, n_seg, k + 1),
+                        idx(i + 1, n_seg, k + 1),
+                        idx(i + 1, n_seg, k),
+                    ],
+                    1,
+                );
+            }
+        }
+        for j in 0..n_seg {
+            for i in 0..n_seg {
+                cm.push_facet(
+                    &[
+                        idx(i, j, 0),
+                        idx(i, j + 1, 0),
+                        idx(i + 1, j + 1, 0),
+                        idx(i + 1, j, 0),
+                    ],
+                    1,
+                );
+                cm.push_facet(
+                    &[
+                        idx(i, j, n_seg),
+                        idx(i + 1, j, n_seg),
+                        idx(i + 1, j + 1, n_seg),
+                        idx(i, j + 1, n_seg),
+                    ],
+                    1,
+                );
+            }
+        }
+        let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
+        let nc = md.n_cells();
+        let kt_cells = vec![kt; nc];
+        let zeros = vec![0.0; nc];
+
+        let pi = std::f64::consts::PI;
+        let u_exact =
+            |x: [f64; 3]| -> f64 { (pi * x[0]).sin() * (pi * x[1]).sin() * (pi * x[2]).sin() };
+        let f_exact = |x: [f64; 3]| -> f64 {
+            let (sx, cx) = (pi * x[0]).sin_cos();
+            let (sy, cy) = (pi * x[1]).sin_cos();
+            let (sz, cz) = (pi * x[2]).sin_cos();
+            let d2xx = -pi * pi * sx * sy * sz;
+            let d2yy = d2xx;
+            let d2zz = d2xx;
+            let d2xy = pi * pi * cx * cy * sz;
+            let d2xz = pi * pi * cx * sy * cz;
+            let d2yz = pi * pi * sx * cy * cz;
+            -(kt[0][0] * d2xx
+                + kt[1][1] * d2yy
+                + kt[2][2] * d2zz
+                + 2.0 * kt[0][1] * d2xy
+                + 2.0 * kt[0][2] * d2xz
+                + 2.0 * kt[1][2] * d2yz)
+        };
+
+        let mut errs = Vec::new();
+        for p in [3u8, 4u8] {
+            let dm = HpDofMap::uniform(&md, HpSpace::H1, p);
+            let (k_mat, _) = assemble_h1_scalar_aniso(&md, &dm, &kt_cells, &zeros);
+            let mut rhs = vec![0.0; dm.n_dofs];
+            let mut sn = Vec::new();
+            let mut sdn = Vec::new();
+            let mut vals = Vec::new();
+            let mut grads = Vec::new();
+            for c in 0..nc {
+                let iso = IsoparametricCell::from_mesh(&md, c);
+                let ord = dm.cell_orders(&md, c);
+                let orient = dm.cell_orientation(c);
+                let dofs = dm.cell_dofs(c);
+                vals.resize(dofs.len(), 0.0);
+                grads.resize(dofs.len(), [0.0; 3]);
+                let rule = hp_quad_rule(CellType::Hex, 2 * p as usize + 6);
+                for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                    let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                    eval_h1_into(CellType::Hex, &ord, orient, *xi, &mut vals, &mut grads);
+                    let w = wq * jac.det.abs() * f_exact(jac.x);
+                    for (a, &gd) in dofs.iter().enumerate() {
+                        rhs[gd] += w * vals[a];
+                    }
+                }
+            }
+            let fixed = dm.boundary_dofs(&md, &[1]);
+            let free = free_dofs(dm.n_dofs, &fixed);
+            let kff = k_mat.submatrix(&free, &free);
+            let rf: Vec<f64> = free.iter().map(|&i| rhs[i]).collect();
+            let solver = crate::linalg::driver::DirectSolver::new(&kff, true).unwrap();
+            let (uf, _) = solver.try_solve_checked(&kff, &rf).unwrap();
+            let mut u = vec![0.0; dm.n_dofs];
+            for (a, &i) in free.iter().enumerate() {
+                u[i] = uf[a];
+            }
+            let mut err2 = 0.0_f64;
+            let mut ref2 = 0.0_f64;
+            for c in 0..nc {
+                let iso = IsoparametricCell::from_mesh(&md, c);
+                let ord = dm.cell_orders(&md, c);
+                let orient = dm.cell_orientation(c);
+                let dofs = dm.cell_dofs(c);
+                vals.resize(dofs.len(), 0.0);
+                grads.resize(dofs.len(), [0.0; 3]);
+                let rule = hp_quad_rule(CellType::Hex, 2 * p as usize + 6);
+                for (xi, &wq) in rule.pts.iter().zip(&rule.w) {
+                    let jac = iso.eval_into(xi, &mut sn, &mut sdn);
+                    eval_h1_into(CellType::Hex, &ord, orient, *xi, &mut vals, &mut grads);
+                    let uh: f64 = dofs
+                        .iter()
+                        .enumerate()
+                        .map(|(a, &gd)| vals[a] * u[gd])
+                        .sum();
+                    let ue = u_exact(jac.x);
+                    let dw = wq * jac.det.abs();
+                    err2 += dw * (uh - ue) * (uh - ue);
+                    ref2 += dw * ue * ue;
+                }
+            }
+            errs.push((err2 / ref2).sqrt());
+        }
+        assert!(
+            errs[0] < 5e-3 && errs[1] < 5e-4 && errs[1] < errs[0] * 0.2,
+            "expected rapid anisotropic 3D MMS p-convergence for p=3,4, got {errs:?}"
+        );
     }
 }

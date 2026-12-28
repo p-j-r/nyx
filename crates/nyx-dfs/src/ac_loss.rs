@@ -91,7 +91,11 @@ fn add_farfield_loss_boundary(
     k_cond
 }
 
-fn eval_cell_loss_params(spec: &Problem, cell_labels: &[i32], omega: f64) -> (f64, Option<Vec<f64>>, Option<Vec<M3>>) {
+pub(crate) fn eval_cell_loss_params(
+    spec: &Problem,
+    cell_labels: &[i32],
+    omega: f64,
+) -> (f64, Option<Vec<f64>>, Option<Vec<M3>>) {
     let nc = cell_labels.len();
     let has_tensor_loss = spec.materials.aniso.values().any(|an| {
         an.permittivity_im.is_some()
@@ -366,7 +370,7 @@ pub(crate) fn compute_ac_loss_mixed(
     compute_ac_loss_from_matrix(freq_hz, k_cond_opt, max_tan_delta_eff, k, free, v_all, base_maxwell_matrix_f)
 }
 
-fn compute_ac_loss_from_matrix(
+pub(crate) fn compute_ac_loss_from_matrix(
     freq_hz: Option<f64>,
     k_cond_opt: Option<Csr>,
     max_tan_delta_eff: f64,
