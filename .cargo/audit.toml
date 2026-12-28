@@ -1,5 +1,2 @@
 [advisories]
-# Transitive Linux-only AT-SPI accessibility dep (eframe -> accesskit_unix 0.24.2 -> zbus 5.19.0);
-# upstream pins zbus ^5.x with no 5.x backport yet; nyx is an unprivileged desktop app,
-# not a D-Bus system service. Remove once accesskit_unix upgrades to zbus >= 6.9.0.
-ignore = ["RUSTSEC-2026-0724"]
+ignore = []
