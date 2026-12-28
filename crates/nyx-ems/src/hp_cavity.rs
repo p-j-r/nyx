@@ -180,6 +180,46 @@ impl OrientKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CellOrdersKey {
+    ct: CellType,
+    edges: [u8; 12],
+    tri_faces: [u8; 4],
+    quad_faces: [u8; 6],
+    cell: u8,
+}
+
+impl CellOrdersKey {
+    fn new(ct: CellType, ord: &CellOrders) -> Self {
+        let ne = cell_local_edges(ct).len();
+        let ntf = cell_local_tri_faces(ct).len();
+        let nqf = cell_local_quad_faces(ct).len();
+        let mut edges = [ord.cell; 12];
+        let mut tri_faces = [ord.cell; 4];
+        let mut quad_faces = [ord.cell; 6];
+        edges[..ne].copy_from_slice(&ord.edges[..ne]);
+        tri_faces[..ntf].copy_from_slice(&ord.tri_faces[..ntf]);
+        quad_faces[..nqf].copy_from_slice(&ord.quad_faces[..nqf]);
+        Self { ct, edges, tri_faces, quad_faces, cell: ord.cell }
+    }
+
+    fn orders(&self) -> CellOrders {
+        CellOrders { edges: self.edges, tri_faces: self.tri_faces, quad_faces: self.quad_faces, cell: self.cell }
+    }
+
+    fn max_order(&self) -> u8 {
+        let ne = cell_local_edges(self.ct).len();
+        let ntf = cell_local_tri_faces(self.ct).len();
+        let nqf = cell_local_quad_faces(self.ct).len();
+        self.edges[..ne]
+            .iter()
+            .chain(&self.tri_faces[..ntf])
+            .chain(&self.quad_faces[..nqf])
+            .copied()
+            .fold(self.cell, u8::max)
+    }
+}
+
 struct RefHCurlTable {
     n_pts: usize,
     nloc: usize,
@@ -211,10 +251,9 @@ struct P2HCurlSampler {
 }
 
 impl P2HCurlSampler {
-    fn new(mixed: &MixedDiscretisation, hc_dm: &HpDofMap, order: u8) -> Self {
+    fn new(mixed: &MixedDiscretisation, hc_dm: &HpDofMap) -> Self {
         let space = LagrangeSpace::Order2Serendipity;
         let stride = mixed.max_lagrange_nloc(space);
-        let ord = CellOrders::uniform(order);
         let ref_nodes: [Vec<[f64; 3]>; 5] = [
             lagrange_ref_nodes(CellType::Tri, space),
             lagrange_ref_nodes(CellType::Quad, space),
@@ -222,12 +261,13 @@ impl P2HCurlSampler {
             lagrange_ref_nodes(CellType::Prism, space),
             lagrange_ref_nodes(CellType::Hex, space),
         ];
-        let mut map: HashMap<OrientKey, usize> = HashMap::new();
+        let mut map: HashMap<(OrientKey, CellOrdersKey), usize> = HashMap::new();
         let mut unique_keys = Vec::new();
         let mut cell_slots = Vec::with_capacity(mixed.n_cells());
         for ci in 0..mixed.n_cells() {
             let ct = mixed.cell_type(ci);
-            let key = OrientKey::new(ct, hc_dm.cell_orientation(ci));
+            let ord = hc_dm.cell_orders(mixed, ci);
+            let key = (OrientKey::new(ct, hc_dm.cell_orientation(ci)), CellOrdersKey::new(ct, &ord));
             let slot = *map.entry(key).or_insert_with(|| {
                 let id = unique_keys.len();
                 unique_keys.push(key);
@@ -236,9 +276,10 @@ impl P2HCurlSampler {
             cell_slots.push(slot);
         }
         let tables: Vec<RefHCurlTable> = femcore::par::chunk_map(unique_keys.len(), unique_keys.len() > 1, |i| {
-            let key = unique_keys[i];
-            let orient = key.orientation();
-            RefHCurlTable::compute(key.ct, &ord, &orient, &ref_nodes[key.ct.code() as usize])
+            let (okey, ord_key) = unique_keys[i];
+            let orient = okey.orientation();
+            let ord = ord_key.orders();
+            RefHCurlTable::compute(okey.ct, &ord, &orient, &ref_nodes[okey.ct.code() as usize])
         });
         Self { cell_slots, tables, ref_nodes, space, stride }
     }
@@ -354,17 +395,19 @@ struct ModeHpMetrics {
 }
 
 impl ModeMetricsHpEvaluator {
-    fn new(mixed: &MixedDiscretisation, hc_dm: &HpDofMap, order: u8, pml_cells: &[bool]) -> Self {
-        let ord = CellOrders::uniform(order);
-        let qdeg = (2 * (order as usize) + 2).min(16);
-        let mut map: HashMap<(OrientKey, usize), usize> = HashMap::new();
+    fn new(mixed: &MixedDiscretisation, hc_dm: &HpDofMap, pml_cells: &[bool]) -> Self {
+        let mut map: HashMap<(OrientKey, CellOrdersKey, usize), usize> = HashMap::new();
         let mut rule_map: HashMap<(CellType, usize), usize> = HashMap::new();
         let mut unique_rules = Vec::new();
         let mut unique_keys = Vec::new();
         let mut cell_slots = Vec::with_capacity(mixed.n_cells());
         for ci in 0..mixed.n_cells() {
             let ct = mixed.cell_type(ci);
-            let key = (OrientKey::new(ct, hc_dm.cell_orientation(ci)), qdeg);
+            let ord = hc_dm.cell_orders(mixed, ci);
+            let ord_key = CellOrdersKey::new(ct, &ord);
+            let qdeg = (2 * (ord_key.max_order() as usize) + 2).min(16);
+            let okey = OrientKey::new(ct, hc_dm.cell_orientation(ci));
+            let key = (okey, ord_key, qdeg);
             let slot = *map.entry(key).or_insert_with(|| {
                 let rule_id = *rule_map.entry((ct, qdeg)).or_insert_with(|| {
                     let rid = unique_rules.len();
@@ -372,7 +415,7 @@ impl ModeMetricsHpEvaluator {
                     rid
                 });
                 let id = unique_keys.len();
-                unique_keys.push((key.0, rule_id));
+                unique_keys.push((okey, ord_key, rule_id));
                 id
             });
             cell_slots.push(slot);
@@ -384,9 +427,10 @@ impl ModeMetricsHpEvaluator {
                 (r.pts, r.w)
             });
         let tables: Vec<QuadHCurlTable> = femcore::par::chunk_map(unique_keys.len(), unique_keys.len() > 1, |i| {
-            let (okey, rule_id) = unique_keys[i];
+            let (okey, ord_key, rule_id) = unique_keys[i];
             let (pts, w) = rules[rule_id].clone();
             let orient = okey.orientation();
+            let ord = ord_key.orders();
             let ref_tab = RefHCurlTable::compute(okey.ct, &ord, &orient, &pts);
             QuadHCurlTable { pts, w, ref_tab }
         });
@@ -1506,7 +1550,23 @@ pub fn solve_cavity_hp(_mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Prob
     let is_real_solve = !has_complex_mat && use_real_periodic;
     let is_hermitian_bloch = !has_complex_mat && !use_real_periodic;
 
-    let ord_spec = HpOrderSpec::uniform(mixed, order);
+    let ord_spec = if !problem.cell_orders.is_empty() {
+        if problem.cell_orders.len() != mixed.n_cells() {
+            return Err(format!(
+                "cell_orders length {} does not match mesh cell count {}",
+                problem.cell_orders.len(),
+                mixed.n_cells()
+            ));
+        }
+        for (ci, &p) in problem.cell_orders.iter().enumerate() {
+            if !(1..=MAX_EMS_HP_ORDER).contains(&p) {
+                return Err(format!("cell {ci} order {p} is outside supported hp range 1..={MAX_EMS_HP_ORDER}"));
+            }
+        }
+        HpOrderSpec::from_cell_orders(mixed, problem.cell_orders.clone())
+    } else {
+        HpOrderSpec::uniform(mixed, order)
+    };
     let h1_dm = HpDofMap::with_vkey(mixed, HpSpace::H1, ord_spec.clone(), vkey.clone());
     let hc_dm = HpDofMap::with_vkey(mixed, HpSpace::HCurl, ord_spec, vkey.clone());
     let n = hc_dm.n_dofs;
@@ -1636,8 +1696,8 @@ pub fn solve_cavity_hp(_mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Prob
     drop(op);
 
     let (axes, left_handed) = axes_of_3d_periodic_mixed(&problem.periodic, mixed);
-    let sampler = P2HCurlSampler::new(mixed, &hc_dm, order);
-    let metrics_eval = ModeMetricsHpEvaluator::new(mixed, &hc_dm, order, &pml_cells);
+    let sampler = P2HCurlSampler::new(mixed, &hc_dm);
+    let metrics_eval = ModeMetricsHpEvaluator::new(mixed, &hc_dm, &pml_cells);
     let has_sheets = !problem.pec.is_empty();
     let p2_space = sampler.space;
     let stride = sampler.stride;
@@ -1997,7 +2057,7 @@ pub fn solve_cavity_hp(_mesh: &Mesh, mixed: &MixedDiscretisation, problem: &Prob
         space: HpFieldSpace::HCurl,
         order,
         n_comp: 1,
-        cell_orders: Vec::new(),
+        cell_orders: problem.cell_orders.clone(),
         vkey: if problem.periodic.is_empty() { Vec::new() } else { vkey },
         solutions: hp_solutions,
     };
@@ -2093,7 +2153,7 @@ mod tests {
         assert_eq!(hp.order, res.order);
         let dm = hp.reconstruct_dof_map(mixed);
         assert_eq!(hp.solutions.len(), res.solutions.len());
-        let sampler = P2HCurlSampler::new(mixed, &dm, res.order);
+        let sampler = P2HCurlSampler::new(mixed, &dm);
         for (j, (sol, hps)) in res.solutions.iter().zip(&hp.solutions).enumerate() {
             assert_eq!(hps.names, vec!["E"]);
             assert_eq!(hps.unit, "a.u.");
@@ -2622,5 +2682,37 @@ mod tests {
         let mut p_domega = Problem::new(Study::Cavity { n_modes: 1, f_search: 1e9 }, 3);
         p_domega.d_omega_eps.insert(1, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
         assert_eq!(check_ems_hp_problem(3, &p_domega).unwrap_err().code(), "unsupported");
+    }
+
+    #[test]
+    fn variable_order_hp_cavity_and_reconstruct_dof_map() {
+        let mut mesh = hex_box_mesh(5, 5, 5, 2.0, 2.0, 2.0);
+        let Mesh::D3(ref mut cm) = mesh else { panic!("expected 3D Hex mesh") };
+        // Assign domain 2 (dielectric) to the single central cell (2,2,2).
+        let center_idx = 2 * 25 + 2 * 5 + 2;
+        cm.label[center_idx] = 2;
+        let mixed = mesh.discretise_mixed().expect("discretise 5x5x5 hex");
+        let weights: Vec<f64> =
+            (0..mixed.n_cells()).map(|c| if mixed.cell_labels[c] == 2 { 12.1_f64.sqrt() } else { 1.0 }).collect();
+        let cell_orders = femcore::hp::compute_hp_edge_graded_orders(&mixed, 3, &weights);
+        assert_eq!(cell_orders.iter().filter(|&&p| p == 3).count(), 27);
+        assert_eq!(cell_orders.iter().filter(|&&p| p == 2).count(), 98);
+
+        let f_guess = C0 * 1.47 / (2.0 * PI);
+        let mut p = Problem::new(Study::Cavity { n_modes: 3, f_search: 0.9 * f_guess }, 3);
+        p.cell_orders = cell_orders.clone();
+        p.materials.domains.entry(1).or_default().insert("eps_r".into(), 1.0);
+        p.materials.domains.entry(2).or_default().insert("eps_r".into(), 12.1);
+
+        let res = solve_cavity_hp(&mesh, &mixed, &p).expect("variable-order hp cavity solve");
+        let hp = HpModalData::of(&res).expect("hp_modes payload");
+        assert_eq!(hp.cell_orders, cell_orders);
+        let dm = hp.reconstruct_dof_map(&mixed);
+        assert_eq!(dm.n_dofs, res.dofs);
+        assert_eq!(res.solutions.len(), 3);
+        let f0 = res.solutions[0].eigenvalue.unwrap()[0];
+        let k0 = 2.0 * PI * f0 / C0;
+        assert!(k0 > 1.0 && k0 < 2.5, "unexpected fundamental k0={k0}");
+        verify_hp_modal_p2_parity(&res, &mixed);
     }
 }

@@ -1127,6 +1127,20 @@ pub fn extrude_cell_mesh_3d_ho(
     axis: Axis,
     ev_labels: Option<(&Evaluated, &LabelMap)>,
 ) -> Result<(CellMesh<3>, HighOrderCurveReport), String> {
+    extrude_cell_mesh_3d_ho_with_grading(m2, layers, sweep_start, axis, ev_labels, false)
+}
+
+/// Same as [`extrude_cell_mesh_3d_ho`], optionally applying geometric interface slab grading
+/// ([`crate::meshing::edge_grade::graded_sweep_layer_coords`]) along the sweep axis when
+/// `edge_grading` is `true`.
+pub fn extrude_cell_mesh_3d_ho_with_grading(
+    m2: &CellMesh<2>,
+    layers: &[RemappedLayer],
+    sweep_start: f64,
+    axis: Axis,
+    ev_labels: Option<(&Evaluated, &LabelMap)>,
+    edge_grading: bool,
+) -> Result<(CellMesh<3>, HighOrderCurveReport), String> {
     if m2.n_cells() == 0 {
         return Err("cannot extrude an empty 2D CellMesh".into());
     }
@@ -1151,15 +1165,27 @@ pub fn extrude_cell_mesh_3d_ho(
         .map_err(|_| "extrusion slab count exceeds usize".to_string())?;
     let _ = checked_extrusion_counts(m2.n_cells(), n2, total_slabs, max_tets)?;
 
-    let mut sweep_planes = Vec::with_capacity(total_slabs + 1);
-    sweep_planes.push(sweep_start);
     let mut layer_of_slab = Vec::with_capacity(total_slabs);
-    for (li, (l, _)) in layers.iter().enumerate() {
-        for _ in 0..l.n {
-            sweep_planes.push(*sweep_planes.last().unwrap() + l.thickness / l.n as f64);
-            layer_of_slab.push(li);
+    let sweep_planes = if edge_grading {
+        for (li, (l, _)) in layers.iter().enumerate() {
+            layer_of_slab.extend(std::iter::repeat_n(li, l.n));
         }
-    }
+        crate::meshing::edge_grade::graded_sweep_layer_coords(
+            layers,
+            sweep_start,
+            crate::meshing::edge_grade::DEFAULT_EDGE_GRADE_SIGMA,
+        )
+    } else {
+        let mut sp = Vec::with_capacity(total_slabs + 1);
+        sp.push(sweep_start);
+        for (li, (l, _)) in layers.iter().enumerate() {
+            for _ in 0..l.n {
+                sp.push(*sp.last().unwrap() + l.thickness / l.n as f64);
+                layer_of_slab.push(li);
+            }
+        }
+        sp
+    };
     let nslab = sweep_planes.len() - 1;
     let mut cm3 = CellMesh::<3>::new();
     cm3.points.reserve((nslab + 1) * n2);

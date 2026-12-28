@@ -1575,6 +1575,9 @@
             "null"
           ]
         },
+        "edge_grading": {
+          "type": "boolean"
+        },
         "exclude_domains": {
           "items": {
             "type": "string"

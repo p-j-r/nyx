@@ -116,6 +116,9 @@ pub struct MeshSettings {
     /// 3D sheet stack (`sheet3d`): radical Morrison-Lewis corner grading toward sharp 2D sheet corners (default `false`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub corner_grading: bool,
+    /// 2D-to-3D swept meshes: geometric edge/interface slab grading with variable-order `hp` material+halo orders for `order >= 3` `ems::cavity` solves (default `false`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_grading: bool,
     /// target discretization tolerance used to certify error bounds (e.g. Prager–Synge `flux_bounds`) when no `convergence_check` ran
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_tol: Option<f64>,
@@ -186,6 +189,7 @@ impl Default for MeshSettings {
             singular_edges: None,
             quarter_point_xi: None,
             corner_grading: false,
+            edge_grading: false,
             target_tol: None,
             adapt_passes: None,
             adapt_rel_tol: None,

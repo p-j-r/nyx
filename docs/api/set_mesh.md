@@ -22,6 +22,7 @@ Give only what changes. `adapt_scale`, `adapt_grade`, `adapt_max_cells`, `gap_ce
 | `corner_grading` | true or false | no |  | 3D sheet stack: radical Morrison-Lewis corner grading toward sharp 2D sheet corners, default false |
 | `curved` | true or false | no |  | curved (quadratic or high-order isoparametric) geometry for 2D curved arcs, 2D-to-3D swept cross-sections, 3D curved surfaces (ems::cavity, dfs, sheet3d), and fitted sheet arc rims, default false |
 | `dz_min` | number or null | no |  | 3D sheet stack: floor on initial vertical z-slab thickness near sheet planes in metres; null disables the floor |
+| `edge_grading` | true or false | no |  | 2D-to-3D swept meshes: geometric interface slab grading (conformal graded Quad/Hex on axis-aligned rectilinear multi-region cross-sections, corner-graded Tri/Prism fallback otherwise) paired with material+halo variable-order hp refinement for order >= 3 ems::cavity solves, default false |
 | `exclude_domains` | list of text or null | no |  | regions explicitly excluded from active_domains without triggering unintentional_inactive_hole; null clears |
 | `first_layer` | number or null | no |  | 3D boundary-layer inflation: global first prism layer thickness in metres (> 0); null defaults to h / 20 when boundary_layers is set |
 | `gap_cells` | number or null | no |  | 3D sheet stack: target minimum number of 2D triangles across narrow coplanar gaps between conductor sheets (positive number, e.g. 2.5); null disables automatic gap clamping |

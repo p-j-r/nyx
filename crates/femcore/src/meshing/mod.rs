@@ -18,6 +18,7 @@ pub mod cdt3d;
 pub mod curve2;
 pub mod curve3;
 pub mod curve_ho;
+pub mod edge_grade;
 pub mod geomdrive;
 pub mod geomdrive3;
 pub mod import_plc;

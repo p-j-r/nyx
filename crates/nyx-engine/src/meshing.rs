@@ -1507,6 +1507,48 @@ impl FemcoreMesher {
         if let Some(layers) = &s.sweep {
             let sweep_axis = s.resolved_sweep_axis();
             let ls = resolve_sweep_layers(layers, &labels)?;
+            if s.edge_grading {
+                let Mesh::D2(cm2) = &mesh else {
+                    return Err(Error::Invalid("2D sweep requires a 2D mesh".into()));
+                };
+                let graded_2d = femcore::meshing::edge_grade::build_graded_rectilinear_quad_mesh_2d(
+                    &eval,
+                    &labels,
+                    s.h,
+                    femcore::meshing::edge_grade::DEFAULT_EDGE_GRADE_SIGMA,
+                );
+                let cm2_graded = match graded_2d {
+                    Some(q) => q,
+                    None => femcore::meshing::edge_grade::grade_tri_mesh_2d_corners(
+                        cm2,
+                        std::sync::Arc::clone(&eval),
+                        &labels,
+                        s.h,
+                        femcore::meshing::edge_grade::DEFAULT_EDGE_GRADE_SIGMA,
+                        s.curved,
+                        s.geom_order.unwrap_or(if s.curved { 2 } else { 1 }),
+                    )
+                    .map_err(mesh_error)?,
+                };
+                let (cm3, ho_rep) = femcore::meshing::curve_ho::extrude_cell_mesh_3d_ho_with_grading(
+                    &cm2_graded,
+                    &ls,
+                    0.0,
+                    sweep_axis,
+                    Some((&eval, &labels)),
+                    true,
+                )
+                .map_err(mesh_error)?;
+                let swept_model = MeshedModel::from_exchange_swept(Mesh::D3(cm3), eval, labels, Some(sweep_axis))?;
+                let swept_report = update_report_for_2d_sweep(
+                    report,
+                    swept_model.mesh().as_ref(),
+                    &swept_model.labels,
+                    &swept_model.eval,
+                    Some(&ho_rep),
+                );
+                return Ok(swept_model.with_report(swept_report));
+            }
             if s.curved && s.geom_order.is_some_and(|g| g >= 3) {
                 let Mesh::D2(cm2) = &mesh else {
                     return Err(Error::Invalid("2D sweep requires a 2D mesh".into()));

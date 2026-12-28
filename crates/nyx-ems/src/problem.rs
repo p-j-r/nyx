@@ -1314,8 +1314,10 @@ pub enum EmeModeSelection {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Problem {
-    /// element order, 1 or 2
+    /// element order, 1 or 2 (up to 8 for high-order 3D `cavity`)
     pub order: usize,
+    /// Optional per-cell polynomial orders for variable-order `hp` 3D `cavity` (`empty` = uniform `order`).
+    pub cell_orders: Vec<u8>,
     pub study: Study,
     /// `eps_r` and `mu_r` per domain (scalars, or crystal tensors in `aniso`), absorbing layers in `pml`
     pub materials: Materials,
@@ -1430,6 +1432,7 @@ impl Problem {
     pub fn new(study: Study, order: usize) -> Problem {
         Problem {
             order,
+            cell_orders: vec![],
             study,
             materials: Materials::default(),
             periodic: vec![],
@@ -5135,6 +5138,7 @@ pub fn decode(spec: &ProblemSpec, ctx: &Ctx) -> Result<Problem, Error> {
     radiation.dedup();
     Ok(Problem {
         order: spec.order as usize,
+        cell_orders: vec![],
         study,
         materials,
         periodic,

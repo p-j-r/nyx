@@ -38,6 +38,7 @@ mod geomdesc;
 mod h5;
 mod hp_phase3_mechanics_gate;
 mod hp_phase4_optics_gate;
+mod hp_phase5_edge_grading_gate;
 mod import_gds;
 mod import_plc;
 mod jobs;
