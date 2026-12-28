@@ -19,6 +19,7 @@ use crate::mesh::mixed::{
 
 pub mod assemble;
 pub mod dofmap;
+pub mod geom;
 pub mod h1;
 pub mod hcurl;
 pub mod poly;
@@ -77,6 +78,31 @@ impl CellOrientation {
             edge_signs: [1; 12],
             tri_perms: [0; 4],
             quad_dihedrals: [0; 6],
+        }
+    }
+
+    /// Computes canonical entity orientations for a cell from its raw vertex IDs (`vkey[v] = v`).
+    pub fn from_cell_vertices(ct: CellType, vs: &[u32]) -> Self {
+        let mut edge_signs = [1i8; 12];
+        for (idx, &(la, lb)) in cell_local_edges(ct).iter().enumerate() {
+            edge_signs[idx] = if vs[la] < vs[lb] { 1 } else { -1 };
+        }
+
+        let mut tri_perms = [0u8; 4];
+        for (idx, lf) in cell_local_tri_faces(ct).iter().enumerate() {
+            tri_perms[idx] = d3_perm_for_keys([vs[lf[0]], vs[lf[1]], vs[lf[2]]]);
+        }
+
+        let mut quad_dihedrals = [0u8; 6];
+        for (idx, lq) in cell_local_quad_faces(ct).iter().enumerate() {
+            quad_dihedrals[idx] =
+                d4_dihedral_for_keys([vs[lq[0]], vs[lq[1]], vs[lq[2]], vs[lq[3]]]);
+        }
+
+        Self {
+            edge_signs,
+            tri_perms,
+            quad_dihedrals,
         }
     }
 

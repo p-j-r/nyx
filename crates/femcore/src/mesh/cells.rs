@@ -140,6 +140,177 @@ impl CellType {
     }
 }
 
+/// Canonical arbitrary-order (`p > 2`) curved geometry nodes attached to topological entities
+/// of a [`CellMesh<D>`], sorted and deduplicated by canonical entity key (`ADR 11`).
+///
+/// Node ordering on each entity matches `femcore::hp::geom`:
+/// - `edge_nodes`: sorted vertex pair `[a, b]` (`a < b`), `order - 1` interior GLL nodes along `a -> b`.
+/// - `tri_face_nodes`: sorted triple `[a, b, c]` (`a < b < c`), `(order - 1)(order - 2) / 2`
+///   Blyth–Pozrikidis GLL-barycentric interior nodes.
+/// - `quad_face_nodes`: [`canonical_quad_face`] `[q0, q1, q2, q3]`, `(order - 1)^2` tensor-product
+///   interior GLL nodes (`i` outer, `j` inner, `(0,0)=q0, (1,0)=q1, (1,1)=q2, (0,1)=q3`).
+/// - `cell_nodes`: cell index `c`, interior nodes in `cell_interior_ref_nodes(types[c], order)` order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HighOrderGeom<const D: usize> {
+    pub max_order: u8,
+    pub edge_nodes: Vec<([u32; 2], u8, Vec<[f64; D]>)>,
+    pub tri_face_nodes: Vec<([u32; 3], u8, Vec<[f64; D]>)>,
+    pub quad_face_nodes: Vec<([u32; 4], u8, Vec<[f64; D]>)>,
+    pub cell_nodes: Vec<(u32, u8, Vec<[f64; D]>)>,
+}
+
+/// Canonical sorted vertex triple `[a, b, c]` (`a <= b <= c`).
+#[inline]
+pub fn sorted_tri_key(mut t: [u32; 3]) -> [u32; 3] {
+    if t[0] > t[1] {
+        t.swap(0, 1);
+    }
+    if t[1] > t[2] {
+        t.swap(1, 2);
+    }
+    if t[0] > t[1] {
+        t.swap(0, 1);
+    }
+    t
+}
+
+impl<const D: usize> HighOrderGeom<D> {
+    /// Returns `true` when no high-order entity nodes are stored.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.edge_nodes.is_empty()
+            && self.tri_face_nodes.is_empty()
+            && self.quad_face_nodes.is_empty()
+            && self.cell_nodes.is_empty()
+    }
+
+    /// Canonicalizes keys, sorts stably, deduplicates (keeping last duplicate), and recomputes
+    /// `max_order` across all stored entities.
+    pub fn canonicalize(&mut self) {
+        let mut edges: Vec<_> = std::mem::take(&mut self.edge_nodes)
+            .into_iter()
+            .map(|([a, b], o, pts)| ([a.min(b), a.max(b)], o, pts))
+            .collect();
+        edges.sort_by_key(|e| e.0);
+        let mut e_out: Vec<([u32; 2], u8, Vec<[f64; D]>)> = Vec::with_capacity(edges.len());
+        for e in edges {
+            match e_out.last_mut() {
+                Some(l) if l.0 == e.0 => *l = e,
+                _ => e_out.push(e),
+            }
+        }
+        self.edge_nodes = e_out;
+
+        let mut tris: Vec<_> = std::mem::take(&mut self.tri_face_nodes)
+            .into_iter()
+            .map(|(t, o, pts)| (sorted_tri_key(t), o, pts))
+            .collect();
+        tris.sort_by_key(|e| e.0);
+        let mut t_out: Vec<([u32; 3], u8, Vec<[f64; D]>)> = Vec::with_capacity(tris.len());
+        for t in tris {
+            match t_out.last_mut() {
+                Some(l) if l.0 == t.0 => *l = t,
+                _ => t_out.push(t),
+            }
+        }
+        self.tri_face_nodes = t_out;
+
+        let mut quads: Vec<_> = std::mem::take(&mut self.quad_face_nodes)
+            .into_iter()
+            .map(|(q, o, pts)| (canonical_quad_face(q), o, pts))
+            .collect();
+        quads.sort_by_key(|e| e.0);
+        let mut q_out: Vec<([u32; 4], u8, Vec<[f64; D]>)> = Vec::with_capacity(quads.len());
+        for q in quads {
+            match q_out.last_mut() {
+                Some(l) if l.0 == q.0 => *l = q,
+                _ => q_out.push(q),
+            }
+        }
+        self.quad_face_nodes = q_out;
+
+        let mut cells = std::mem::take(&mut self.cell_nodes);
+        cells.sort_by_key(|e| e.0);
+        let mut c_out: Vec<(u32, u8, Vec<[f64; D]>)> = Vec::with_capacity(cells.len());
+        for c in cells {
+            match c_out.last_mut() {
+                Some(l) if l.0 == c.0 => *l = c,
+                _ => c_out.push(c),
+            }
+        }
+        self.cell_nodes = c_out;
+
+        self.recompute_max_order();
+    }
+
+    /// Recomputes `max_order` strictly from the currently stored entity entries (`0` if empty).
+    pub fn recompute_max_order(&mut self) {
+        let mut m = 0u8;
+        for (_, o, _) in &self.edge_nodes {
+            m = m.max(*o);
+        }
+        for (_, o, _) in &self.tri_face_nodes {
+            m = m.max(*o);
+        }
+        for (_, o, _) in &self.quad_face_nodes {
+            m = m.max(*o);
+        }
+        for (_, o, _) in &self.cell_nodes {
+            m = m.max(*o);
+        }
+        self.max_order = m;
+    }
+
+    /// Looks up `(order, interior_nodes)` for edge `a`-`b`.
+    #[inline]
+    pub fn edge_node(&self, a: u32, b: u32) -> Option<(u8, &[[f64; D]])> {
+        let key = [a.min(b), a.max(b)];
+        self.edge_nodes
+            .binary_search_by_key(&key, |e| e.0)
+            .ok()
+            .map(|i| (self.edge_nodes[i].1, self.edge_nodes[i].2.as_slice()))
+    }
+
+    /// Looks up `(order, interior_nodes)` for triangular face `t`.
+    #[inline]
+    pub fn tri_face_node(&self, t: [u32; 3]) -> Option<(u8, &[[f64; D]])> {
+        let key = sorted_tri_key(t);
+        self.tri_face_nodes
+            .binary_search_by_key(&key, |e| e.0)
+            .ok()
+            .map(|i| {
+                (
+                    self.tri_face_nodes[i].1,
+                    self.tri_face_nodes[i].2.as_slice(),
+                )
+            })
+    }
+
+    /// Looks up `(order, interior_nodes)` for quadrilateral face `q` (cyclic vertex order).
+    #[inline]
+    pub fn quad_face_node(&self, q: [u32; 4]) -> Option<(u8, &[[f64; D]])> {
+        let key = canonical_quad_face(q);
+        self.quad_face_nodes
+            .binary_search_by_key(&key, |e| e.0)
+            .ok()
+            .map(|i| {
+                (
+                    self.quad_face_nodes[i].1,
+                    self.quad_face_nodes[i].2.as_slice(),
+                )
+            })
+    }
+
+    /// Looks up `(order, interior_nodes)` for cell `c`.
+    #[inline]
+    pub fn cell_node(&self, c: u32) -> Option<(u8, &[[f64; D]])> {
+        self.cell_nodes
+            .binary_search_by_key(&c, |e| e.0)
+            .ok()
+            .map(|i| (self.cell_nodes[i].1, self.cell_nodes[i].2.as_slice()))
+    }
+}
+
 /// Mixed-cell mesh in `D` dimensions.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CellMesh<const D: usize> {
@@ -168,6 +339,8 @@ pub struct CellMesh<const D: usize> {
     pub quad_face_nodes: Vec<([u32; 4], [f64; D])>,
     /// Barsoum quarter-point singularity edges (`AF-2`), given as sorted vertex pairs `[a, b]` (`a < b`), sorted by pair.
     pub qp_edges: Vec<[u32; 2]>,
+    /// Optional arbitrary-order (`p > 2`) curved geometry nodes (`None` for straight and quadratic meshes).
+    pub ho_geom: Option<HighOrderGeom<D>>,
 }
 
 /// Canonical cyclic key of a quadrilateral `[q0, q1, q2, q3]`: starts at the smallest vertex id
@@ -308,13 +481,60 @@ impl<const D: usize> CellMesh<D> {
             .map(|i| self.quad_face_nodes[i].1)
     }
 
-    /// Drops the curved edges and quad-face centers that do not belong to any cell (after the connectivity changed). Never adds one.
+    /// Sets arbitrary-order (`p > 2`) curved geometry nodes canonically (`None` when empty).
+    pub fn set_ho_geom(&mut self, mut ho: HighOrderGeom<D>) {
+        ho.canonicalize();
+        self.ho_geom = if ho.is_empty() { None } else { Some(ho) };
+    }
+
+    /// Reference to optional high-order curved geometry storage.
+    #[inline]
+    pub fn ho_geom(&self) -> Option<&HighOrderGeom<D>> {
+        self.ho_geom.as_ref()
+    }
+
+    /// Returns `true` when non-empty high-order (`p > 2`) geometry nodes are attached.
+    #[inline]
+    pub fn has_high_order_geom(&self) -> bool {
+        self.ho_geom.as_ref().is_some_and(|h| !h.is_empty())
+    }
+
+    /// Maximum geometric polynomial order carried by this mesh (`1` straight, `2` quadratic, or `ho_geom.max_order`).
+    #[inline]
+    pub fn geom_order(&self) -> u8 {
+        let base = if !self.edge_nodes.is_empty() || !self.quad_face_nodes.is_empty() {
+            2u8
+        } else {
+            1u8
+        };
+        match self.ho_geom.as_ref().filter(|h| !h.is_empty()) {
+            Some(ho) => base.max(ho.max_order),
+            None => base,
+        }
+    }
+
+    /// Drops the curved edges, quad-face centers, and stale high-order geometry entities that do not
+    /// belong to any cell (after the connectivity changed). Never adds one.
     pub fn retain_existing_edge_nodes(&mut self) {
-        if self.edge_nodes.is_empty() && self.qp_edges.is_empty() && self.quad_face_nodes.is_empty()
+        let has_ho = self.ho_geom.as_ref().is_some_and(|h| !h.is_empty());
+        if self.edge_nodes.is_empty()
+            && self.qp_edges.is_empty()
+            && self.quad_face_nodes.is_empty()
+            && !has_ho
         {
             return;
         }
+        let need_quads = !self.quad_face_nodes.is_empty()
+            || self
+                .ho_geom
+                .as_ref()
+                .is_some_and(|h| !h.quad_face_nodes.is_empty());
+        let need_tris = self
+            .ho_geom
+            .as_ref()
+            .is_some_and(|h| !h.tri_face_nodes.is_empty());
         let mut exist: std::collections::HashSet<[u32; 2]> = std::collections::HashSet::new();
+        let mut exist_tris: std::collections::HashSet<[u32; 3]> = std::collections::HashSet::new();
         let mut exist_quads: std::collections::HashSet<[u32; 4]> = std::collections::HashSet::new();
         for c in 0..self.n_cells() {
             let vs = self.cell(c);
@@ -351,7 +571,22 @@ impl<const D: usize> CellMesh<D> {
             for &(i, j) in pairs {
                 exist.insert([vs[i].min(vs[j]), vs[i].max(vs[j])]);
             }
-            if !self.quad_face_nodes.is_empty() {
+            if need_tris {
+                if self.types[c] == CellType::Tri {
+                    exist_tris.insert(sorted_tri_key([vs[0], vs[1], vs[2]]));
+                } else {
+                    for f in self.types[c].faces() {
+                        if f.len() == 3 {
+                            exist_tris.insert(sorted_tri_key([
+                                vs[f[0] as usize],
+                                vs[f[1] as usize],
+                                vs[f[2] as usize],
+                            ]));
+                        }
+                    }
+                }
+            }
+            if need_quads {
                 if self.types[c] == CellType::Quad {
                     exist_quads.insert(canonical_quad_face([vs[0], vs[1], vs[2], vs[3]]));
                 } else {
@@ -371,6 +606,17 @@ impl<const D: usize> CellMesh<D> {
         self.edge_nodes.retain(|e| exist.contains(&e.0));
         self.qp_edges.retain(|e| exist.contains(e));
         self.quad_face_nodes.retain(|q| exist_quads.contains(&q.0));
+        let nc = self.n_cells();
+        if let Some(ref mut ho) = self.ho_geom {
+            ho.edge_nodes.retain(|e| exist.contains(&e.0));
+            ho.tri_face_nodes.retain(|t| exist_tris.contains(&t.0));
+            ho.quad_face_nodes.retain(|q| exist_quads.contains(&q.0));
+            ho.cell_nodes.retain(|c| (c.0 as usize) < nc);
+            ho.recompute_max_order();
+            if ho.is_empty() {
+                self.ho_geom = None;
+            }
+        }
     }
 
     /// Number of cells of each shape.
@@ -884,6 +1130,67 @@ pub fn canonical_mixed_mesh_digest<const D: usize>(mesh: &CellMesh<D>) -> [u8; 3
         h.update(&e[1].to_le_bytes());
     }
 
+    // Only include `ho_geom` when present and non-empty so all `p = 1` / `p = 2` hashes stay bit-identical.
+    if let Some(ref ho) = mesh.ho_geom {
+        if !ho.is_empty() {
+            h.update(b"ho-geom-v1\0");
+            h.update(&[ho.max_order]);
+
+            h.update(&(ho.edge_nodes.len() as u64).to_le_bytes());
+            for (e, ord, pts) in &ho.edge_nodes {
+                h.update(&e[0].to_le_bytes());
+                h.update(&e[1].to_le_bytes());
+                h.update(&[*ord]);
+                h.update(&(pts.len() as u64).to_le_bytes());
+                for p in pts {
+                    for &c in p {
+                        h.update(&c.to_bits().to_le_bytes());
+                    }
+                }
+            }
+
+            h.update(&(ho.tri_face_nodes.len() as u64).to_le_bytes());
+            for (t, ord, pts) in &ho.tri_face_nodes {
+                for &v in t {
+                    h.update(&v.to_le_bytes());
+                }
+                h.update(&[*ord]);
+                h.update(&(pts.len() as u64).to_le_bytes());
+                for p in pts {
+                    for &c in p {
+                        h.update(&c.to_bits().to_le_bytes());
+                    }
+                }
+            }
+
+            h.update(&(ho.quad_face_nodes.len() as u64).to_le_bytes());
+            for (q, ord, pts) in &ho.quad_face_nodes {
+                for &v in q {
+                    h.update(&v.to_le_bytes());
+                }
+                h.update(&[*ord]);
+                h.update(&(pts.len() as u64).to_le_bytes());
+                for p in pts {
+                    for &c in p {
+                        h.update(&c.to_bits().to_le_bytes());
+                    }
+                }
+            }
+
+            h.update(&(ho.cell_nodes.len() as u64).to_le_bytes());
+            for (cid, ord, pts) in &ho.cell_nodes {
+                h.update(&cid.to_le_bytes());
+                h.update(&[*ord]);
+                h.update(&(pts.len() as u64).to_le_bytes());
+                for p in pts {
+                    for &c in p {
+                        h.update(&c.to_bits().to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+
     h.finalize()
 }
 
@@ -1056,5 +1363,33 @@ mod tests {
         let mut m1 = m.clone();
         m1.points[0][0] = f64::from_bits(m1.points[0][0].to_bits() ^ 1);
         assert_ne!(d0, canonical_mixed_mesh_digest(&m1));
+
+        // Empty `Some(HighOrderGeom)` preserves legacy `p = 1` / `p = 2` digest identically.
+        let mut m_empty_ho = m.clone();
+        m_empty_ho.ho_geom = Some(HighOrderGeom::default());
+        assert_eq!(d0, canonical_mixed_mesh_digest(&m_empty_ho));
+        assert_eq!(m.geom_order(), 1);
+
+        // Non-empty `ho_geom` updates digest, `geom_order()`, and is pruned by `retain_existing_edge_nodes`.
+        let mut ho = HighOrderGeom::<3>::default();
+        ho.edge_nodes
+            .push(([1, 0], 3, vec![[0.25, 0.01, 0.0], [0.75, -0.01, 0.0]]));
+        ho.edge_nodes.push(([99, 100], 4, vec![[0.0; 3]; 3])); // stale edge
+        ho.tri_face_nodes.push(([0, 1, 99], 3, vec![[0.0; 3]])); // stale tri
+        ho.quad_face_nodes
+            .push(([0, 1, 2, 3], 3, vec![[0.25, 0.25, 0.0]; 4]));
+        ho.cell_nodes.push((5, 3, vec![[0.5; 3]; 8])); // stale cell
+        m.set_ho_geom(ho);
+        assert_eq!(m.geom_order(), 4);
+        assert!(m.has_high_order_geom());
+        assert_ne!(d0, canonical_mixed_mesh_digest(&m));
+        m.retain_existing_edge_nodes();
+        assert_eq!(m.geom_order(), 3);
+        let ho_after = m.ho_geom().unwrap();
+        assert_eq!(ho_after.edge_nodes.len(), 1);
+        assert_eq!(ho_after.edge_nodes[0].0, [0, 1]);
+        assert!(ho_after.tri_face_nodes.is_empty());
+        assert_eq!(ho_after.quad_face_nodes.len(), 1);
+        assert!(ho_after.cell_nodes.is_empty());
     }
 }

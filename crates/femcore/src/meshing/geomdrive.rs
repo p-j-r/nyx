@@ -34,6 +34,8 @@ pub struct GeomMeshOpts {
     pub min_angle_deg: f64,
     /// 3D: give the cells on a curved surface quadratic (isoparametric) geometry (ADR 82). Off by default: straight-sided cells (ADR 18).
     pub curved: bool,
+    /// Optional high-order geometric polynomial order (`p >= 3` up to `MAX_HP_ORDER = 8`); `None` or `<= 2` uses legacy quadratic curving when `curved = true`.
+    pub geom_order: Option<u8>,
     /// 3D sheet mesher: automatic coplanar gap proximity sizing (`d_gap / gap_cells`); off by default (`None`).
     pub gap_cells: Option<f64>,
     /// 3D sheet mesher: conforming pure-tetrahedral vertical coarsening away from sheet planes; off by default (`false`).
@@ -71,6 +73,7 @@ impl GeomMeshOpts {
             max_dev: None,
             min_angle_deg: 25.0,
             curved: false,
+            geom_order: None,
             gap_cells: None,
             z_coarsen: false,
             max_cells: None,

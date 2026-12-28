@@ -45,6 +45,15 @@
         "null"
       ]
     },
+    "geom_order": {
+      "description": "optional high-order curved geometry polynomial order (1..=8; absent uses quadratic p = 2 when curved = true)",
+      "maximum": 8,
+      "minimum": 1,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "growth_ratio": {
       "description": "3D boundary-layer prism inflation: geometric growth ratio (>= 1.0) between consecutive layers (default 1.2)",
       "minimum": 1.0,

@@ -1058,7 +1058,7 @@ fn sync_periodic_edge_nodes(
     }
 }
 
-fn periodic_edge_parent_map_from_facets(
+pub(crate) fn periodic_edge_parent_map_from_facets(
     pos: &(dyn Fn(u32) -> [f64; 3] + Sync),
     facets: &[[u32; 3]],
     facet_labels: &[i32],
@@ -1321,7 +1321,7 @@ pub(crate) fn periodic_pairs_from_eval(
 /// `Complex3::surface_of(fid)` when `c3` carries an analytic curve/surface for the edge (`F2.3`).
 /// Returns `Some(Some(q))` when `c3` yields a curved midpoint, `Some(None)` when `c3` proves the
 /// edge lies on a straight crease or planar face, and `None` when callers should fall back to `Domain3`.
-fn project_edge_from_complex3(
+pub(crate) fn project_edge_from_complex3(
     c3: &geom::complex::Complex3,
     labels: Option<&geom::labels::LabelMap>,
     inc_labels: &[i32],
@@ -1583,6 +1583,7 @@ fn mixed_cell_cert_with_edges(
         geom_space,
         curved: true,
         nodes,
+        ho: None,
     };
     let mut eval_pts = lagrange_ref_nodes(ct, LagrangeSpace::Order2Tensor);
     let qrule = quad_rule_mixed(ct, 4);

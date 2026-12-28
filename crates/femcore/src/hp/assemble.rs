@@ -126,8 +126,14 @@ struct QuadKey {
 }
 
 #[inline]
-fn quad_degree_for(max_order: usize, curved: bool) -> usize {
-    2 * max_order + if curved { 6 } else { 2 }
+fn quad_degree_for(max_order: usize, geom_order: usize) -> usize {
+    if geom_order <= 1 {
+        2 * max_order + 2
+    } else if geom_order == 2 {
+        2 * max_order + 6
+    } else {
+        (2 * max_order + 2 * geom_order + 2).max(2 * max_order + 6)
+    }
 }
 
 #[inline]
@@ -243,7 +249,7 @@ impl H1RefBlocks {
         };
         let n_pairs = pairs.len();
         let nn = nloc * nloc;
-        let q_deg = quad_degree_for(key.max_order(), false);
+        let q_deg = quad_degree_for(key.max_order(), 1);
         let rule = hp_quad_rule(key.ct, q_deg);
 
         let mut m_ref = vec![0.0; nn];
@@ -345,7 +351,7 @@ impl HCurlRefBlocks3D {
         let orient = key.orientation();
         let nloc = hcurl_entity_counts(key.ct, &ord).total;
         let nn = nloc * nloc;
-        let q_deg = quad_degree_for(key.max_order(), false);
+        let q_deg = quad_degree_for(key.max_order(), 1);
         let rule = hp_quad_rule(key.ct, q_deg);
 
         let mut m_blocks = vec![0.0; 6 * nn];
@@ -466,7 +472,7 @@ fn plan_cell_caches(
             });
             slots.push(CellSlot::Affine(idx));
         } else {
-            let q_deg = quad_degree_for(ref_key.max_order(), iso.curved);
+            let q_deg = quad_degree_for(ref_key.max_order(), iso.geom_order());
             let qk = QuadKey { ref_key, q_deg };
             let idx = *quad_map.entry(qk).or_insert_with(|| {
                 let id = quad_keys.len();
@@ -1270,7 +1276,10 @@ mod tests {
             let dofs = dof_map.cell_dofs(c);
             let nloc = dofs.len();
             let rk = RefKey::new(iso.cell_type, &ord, orient);
-            let rule = hp_quad_rule(iso.cell_type, quad_degree_for(rk.max_order(), iso.curved));
+            let rule = hp_quad_rule(
+                iso.cell_type,
+                quad_degree_for(rk.max_order(), iso.geom_order()),
+            );
             let mut val = vec![0.0; nloc];
             let mut grad = vec![[0.0; 3]; nloc];
             let mut ke = vec![0.0; nloc * nloc];
@@ -1318,7 +1327,10 @@ mod tests {
                 el_dofs.push(3 * d + 2);
             }
             let rk = RefKey::new(iso.cell_type, &ord, orient);
-            let rule = hp_quad_rule(iso.cell_type, quad_degree_for(rk.max_order(), iso.curved));
+            let rule = hp_quad_rule(
+                iso.cell_type,
+                quad_degree_for(rk.max_order(), iso.geom_order()),
+            );
             let mut val = vec![0.0; nloc];
             let mut grad = vec![[0.0; 3]; nloc];
             let mut ke = vec![0.0; nd * nd];
@@ -1386,7 +1398,10 @@ mod tests {
             let dofs = dof_map.cell_dofs(c);
             let nloc = dofs.len();
             let rk = RefKey::new(iso.cell_type, &ord, orient);
-            let rule = hp_quad_rule(iso.cell_type, quad_degree_for(rk.max_order(), iso.curved));
+            let rule = hp_quad_rule(
+                iso.cell_type,
+                quad_degree_for(rk.max_order(), iso.geom_order()),
+            );
             let mut val = vec![[0.0; 3]; nloc];
             let mut curl = vec![[0.0; 3]; nloc];
             let mut se = vec![0.0; nloc * nloc];

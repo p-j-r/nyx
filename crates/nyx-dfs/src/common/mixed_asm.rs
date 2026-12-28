@@ -40,6 +40,7 @@ pub(crate) fn validate_curved_tets_mixed(mesh: &MixedDiscretisation) -> Result<(
             geom_space: LagrangeSpace::Order1,
             curved: false,
             nodes: iso.nodes[..4].to_vec(),
+            ho: None,
         };
         let det_straight = straight.eval_into(&[0.25, 0.25, 0.25], &mut sn, &mut sdn).det;
         if !(det_straight.is_finite() && det_straight.abs() > 1e-300) {

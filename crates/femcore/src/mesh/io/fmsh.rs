@@ -33,11 +33,17 @@
 //! indices, labels, cell types and structured coordinates compress much better. Nothing is lossy.
 
 use super::entropy::{self, Model};
-use crate::mesh::cells::{CellMesh, CellType};
+use crate::hp::geom::{
+    cell_interior_node_count, edge_interior_node_count, quad_face_interior_node_count,
+    tri_face_interior_node_count,
+};
+use crate::hp::MAX_HP_ORDER;
+use crate::mesh::cells::{sorted_tri_key, CellMesh, CellType, HighOrderGeom};
 
 const MAGIC: &[u8; 4] = b"FMSH";
 const VERSION_V2: u8 = 2;
 const VERSION_V3: u8 = 3;
+const VERSION_V4: u8 = 4;
 
 /// Hard upper bound on a single decompressed block (`512 MiB`) to prevent OOM DoS on crafted inputs.
 const MAX_BLOCK_RAW_BYTES: usize = 512 * 1024 * 1024;
@@ -496,14 +502,21 @@ pub fn encode<const D: usize>(m: &CellMesh<D>) -> Vec<u8> {
     encode_steps(m, &[])
 }
 
-/// Encode a mesh with result steps. Uses v2 for straight meshes and v3 when `edge_nodes`,
-/// `qp_edges`, or `quad_face_nodes` are present. Panics if a field's length does not match its location.
+/// Encode a mesh with result steps. Uses v2 for straight meshes, v3 when order-2 curved metadata
+/// (`edge_nodes`, `qp_edges`, or `quad_face_nodes`) is present, and v4 when non-empty `ho_geom`
+/// (`p > 2`) is present. Panics if a field's length does not match its location.
 pub fn encode_steps<const D: usize>(m: &CellMesh<D>, steps: &[Step]) -> Vec<u8> {
-    let has_curved_meta =
-        !m.edge_nodes.is_empty() || !m.qp_edges.is_empty() || !m.quad_face_nodes.is_empty();
+    let ho_opt = m.ho_geom.as_ref().filter(|h| !h.is_empty());
+    let has_ho = ho_opt.is_some();
+    let has_curved_meta = has_ho
+        || !m.edge_nodes.is_empty()
+        || !m.qp_edges.is_empty()
+        || !m.quad_face_nodes.is_empty();
     let mut o = Vec::new();
     o.extend_from_slice(MAGIC);
-    o.push(if has_curved_meta {
+    o.push(if has_ho {
+        VERSION_V4
+    } else if has_curved_meta {
         VERSION_V3
     } else {
         VERSION_V2
@@ -561,6 +574,106 @@ pub fn encode_steps<const D: usize>(m: &CellMesh<D>, steps: &[Step]) -> Vec<u8> 
             }
         }
     }
+    if let Some(ho) = ho_opt {
+        o.push(ho.max_order);
+
+        put_varint(&mut o, ho.edge_nodes.len() as u64);
+        if !ho.edge_nodes.is_empty() {
+            let mut conn = Vec::with_capacity(ho.edge_nodes.len() * 2);
+            let mut flat: Vec<[f64; D]> = Vec::new();
+            for (pr, ord, pts) in &ho.edge_nodes {
+                let p = *ord as usize;
+                assert!(
+                    (2..=MAX_HP_ORDER).contains(&p),
+                    "ho edge order {ord} out of range 2..={MAX_HP_ORDER}"
+                );
+                assert_eq!(pts.len(), edge_interior_node_count(p));
+                conn.extend_from_slice(pr);
+                flat.extend_from_slice(pts);
+            }
+            let off = offsets_of(&vec![2; ho.edge_nodes.len()]).expect("ho edge offsets");
+            put_conn(&mut o, &conn, &off);
+            put_runs(&mut o, ho.edge_nodes.iter().map(|(_, ord, _)| *ord as i64));
+            for a in 0..D {
+                let col: Vec<f64> = flat.iter().map(|p| p[a]).collect();
+                put_f64s(&mut o, &col);
+            }
+        }
+
+        put_varint(&mut o, ho.tri_face_nodes.len() as u64);
+        if !ho.tri_face_nodes.is_empty() {
+            let mut conn = Vec::with_capacity(ho.tri_face_nodes.len() * 3);
+            let mut flat: Vec<[f64; D]> = Vec::new();
+            for (tr, ord, pts) in &ho.tri_face_nodes {
+                let p = *ord as usize;
+                assert!(
+                    (3..=MAX_HP_ORDER).contains(&p),
+                    "ho tri face order {ord} out of range 3..={MAX_HP_ORDER}"
+                );
+                assert_eq!(pts.len(), tri_face_interior_node_count(p));
+                conn.extend_from_slice(tr);
+                flat.extend_from_slice(pts);
+            }
+            let off = offsets_of(&vec![3; ho.tri_face_nodes.len()]).expect("ho tri face offsets");
+            put_conn(&mut o, &conn, &off);
+            put_runs(
+                &mut o,
+                ho.tri_face_nodes.iter().map(|(_, ord, _)| *ord as i64),
+            );
+            for a in 0..D {
+                let col: Vec<f64> = flat.iter().map(|p| p[a]).collect();
+                put_f64s(&mut o, &col);
+            }
+        }
+
+        put_varint(&mut o, ho.quad_face_nodes.len() as u64);
+        if !ho.quad_face_nodes.is_empty() {
+            let mut conn = Vec::with_capacity(ho.quad_face_nodes.len() * 4);
+            let mut flat: Vec<[f64; D]> = Vec::new();
+            for (qf, ord, pts) in &ho.quad_face_nodes {
+                let p = *ord as usize;
+                assert!(
+                    (2..=MAX_HP_ORDER).contains(&p),
+                    "ho quad face order {ord} out of range 2..={MAX_HP_ORDER}"
+                );
+                assert_eq!(pts.len(), quad_face_interior_node_count(p));
+                conn.extend_from_slice(qf);
+                flat.extend_from_slice(pts);
+            }
+            let off = offsets_of(&vec![4; ho.quad_face_nodes.len()]).expect("ho quad face offsets");
+            put_conn(&mut o, &conn, &off);
+            put_runs(
+                &mut o,
+                ho.quad_face_nodes.iter().map(|(_, ord, _)| *ord as i64),
+            );
+            for a in 0..D {
+                let col: Vec<f64> = flat.iter().map(|p| p[a]).collect();
+                put_f64s(&mut o, &col);
+            }
+        }
+
+        put_varint(&mut o, ho.cell_nodes.len() as u64);
+        if !ho.cell_nodes.is_empty() {
+            let mut flat: Vec<[f64; D]> = Vec::new();
+            for &(cid, ord, ref pts) in &ho.cell_nodes {
+                let ct = m.types[cid as usize];
+                let p = ord as usize;
+                let need = cell_interior_node_count(ct, p);
+                assert!(
+                    need > 0 && p <= MAX_HP_ORDER,
+                    "ho cell {cid} ({ct:?}) order {ord} has no interior nodes or is out of range"
+                );
+                assert_eq!(pts.len(), need);
+                flat.extend_from_slice(pts);
+            }
+            put_runs(&mut o, ho.cell_nodes.iter().map(|(cid, _, _)| *cid as i64));
+            put_runs(&mut o, ho.cell_nodes.iter().map(|(_, ord, _)| *ord as i64));
+            for a in 0..D {
+                let col: Vec<f64> = flat.iter().map(|p| p[a]).collect();
+                put_f64s(&mut o, &col);
+            }
+        }
+    }
     for s in steps {
         o.extend_from_slice(&s.value.to_bits().to_le_bytes());
         put_varint(&mut o, s.fields.len() as u64);
@@ -614,7 +727,7 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
         return Err("bad magic".into());
     }
     let version = r.byte()?;
-    if version != VERSION_V2 && version != VERSION_V3 {
+    if version != VERSION_V2 && version != VERSION_V3 && version != VERSION_V4 {
         return Err("unsupported version".into());
     }
     if r.byte()? as usize != D {
@@ -672,8 +785,11 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
         .into_iter()
         .map(|v| i32::try_from(v).map_err(|_| "facet label out of i32 range".to_string()))
         .collect::<Result<_, _>>()?;
-    if version == VERSION_V3 {
+    if version == VERSION_V3 || version == VERSION_V4 {
         let n_en = r.varint_usize()?;
+        if n_en > max_decomp_bytes(r.remaining()) {
+            return Err("implausible curved edge_nodes count".into());
+        }
         if n_en > 0 {
             let en_conn = get_conn(&mut r, &vec![2; n_en], np)?;
             let en_axes: Vec<Vec<f64>> = (0..D)
@@ -688,6 +804,9 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
                 .collect();
         }
         let n_qp = r.varint_usize()?;
+        if n_qp > max_decomp_bytes(r.remaining()) {
+            return Err("implausible qp_edges count".into());
+        }
         if n_qp > 0 {
             let qp_conn = get_conn(&mut r, &vec![2; n_qp], np)?;
             m.qp_edges = (0..n_qp)
@@ -699,6 +818,9 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
                 .collect();
         }
         let n_qf = r.varint_usize()?;
+        if n_qf > max_decomp_bytes(r.remaining()) {
+            return Err("implausible curved quad_face_nodes count".into());
+        }
         if n_qf > 0 {
             let qf_conn = get_conn(&mut r, &vec![4; n_qf], np)?;
             let qf_axes: Vec<Vec<f64>> = (0..D)
@@ -715,6 +837,217 @@ pub fn decode_dataset<const D: usize>(bytes: &[u8]) -> Result<Dataset<D>, String
                     (q, std::array::from_fn(|k| qf_axes[k][i]))
                 })
                 .collect();
+        }
+    }
+    if version == VERSION_V4 {
+        let max_order = r.byte()?;
+        if (max_order as usize) > MAX_HP_ORDER {
+            return Err(format!(
+                "ho_geom max_order {max_order} exceeds {MAX_HP_ORDER}"
+            ));
+        }
+        let mut ho = HighOrderGeom::<D> {
+            max_order,
+            ..Default::default()
+        };
+
+        let n_he = r.varint_usize()?;
+        if n_he > max_decomp_bytes(r.remaining()) {
+            return Err("implausible ho edge_nodes count".into());
+        }
+        if n_he > 0 {
+            let conn = get_conn(&mut r, &vec![2; n_he], np)?;
+            let orders: Vec<u8> = get_runs(&mut r, n_he)?
+                .into_iter()
+                .map(|v| {
+                    let o = u8::try_from(v).map_err(|_| "ho edge order out of range")?;
+                    if !(2..=MAX_HP_ORDER as u8).contains(&o) {
+                        return Err(format!("invalid ho edge order {o}"));
+                    }
+                    Ok(o)
+                })
+                .collect::<Result<_, _>>()?;
+            let counts: Vec<usize> = orders
+                .iter()
+                .map(|&o| edge_interior_node_count(o as usize))
+                .collect();
+            let total_pts = counts
+                .iter()
+                .try_fold(0usize, |acc, &c| acc.checked_add(c))
+                .ok_or("ho edge total point count overflow")?;
+            if total_pts > max_decomp_bytes(r.remaining()) / (D * 8).max(1) {
+                return Err("implausible ho edge total point count".into());
+            }
+            let axes: Vec<Vec<f64>> = (0..D)
+                .map(|_| get_f64s(&mut r, total_pts))
+                .collect::<Result<_, _>>()?;
+            let mut off = 0usize;
+            ho.edge_nodes.reserve(n_he);
+            for i in 0..n_he {
+                let a = conn[2 * i];
+                let b = conn[2 * i + 1];
+                let cnt = counts[i];
+                let pts: Vec<[f64; D]> = (off..off + cnt)
+                    .map(|idx| std::array::from_fn(|k| axes[k][idx]))
+                    .collect();
+                off += cnt;
+                ho.edge_nodes.push(([a.min(b), a.max(b)], orders[i], pts));
+            }
+        }
+
+        let n_ht = r.varint_usize()?;
+        if n_ht > max_decomp_bytes(r.remaining()) {
+            return Err("implausible ho tri_face_nodes count".into());
+        }
+        if n_ht > 0 {
+            let conn = get_conn(&mut r, &vec![3; n_ht], np)?;
+            let orders: Vec<u8> = get_runs(&mut r, n_ht)?
+                .into_iter()
+                .map(|v| {
+                    let o = u8::try_from(v).map_err(|_| "ho tri face order out of range")?;
+                    if !(3..=MAX_HP_ORDER as u8).contains(&o) {
+                        return Err(format!("invalid ho tri face order {o}"));
+                    }
+                    Ok(o)
+                })
+                .collect::<Result<_, _>>()?;
+            let counts: Vec<usize> = orders
+                .iter()
+                .map(|&o| tri_face_interior_node_count(o as usize))
+                .collect();
+            let total_pts = counts
+                .iter()
+                .try_fold(0usize, |acc, &c| acc.checked_add(c))
+                .ok_or("ho tri face total point count overflow")?;
+            if total_pts > max_decomp_bytes(r.remaining()) / (D * 8).max(1) {
+                return Err("implausible ho tri face total point count".into());
+            }
+            let axes: Vec<Vec<f64>> = (0..D)
+                .map(|_| get_f64s(&mut r, total_pts))
+                .collect::<Result<_, _>>()?;
+            let mut off = 0usize;
+            ho.tri_face_nodes.reserve(n_ht);
+            for i in 0..n_ht {
+                let key = sorted_tri_key([conn[3 * i], conn[3 * i + 1], conn[3 * i + 2]]);
+                let cnt = counts[i];
+                let pts: Vec<[f64; D]> = (off..off + cnt)
+                    .map(|idx| std::array::from_fn(|k| axes[k][idx]))
+                    .collect();
+                off += cnt;
+                ho.tri_face_nodes.push((key, orders[i], pts));
+            }
+        }
+
+        let n_hq = r.varint_usize()?;
+        if n_hq > max_decomp_bytes(r.remaining()) {
+            return Err("implausible ho quad_face_nodes count".into());
+        }
+        if n_hq > 0 {
+            let conn = get_conn(&mut r, &vec![4; n_hq], np)?;
+            let orders: Vec<u8> = get_runs(&mut r, n_hq)?
+                .into_iter()
+                .map(|v| {
+                    let o = u8::try_from(v).map_err(|_| "ho quad face order out of range")?;
+                    if !(2..=MAX_HP_ORDER as u8).contains(&o) {
+                        return Err(format!("invalid ho quad face order {o}"));
+                    }
+                    Ok(o)
+                })
+                .collect::<Result<_, _>>()?;
+            let counts: Vec<usize> = orders
+                .iter()
+                .map(|&o| quad_face_interior_node_count(o as usize))
+                .collect();
+            let total_pts = counts
+                .iter()
+                .try_fold(0usize, |acc, &c| acc.checked_add(c))
+                .ok_or("ho quad face total point count overflow")?;
+            if total_pts > max_decomp_bytes(r.remaining()) / (D * 8).max(1) {
+                return Err("implausible ho quad face total point count".into());
+            }
+            let axes: Vec<Vec<f64>> = (0..D)
+                .map(|_| get_f64s(&mut r, total_pts))
+                .collect::<Result<_, _>>()?;
+            let mut off = 0usize;
+            ho.quad_face_nodes.reserve(n_hq);
+            for i in 0..n_hq {
+                let key = crate::mesh::cells::canonical_quad_face([
+                    conn[4 * i],
+                    conn[4 * i + 1],
+                    conn[4 * i + 2],
+                    conn[4 * i + 3],
+                ]);
+                let cnt = counts[i];
+                let pts: Vec<[f64; D]> = (off..off + cnt)
+                    .map(|idx| std::array::from_fn(|k| axes[k][idx]))
+                    .collect();
+                off += cnt;
+                ho.quad_face_nodes.push((key, orders[i], pts));
+            }
+        }
+
+        let n_hc = r.varint_usize()?;
+        if n_hc > nc {
+            return Err("ho cell_nodes count exceeds n_cells".into());
+        }
+        if n_hc > 0 {
+            let cids: Vec<u32> = get_runs(&mut r, n_hc)?
+                .into_iter()
+                .map(|v| {
+                    let cid = u32::try_from(v).map_err(|_| "ho cell id out of range")?;
+                    if (cid as usize) >= nc {
+                        return Err(format!("ho cell id {cid} out of range (n_cells = {nc})"));
+                    }
+                    Ok(cid)
+                })
+                .collect::<Result<_, _>>()?;
+            let orders: Vec<u8> = get_runs(&mut r, n_hc)?
+                .into_iter()
+                .map(|v| {
+                    let o = u8::try_from(v).map_err(|_| "ho cell order out of range")?;
+                    if o == 0 || (o as usize) > MAX_HP_ORDER {
+                        return Err(format!("invalid ho cell order {o}"));
+                    }
+                    Ok(o)
+                })
+                .collect::<Result<_, _>>()?;
+            let mut counts = Vec::with_capacity(n_hc);
+            let mut total_pts = 0usize;
+            for i in 0..n_hc {
+                let ct = m.types[cids[i] as usize];
+                let cnt = cell_interior_node_count(ct, orders[i] as usize);
+                if cnt == 0 {
+                    return Err(format!(
+                        "ho cell {} ({ct:?}) order {} has zero interior nodes",
+                        cids[i], orders[i]
+                    ));
+                }
+                total_pts = total_pts
+                    .checked_add(cnt)
+                    .ok_or("ho cell total point count overflow")?;
+                counts.push(cnt);
+            }
+            if total_pts > max_decomp_bytes(r.remaining()) / (D * 8).max(1) {
+                return Err("implausible ho cell total point count".into());
+            }
+            let axes: Vec<Vec<f64>> = (0..D)
+                .map(|_| get_f64s(&mut r, total_pts))
+                .collect::<Result<_, _>>()?;
+            let mut off = 0usize;
+            ho.cell_nodes.reserve(n_hc);
+            for i in 0..n_hc {
+                let cnt = counts[i];
+                let pts: Vec<[f64; D]> = (off..off + cnt)
+                    .map(|idx| std::array::from_fn(|k| axes[k][idx]))
+                    .collect();
+                off += cnt;
+                ho.cell_nodes.push((cids[i], orders[i], pts));
+            }
+        }
+
+        ho.canonicalize();
+        if !ho.is_empty() {
+            m.ho_geom = Some(ho);
         }
     }
     let mut steps = Vec::with_capacity(ns.min(SAFE_PREALLOC_CAP));
@@ -1133,5 +1466,96 @@ mod tests {
         assert_eq!(back.edge_nodes, m.edge_nodes);
         assert_eq!(back.qp_edges, m.qp_edges);
         assert_eq!(back.quad_face_nodes, m.quad_face_nodes);
+    }
+
+    #[test]
+    fn fmsh_v4_roundtrips_ho_geom_losslessly_and_rejects_malicious_counts() {
+        use crate::hp::geom::{
+            cell_interior_ref_nodes, edge_interior_nodes_01, quad_face_interior_nodes_01,
+            tri_face_interior_bary,
+        };
+        let mut m = CellMesh::<3>::new();
+        m.points = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        m.push_cell(CellType::Prism, &[0, 1, 2, 3, 4, 5], 1);
+        m.push_facet(&[0, 2, 1], 1);
+
+        let te = edge_interior_nodes_01(4);
+        let e_pts: Vec<[f64; 3]> = te
+            .iter()
+            .map(|&t| [t, 0.02 * t * (1.0 - t), -0.01 * t * (1.0 - t)])
+            .collect();
+        let tb = tri_face_interior_bary(4);
+        let t_pts: Vec<[f64; 3]> = tb
+            .iter()
+            .map(|&l| [l[1], l[2], -0.03 * l[0] * l[1] * l[2]])
+            .collect();
+        let quv = quad_face_interior_nodes_01(3);
+        let q_pts: Vec<[f64; 3]> = quv.iter().map(|&[u, v]| [u, 0.01 * u * v, v]).collect();
+        let c_pts: Vec<[f64; 3]> = cell_interior_ref_nodes(CellType::Prism, 3)
+            .into_iter()
+            .map(|[x, y, z]| [x + 0.01 * x * y, y, z])
+            .collect();
+
+        let mut ho = HighOrderGeom::<3>::default();
+        ho.edge_nodes.push(([1, 0], 4, e_pts)); // unsorted input verifies canonicalization
+        ho.tri_face_nodes.push(([2, 0, 1], 4, t_pts));
+        ho.quad_face_nodes.push(([0, 1, 4, 3], 3, q_pts));
+        ho.cell_nodes.push((0, 3, c_pts));
+        m.set_ho_geom(ho);
+
+        // Also include legacy v3 metadata to verify v4 preserves both losslessly.
+        m.set_edge_nodes([([0, 3], [0.01, 0.0, 0.5])]);
+        m.qp_edges = vec![[0, 3]];
+
+        let bytes = encode(&m);
+        assert_eq!(bytes[4], 4, "ho_geom CellMesh must write .fmsh v4");
+        let back = decode::<3>(&bytes).unwrap();
+        same(&m, &back);
+        assert_eq!(back.edge_nodes, m.edge_nodes);
+        assert_eq!(back.qp_edges, m.qp_edges);
+        assert_eq!(back.ho_geom, m.ho_geom);
+        assert_eq!(encode(&back), bytes, "fmsh v4 encode must be deterministic");
+
+        // Malicious v4 packet claiming enormous ho edge count is rejected without OOM/panic.
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(MAGIC);
+        pkt.push(VERSION_V4);
+        pkt.push(3);
+        put_varint(&mut pkt, 4); // np
+        put_varint(&mut pkt, 1); // nc
+        put_varint(&mut pkt, 0); // nf
+        put_varint(&mut pkt, 0); // ns
+        for _ in 0..3 {
+            put_f64s(&mut pkt, &[0.0, 1.0, 0.0, 0.0]);
+        }
+        put_runs(&mut pkt, [CellType::Tet.code() as i64].into_iter());
+        put_conn(&mut pkt, &[0, 1, 2, 3], &[0, 4]);
+        put_runs(&mut pkt, [1i64].into_iter());
+        put_runs(&mut pkt, std::iter::empty::<i64>());
+        put_conn(&mut pkt, &[], &[0]);
+        put_runs(&mut pkt, std::iter::empty::<i64>());
+        // v3 empty
+        put_varint(&mut pkt, 0);
+        put_varint(&mut pkt, 0);
+        put_varint(&mut pkt, 0);
+        // v4 malicious
+        pkt.push(4);
+        put_varint(&mut pkt, 1_000_000_000);
+        let framed = with_crc(pkt);
+        assert!(decode_dataset::<3>(&framed).is_err());
+
+        // Straight / empty-Some ho_geom must still emit v2.
+        let mut straight = CellMesh::<2>::new();
+        straight.points = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        straight.push_cell(CellType::Tri, &[0, 1, 2], 1);
+        straight.ho_geom = Some(HighOrderGeom::default());
+        assert_eq!(encode(&straight)[4], 2);
     }
 }

@@ -983,6 +983,60 @@ impl Domain3 for GeomDomain3<'_> {
         }
         None
     }
+    fn project_face_point(
+        &self,
+        p: [f64; 3],
+        v0: [f64; 3],
+        v1: [f64; 3],
+        v2: [f64; 3],
+    ) -> Option<[f64; 3]> {
+        let diam = Self::dist3(v0, v1)
+            .max(Self::dist3(v1, v2))
+            .max(Self::dist3(v2, v0));
+        if !(diam > 0.0 && diam.is_finite()) {
+            return None;
+        }
+        let tol = 1e-5 * diam;
+        let cx = self.ev.complex();
+        let query = Aabb3::from_point(v0)
+            .union(&Aabb3::from_point(v1))
+            .union(&Aabb3::from_point(v2))
+            .pad(tol);
+        let mut cands = Vec::new();
+        self.face_bvh.query_aabb(&query, &mut cands);
+        cands.sort_unstable();
+        cands.dedup();
+        let mut best_curved: Option<(f64, u32)> = None;
+        let mut best_planar: Option<(f64, u32)> = None;
+        for id in cands {
+            let i = id as usize;
+            let d0 = self.face_distance(i, v0, tol);
+            if d0 > tol {
+                continue;
+            }
+            let d1 = self.face_distance(i, v1, tol);
+            if d1 > tol {
+                continue;
+            }
+            let d2 = self.face_distance(i, v2, tol);
+            if d2 > tol {
+                continue;
+            }
+            let score = d0.max(d1).max(d2);
+            let is_curved = cx.facet_kind(id) != "plane";
+            let slot = if is_curved {
+                &mut best_curved
+            } else {
+                &mut best_planar
+            };
+            if slot.is_none_or(|(bs, bi)| score < bs || (score == bs && id < bi)) {
+                *slot = Some((score, id));
+            }
+        }
+        let (_, fid) = best_curved.or(best_planar)?;
+        let q = cx.facet_project(fid, p);
+        (q.iter().all(|x| x.is_finite()) && Self::dist3(q, p) < 0.5 * diam).then_some(q)
+    }
     fn asks_size_at(&self) -> bool {
         let h_glob = self.coarsest_meshed_size();
         self.face_h
@@ -1196,7 +1250,7 @@ pub fn mesh_geom_3d_with(
     }
     let eff_max_cells = effective_simple_max_cells(opts.max_cells);
     let labels = ev.label_map().map_err(|e| e.to_string())?;
-    let (cells, report) = {
+    let (cells, report, ho_warnings) = {
         let dom = GeomDomain3::new_with(&ev, &labels, opts.h, sizes)?.with_max_dev(opts.max_dev);
         dom.check_periodic_faces()?;
         let h_lattice = if sizes.region_h.iter().any(|h| h.is_finite() && *h > 0.0) {
@@ -1212,14 +1266,35 @@ pub fn mesh_geom_3d_with(
                 cells.n_cells()
             ));
         }
-        // curved (quadratic) geometry for the cells on a curved surface (ADR 82), after the last change of the connectivity
+        // curved (quadratic or high-order) geometry for the cells on a curved surface (ADR 82), after the last change of the connectivity
+        let mut ho_warnings = Vec::new();
         if opts.curved {
-            report.curve = Some(curve_boundary_edges(&mut cells, &dom));
+            if let Some(p) = opts.geom_order.filter(|&p| p >= 3) {
+                let ho_rep = crate::meshing::curve_ho::curve_high_order_3d(
+                    &mut cells,
+                    &dom,
+                    ev.complex3(),
+                    Some(&labels),
+                    p,
+                    true,
+                );
+                report.curve = Some(crate::meshing::curve3::CurveReport {
+                    curved_edges: ho_rep.curved_edges,
+                    curved_cells: ho_rep.curved_cells,
+                    relaxed: ho_rep.downgraded_cells,
+                    straightened: 0,
+                    min_scaled_jacobian: ho_rep.min_scaled_jacobian,
+                });
+                ho_warnings = ho_rep.warnings;
+            } else {
+                report.curve = Some(curve_boundary_edges(&mut cells, &dom));
+            }
         }
-        (cells, report)
+        (cells, report, ho_warnings)
     };
     let mesh = SimplexMesh::from_cells(&cells)?;
-    let warnings = collect_3d_mesh_audit_warnings(&cells, &ev, &labels, &sizes.skip);
+    let mut warnings = collect_3d_mesh_audit_warnings(&cells, &ev, &labels, &sizes.skip);
+    warnings.extend(ho_warnings);
     Ok((
         MeshedGeom {
             mesh,
@@ -1250,7 +1325,7 @@ pub(crate) fn collect_3d_mesh_audit_warnings(
     for &lab in &cells.label {
         *cnt_by_dom.entry(lab).or_insert(0) += 1;
     }
-    if cells.edge_nodes.is_empty() {
+    if cells.edge_nodes.is_empty() && !cells.has_high_order_geom() {
         for c in 0..cells.n_cells() {
             *vol_by_dom.entry(cells.label[c]).or_insert(0.0) += cells.measure(c);
         }
@@ -1273,7 +1348,7 @@ pub(crate) fn collect_3d_mesh_audit_warnings(
     // Area over radius, summed over the curved faces of each region: flat triangles of edge `h` cut a mean `h^2 / (8 R)` off a
     // surface of radius `R`, so a straight mesh may miss the volume `h^2 / 8` times this sum.
     let mut area_over_radius = vec![0.0_f64; eval.regions().len()];
-    if cells.edge_nodes.is_empty() {
+    if cells.edge_nodes.is_empty() && !cells.has_high_order_geom() {
         for (fi, f) in cx.faces.iter().enumerate() {
             if let Some(rad) = cx
                 .facet_radius(fi as u32)

@@ -73,6 +73,9 @@ fn default_true() -> bool {
 fn is_true(b: &bool) -> bool {
     *b
 }
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
 
 /// The waves of a study, as the physics reports them (`Sizing`) and how finely they are resolved.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -110,6 +113,9 @@ pub struct MeshRequest {
     /// 3D / curvilinear shells: quadratic (isoparametric) geometry for the cells on a curved surface (ADR 82)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub curved: bool,
+    /// Optional high-order geometric polynomial order (`p >= 3` up to `MAX_HP_ORDER = 8`); absent uses quadratic `p = 2` when `curved = true`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geom_order: Option<u8>,
     /// 3D sheet mesher: target number of cells across narrow coplanar gaps; absent: disabled
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_cells: Option<f64>,
@@ -164,6 +170,7 @@ impl Default for MeshRequest {
             structured_pml: None,
             waves: None,
             curved: false,
+            geom_order: None,
             gap_cells: None,
             z_coarsen: false,
             max_cells: None,
@@ -198,6 +205,7 @@ impl MeshRequest {
         let mut opts = GeomMeshOpts::new(self.h);
         opts.max_dev = self.max_dev;
         opts.curved = self.curved;
+        opts.geom_order = self.geom_order;
         opts.gap_cells = self.gap_cells;
         opts.z_coarsen = self.z_coarsen;
         opts.max_cells = self.max_cells;
@@ -313,7 +321,7 @@ pub struct MeshReport {
     pub warnings: Vec<String>,
 }
 
-/// The curved geometry of a 3D mesh (ADR 82).
+/// The curved geometry of a 2D or 3D mesh (ADR 82, extended for high-order `p >= 3`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CurvedSummary {
     /// edges that carry a geometry node
@@ -322,6 +330,18 @@ pub struct CurvedSummary {
     pub cells: usize,
     /// smallest ratio of the Jacobian determinant to the straight cell's over those cells
     pub min_scaled_jacobian: f64,
+    /// maximum high-order geometric polynomial order (`p >= 3`); absent for legacy quadratic meshes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geom_order: Option<u8>,
+    /// cells whose curved geometry order had to be lowered or straightened; absent when 0
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub downgraded_cells: usize,
+    /// cells conformally split to improve high-order curved Jacobian quality; absent when 0
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub refined_cells: usize,
+    /// curved cells remaining with non-positive scaled Jacobian (`<= 0`); absent when 0
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub inverted_cells: usize,
 }
 
 impl CurvedSummary {
@@ -352,6 +372,10 @@ impl CurvedSummary {
                 edges: m.edge_node_list().len(),
                 cells: cells.len(),
                 min_scaled_jacobian: if min_sj.is_finite() { min_sj } else { 1.0 },
+                geom_order: None,
+                downgraded_cells: 0,
+                refined_cells: 0,
+                inverted_cells: 0,
             }
         })
     }
@@ -384,16 +408,40 @@ impl CurvedSummary {
     /// Summarizes curved/quarter-point geometry directly on an uncut exchange [`Mesh`].
     pub fn from_exchange_mesh(mesh: &Mesh, want_qp: bool) -> Option<Self> {
         match mesh {
-            Mesh::D3(cm) if !cm.edge_nodes.is_empty() || !cm.quad_face_nodes.is_empty() => {
+            Mesh::D3(cm)
+                if !cm.edge_nodes.is_empty()
+                    || !cm.quad_face_nodes.is_empty()
+                    || cm.has_high_order_geom() =>
+            {
                 let md = MixedDiscretisation::from_cell_mesh(cm).ok()?;
                 curved_summary_from_cell_mesh_3d(cm, &md, want_qp)
             }
-            Mesh::D2(cm) if !cm.edge_nodes.is_empty() || !cm.quad_face_nodes.is_empty() => {
+            Mesh::D2(cm)
+                if !cm.edge_nodes.is_empty()
+                    || !cm.quad_face_nodes.is_empty()
+                    || cm.has_high_order_geom() =>
+            {
                 let md = MixedDiscretisation::from_cell_mesh(cm).ok()?;
                 curved_summary_from_cell_mesh_2d(cm, &md)
             }
             _ => None,
         }
+    }
+}
+
+fn curved_edge_count(md: &MixedDiscretisation) -> usize {
+    if let Some(ref ho) = md.ho_geom {
+        if md.edge_nodes.is_empty() {
+            return ho.edge_nodes.len();
+        }
+        let mut ids: std::collections::BTreeSet<u32> =
+            md.edge_nodes.iter().map(|&(e, _)| e).collect();
+        for &(e, _, _) in &ho.edge_nodes {
+            ids.insert(e);
+        }
+        ids.len()
+    } else {
+        md.edge_nodes.len()
     }
 }
 
@@ -408,11 +456,15 @@ fn curved_summary_from_cell_mesh_3d(
     if curved_cells.is_empty() {
         return None;
     }
+    let has_ho = cm.has_high_order_geom();
+    let mut inverted_cells = 0usize;
     let mut tmp_tet_mesh: Option<(crate::mesh::SimplexMesh, Vec<Option<usize>>)> = None;
     let min_sj = curved_cells
         .iter()
         .map(|&c| {
-            if cm.types[c] == CellType::Tet && (want_qp || md.cell_is_qp(c)) {
+            let sj = if md.cell_geom_order(c) >= 3 {
+                crate::meshing::curve_ho::ho_cell_scaled_jacobian_min(cm, md, c)
+            } else if cm.types[c] == CellType::Tet && (want_qp || md.cell_is_qp(c)) {
                 let (sm, tet_idx_of) = tmp_tet_mesh.get_or_insert_with(|| {
                     let pts: Vec<f64> = cm.points.iter().flatten().copied().collect();
                     let mut tet_cells = Vec::new();
@@ -468,13 +520,21 @@ fn curved_summary_from_cell_mesh_3d(
                 crate::meshing::curve3::scaled_jacobian_min_tet(&ct)
             } else {
                 mixed_cell_scaled_jacobian_min(cm, md, c)
+            };
+            if has_ho && (!sj.is_finite() || sj <= 0.0) {
+                inverted_cells += 1;
             }
+            sj
         })
         .fold(f64::INFINITY, f64::min);
     Some(CurvedSummary {
-        edges: md.edge_nodes.len(),
+        edges: curved_edge_count(md),
         cells: curved_cells.len(),
         min_scaled_jacobian: if min_sj.is_finite() { min_sj } else { 1.0 },
+        geom_order: has_ho.then(|| cm.geom_order()),
+        downgraded_cells: 0,
+        refined_cells: 0,
+        inverted_cells: if has_ho { inverted_cells } else { 0 },
     })
 }
 
@@ -488,10 +548,14 @@ fn curved_summary_from_cell_mesh_2d(
     if curved_cells.is_empty() {
         return None;
     }
+    let has_ho = cm.has_high_order_geom();
+    let mut inverted_cells = 0usize;
     let min_sj = curved_cells
         .iter()
         .map(|&c| {
-            if cm.types[c] == CellType::Tri {
+            let sj = if md.cell_geom_order(c) >= 3 {
+                crate::meshing::curve_ho::ho_cell_scaled_jacobian_min(cm, md, c)
+            } else if cm.types[c] == CellType::Tri {
                 let vs = cm.cell(c);
                 let v = [
                     cm.points[vs[0] as usize],
@@ -515,13 +579,21 @@ fn curved_summary_from_cell_mesh_2d(
                 }
             } else {
                 mixed_cell_scaled_jacobian_min(cm, md, c)
+            };
+            if has_ho && (!sj.is_finite() || sj <= 0.0) {
+                inverted_cells += 1;
             }
+            sj
         })
         .fold(f64::INFINITY, f64::min);
     Some(CurvedSummary {
-        edges: md.edge_nodes.len(),
+        edges: curved_edge_count(md),
         cells: curved_cells.len(),
         min_scaled_jacobian: if min_sj.is_finite() { min_sj } else { 1.0 },
+        geom_order: has_ho.then(|| cm.geom_order()),
+        downgraded_cells: 0,
+        refined_cells: 0,
+        inverted_cells: if has_ho { inverted_cells } else { 0 },
     })
 }
 
@@ -1281,6 +1353,7 @@ pub fn request_schema() -> Value {
         }),
     );
     props.insert("curved".into(), json!({ "type": "boolean", "default": false, "description": "3D / curvilinear shells: quadratic (isoparametric) geometry for the cells on a curved surface" }));
+    props.insert("geom_order".into(), json!({ "type": ["integer", "null"], "minimum": 1, "maximum": 8, "description": "optional high-order curved geometry polynomial order (1..=8; absent uses quadratic p = 2 when curved = true)" }));
     props.insert("gap_cells".into(), json!({ "type": ["number", "null"], "exclusiveMinimum": 0, "description": "3D sheet mesher: target number of cells across narrow coplanar gaps (multiplies 3D DOF/cell count by active z-slabs; pair with z_coarsen=true and/or max_z_slabs/dz_min to control memory)" }));
     props.insert("z_coarsen".into(), json!({ "type": "boolean", "default": false, "description": "3D sheet mesher: conforming pure-tetrahedral vertical coarsening away from sheet planes (recommended when using gap_cells)" }));
     props.insert("max_cells".into(), json!({ "type": ["integer", "null"], "minimum": 1, "description": "maximum number of cells allowed before aborting meshing" }));
@@ -1347,7 +1420,15 @@ pub fn report_schema() -> Value {
             "pml_warnings": { "type": "array", "items": { "type": "string" } },
             "curved": { "type": ["object", "null"], "required": ["edges", "cells", "min_scaled_jacobian"], "additionalProperties": false,
                 "description": "the curved edges of a 3D mesh made with `curved`; absent for a straight-sided mesh",
-                "properties": { "edges": { "type": "integer", "minimum": 0 }, "cells": { "type": "integer", "minimum": 0 }, "min_scaled_jacobian": { "type": "number" } } },
+                "properties": {
+                    "edges": { "type": "integer", "minimum": 0 },
+                    "cells": { "type": "integer", "minimum": 0 },
+                    "min_scaled_jacobian": { "type": "number" },
+                    "geom_order": { "type": ["integer", "null"], "minimum": 1, "maximum": 8 },
+                    "downgraded_cells": { "type": "integer", "minimum": 0 },
+                    "refined_cells": { "type": "integer", "minimum": 0 },
+                    "inverted_cells": { "type": "integer", "minimum": 0 }
+                } },
             "dihedrals": { "type": ["object", "null"], "required": ["min_deg", "max_deg", "sliver_count", "worst_cell_xyz"], "additionalProperties": false,
                 "description": "3D dihedral angle quality summary across Tet/Prism/Hex cells (sliver threshold: min < 5 deg or max > 175 deg); absent on 2D meshes",
                 "properties": {
@@ -1410,6 +1491,7 @@ mod tests {
             edge_nodes: vec![([3, 6], [0.02, 0.02, 0.25])],
             quad_face_nodes: Vec::new(),
             qp_edges: vec![[3, 6]],
+            ho_geom: None,
         };
         let mut m = geom::model::Model::new_3d();
         let b = m.box_("dom", (-1.0, -1.0, -1.0), (1.0, 1.0, 1.0));
@@ -1452,6 +1534,7 @@ mod tests {
             edge_nodes: vec![([0, 1], [0.5, -0.05, 0.0]), ([3, 4], [0.5, -0.05, 1.0])],
             quad_face_nodes: Vec::new(),
             qp_edges: Vec::new(),
+            ho_geom: None,
         };
         let md = MixedDiscretisation::from_cell_mesh(&cm).unwrap();
         let cs = CurvedSummary::from_mixed_mesh(&md).expect("CurvedSummary on curved Tet+Prism");
