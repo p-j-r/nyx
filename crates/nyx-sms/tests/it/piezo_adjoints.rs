@@ -228,9 +228,7 @@ fn c4_piezo_bar_mesh(length: f64, width: f64, nx: usize) -> SimplexMesh {
     SimplexMesh::new(3, points, cells, cell_labels, facets, facet_labels)
 }
 
-#[test]
-fn piezo_eigen_real_qep_and_doublet_adjoints_match_fd_below_1e_6() {
-    // 1. Undamped 2D Hermitian piezo eigenfrequency + viscoelastic damped QEP (Eigenfrequency + QualityFactor)
+fn setup_2d_piezo_eigen_geom() -> (MeshedGeom, Mesh, ShapeVelocityField) {
     let mut m = Model::new_2d();
     m.param("H", 2.0e-4);
     let blk = m.rect("pzt", (0.0, 0.0), (5.0e-4, "H"));
@@ -239,22 +237,27 @@ fn piezo_eigen_real_qep_and_doublet_adjoints_match_fd_below_1e_6() {
     let meshed = mesh_geom_2d(ev0, &GeomMeshOpts::new(8.0e-5)).unwrap();
     let mesh = meshed.into_exchange_mesh().unwrap();
     let vel_h = compute_shape_velocity(&m.list, &meshed.eval, &mesh, "H", None).unwrap();
+    (meshed, mesh, vel_h)
+}
+
+fn make_2d_piezo_eigen_spec(ym: f64, rho: f64, eps_r: f64, e33: f64, eta: f64) -> ProblemSpec {
+    let mut s = ProblemSpec::new("sms", 1, "eigenfrequency");
+    s.study.params = json!({ "n_modes": 3, "f_search": 0.0 });
+    s.params = json!({ "piezoelectric": "on", "plane": "strain" });
+    s.materials.insert("pzt".into(), piezo_mat(ym, 0.28, rho, eps_r, e33, eta));
+    s.bcs.push(BcSpec { on: "plane(x = 0)".into(), kind: "fixed".into(), params: json!({ "ux": 0.0, "uz": 0.0 }) });
+    s.bcs.push(BcSpec { on: "plane(z = 0)".into(), kind: "ground".into(), params: json!({}) });
+    s
+}
+
+#[test]
+fn piezo_eigen_hermitian_adjoints_match_fd_below_1e_6() {
+    let (meshed, mesh, vel_h) = setup_2d_piezo_eigen_geom();
     let resolver = TestResolver(&meshed);
     let mut ctx = Ctx::new(&resolver);
 
     let (ym0, rho0, eps0, e33_0) = (1.6e11, 3260.0, 10.1, 1.55);
-    let make_eigen_spec = |ym: f64, e33: f64, eta: f64| -> ProblemSpec {
-        let mut s = ProblemSpec::new("sms", 1, "eigenfrequency");
-        s.study.params = json!({ "n_modes": 3, "f_search": 0.0 });
-        s.params = json!({ "piezoelectric": "on", "plane": "strain" });
-        s.materials.insert("pzt".into(), piezo_mat(ym, 0.28, rho0, eps0, e33, eta));
-        s.bcs.push(BcSpec { on: "plane(x = 0)".into(), kind: "fixed".into(), params: json!({ "ux": 0.0, "uz": 0.0 }) });
-        s.bcs.push(BcSpec { on: "plane(z = 0)".into(), kind: "ground".into(), params: json!({}) });
-        s
-    };
-
-    // Undamped real Hermitian check
-    let spec_re = make_eigen_spec(ym0, e33_0, 0.0);
+    let spec_re = make_2d_piezo_eigen_spec(ym0, rho0, eps0, e33_0, 0.0);
     let mut req_re = SensitivityRequest::new(
         SensitivityObjective::Eigenfrequency { mode: 0, target_hz: None, scale_hz: None },
         vec![
@@ -284,14 +287,29 @@ fn piezo_eigen_real_qep_and_doublet_adjoints_match_fd_below_1e_6() {
     assert!((rep_re.gradients[0][0] - fd_h).abs() / fd_h.abs() < 1e-6);
 
     let he33 = 1e-5;
-    let fd_e33 = (eval_f(&mesh, &make_eigen_spec(ym0, e33_0 + he33, 0.0), rep_re.mode_basis.clone(), &mut ctx)
-        - eval_f(&mesh, &make_eigen_spec(ym0, e33_0 - he33, 0.0), rep_re.mode_basis.clone(), &mut ctx))
-        / (2.0 * he33);
+    let fd_e33 = (eval_f(
+        &mesh,
+        &make_2d_piezo_eigen_spec(ym0, rho0, eps0, e33_0 + he33, 0.0),
+        rep_re.mode_basis.clone(),
+        &mut ctx,
+    ) - eval_f(
+        &mesh,
+        &make_2d_piezo_eigen_spec(ym0, rho0, eps0, e33_0 - he33, 0.0),
+        rep_re.mode_basis.clone(),
+        &mut ctx,
+    )) / (2.0 * he33);
     assert!((rep_re.gradients[2][0] - fd_e33).abs() / fd_e33.abs() < 1e-6);
+}
 
-    // Viscoelastic damped QEP check (`eta = 80.0`, `Q ~ 300`, well above `tol=1e-9` Krylov noise floor)
-    let eta0 = 80.0;
-    let spec_q = make_eigen_spec(ym0, e33_0, eta0);
+#[test]
+fn piezo_eigen_damped_qep_adjoints_match_fd_below_1e_6() {
+    let (meshed, mesh, _vel_h) = setup_2d_piezo_eigen_geom();
+    let resolver = TestResolver(&meshed);
+    let mut ctx = Ctx::new(&resolver);
+
+    // Viscoelastic damped QEP check (`eta = 80.0`, `Q ~ 300`).
+    let (ym0, rho0, eps0, e33_0, eta0) = (1.6e11, 3260.0, 10.1, 1.55, 80.0);
+    let spec_q = make_2d_piezo_eigen_spec(ym0, rho0, eps0, e33_0, eta0);
     let req_q = SensitivityRequest::new(
         SensitivityObjective::QualityFactor { mode: 0, inverse: false },
         vec![
@@ -311,20 +329,25 @@ fn piezo_eigen_real_qep_and_doublet_adjoints_match_fd_below_1e_6() {
         Sms.sensitivity(&mesh, sp, c_ref, &rq).unwrap().objective
     };
     let heta = 3e-4 * eta0;
-    let fd_eta = (eval_q(&make_eigen_spec(ym0, e33_0, eta0 + heta), &mut ctx)
-        - eval_q(&make_eigen_spec(ym0, e33_0, eta0 - heta), &mut ctx))
+    let fd_eta = (eval_q(&make_2d_piezo_eigen_spec(ym0, rho0, eps0, e33_0, eta0 + heta), &mut ctx)
+        - eval_q(&make_2d_piezo_eigen_spec(ym0, rho0, eps0, e33_0, eta0 - heta), &mut ctx))
         / (2.0 * heta);
     let rel_eta = (rep_q.gradients[0][0] - fd_eta).abs() / fd_eta.abs();
     assert!(rel_eta < 1e-6, "piezo QEP dQ/deta adj={:e} vs FD={fd_eta:e} rel={rel_eta:e}", rep_q.gradients[0][0]);
 
-    let he33_q = 1e-4;
-    let fd_q_e33 = (eval_q(&make_eigen_spec(ym0, e33_0 + he33_q, eta0), &mut ctx)
-        - eval_q(&make_eigen_spec(ym0, e33_0 - he33_q, eta0), &mut ctx))
+    // Proportional step `1e-3 * e33_0` sits at the central-FD U-curve minimum for `Q ~ 300`,
+    // balancing `O(h^2)` truncation against `Im(f)` cancellation noise across mesh refinements.
+    let he33_q = 1e-3 * e33_0;
+    let fd_q_e33 = (eval_q(&make_2d_piezo_eigen_spec(ym0, rho0, eps0, e33_0 + he33_q, eta0), &mut ctx)
+        - eval_q(&make_2d_piezo_eigen_spec(ym0, rho0, eps0, e33_0 - he33_q, eta0), &mut ctx))
         / (2.0 * he33_q);
     let rel_q_e33 = (rep_q.gradients[1][0] - fd_q_e33).abs() / fd_q_e33.abs();
     assert!(rel_q_e33 < 1e-6, "piezo QEP dQ/de33 adj={:e} vs FD={fd_q_e33:e} rel={rel_q_e33:e}", rep_q.gradients[1][0]);
+}
 
-    // 2. Degenerate C4 bending doublet on 3D square piezo column (e33=0 symmetric wrt (y, z) or small axial poling)
+#[test]
+fn piezo_eigen_c4_doublet_adjoints_match_fd_below_1e_6() {
+    // Degenerate C4 bending doublet on 3D square piezo column (axis along x)
     let sx = c4_piezo_bar_mesh(0.4, 0.1, 4);
     let mesh3 = Mesh::from_solver_mesh(&sx).unwrap();
     let mut res3 = TableResolver { domains: BTreeMap::new(), boundaries: BTreeMap::new() };
@@ -333,7 +356,6 @@ fn piezo_eigen_real_qep_and_doublet_adjoints_match_fd_below_1e_6() {
     res3.boundaries.insert("clamp".into(), vec![1]);
     let mut ctx3 = Ctx::new(&res3);
 
-    // Axis along x, poling along x (`piezo_e` aligned to axis x -> C4 around x-axis!)
     let c4_piezo_mat = || {
         let mut mp = BTreeMap::new();
         mp.insert("E".into(), PropValue::Scalar(1.6e11));

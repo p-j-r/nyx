@@ -745,6 +745,11 @@ fn pr3_step_a1_fixes_ux_s3_3_s3_4_g2_1_g2a_5_h6_1_h2_5_and_p2_4() {
     let sms_warns = sr_sms["results"][0]["diagnostics"]["warnings"]
         .as_array()
         .unwrap_or_else(|| panic!("missing diagnostics warnings in SMS solve_run: {sr_sms}"));
+    let n_found_sms = sr_sms["results"][0]["solutions"].as_u64().unwrap_or(0);
+    assert!(
+        (1..14).contains(&n_found_sms),
+        "expected 1..14 converged modes in SMS P2-4 check, got {n_found_sms}: {sr_sms}"
+    );
     assert!(
         sms_warns.iter().any(|w| w["code"] == "fewer_modes_found"),
         "expected P2-4 fewer_modes_found in non-axisymmetric SMS modes, got: {sms_warns:?}"
