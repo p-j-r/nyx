@@ -1,0 +1,37 @@
+name = "supply_chain"
+kind = "lint"
+cmd = [
+  "bash",
+  "-euo",
+  "pipefail",
+  "-c",
+  'cargo tree --locked --workspace --target all -e normal --depth 0 >/dev/null && for banned in aws-lc-sys openssl-sys ring zstd-sys; do hits=$(cargo tree --locked --workspace --target all -e normal -i "$banned" 2>/dev/null || true); if [ -n "$hits" ]; then echo "forbidden dep $banned: $hits" >&2; exit 1; fi; done && if command -v cargo-deny >/dev/null 2>&1; then cargo deny --locked --all-features check && cargo deny --locked --manifest-path website/site-prep/Cargo.toml --config deny.toml check; fi && if command -v cargo-audit >/dev/null 2>&1; then cargo audit && cargo audit --file website/site-prep/Cargo.lock; fi',
+]
+inputs = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "deny.toml",
+  ".cargo/audit.toml",
+  "rust-toolchain.toml",
+  "website/site-prep/Cargo.toml",
+  "website/site-prep/Cargo.lock",
+  ".github/dependabot.yml",
+  ".github/workflows/vvuq-ci.yml",
+  ".github/workflows/release.yml",
+]
+package_adapter = "cargo"
+outputs = []
+env_allow = [
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+  "CARGO_TARGET_DIR",
+  "RUSTC_WRAPPER",
+  "SCCACHE_DIR",
+  "CARGO_BUILD_JOBS",
+  "NYX_THREADS",
+  "PATH",
+  "TMPDIR",
+  "NYX_QUEUE_LEASE_DEAD_SECS",
+  "NYX_REQUIRE_H5PY",
+]
+timeout_secs = 300

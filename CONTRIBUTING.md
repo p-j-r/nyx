@@ -15,7 +15,7 @@ Run the fast gate locally before pushing:
 
 ```bash
 # Linux / macOS / WSL
-bash tools/vvuq_ci.sh --tier 1
+bash tools/vvuq_ci.sh --tier 1   # add --exclude-nyx on headless Linux/WSL2 without xdg-open
 
 # Windows (PowerShell)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\vvuq_ci.ps1 -Tier 1
@@ -24,17 +24,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\vvuq_ci.ps1 -Tier 1
 Or run the core checks individually:
 
 ```bash
-cargo fmt --all -- --check
+for p in geom femcore nyx-physics nyx-dfs nyx-sms nyx-ems nyx-analysis nyx-store nyx-storage nyx-materials nyx-engine nyx-connect nyx-install nyx-mcp nyx-script nyx; do cargo fmt -p "$p" -- --check; done
 cargo clippy --release --workspace --all-targets --no-deps -- -D warnings
 cargo test --release --workspace
 ```
 
-> Note: Build `nyx-script` (`cargo build --release -p nyx-script`) and `nyx-worker` (`cargo build --release -p nyx-engine --bin nyx-worker`) before running integration suites that spawn workers.
+> Note: Build `nyx-script` (`cargo build --release -p nyx-script`), `nyx-worker` (`cargo build --release -p nyx-engine --bin nyx-worker`), and `fake_mcp` (`cargo build --release -p nyx-connect --example fake_mcp`) before running integration suites that spawn workers.
 
 ## Pull Request & Contribution Process
 
-- **Core contributors (Wot):** Work in a zero-`.git` Wot workspace (`wot open nyx --local-full`, `wot st`, `wot start`, `wot submit`), which automatically mirrors landed changes fast-forward to `github.com/p-j-r/nyx`. When running Lean/formal builds (`formal/scripts/verify.sh`) inside a Wot workspace where `wot-git-shim` shadows `git`, set `WOT_REAL_GIT_BIN` to your real `git` executable (`scratch_paths` in `.wot/config.toml` restricts passthrough to build/vendor directories such as `formal/.vendor/` and `formal/math/.lake/`).
-- **External contributors (GitHub mirror):** Fork `https://github.com/p-j-r/nyx`, target `main` via a feature branch and pull request (`git clone https://github.com/p-j-r/nyx.git`).
+- **Core contributors (Wot):** Work in a zero-`.git` Wot workspace (`wot open nyx --local-full`, `wot st`, `wot start`, `wot submit`) with `CARGO_TARGET_DIR` outside the workspace; maintainers mirror landed changes strictly fast-forward to `github.com/p-j-r/nyx`. Never merge PRs directly on GitHub (`main` is protected by ruleset `28218942`); external PRs are imported into Wot first (`import-gh-pr`) and closed after fast-forward export. When running Lean/formal builds (`formal/scripts/verify.sh`) inside a Wot workspace where `wot-git-shim` shadows `git`, set `WOT_REAL_GIT_BIN` to your real `git` executable (`scratch_paths` in `.wot/config.toml` restricts passthrough to build/vendor directories such as `formal/.vendor/` and `formal/math/.lake/`).
+- **External contributors (GitHub mirror):** Fork `https://github.com/p-j-r/nyx`, target `main` via a feature branch and pull request (`git clone https://github.com/p-j-r/nyx.git`). Maintainers intake passing PRs through the authoritative Wot brain before closing the PR.
 - Keep changes focused and include tests for bug fixes and new physics/geometry features.
 - External PRs require maintainer approval and passing `Tier 1: PR Fast Gate` checks on Linux and Windows.
 

@@ -1,4 +1,4 @@
 inherit = true
-owners = ["p-j-r"]
+owners = ["p-j-r", "p-j-r-backup"]
 auto_approve_if = "none"
 self_approve = true

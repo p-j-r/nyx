@@ -1,0 +1,34 @@
+name = "fmt_clippy_headless"
+kind = "lint"
+cmd = [
+  "bash",
+  "-euo",
+  "pipefail",
+  "-c",
+  'for pkg in geom femcore nyx-physics nyx-dfs nyx-sms nyx-ems nyx-analysis nyx-store nyx-storage nyx-materials nyx-engine nyx-connect nyx-install nyx-mcp nyx-script nyx; do cargo fmt -p "$pkg" -- --check; done && cargo clippy --profile ci --locked --workspace --exclude nyx --all-targets --no-deps -- -D warnings',
+]
+inputs = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  "crates/**",
+  "tools/vvuq_ci.sh",
+  "tools/vvuq_ci.ps1",
+  ".github/workflows/vvuq-ci.yml",
+]
+package_adapter = "cargo"
+outputs = []
+env_allow = [
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+  "CARGO_TARGET_DIR",
+  "RUSTC_WRAPPER",
+  "SCCACHE_DIR",
+  "CARGO_BUILD_JOBS",
+  "NYX_THREADS",
+  "PATH",
+  "TMPDIR",
+  "NYX_QUEUE_LEASE_DEAD_SECS",
+  "NYX_REQUIRE_H5PY",
+]
+timeout_secs = 600

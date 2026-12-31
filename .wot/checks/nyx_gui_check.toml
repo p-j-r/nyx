@@ -1,0 +1,33 @@
+name = "nyx_gui_check"
+kind = "build"
+cmd = [
+  "bash",
+  "-euo",
+  "pipefail",
+  "-c",
+  'cargo clippy --profile ci --locked --workspace --all-targets --no-deps -- -D warnings && cargo check --profile ci --locked -p femcore -p nyx-ems -p nyx-engine -p nyx --features gpu && cargo check --profile ci --locked -p nyx-install --features gui',
+]
+inputs = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  "crates/**",
+  "docs/ux/tokens.json",
+  ".github/workflows/vvuq-ci.yml",
+]
+package_adapter = "cargo"
+outputs = []
+env_allow = [
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+  "CARGO_TARGET_DIR",
+  "RUSTC_WRAPPER",
+  "SCCACHE_DIR",
+  "CARGO_BUILD_JOBS",
+  "NYX_THREADS",
+  "PATH",
+  "TMPDIR",
+  "NYX_QUEUE_LEASE_DEAD_SECS",
+  "NYX_REQUIRE_H5PY",
+]
+timeout_secs = 900

@@ -1,0 +1,45 @@
+name = "python_rpc_and_gate"
+kind = "test"
+cmd = [
+  "bash",
+  "-euo",
+  "pipefail",
+  "-c",
+  'PYTHONPATH=python/src python3 -m unittest discover -s python/tests/unit -v && python3 -m unittest discover -s tools -p test_vvuq_release_gate.py -v && python3 tools/vvuq_telemetry.py --dry-run && cargo build --profile ci --locked -p nyx-mcp --bin nyx-mcp && NYX_REQUIRE_RPC_BIN=1 PYTHONPATH=python/src python3 -m unittest discover -s python/tests/integration -v',
+]
+inputs = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "python/**",
+  "crates/nyx-mcp/**",
+  "crates/nyx-engine/src/rpc.rs",
+  "crates/nyx-engine/src/commands.rs",
+  "crates/nyx-engine/src/worker.rs",
+  "crates/nyx-engine/src/optimize.rs",
+  "crates/nyx-engine/src/jobs.rs",
+  "crates/nyx-engine/src/engine.rs",
+  "crates/nyx-script/src/stubs.rs",
+  "tools/vvuq_release_gate.py",
+  "tools/test_vvuq_release_gate.py",
+  "tools/vvuq_telemetry.py",
+  "tools/vvuq_ci.sh",
+  "tools/vvuq_ci.ps1",
+  ".github/workflows/vvuq-ci.yml",
+  ".github/workflows/release.yml",
+]
+package_adapter = "none"
+outputs = []
+env_allow = [
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+  "CARGO_TARGET_DIR",
+  "RUSTC_WRAPPER",
+  "SCCACHE_DIR",
+  "CARGO_BUILD_JOBS",
+  "NYX_THREADS",
+  "PATH",
+  "TMPDIR",
+  "NYX_QUEUE_LEASE_DEAD_SECS",
+  "NYX_REQUIRE_H5PY",
+]
+timeout_secs = 600

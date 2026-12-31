@@ -1,0 +1,41 @@
+name = "tier1_contracts_headless"
+kind = "test"
+cmd = [
+  "bash",
+  "-euo",
+  "pipefail",
+  "-c",
+  'cargo test --profile ci --locked --workspace --exclude nyx --test layering --test contracts --test contract && cargo test --profile ci --locked --workspace --exclude nyx --test it -- geomdesc:: api_docs:: path_guard:: format:: vvuq_phase5_report:: h5:: linalg_contract:: material_contract::',
+]
+inputs = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  "crates/**",
+  "materials/**",
+  "examples/**",
+  "docs/api/**",
+  "docs/knowledge/**",
+  "docs/architecture/contracts/**",
+  "docs/scripting-samples/**",
+  "docs/ux/tokens.json",
+  "tools/vvuq_ci.sh",
+  "tools/vvuq_ci.ps1",
+  ".github/workflows/vvuq-ci.yml",
+]
+package_adapter = "cargo"
+outputs = []
+env_allow = [
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+  "CARGO_TARGET_DIR",
+  "RUSTC_WRAPPER",
+  "SCCACHE_DIR",
+  "CARGO_BUILD_JOBS",
+  "NYX_THREADS",
+  "PATH",
+  "TMPDIR",
+  "NYX_QUEUE_LEASE_DEAD_SECS",
+  "NYX_REQUIRE_H5PY",
+]
+timeout_secs = 900

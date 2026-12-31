@@ -1,0 +1,38 @@
+name = "tier1_soundness_headless"
+kind = "test"
+cmd = [
+  "bash",
+  "-euo",
+  "pipefail",
+  "-c",
+  'cargo build --profile ci --locked --workspace --exclude nyx --bins --example fake_mcp && cargo test --profile ci --locked --workspace --exclude nyx --lib -- symbolic_cache slice_grid cooperative_cancel rpc_ parse_worker_args material_fetch && cargo test --profile ci --locked --workspace --exclude nyx --test linalg -- nleigs && cargo test --profile ci --locked --workspace --exclude nyx --test it -- closed_forms:: worker:: fr40_optimize:: stub worker_crash:: circuit_vvuq:: macromodel_vf:: pce_sobol:: props:: gds:: fuzz_gds:: finite_guard:: prestressed_modal:: degenerate_subgradient:: piezo_adjoints:: heat_bdf2_order:: conduction_adjoint:: dispersive_qnm:: fuzz_nyx_storage:: fuzz_script_trace:: fuzz_mcp_framing:: fuzz_path_and_archive:: dwr_amr:: phase4_macromodel_pce::',
+]
+inputs = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "rust-toolchain.toml",
+  "crates/**",
+  "materials/**",
+  "benchmarks/**",
+  "examples/**",
+  "docs/scripting-samples/**",
+  "tools/vvuq_ci.sh",
+  "tools/vvuq_ci.ps1",
+  ".github/workflows/vvuq-ci.yml",
+]
+package_adapter = "cargo"
+outputs = []
+env_allow = [
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+  "CARGO_TARGET_DIR",
+  "RUSTC_WRAPPER",
+  "SCCACHE_DIR",
+  "CARGO_BUILD_JOBS",
+  "NYX_THREADS",
+  "PATH",
+  "TMPDIR",
+  "NYX_QUEUE_LEASE_DEAD_SECS",
+  "NYX_REQUIRE_H5PY",
+]
+timeout_secs = 1200
