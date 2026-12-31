@@ -18,6 +18,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -127,6 +131,21 @@ jobs:
             echo "error: resolved release version '${ver}' failed SemVer check (${semver_re})" >&2
             exit 1
           fi
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            python3 - "${ver}" <<'PY'
+          import sys, tomllib
+          from pathlib import Path
+
+          tag_ver = sys.argv[1]
+          cargo_ver = tomllib.loads(Path("Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
+          py_ver = tomllib.loads(Path("python/pyproject.toml").read_text("utf-8"))["project"]["version"]
+          if tag_ver != cargo_ver or tag_ver != py_ver:
+              raise SystemExit(
+                  f"Release tag/manifest mismatch: tag={tag_ver} Cargo.toml={cargo_ver} python/pyproject.toml={py_ver}"
+              )
+          print(f"Verified tag/manifest version parity: {tag_ver}")
+          PY
+          fi
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
           echo "Resolved release version: ${ver}"
 
@@ -194,15 +213,18 @@ jobs:
               fi
             done
           else
-            if command -v objdump >/dev/null 2>&1; then
-              for bin in nyx nyx-script-worker nyx-mcp nyx-connect nyx-setup nyx-pack; do
-                hit=$(objdump -p "${BIN_DIR}/${bin}.exe" 2>/dev/null | grep -iE 'DLL Name:.*(hdf5|zlib|mpi|zstd|ssl)' || true)
-                if [ -n "$hit" ]; then
-                  echo "Unexpected HDF5/zlib/MPI/zstd/OpenSSL DLL import in ${bin}.exe: $hit" >&2
-                  exit 1
-                fi
-              done
+            OBJDUMP_BIN=$(command -v objdump || command -v llvm-objdump || true)
+            if [ -z "$OBJDUMP_BIN" ]; then
+              echo "ERROR: neither objdump nor llvm-objdump found on PATH for Windows DLL import verification" >&2
+              exit 1
             fi
+            for bin in nyx nyx-script-worker nyx-mcp nyx-connect nyx-setup nyx-pack; do
+              hit=$("$OBJDUMP_BIN" -p "${BIN_DIR}/${bin}.exe" 2>/dev/null | grep -iE 'DLL Name:.*(hdf5|zlib|mpi|zstd|ssl)' || true)
+              if [ -n "$hit" ]; then
+                echo "Unexpected HDF5/zlib/MPI/zstd/OpenSSL DLL import in ${bin}.exe: $hit" >&2
+                exit 1
+              fi
+            done
           fi
 
       - name: Package macOS .app bundles and compressed .dmg (zero trailer on Mach-O)
@@ -282,9 +304,36 @@ jobs:
           path: release-out/*
           if-no-files-found: error
 
+  security_audit:
+    name: "Release Supply Chain Audit (cargo-deny + cargo-audit)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pinned Rust toolchain (1.99.1)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.99.1
+
+      - name: Install prebuilt cargo-deny & cargo-audit
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-deny@0.22.0,cargo-audit@0.23.0
+
+      - name: Enforce advisory, license & ban policies before release publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo deny --locked --all-features check
+          cargo deny --locked --manifest-path website/site-prep/Cargo.toml --config deny.toml check
+          cargo audit
+          cargo audit --file website/site-prep/Cargo.lock
+
   vvuq_gate:
     name: "VVUQ Release Gate Reuse Check"
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.force_vvuq == true)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -299,7 +348,7 @@ jobs:
       - name: Checkout repository (with history for ancestor tree-hash check)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 50
+          fetch-depth: 200
 
       - name: Check for existing passing VVUQ Tier 1-3 gate on identical VVUQ tree digest
         id: check
@@ -314,7 +363,7 @@ jobs:
   vvuq:
     name: "VVUQ 3-Tier Release Gate"
     needs: [vvuq_gate]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.vvuq_gate.outputs.run_vvuq == 'true'
+    if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.force_vvuq == true)) && needs.vvuq_gate.outputs.run_vvuq == 'true'
     uses: ./.github/workflows/vvuq-ci.yml
     with:
       run_tier3: true
@@ -322,12 +371,13 @@ jobs:
 
   publish:
     name: "Checksums & GitHub Release"
-    needs: [build, vvuq_gate, vvuq]
+    needs: [build, security_audit, vvuq_gate, vvuq]
     if: >-
       always() &&
       needs.build.result == 'success' &&
+      needs.security_audit.result == 'success' &&
       (needs.vvuq_gate.result == 'success' || needs.vvuq_gate.result == 'skipped') &&
-      (needs.vvuq.result == 'success' || (needs.vvuq.result == 'skipped' && (github.event_name != 'push' || needs.vvuq_gate.outputs.run_vvuq == 'false')))
+      (needs.vvuq.result == 'success' || (needs.vvuq.result == 'skipped' && ((github.event_name != 'push' && inputs.force_vvuq != true) || needs.vvuq_gate.outputs.run_vvuq == 'false')))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -423,9 +473,9 @@ jobs:
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: public-release/*
-          # Tag pushes publish automatically once all 4 platform builds and SLSA attestations succeed;
-          # a tag with a suffix (v0.2.0-rc1) is marked as a prerelease.
-          draft: false
+          # Publish initially as a draft release until formal-release.yml (Layer 5)
+          # and release-benchmarks-tutorials.yml complete green before un-drafting.
+          draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           body: |

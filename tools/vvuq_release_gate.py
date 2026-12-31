@@ -5,15 +5,17 @@
 
 Checks whether a trusted GitHub Actions workflow run (`release.yml` or `vvuq-ci.yml`
 from `push`, `schedule`, `workflow_dispatch`, or `merge_group` in the same repository)
-already passed all 11 required Tier 1-3 jobs on an ancestor commit whose VVUQ source
-tree hash (`VVUQ_PATHS`) is byte-for-byte identical to the release commit.
+already passed all 11 required Tier 1-3 jobs within `max_age_days` on an ancestor
+commit whose VVUQ source tree hash (`VVUQ_PATHS`) is byte-for-byte identical to the
+release commit.
 
-Fails closed (`run_vvuq=true`) whenever any check is missing, ambiguous, or errors.
+Fails closed (`run_vvuq=true`) whenever any check is missing, stale, ambiguous, or errors.
 """
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -27,15 +29,26 @@ VVUQ_PATHS = (
     "Cargo.lock",
     "rust-toolchain.toml",
     "deny.toml",
+    ".cargo/audit.toml",
     "crates",
+    "python",
     "materials",
     "benchmarks",
     "examples",
+    "docs/api",
+    "docs/knowledge",
     "docs/scripting-samples",
     "docs/architecture/contracts",
+    "docs/ux/tokens.json",
+    "website/site-prep",
+    "website/data/api.json",
     "tools/vvuq_telemetry.py",
     "tools/vvuq_ci.sh",
     "tools/vvuq_ci.ps1",
+    "tools/vvuq_release_gate.py",
+    "tools/test_vvuq_release_gate.py",
+    ".github/workflows/vvuq-ci.yml",
+    ".github/workflows/release.yml",
 )
 
 REQUIRED_VVUQ_JOB_SUFFIXES = (
@@ -54,12 +67,26 @@ REQUIRED_VVUQ_JOB_SUFFIXES = (
 
 TRUSTED_EVENTS = frozenset({"push", "schedule", "workflow_dispatch", "merge_group"})
 WORKFLOW_FILES = ("release.yml", "vvuq-ci.yml")
+DEFAULT_MAX_AGE_DAYS = 14
 _BAD_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out", "action_required"})
 _FS_SKIP_DIRS = frozenset(
-    {".git", ".wot-ws", ".jj", "target", "__pycache__", ".venv", ".lake", ".vendor"}
+    {
+        ".git",
+        ".wot-ws",
+        ".jj",
+        "target",
+        "__pycache__",
+        ".pytest_cache",
+        "build",
+        "dist",
+        ".venv",
+        ".lake",
+        ".vendor",
+    }
 )
 _FS_SKIP_NAMES = frozenset({".DS_Store", "Thumbs.db"})
-_FS_SKIP_DIR_EXTS = frozenset({".py", ".pyc", ".pyo", ".pyd", ".tmp", ".h5", ".hdf5", ".xdmf"})
+_FS_SKIP_DIR_EXTS_WITH_PY = frozenset({".py", ".pyc", ".pyo", ".pyd", ".tmp", ".h5", ".hdf5", ".xdmf"})
+_FS_SKIP_DIR_EXTS_NO_PY = frozenset({".pyc", ".pyo", ".pyd", ".tmp", ".h5", ".hdf5", ".xdmf"})
 _FS_SKIP_FILE_EXTS = frozenset({".pyc", ".pyo", ".pyd", ".tmp", ".h5", ".hdf5", ".xdmf"})
 
 
@@ -71,10 +98,22 @@ def _normalize_git_mode(mode_b: bytes) -> str:
     return "100644"
 
 
-def canonical_vvuq_tree_digest_git(repo_dir: Path, commit_sha: str) -> str:
+def _git_prefix(git_dir: Path | None) -> list[str]:
+    if git_dir is not None:
+        return ["git", "--git-dir", str(git_dir)]
+    return ["git"]
+
+
+def canonical_vvuq_tree_digest_git(
+    repo_dir: Path,
+    commit_sha: str,
+    git_dir: Path | None = None,
+) -> str:
     """Return canonical SHA-256 hex digest over `<mode> <blob_sha256> <rel_path>\\n` from Git."""
-    cmd = ["git", "ls-tree", "-r", "-z", commit_sha, "--", *VVUQ_PATHS]
-    proc = subprocess.run(cmd, cwd=repo_dir, capture_output=True, check=False)
+    gcmd = _git_prefix(git_dir)
+    cwd = None if git_dir is not None else repo_dir
+    cmd = [*gcmd, "ls-tree", "-r", "-z", commit_sha, "--", *VVUQ_PATHS]
+    proc = subprocess.run(cmd, cwd=cwd, capture_output=True, check=False)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"git ls-tree failed for {commit_sha}: {err}")
@@ -94,8 +133,8 @@ def canonical_vvuq_tree_digest_git(repo_dir: Path, commit_sha: str) -> str:
 
     batch_input = b"\n".join(oid for _, _, oid in entries) + b"\n"
     cat = subprocess.run(
-        ["git", "cat-file", "--batch"],
-        cwd=repo_dir,
+        [*gcmd, "cat-file", "--batch"],
+        cwd=cwd,
         input=batch_input,
         capture_output=True,
         check=False,
@@ -153,12 +192,19 @@ def canonical_vvuq_tree_digest_fs(repo_dir: Path) -> str:
             rel = target.relative_to(repo_dir).as_posix()
             manifest_rows[rel] = _hash_fs_entry(target)
         elif target.is_dir():
+            # `python/` contains tracked `.py` client/test sources, while scratch `.py`
+            # files inside `crates/` or other non-Python VVUQ subtrees stay ignored.
+            skip_exts = _FS_SKIP_DIR_EXTS_NO_PY if rel_spec == "python" else _FS_SKIP_DIR_EXTS_WITH_PY
             for root, dirs, files in os.walk(target, topdown=True, followlinks=False):
-                dirs[:] = [d for d in sorted(dirs) if d not in _FS_SKIP_DIRS]
+                dirs[:] = [
+                    d
+                    for d in sorted(dirs)
+                    if d not in _FS_SKIP_DIRS and not d.endswith(".egg-info")
+                ]
                 root_path = Path(root)
                 for fname in sorted(files):
                     fpath = root_path / fname
-                    if fname in _FS_SKIP_NAMES or fpath.suffix.lower() in _FS_SKIP_DIR_EXTS:
+                    if fname in _FS_SKIP_NAMES or fpath.suffix.lower() in skip_exts:
                         continue
                     rel = fpath.relative_to(repo_dir).as_posix()
                     manifest_rows[rel] = _hash_fs_entry(fpath)
@@ -173,14 +219,21 @@ def canonical_vvuq_tree_digest_fs(repo_dir: Path) -> str:
     return hashlib.sha256(manifest).hexdigest()
 
 
-def vvuq_tree_digest(repo_dir: Path, commit_sha: str, vcs: str = "auto") -> str:
+def vvuq_tree_digest(
+    repo_dir: Path,
+    commit_sha: str,
+    vcs: str = "auto",
+    git_dir: Path | None = None,
+) -> str:
     """Return canonical SHA-256 VVUQ tree digest across Git and zero-.git Wot workspaces."""
     if vcs == "wot":
         return canonical_vvuq_tree_digest_fs(repo_dir)
     if vcs == "git":
-        return canonical_vvuq_tree_digest_git(repo_dir, commit_sha)
+        return canonical_vvuq_tree_digest_git(repo_dir, commit_sha, git_dir=git_dir)
     if vcs != "auto":
         raise ValueError(f"unsupported vcs mode: {vcs!r}")
+    if git_dir is not None:
+        return canonical_vvuq_tree_digest_git(repo_dir, commit_sha, git_dir=git_dir)
     if ((repo_dir / ".wot-ws").is_dir() and not (repo_dir / ".git").exists()) or commit_sha in {
         "WOT",
         "WORKING_TREE",
@@ -190,15 +243,16 @@ def vvuq_tree_digest(repo_dir: Path, commit_sha: str, vcs: str = "auto") -> str:
 
 
 def is_ancestor(repo_dir: Path, candidate_sha: str, head_sha: str) -> bool:
-    """Return True iff `candidate_sha` exists locally and is an ancestor of `head_sha`."""
-    exists = subprocess.run(
-        ["git", "cat-file", "-e", f"{candidate_sha}^{{commit}}"],
-        cwd=repo_dir,
-        capture_output=True,
-        check=False,
-    )
-    if exists.returncode != 0:
-        return False
+    """Return True iff `candidate_sha` and `head_sha` exist locally and `candidate_sha` is an ancestor."""
+    for sha in (candidate_sha, head_sha):
+        exists = subprocess.run(
+            ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+            cwd=repo_dir,
+            capture_output=True,
+            check=False,
+        )
+        if exists.returncode != 0:
+            return False
     anc = subprocess.run(
         ["git", "merge-base", "--is-ancestor", candidate_sha, head_sha],
         cwd=repo_dir,
@@ -214,10 +268,15 @@ def matches_job_suffix(job_name: str, suffix: str) -> bool:
 
 
 def jobs_satisfy_vvuq_gate(jobs: list[dict]) -> tuple[bool, list[str], str]:
-    """Verify all required Tier 1-3 jobs completed with success and no Tier job failed."""
+    """Verify all required Tier 1-3 jobs completed with success and no Tier/Supply Chain job failed."""
     for job in jobs:
         name = str(job.get("name", ""))
-        if "Tier 1:" in name or "Tier 2:" in name or "Tier 3:" in name:
+        if (
+            "Tier 1:" in name
+            or "Tier 2:" in name
+            or "Tier 3:" in name
+            or "Supply Chain" in name
+        ):
             conclusion = job.get("conclusion")
             if conclusion in _BAD_CONCLUSIONS:
                 return (
@@ -286,6 +345,54 @@ def fetch_run_jobs(
     return jobs
 
 
+def fetch_workflow_runs(
+    repo: str,
+    wf: str,
+    token: str,
+    api_get=github_api_json,
+    max_pages: int = 3,
+) -> list[dict]:
+    """Fetch up to `max_pages` pages (100/page) of completed workflow runs."""
+    runs: list[dict] = []
+    for page in range(1, max_pages + 1):
+        url = (
+            f"https://api.github.com/repos/{repo}/actions/workflows/{wf}/runs"
+            f"?status=completed&per_page=100&page={page}"
+        )
+        data = api_get(url, token)
+        batch = data.get("workflow_runs", []) or []
+        runs.extend(batch)
+        total_count = int(data.get("total_count") or 0)
+        if len(batch) < 100 or (total_count and len(runs) >= total_count):
+            break
+    return runs
+
+
+def _parse_github_timestamp(raw: str | None) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _is_run_within_max_age(run: dict, max_age_days: int, now_utc: datetime) -> bool:
+    if max_age_days <= 0:
+        return True
+    ts = _parse_github_timestamp(run.get("updated_at") or run.get("created_at"))
+    if ts is None:
+        return False
+    age = now_utc - ts
+    return timedelta(0) <= age + timedelta(minutes=5) and age <= timedelta(days=max_age_days)
+
+
 def evaluate_gate(
     repo_dir: Path,
     repo: str,
@@ -294,6 +401,8 @@ def evaluate_gate(
     current_run_id: str = "",
     force_vvuq: bool = False,
     api_get=github_api_json,
+    max_age_days: int = DEFAULT_MAX_AGE_DAYS,
+    now_utc: datetime | None = None,
 ) -> dict:
     """Decide whether the full VVUQ 3-Tier Release Gate must run."""
     tree_digest = vvuq_tree_digest(repo_dir, head_sha)
@@ -309,22 +418,26 @@ def evaluate_gate(
     if force_vvuq:
         base["reason"] = "FORCE_VVUQ requested"
         return base
+    if head_sha in {"WOT", "WORKING_TREE"} or head_sha.startswith("blake3:"):
+        base["reason"] = f"non-Git revision {head_sha!r}; failing closed"
+        return base
     if not repo or not token:
         base["reason"] = "missing GITHUB_REPOSITORY or GH_TOKEN; failing closed"
         return base
 
+    ref_now = now_utc or datetime.now(timezone.utc)
     checked_runs = 0
     try:
         for wf in WORKFLOW_FILES:
-            url = f"https://api.github.com/repos/{repo}/actions/workflows/{wf}/runs?per_page=30"
-            data = api_get(url, token)
-            for run in data.get("workflow_runs", []) or []:
+            for run in fetch_workflow_runs(repo, wf, token, api_get=api_get):
                 run_id = run.get("id")
                 if current_run_id and str(run_id) == str(current_run_id):
                     continue
                 if run.get("status") != "completed":
                     continue
                 if run.get("event") not in TRUSTED_EVENTS:
+                    continue
+                if not _is_run_within_max_age(run, max_age_days, ref_now):
                     continue
                 head_repo = run.get("head_repository") or {}
                 full_name = head_repo.get("full_name")
@@ -363,7 +476,7 @@ def evaluate_gate(
         return base
 
     base["reason"] = (
-        f"no trusted completed run matched VVUQ tree digest {tree_digest[:12]} "
+        f"no trusted completed run within {max_age_days}d matched VVUQ tree digest {tree_digest[:12]} "
         f"(inspected {checked_runs} digest-matching candidate runs); running full VVUQ gate"
     )
     return base
@@ -409,16 +522,21 @@ def _resolve_head_sha(repo_dir: Path, vcs: str) -> str:
             val = os.environ.get(var, "").replace("\0", "").strip()
             if val:
                 return val
-        shim_state = repo_dir / ".wot-ws" / "shim-state.json"
-        if shim_state.is_file():
+        for filename, short_key, full_key, full_len in (
+            ("base-rev", "short_base_rev", "base_rev", 12),
+            ("shim-state.json", "short_rev", "rev_id_40", 12),
+        ):
+            marker = repo_dir / ".wot-ws" / filename
+            if not marker.is_file():
+                continue
             try:
-                data = json.loads(shim_state.read_text(encoding="utf-8"))
-                rev40 = str(data.get("rev_id_40") or "").replace("\0", "").strip()
-                short_rev = str(data.get("short_rev") or "").replace("\0", "").strip()
-                if rev40:
-                    return rev40
+                data = json.loads(marker.read_text(encoding="utf-8"))
+                short_rev = str(data.get(short_key) or "").replace("\0", "").strip()
                 if short_rev:
                     return short_rev
+                full_rev = str(data.get(full_key) or "").replace("\0", "").strip()
+                if full_rev:
+                    return full_rev[:full_len]
             except Exception:
                 pass
         return "WOT"
@@ -443,6 +561,18 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="Optional Git commit / revision to hash (defaults to HEAD / WOT).",
     )
+    parser.add_argument(
+        "--git-dir",
+        type=Path,
+        default=None,
+        help="Optional bare Git directory (--git-dir) for Git tree hashing without a working tree.",
+    )
+    parser.add_argument(
+        "--max-age-days",
+        type=int,
+        default=None,
+        help=f"Maximum age in days of reusable CI runs (default: {DEFAULT_MAX_AGE_DAYS}, 0 disables).",
+    )
     args = parser.parse_args(argv)
 
     repo_dir = Path.cwd()
@@ -451,8 +581,13 @@ def main(argv: list[str] | None = None) -> int:
         head_sha = _resolve_head_sha(repo_dir, args.vcs)
 
     if args.print_digest:
-        print(vvuq_tree_digest(repo_dir, head_sha, vcs=args.vcs))
+        print(vvuq_tree_digest(repo_dir, head_sha, vcs=args.vcs, git_dir=args.git_dir))
         return 0
+
+    max_age = args.max_age_days
+    if max_age is None:
+        env_age = os.environ.get("VVUQ_MAX_AGE_DAYS", "").strip()
+        max_age = int(env_age) if env_age else DEFAULT_MAX_AGE_DAYS
 
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
     repo = os.environ.get("GITHUB_REPOSITORY", "")
@@ -466,6 +601,7 @@ def main(argv: list[str] | None = None) -> int:
         token=token,
         current_run_id=current_run_id,
         force_vvuq=force_vvuq,
+        max_age_days=max_age,
     )
     _write_github_outputs(result)
     print(json.dumps(result, indent=2))

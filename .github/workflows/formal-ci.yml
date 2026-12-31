@@ -56,8 +56,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: formal-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: formal-${{ github.event_name == 'schedule' && 'nightly' || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'schedule' }}
 
 jobs:
   formal_core:
@@ -66,6 +66,7 @@ jobs:
     timeout-minutes: 30
     env:
       ELAN_VERSION: "4.5.0"
+      ELAN_INIT_SHA256: "a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53"
       LEAN_NUM_THREADS: "2"
       NYX_LAKE_TASKSET: "0,1"
       CARGO_TERM_COLOR: always
@@ -92,6 +93,7 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsSL https://raw.githubusercontent.com/leanprover/elan/v${ELAN_VERSION}/elan-init.sh -o /tmp/elan-init.sh
+          echo "${ELAN_INIT_SHA256}  /tmp/elan-init.sh" | sha256sum -c -
           bash /tmp/elan-init.sh -y --no-modify-path --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" show
@@ -117,6 +119,7 @@ jobs:
     timeout-minutes: 90
     env:
       ELAN_VERSION: "4.5.0"
+      ELAN_INIT_SHA256: "a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53"
       LEAN_NUM_THREADS: "2"
       NYX_LAKE_TASKSET: "0,1"
       CARGO_TERM_COLOR: always
@@ -158,6 +161,7 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsSL https://raw.githubusercontent.com/leanprover/elan/v${ELAN_VERSION}/elan-init.sh -o /tmp/elan-init.sh
+          echo "${ELAN_INIT_SHA256}  /tmp/elan-init.sh" | sha256sum -c -
           bash /tmp/elan-init.sh -y --no-modify-path --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" show
@@ -188,6 +192,7 @@ jobs:
     timeout-minutes: 45
     env:
       ELAN_VERSION: "4.5.0"
+      ELAN_INIT_SHA256: "a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53"
       LEAN_NUM_THREADS: "2"
       NYX_LAKE_TASKSET: "0,1"
     steps:
@@ -214,6 +219,7 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsSL https://raw.githubusercontent.com/leanprover/elan/v${ELAN_VERSION}/elan-init.sh -o /tmp/elan-init.sh
+          echo "${ELAN_INIT_SHA256}  /tmp/elan-init.sh" | sha256sum -c -
           bash /tmp/elan-init.sh -y --no-modify-path --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" show

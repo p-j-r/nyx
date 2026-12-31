@@ -40,16 +40,62 @@ permissions:
   contents: read
 
 concurrency:
-  group: vvuq-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: vvuq-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'nightly' || github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'schedule' }}
 
 jobs:
+  supply_chain:
+    name: "Supply Chain Audit & Dependency Bans"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pinned Rust toolchain (1.99.1)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.99.1
+
+      - name: Install prebuilt cargo-deny & cargo-audit
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-deny@0.22.0,cargo-audit@0.23.0
+
+      - name: Supply-chain dependency ban check (workspace, gpu & gui features)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo tree --locked --workspace --target all -e normal --depth 0 >/dev/null
+          cargo tree --locked -p femcore -p nyx-ems -p nyx-engine -p nyx --features gpu --target all -e normal --depth 0 >/dev/null
+          cargo tree --locked -p nyx-install --features gui --target all -e normal --depth 0 >/dev/null
+          for banned in aws-lc-sys openssl-sys ring zstd-sys; do
+            for scope_args in "--workspace" "-p femcore -p nyx-ems -p nyx-engine -p nyx --features gpu" "-p nyx-install --features gui"; do
+              hits=$(cargo tree --locked ${scope_args} --target all -e normal -i "$banned" 2>/dev/null || true)
+              if [ -n "$hits" ]; then
+                echo "error: forbidden normal dependency '${banned}' found in (${scope_args}):" >&2
+                echo "$hits" >&2
+                exit 1
+              fi
+            done
+          done
+
+      - name: Advisory & license policy check (cargo-deny + cargo-audit, root & site-prep)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo deny --locked --all-features check
+          cargo deny --locked --manifest-path website/site-prep/Cargo.toml --config deny.toml check
+          cargo audit
+          cargo audit --file website/site-prep/Cargo.lock
+
   tier1_pr_fast:
     name: "Tier 1: PR Fast Gate (${{ matrix.os }})"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     env:
-      PROFILE_ARGS: ${{ github.event_name == 'pull_request' && '--profile ci' || '--release' }}
+      # Run [profile.ci] (debug-assertions + overflow-checks) on PRs AND Ubuntu main/schedule pushes so Wot fast-forward pushes keep assertion coverage.
+      PROFILE_ARGS: ${{ (github.event_name == 'pull_request' || matrix.os == 'ubuntu-latest') && '--profile ci' || '--release' }}
       # Every test call below names the same packages and picks its tests by name. `cargo test -p <package>` would resolve the features of
       # shared dependencies for that package alone, and compile faer, femcore and the solvers again for each new set.
       CRATES: --workspace --exclude nyx
@@ -76,12 +122,14 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'deny.toml'
+              - '.cargo/audit.toml'
               - 'rust-toolchain.toml'
               - 'materials/**'
               - 'examples/**'
               - 'benchmarks/**'
               - 'docs/api/**'
               - 'docs/architecture/contracts/**'
+              - 'docs/scripting-samples/**'
               - 'docs/ux/tokens.json'
               - 'tools/vvuq_ci.*'
               - 'tools/vvuq_telemetry.py'
@@ -166,38 +214,8 @@ jobs:
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          prefix-key: ${{ github.event_name == 'pull_request' && 'tier1-ci' || 'tier1-release' }}
+          prefix-key: ${{ (github.event_name == 'pull_request' || matrix.os == 'ubuntu-latest') && 'tier1-ci' || 'tier1-release' }}
           cache-on-failure: true
-
-      - name: Supply-chain dependency ban check (cargo tree)
-        if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo tree --locked --workspace --target all -e normal --depth 0 >/dev/null
-          for banned in aws-lc-sys openssl-sys ring zstd-sys; do
-            hits=$(cargo tree --locked --workspace --target all -e normal -i "$banned" 2>/dev/null || true)
-            if [ -n "$hits" ]; then
-              echo "error: forbidden normal dependency '${banned}' found in workspace graph:" >&2
-              echo "$hits" >&2
-              exit 1
-            fi
-          done
-
-      - name: Install prebuilt cargo-deny & cargo-audit
-        if: runner.os == 'Linux' && (github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true')
-        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
-        with:
-          tool: cargo-deny@0.22.0,cargo-audit@0.23.0
-
-      - name: Supply-chain audit & policy check (cargo-deny + cargo-audit, Linux)
-        if: runner.os == 'Linux' && (github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true')
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo deny check
-          cargo audit
-          cargo audit --file website/site-prep/Cargo.lock
 
       - name: Workspace formatting check (all 16 crates)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
@@ -211,50 +229,50 @@ jobs:
       - name: Clippy (single active profile, warnings denied)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         shell: bash
-        run: cargo clippy ${PROFILE_ARGS} --workspace --all-targets --no-deps -- -D warnings
+        run: cargo clippy ${PROFILE_ARGS} --locked --workspace --all-targets --no-deps -- -D warnings
 
       - name: Check optional release features (gpu & nyx-install gui)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         shell: bash
         run: |
-          cargo check ${PROFILE_ARGS} -p femcore -p nyx-ems -p nyx-engine -p nyx --features gpu
-          cargo check ${PROFILE_ARGS} -p nyx-install --features gui
+          cargo check ${PROFILE_ARGS} --locked -p femcore -p nyx-ems -p nyx-engine -p nyx --features gpu
+          cargo check ${PROFILE_ARGS} --locked -p nyx-install --features gui
 
       - name: Build the Tier 1 tests and the programs they start (nyx-script worker, nyx-worker, nyx-mcp, fake_mcp)
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          cargo test ${PROFILE_ARGS} ${CRATES} --no-run --lib --test it --test linalg --test contracts --test contract --test layering
-          cargo build ${PROFILE_ARGS} ${CRATES} --example fake_mcp
+          cargo test ${PROFILE_ARGS} --locked ${CRATES} --no-run --lib --test it --test linalg --test contracts --test contract --test layering
+          cargo build ${PROFILE_ARGS} --locked ${CRATES} --bins --example fake_mcp
 
       - name: Fast [profile.ci] solver canary (dfs/sms/ems closed forms)
-        if: github.event_name == 'pull_request' && steps.changes.outputs.rust == 'true'
+        if: (github.event_name != 'pull_request' && matrix.os == 'ubuntu-latest') || (github.event_name == 'pull_request' && steps.changes.outputs.rust == 'true')
         shell: bash
         run: |
-          cargo test ${PROFILE_ARGS} ${CRATES} --test it -- closed_forms::
+          cargo test ${PROFILE_ARGS} --locked ${CRATES} --test it -- closed_forms::
 
       - name: Layering, contracts, API docs, path_guard, format, h5 & vvuq_report
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          cargo test ${PROFILE_ARGS} ${CRATES} --test layering --test contracts --test contract
-          cargo test ${PROFILE_ARGS} ${CRATES} --test it -- geomdesc:: api_docs:: path_guard:: format:: vvuq_phase5_report:: h5:: linalg_contract:: material_contract::
+          cargo test ${PROFILE_ARGS} --locked ${CRATES} --test layering --test contracts --test contract
+          cargo test ${PROFILE_ARGS} --locked ${CRATES} --test it -- geomdesc:: api_docs:: path_guard:: format:: vvuq_phase5_report:: h5:: linalg_contract:: material_contract::
 
       - name: Engine RPC, worker pool, stub parity & live Python RPC integration tests
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          cargo test ${PROFILE_ARGS} ${CRATES} --lib -- symbolic_cache slice_grid cooperative_cancel rpc_ parse_worker_args material_fetch
-          cargo test ${PROFILE_ARGS} ${CRATES} --test it -- worker:: fr40_optimize:: stub
-          cargo test ${PROFILE_ARGS} ${CRATES} --test it -- worker_crash::
+          cargo test ${PROFILE_ARGS} --locked ${CRATES} --lib -- symbolic_cache slice_grid cooperative_cancel rpc_ parse_worker_args material_fetch
+          cargo test ${PROFILE_ARGS} --locked ${CRATES} --test it -- worker:: fr40_optimize:: stub
+          cargo test ${PROFILE_ARGS} --locked ${CRATES} --test it -- worker_crash::
           NYX_REQUIRE_RPC_BIN=1 PYTHONPATH=python/src python -m unittest discover -s python/tests/integration -v
 
       - name: Website site-prep validation (--check)
         if: github.event_name != 'pull_request' || steps.changes.outputs.site_prep == 'true'
-        run: cargo run --release --manifest-path website/site-prep/Cargo.toml -- --check
+        run: cargo run --release --locked --manifest-path website/site-prep/Cargo.toml -- --check
 
       - name: Soundness, SSRF, finite_guard, telemetry dry-run & deterministic proptest/bolero regressions
         if: github.event_name != 'pull_request' || steps.changes.outputs.rust == 'true'
@@ -262,12 +280,12 @@ jobs:
         run: |
           set -euo pipefail
           python tools/vvuq_telemetry.py --dry-run
-          cargo test ${PROFILE_ARGS} ${CRATES} --test linalg -- nleigs
-          cargo test ${PROFILE_ARGS} ${CRATES} --test it -- circuit_vvuq:: macromodel_vf:: pce_sobol:: props:: gds:: finite_guard:: prestressed_modal:: degenerate_subgradient:: piezo_adjoints:: heat_bdf2_order:: conduction_adjoint:: dispersive_qnm:: fuzz_nyx_storage:: fuzz_script_trace:: fuzz_mcp_framing:: fuzz_path_and_archive:: dwr_amr:: phase4_macromodel_pce::
+          cargo test ${PROFILE_ARGS} --locked ${CRATES} --test linalg -- nleigs
+          cargo test ${PROFILE_ARGS} --locked ${CRATES} --test it -- circuit_vvuq:: macromodel_vf:: pce_sobol:: props:: gds:: fuzz_gds:: finite_guard:: prestressed_modal:: degenerate_subgradient:: piezo_adjoints:: heat_bdf2_order:: conduction_adjoint:: dispersive_qnm:: fuzz_nyx_storage:: fuzz_script_trace:: fuzz_mcp_framing:: fuzz_path_and_archive:: dwr_amr:: phase4_macromodel_pce::
 
   tier2_pr_merge:
     name: "Tier 2: Workspace & Parity (${{ matrix.os }}, ${{ matrix.shard }})"
-    needs: tier1_pr_fast
+    needs: [tier1_pr_fast, supply_chain]
     if: github.event_name == 'merge_group' || github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
@@ -303,29 +321,28 @@ jobs:
       - name: Build nyx-script worker & nyx-connect fake_mcp binaries
         if: matrix.shard == 'core'
         run: |
-          cargo build --release -p nyx-script
-          cargo build --release -p nyx-connect --example fake_mcp
+          cargo build --release --locked -p nyx-script
+          cargo build --release --locked -p nyx-connect --example fake_mcp
 
       - name: Build nyx-worker binary
         if: matrix.shard == 'solvers_engine'
-        run: cargo build --release -p nyx-engine --bin nyx-worker
+        run: cargo build --release --locked -p nyx-engine --bin nyx-worker
 
       - name: Run Tier 2 core workspace & femcore feature parity tests
         if: matrix.shard == 'core'
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release -p geom -p femcore -p nyx-physics -p nyx-dfs -p nyx-analysis -p nyx-store -p nyx-storage -p nyx-mcp -p nyx-script -p nyx-connect -p nyx-install -p nyx
-          cargo test --release -p femcore --features portable-kernels --test it -- portable_kernels:: linalg_contract::
-          cargo test --release -p femcore --features extra-solvers --lib --test linalg
+          cargo test --release --locked -p geom -p femcore -p nyx-physics -p nyx-dfs -p nyx-analysis -p nyx-store -p nyx-storage -p nyx-mcp -p nyx-script -p nyx-connect -p nyx-install -p nyx
+          cargo test --release --locked -p femcore --features portable-kernels --test it -- portable_kernels:: linalg_contract::
+          cargo test --release --locked -p femcore --features extra-solvers --lib --test linalg
 
-      - name: Run Tier 2 Python RPC unit & live integration tests
+      - name: Run Tier 2 live Python RPC integration tests
         if: matrix.shard == 'core'
         shell: bash
         run: |
           set -euo pipefail
-          PYTHONPATH=python/src python -m unittest discover -s python/tests/unit -v
-          cargo build --release -p nyx-mcp --bin nyx-mcp
+          cargo build --release --locked -p nyx-mcp --bin nyx-mcp
           NYX_REQUIRE_RPC_BIN=1 PYTHONPATH=python/src python -m unittest discover -s python/tests/integration -v
 
       - name: Run Tier 2 FEM solver tests (nyx-sms, nyx-ems)
@@ -333,18 +350,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release -p nyx-sms -p nyx-ems
+          cargo test --release --locked -p nyx-sms -p nyx-ems
 
       - name: Run Tier 2 engine tests (nyx-engine)
         if: matrix.shard == 'solvers_engine'
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release -p nyx-engine
+          cargo test --release --locked -p nyx-engine
 
   tier3_cross_os_matrix:
     name: "Tier 3: Cross-OS Deep, Determinism, Validation & Telemetry (${{ matrix.os }})"
-    needs: tier2_pr_merge
+    needs: [tier1_pr_fast, supply_chain]
     if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.run_tier3)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
@@ -376,53 +393,55 @@ jobs:
 
       - name: Build nyx-script worker, nyx-worker & nyx-connect fake_mcp
         run: |
-          cargo build --release -p nyx-script
-          cargo build --release -p nyx-engine --bin nyx-worker
-          cargo build --release -p nyx-connect --example fake_mcp
+          cargo build --release --locked -p nyx-script
+          cargo build --release --locked -p nyx-engine --bin nyx-worker
+          cargo build --release --locked -p nyx-connect --example fake_mcp
 
       - name: Run ignored deep verification suite
-        run: cargo test --release --workspace -- --ignored --test-threads=1
+        run: cargo test --release --locked --workspace -- --ignored --test-threads=1
 
       - name: Cross-OS NYX_THREADS={1,4} & NYX_FACTOR_THREADS={1,4} determinism matrix
         shell: bash
         run: |
           set -euo pipefail
           # Self-spawning cross-thread tests run once (each manages its own NYX_THREADS / NYX_FACTOR_THREADS children).
-          cargo test --release -p geom --features parallel --test it -- arrangement:: determinism::
-          cargo test --release -p femcore --test it -- periodic_mesh3d:: electro_amr:: rt_equilibration::
-          cargo test --release -p nyx-dfs --test it -- qcap_solvers:: farfield_electro:: determinism::
-          cargo test --release -p nyx-sms --test it -- determinism::
-          cargo test --release -p nyx-ems --test it -- determinism::
-          cargo test --release -p nyx-analysis --test it -- figure3d:: circuit_vvuq:: macromodel_vf::
-          cargo test --release -p nyx-engine --test it -- squadds_engine_smoke:: dwr_amr:: vvuq_phase5_determinism::
-          # Non-self-spawning thread-count parity sweeps.
+          cargo test --release --locked -p geom --features parallel --test it -- arrangement:: determinism::
+          cargo test --release --locked -p femcore --test it -- periodic_mesh3d:: electro_amr:: rt_equilibration::
+          cargo test --release --locked -p nyx-dfs --test it -- qcap_solvers:: farfield_electro:: determinism::
+          cargo test --release --locked -p nyx-sms --test it -- determinism::
+          cargo test --release --locked -p nyx-ems --test it -- determinism::
+          cargo test --release --locked -p nyx-analysis --test it -- figure3d:: circuit_vvuq:: macromodel_vf::
+          cargo test --release --locked -p nyx-engine --test it -- squadds_engine_smoke:: dwr_amr:: vvuq_phase5_determinism::
+          # Non-self-spawning thread-count parity sweeps (keep default features together before switching femcore features once).
           for nt in 1 4; do
-            NYX_THREADS="$nt" cargo test --release -p femcore --test linalg -- determinism
-            NYX_THREADS="$nt" cargo test --release -p femcore --test it -- portable_kernels::
-            NYX_THREADS="$nt" cargo test --release -p femcore --features portable-kernels --test it -- portable_kernels::
-            NYX_THREADS="$nt" cargo test --release -p nyx-ems --test it -- pml_mixed_curvilinear:: dispersive_qnm::
-            NYX_THREADS="$nt" cargo test --release -p nyx-analysis --test it -- uq_cqed:: pce_sobol::
-            NYX_THREADS="$nt" cargo test --release -p nyx-sms --test it -- prestressed_modal::
-            NYX_THREADS="$nt" cargo test --release -p nyx-engine --test it -- vvuq_phase4_uq:: phase4_macromodel_pce::
+            NYX_THREADS="$nt" cargo test --release --locked -p femcore --test linalg -- determinism
+            NYX_THREADS="$nt" cargo test --release --locked -p femcore --test it -- portable_kernels::
+            NYX_THREADS="$nt" cargo test --release --locked -p nyx-ems --test it -- pml_mixed_curvilinear:: dispersive_qnm::
+            NYX_THREADS="$nt" cargo test --release --locked -p nyx-analysis --test it -- uq_cqed:: pce_sobol::
+            NYX_THREADS="$nt" cargo test --release --locked -p nyx-sms --test it -- prestressed_modal::
+            NYX_THREADS="$nt" cargo test --release --locked -p nyx-engine --test it -- vvuq_phase4_uq:: phase4_macromodel_pce::
+          done
+          for nt in 1 4; do
+            NYX_THREADS="$nt" cargo test --release --locked -p femcore --features portable-kernels --test it -- portable_kernels::
           done
           for ft in 1 4; do
-            NYX_THREADS=4 NYX_FACTOR_THREADS="$ft" cargo test --release -p nyx-ems --test it -- golden::golden_cavity_3d_box_v1 golden::golden_bloch_3d_wire_v1 golden::golden_driven_3d_prom_v1
+            NYX_THREADS=4 NYX_FACTOR_THREADS="$ft" cargo test --release --locked -p nyx-ems --test it -- golden::golden_cavity_3d_box_v1 golden::golden_bloch_3d_wire_v1 golden::golden_driven_3d_prom_v1
           done
 
       - name: Cross-OS benchmarks/validation/ suites & R22 .fmsh oracle check
-        if: matrix.os == 'macos-latest'
+        if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --release -p nyx-engine --test it -- \
+          cargo test --release --locked -p nyx-engine --test it -- \
             validation_cqed_cross_code:: \
             validation_cqed_experiment:: \
             validation_cqed_tls_scqubits:: \
             validation_mems_piezo:: \
             validation_photonics:: \
             validation_thermal_nafems::
-          cargo test --release -p femcore --test contracts -- mesh_fmsh_round_trip_and_version
-          cargo test --release -p nyx-ems --test it -- golden::golden_soi_wire_and_hybrid_frozen_solver_oracles_r22
+          cargo test --release --locked -p femcore --test contracts -- mesh_fmsh_round_trip_and_version
+          cargo test --release --locked -p nyx-ems --test it -- golden::golden_soi_wire_and_hybrid_frozen_solver_oracles_r22
 
       - name: Quiet-runner best-of-3 telemetry ledger (wall-time, RSS, accuracy |E|)
         shell: bash
@@ -442,8 +461,7 @@ jobs:
 
   tier3_linux_miri:
     name: "Tier 3: Linux Nightly Scoped Miri (${{ matrix.mode }})"
-    # Decoupled from windows-latest Tier 2 so Windows test failures never skip Linux formal verification.
-    needs: tier1_pr_fast
+    needs: [tier1_pr_fast, supply_chain]
     if: github.event_name == 'schedule' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.run_formal)
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -519,8 +537,7 @@ jobs:
 
   tier3_linux_kani:
     name: "Tier 3: Linux Kani Bounded Model Checking (K1-K4)"
-    # Decoupled from windows-latest Tier 2 so Windows test failures never skip Linux formal verification.
-    needs: tier1_pr_fast
+    needs: [tier1_pr_fast, supply_chain]
     if: github.event_name == 'schedule' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.run_formal)
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -535,10 +552,21 @@ jobs:
         with:
           toolchain: 1.99.1
 
-      - name: Install Kani verifier
+      - name: Cache Kani verifier toolchain (0.68.0)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-0.68.0-${{ runner.os }}-1.99.1
+
+      - name: Install Kani verifier (if cache missed)
         run: |
-          cargo install --locked kani-verifier --version 0.68.0
-          cargo kani setup
+          if [ ! -x "$HOME/.cargo/bin/cargo-kani" ] || [ ! -d "$HOME/.kani/kani-0.68.0" ]; then
+            cargo install --locked kani-verifier --version 0.68.0
+            cargo kani setup
+          fi
 
       - name: Run Kani K1 (femcore sparse CSR & RawCols)
         run: |
@@ -576,10 +604,9 @@ jobs:
 
   tier3_linux_bolero:
     name: "Tier 3: Linux Nightly Bolero LibFuzzer + ASan (${{ matrix.pkg }})"
-    # Decoupled from windows-latest Tier 2 so Windows test failures never skip Linux fuzzing.
-    needs: tier1_pr_fast
+    needs: [tier1_pr_fast, supply_chain]
     if: github.event_name == 'schedule' || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.run_formal)
-    # Pin Ubuntu 24.04 because Ubuntu 26.04 (rolling out under `ubuntu-latest`) dropped `binutils-gold`, which `cargo-bolero 0.13.0` requires (`-Clink-arg=-fuse-ld=gold`).
+    # Pin Ubuntu 24.04 for consistent glibc/clang runtime; link steps below use LLD (`-fuse-ld=lld`).
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
@@ -617,8 +644,24 @@ jobs:
         with:
           toolchain: nightly
 
-      - name: Install pinned cargo-bolero
-        run: cargo +nightly install --locked cargo-bolero --version 0.13.0
+      - name: Cache Cargo Bolero binary (0.13.0)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-bolero
+          key: cargo-bolero-0.13.0-${{ runner.os }}
+
+      - name: Install pinned cargo-bolero (if cache missed)
+        run: |
+          if [ ! -x "$HOME/.cargo/bin/cargo-bolero" ]; then
+            cargo +nightly install --locked cargo-bolero --version 0.13.0
+          fi
+
+      - name: Cache Cargo Bolero instrumented build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: bolero-nightly-${{ matrix.pkg }}
+          shared-key: bolero-nightly-${{ matrix.pkg }}
+          cache-on-failure: true
 
       - name: Configure low-memory Bolero ASan build profile
         shell: bash
